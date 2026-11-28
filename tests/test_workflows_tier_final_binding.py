@@ -889,6 +889,85 @@ def test_deepswe_generic_breaker_binds_exact_tier_authority(
     assert payload["issue_text"] == "bind accepted breach postimage"
 
 
+def test_deepswe_rust_breach_prediction_asks_the_authoring_container(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Tier's Rust breach-target proof uses the task's Cargo, not the host's.
+
+    A benchmark host has no Cargo; the toolchain lives in the task image.
+    """
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+    (repo / "Cargo.toml").write_text(
+        '[package]\nname = "tier-crate"\nversion = "0.1.0"\n'
+        'edition = "2021"\n',
+        encoding="utf-8",
+    )
+    # A host Cargo, if asked, fails loudly; Git stays on PATH for the tier.
+    host_programs = tmp_path / "host-programs"
+    host_programs.mkdir()
+    host_cargo = host_programs / "cargo"
+    host_cargo.write_text("#!/bin/sh\necho host cargo >&2\nexit 97\n")
+    host_cargo.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", f"{host_programs}{os.pathsep}{os.environ['PATH']}",
+    )
+    container_id = "c" * 64
+    contained: list[tuple[str, str]] = []
+
+    def _contained(container: str, command: str, *, timeout: float):
+        assert timeout > 0
+        contained.append((container, command))
+        package_id = "path+file:///app#tier-crate@0.1.0"
+        return 0, json.dumps({
+            "workspace_members": [package_id],
+            "packages": [{
+                "id": package_id,
+                "name": "tier-crate",
+                "manifest_path": "/app/Cargo.toml",
+            }],
+        }), ""
+
+    monkeypatch.setattr(
+        breach_workflow, "run_contained_docker_exec", _contained,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_accepted_breach(monkeypatch, repo, corpus)
+    _install_successful_final_gate(monkeypatch)
+
+    try:
+        _run_tier(
+            repo,
+            corpus,
+            tier,
+            skip_build=True,
+            breach_policy=DEEPSWE_BREACH_POLICY,
+            extra_parameters={
+                "deepswe_metadata": {
+                    "container_id": container_id,
+                    "language": "rust",
+                },
+            },
+        )
+    except ValueError as exc:
+        # Without the container the proof asks the failing host Cargo.
+        pytest.fail(f"tier's Rust breach proof failed: {exc}")
+
+    assert contained
+    assert {container for container, _command in contained} == {container_id}
+
+
 def test_explicit_legacy_breach_opt_out_omits_authority_packet(
     tmp_path: Path,
     monkeypatch,

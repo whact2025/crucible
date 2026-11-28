@@ -100,6 +100,16 @@ _TAP_TYPE_RE = re.compile(r"^\s*type:\s*['\"]?(?P<type>test|suite)['\"]?\s*$")
 _TAP_LOCATION_RE = re.compile(
     r"^\s*location:\s*['\"]?(?P<location>.+?)['\"]?\s*$"
 )
+# lib0/testing names a test by its module key and its uncamelized function
+# name, which holds no colon.
+_LIB0_HEADER_RE = re.compile(
+    r"^\[(?P<number>\d{1,9})/(?P<total>\d{1,9})\] "
+    r"(?P<module>\S.*?): (?P<name>[^:]+)$"
+)
+_LIB0_STATUS_RE = re.compile(r"^(?P<status>Success|Failure|Skipped): (?P<rest>.*)$")
+_LIB0_TERMINAL_RE = re.compile(
+    r"^(?:All tests successful!(?: in .+)?|> (?P<failed>\d{1,9}) tests? failed)$"
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1118,6 +1128,129 @@ def _mocha_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutc
     )
 
 
+def _lib0_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutcome:
+    """Parse lib0/testing ``runTests`` output (yjs and the lib0 family).
+
+    lib0 writes one frame to stdout: per test a column-0 header
+    ``[i/N] module: name``, the test's own log indented by its console group,
+    one ``Success:``, ``Failure:`` or ``Skipped:`` line naming the test, and
+    after the last test ``All tests successful!`` or ``> K test(s) failed``.
+    Only stdout is parsed, as for Mocha.  A failure's identity is
+    ``module: name``, lib0's own name for a test.  Its reason is the test's
+    indented stdout log, which holds lib0's assertion messages (``X ...``).
+    Limit: lib0 writes a thrown error and its stack to stderr, where no line
+    names the test, so the reason cannot include them.  A clean-base failure
+    whose only change is in its thrown error or stack compares as unchanged.
+    A randomized test draws a new seed each run; when its assertion message
+    carries drawn values, a clean-base failure of it compares as worsened,
+    as with the other parsers' messages.
+    """
+
+    combined = _ANSI_RE.sub("", stdout + stderr)
+    lines = _ANSI_RE.sub("", stdout).splitlines()
+
+    def invalid(reason: str) -> TestOutcome:
+        return _invalid("lib0", actual_returncode, combined, reason)
+
+    nonempty = [index for index, line in enumerate(lines) if line.strip()]
+    terminal = _LIB0_TERMINAL_RE.fullmatch(lines[nonempty[-1]]) if nonempty else None
+    if terminal is None:
+        return invalid("lib0 emitted no terminal result line on stdout")
+    terminal_index = nonempty[-1]
+    if any(
+        _LIB0_TERMINAL_RE.fullmatch(line) is not None
+        for line in lines[:terminal_index]
+    ):
+        return invalid("lib0 emitted more than one terminal result line")
+    headers = [
+        (index, match)
+        for index, line in enumerate(lines[:terminal_index])
+        if (match := _LIB0_HEADER_RE.fullmatch(line)) is not None
+    ]
+    if not headers:
+        return invalid("lib0 emitted no test")
+    total = int(headers[0][1].group("total"))
+    if [int(match.group("number")) for _index, match in headers] != list(
+        range(1, total + 1)
+    ) or any(int(match.group("total")) != total for _index, match in headers):
+        return invalid("lib0 test numbering was not 1..N of one total")
+    counts = {"Success": 0, "Failure": 0, "Skipped": 0}
+    failures: list[tuple[str, str, str]] = []
+    for position, (index, header) in enumerate(headers):
+        end = (
+            headers[position + 1][0]
+            if position + 1 < len(headers)
+            else terminal_index
+        )
+        name = header.group("name")
+        statuses = [
+            (offset, match)
+            for offset in range(index + 1, end)
+            if (match := _LIB0_STATUS_RE.fullmatch(lines[offset])) is not None
+        ]
+        if len(statuses) != 1:
+            return invalid(
+                f"lib0 test {header.group(0)!r} had {len(statuses)} results"
+            )
+        offset, status = statuses[0]
+        kind, rest = status.group("status"), status.group("rest")
+        if not (
+            rest == name
+            or kind != "Skipped"
+            and rest.startswith((f"{name} in ", f"{name} - "))
+        ):
+            return invalid(
+                f"lib0 result {lines[offset]!r} does not name its test "
+                f"{header.group(0)!r}"
+            )
+        counts[kind] += 1
+        if kind == "Failure":
+            failures.append(
+                (
+                    f"{header.group('module')}: {name}",
+                    "FAILED",
+                    _fingerprint("\n".join(lines[index + 1 : offset])),
+                )
+            )
+    terminal_failed = int(terminal.group("failed") or 0)
+    if terminal_failed != counts["Failure"] or (
+        terminal.group("failed") is not None and not terminal_failed
+    ):
+        return invalid("lib0 terminal failure count did not match its tests")
+    return _finish_outcome(
+        parser_kind="lib0",
+        actual_returncode=actual_returncode,
+        combined=combined,
+        summary={
+            "tests_passed": counts["Success"],
+            "tests_failed": counts["Failure"],
+            "tests_skipped": counts["Skipped"],
+        },
+        failures=tuple(failures),
+    )
+
+
+def lib0_frame_modules(stdout: str) -> frozenset[str]:
+    """Return the module names of the lib0 test headers on ``stdout``."""
+
+    return frozenset(
+        match.group("module")
+        for line in _ANSI_RE.sub("", stdout).splitlines()
+        if (match := _LIB0_HEADER_RE.fullmatch(line)) is not None
+    )
+
+
+def _lib0_frame_detected(stdout: str) -> bool:
+    lines = [
+        line for line in _ANSI_RE.sub("", stdout).splitlines() if line.strip()
+    ]
+    return bool(
+        lines
+        and _LIB0_TERMINAL_RE.fullmatch(lines[-1]) is not None
+        and any(line.startswith("[1/") for line in lines)
+    )
+
+
 def parse_test_outcome(
     *,
     language: str,
@@ -1168,6 +1301,8 @@ def parse_test_outcome(
             and re.search(r"(?m)^\s*#\s*suites\s+\d+\s*$", stdout + stderr)
         ):
             hint = "node-tap"
+        elif _lib0_frame_detected(stdout):
+            hint = "lib0"
     parsers = {
         "pytest": _pytest_outcome,
         "rust-libtest": _libtest_outcome,
@@ -1177,6 +1312,7 @@ def parse_test_outcome(
         "mocha": _mocha_outcome,
         "node-tap": _node_tap_outcome,
         "ava-tap": _ava_tap_outcome,
+        "lib0": _lib0_outcome,
     }
     parser = parsers.get(hint)
     if parser is None:
@@ -1459,6 +1595,7 @@ __all__ = [
     "cached_baseline_outcome",
     "compare_outcomes",
     "identity_key",
+    "lib0_frame_modules",
     "parse_test_outcome",
     "strict_tap_test_records",
 ]

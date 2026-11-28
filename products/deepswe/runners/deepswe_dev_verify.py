@@ -52,7 +52,7 @@ Recognized ``parameters``:
   (a separate pristine authoring container), immutable ``image_digest``, and
   ``base_commit``. The optional ``dev_verify_parser`` selects one of
   ``pytest``, ``rust-libtest``, ``go-json``, ``jest``, ``vitest``, ``mocha``,
-  ``node-tap``, or ``ava-tap`` when the exact command/output cannot be
+  ``node-tap``, ``ava-tap``, or ``lib0`` when the exact command/output cannot be
   detected safely. ``dev_verify_gate_created_paths`` is the workflow-owned
   record of the paths this gate's command creates on the untouched checkout
   (from the clean preflight): the runner removes those of them that were
@@ -89,10 +89,12 @@ per-language default.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
 import math
+import posixpath
 import re
 import shlex
 import subprocess
@@ -115,7 +117,10 @@ from crucible.common.runners.declared_verification import (
     parse_declared_verification_surface,
 )
 from crucible.common.runners.parameters import for_language
-from crucible.common.runners.pytest_policy import PYTEST_DEV_VERIFY_MAXFAIL_ARG
+from crucible.common.runners.pytest_policy import (
+    PYTEST_DEV_VERIFY_MAXFAIL_ARG,
+    PYTEST_DEV_VERIFY_REPORT_ARG,
+)
 from crucible.common.runners.repair_progress import (
     REPAIR_FAILURE_SET_OUTPUT_KEY,
     RepairFailure,
@@ -132,6 +137,7 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     baseline_identity,
     cached_baseline_outcome,
     compare_outcomes,
+    lib0_frame_modules,
     parse_test_outcome,
     strict_tap_test_records,
 )
@@ -299,13 +305,228 @@ class _RunnerDeadline:
 # an override that needs a compile gate must include its own build prefix.
 _LANG_TO_COMMAND: dict[str, str] = {
     "python": (
-        f"cd /app && pytest {PYTEST_DEV_VERIFY_MAXFAIL_ARG} --tb=short -q"
+        f"cd /app && pytest {PYTEST_DEV_VERIFY_MAXFAIL_ARG} --tb=short -q "
+        f"{PYTEST_DEV_VERIFY_REPORT_ARG}"
     ),
     "rust": "cd /app && cargo build --quiet && cargo test --quiet",
     "go": "cd /app && go build ./... && go test -json ./...",
     "typescript": "cd /app && npm run build --if-present && npm test --silent",
     "javascript": "cd /app && npm run build --if-present && npm test --silent",
 }
+
+
+# lib0/testing selects no file: a project's suite is an index module that
+# imports every test module.  The exact probe of one declared file imports
+# that file alone and runs its ``test*``/``benchmark*`` exports (the ones
+# lib0's runTests runs) with the project's own lib0 ``runTests``, the file's
+# path being the module name in its output.  The package's own entry (its
+# ``exports``, by self-reference) is imported first, as a consumer and the
+# suite load it: a test module that imports one internal source file can
+# otherwise hit a module-initialisation cycle that never occurs in the
+# suite.  An entry that cannot be imported fails the probe.
+#
+# The configured suite command probes the file that command runs on the
+# clean base (the suite entry, which a slice edits to register a new test
+# module; importing it starts the whole suite beside the harness), and a
+# file of the clean base that exports no test there (a helper), each only
+# while the candidate's package.json scripts are the clean base's.  A file that
+# exports no test makes the harness exit with ``_LIB0_NOT_A_TEST_MODULE`` and
+# no frame, an invalid outcome.  Under the harness, a frame that names a
+# test of any module but the declared file is invalid as well
+# (``_lib0_harness_module``).
+_LIB0_NOT_A_TEST_MODULE = 75
+_LIB0_LOAD_FILE = (
+    'import { readFileSync } from "node:fs"; '
+    'import { pathToFileURL } from "node:url"; '
+    'import { runTests } from "lib0/testing"; '
+    "const file = process.argv[1]; "
+    "let pkg = {}; "
+    'try { pkg = JSON.parse(readFileSync("package.json", "utf8")); } '
+    "catch { pkg = {}; } "
+    "const entry = pkg.exports; "
+    'if (typeof pkg.name === "string" && (typeof entry === "string" || '
+    '(entry !== null && typeof entry === "object" && !Array.isArray(entry) '
+    '&& ("." in entry || Object.keys(entry).some(key => !key.startsWith("."))'
+    ")))) await import(pkg.name); "
+    "const tests = await import(pathToFileURL(file).href); "
+    "if (!Object.keys(tests).some(name => "
+    'name.startsWith("test") || name.startsWith("benchmark"))) { '
+    'console.error(file + " exports no test* or benchmark* name"); '
+    f"process.exit({_LIB0_NOT_A_TEST_MODULE}); }} "
+)
+_LIB0_FILE_HARNESS = (
+    _LIB0_LOAD_FILE + "process.exit((await runTests({ [file]: tests })) ? 0 : 1)"
+)
+# The same load and export check without running a test: run on the clean
+# base, it tells a helper from a file with tests before the probe command is
+# chosen.
+_LIB0_EXPORT_CHECK = _LIB0_LOAD_FILE + "process.exit(0)"
+
+
+def _lib0_suite_entry(
+    container_id: str,
+    suite: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> str | None:
+    """Return the absolute path of the one file the suite command runs.
+
+    The file is the argument of a ``node`` in the command itself or, when
+    the command runs ``npm test``, in the package's ``test`` script, read
+    from the directory the command changes to.  Anything else resolves to
+    no entry, and no file is probed as the entry.  The caller reads it from
+    the clean-base container, so a candidate's change to its ``test``
+    script does not decide which file the suite probes.
+    """
+
+    try:
+        words = shlex.split(suite)
+    except ValueError:
+        return None
+    base = words[1] if len(words) > 1 and words[0] == "cd" else "/app"
+    if not base.startswith("/"):
+        return None
+
+    def node_entries(tokens: list[str]) -> list[str]:
+        entries = []
+        for index, token in enumerate(tokens):
+            if posixpath.basename(token) != "node":
+                continue
+            for argument in tokens[index + 1:]:
+                if argument in {"&&", "||", ";", "|"}:
+                    break
+                if not argument.startswith("-"):
+                    entries.append(argument)
+                    break
+        return entries
+
+    entries = node_entries(words)
+    runs_npm_test = any(
+        word == "npm"
+        and (
+            words[index + 1 : index + 2] in (["test"], ["t"])
+            or words[index + 1 : index + 3] in (
+                ["run", "test"], ["run-script", "test"],
+            )
+        )
+        for index, word in enumerate(words)
+    )
+    if runs_npm_test:
+        package_json = posixpath.join(base, "package.json")
+        rc, stdout, _stderr = _run_started_docker_exec(
+            container_id,
+            f"cat {shlex.quote(package_json)}",
+            timeout=30,
+            deadline=deadline,
+        )
+        if rc != 0:
+            return None
+        try:
+            script = json.loads(stdout)["scripts"]["test"]
+        except (ValueError, TypeError, KeyError):
+            return None
+        if not isinstance(script, str):
+            return None
+        try:
+            entries += node_entries(shlex.split(script))
+        except ValueError:
+            return None
+    if len(entries) != 1:
+        return None
+    return posixpath.normpath(posixpath.join(base, entries[0]))
+
+
+def _lib0_suite_scripts(
+    container_id: str,
+    suite: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> str | None:
+    """Return the ``scripts`` of the package the suite command changes to.
+
+    They are returned as canonical JSON, or None when the package.json
+    cannot be read.  ``npm test`` runs ``pretest``, ``test`` and
+    ``posttest`` from them and the default command runs ``build``.
+    """
+
+    try:
+        words = shlex.split(suite)
+    except ValueError:
+        return None
+    base = words[1] if len(words) > 1 and words[0] == "cd" else "/app"
+    rc, stdout, _stderr = _run_started_docker_exec(
+        container_id,
+        f"cat {shlex.quote(posixpath.join(base, 'package.json'))}",
+        timeout=30,
+        deadline=deadline,
+    )
+    if rc != 0:
+        return None
+    try:
+        package = json.loads(stdout)
+    except ValueError:
+        return None
+    if not isinstance(package, dict):
+        return None
+    return json.dumps(package.get("scripts"), sort_keys=True)
+
+
+def _lib0_harness_module(command: str) -> str | None:
+    """Return the module the lib0 file harness runs in ``command``, if any."""
+
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    for index, word in enumerate(words[:-2]):
+        if word == "--eval" and words[index + 1] == _LIB0_FILE_HARNESS:
+            return words[index + 2]
+    return None
+
+
+def _parse_declared_probe_outcome(
+    command: str,
+    *,
+    language: str,
+    parser_kind: str | None,
+    actual_returncode: int,
+    stdout: str,
+    stderr: str,
+) -> TestOutcome:
+    """Parse one declared-file probe; a harness frame must be the file's own.
+
+    The harness names every test of the declared file by the file's path.
+    A test of another module in its frame was run by the file itself while
+    it was imported (a file that runs other modules and ends the process),
+    so the frame does not show the file's own tests.
+    """
+
+    parsed = parse_test_outcome(
+        language=language,
+        command=command,
+        actual_returncode=actual_returncode,
+        stdout=stdout,
+        stderr=stderr,
+        parser_hint=parser_kind,
+    )
+    module = _lib0_harness_module(command)
+    if module is None or not parsed.structurally_valid:
+        return parsed
+    foreign = sorted(lib0_frame_modules(stdout) - {module})
+    if not foreign:
+        return parsed
+    return dataclasses.replace(
+        parsed,
+        returncode=2,
+        tests_run=None,
+        summary=(),
+        failures=(),
+        failure_set_complete=False,
+        structural_error=(
+            f"lib0 harness frame of {module!r} names tests of other "
+            f"modules: {', '.join(repr(name) for name in foreign[:3])}"
+        )[:2_000],
+    )
 
 
 def _is_declared_native_test_path(path: str, language: str) -> bool:
@@ -1323,8 +1544,9 @@ def _baseline_gate_residue_error(
     """Remove what one baseline command created in the clean-base checkout.
 
     The clean-base probe shows that checkout without untracked paths before
-    the baseline commands of an invocation and each of them is followed by
-    this removal, so every recorded path found there was created by the
+    the baseline commands of an invocation and each test command among them
+    is followed by this removal (the lib0 export check, which only imports
+    one file, is not), so every recorded path found there was created by the
     command that just ran.  Without it the next clean-base probe would find
     the checkout dirty and end the gate unavailable.
     """
@@ -2088,6 +2310,7 @@ def _declared_test_probe_command(
     parser_kind: str,
     metadata: dict[str, Any],
     parameters: dict[str, Any],
+    baseline_container_id: str | None = None,
     deadline: _RunnerDeadline | None = None,
 ) -> str:
     if language == "python":
@@ -2097,8 +2320,89 @@ def _declared_test_probe_command(
             PYTEST_DEV_VERIFY_MAXFAIL_ARG,
             "--tb=short",
             "-q",
+            PYTEST_DEV_VERIFY_REPORT_ARG,
         )
         return "cd /app && " + " ".join(shlex.quote(arg) for arg in argv)
+    if (
+        language == "javascript"
+        and parser_kind == "lib0"
+        and baseline_container_id is not None
+    ):
+        # TypeScript, and a lib0 file without a clean-base container, are
+        # left to the strict adapter check below, which refuses them: plain
+        # node cannot import a .ts file, and the route is decided on the
+        # clean base.
+        workdir = _nearest_javascript_package_dir(
+            container_id,
+            test_file,
+            deadline=deadline,
+        )
+        relative = _relative_javascript_test_file(test_file, workdir)
+        suite = (
+            str(metadata.get("dev_verify_command") or "").strip()
+            or _LANG_TO_COMMAND["javascript"]
+        )
+        absolute = posixpath.normpath(
+            (PurePosixPath("/app") / PurePosixPath(test_file)).as_posix()
+        )
+        # The route is decided on the untouched clean base: the suite probes
+        # only a file that exists at base and is the file the base's suite
+        # command runs or exports no test there, and every other file runs
+        # under the harness, where no outcome without a frame of its own
+        # tests is a pass.  The one case that still passes on the suite's
+        # result is an existing helper that gains a test export in the
+        # candidate.
+        on_suite = False
+        if _declared_container_path_state(
+            baseline_container_id, test_file, deadline=deadline,
+        ) == "safe":
+            on_suite = absolute == _lib0_suite_entry(
+                baseline_container_id, suite, deadline=deadline,
+            )
+            if not on_suite:
+                base_workdir = _nearest_javascript_package_dir(
+                    baseline_container_id,
+                    test_file,
+                    deadline=deadline,
+                )
+                check = " ".join(
+                    shlex.quote(arg)
+                    for arg in (
+                        "node", "--input-type=module", "--eval",
+                        _LIB0_EXPORT_CHECK,
+                        _relative_javascript_test_file(
+                            test_file, base_workdir,
+                        ),
+                    )
+                )
+                check_rc, _stdout, _stderr = _run_started_docker_exec(
+                    baseline_container_id,
+                    f"cd {shlex.quote(base_workdir)} && {check}",
+                    deadline=deadline,
+                )
+                on_suite = check_rc == _LIB0_NOT_A_TEST_MODULE
+        if on_suite:
+            # The suite runs the candidate's own package.json scripts: the
+            # file is probed by it only while they are the clean base's.
+            if _lib0_suite_scripts(
+                container_id, suite, deadline=deadline,
+            ) != _lib0_suite_scripts(
+                baseline_container_id, suite, deadline=deadline,
+            ):
+                raise ValueError(
+                    "lib0 declared file is probed by the suite, whose "
+                    "package.json scripts differ from the clean base's: "
+                    f"file={test_file!r}"
+                )
+            return f"cd {shlex.quote(workdir)} && ( {suite} )"
+        harness = " ".join(
+            shlex.quote(arg)
+            for arg in (
+                "node", "--input-type=module", "--eval", _LIB0_FILE_HARNESS,
+                relative,
+            )
+        )
+        return f"cd {shlex.quote(workdir)} && {harness}"
     if language in {"javascript", "typescript"}:
         workdir, executable, setup_command, relative = (
             _javascript_probe_context(
@@ -2237,6 +2541,10 @@ def _run_declared_test_probes(
                 parser_kind=parser_kind,
                 metadata=metadata,
                 parameters=parameters,
+                baseline_container_id=(
+                    baseline["baseline_container_id"]
+                    if baseline is not None else None
+                ),
                 deadline=deadline,
             )
             start = time.monotonic()
@@ -2247,13 +2555,13 @@ def _run_declared_test_probes(
             )
             wall_seconds += time.monotonic() - start
             executed += 1
-            candidate_outcome = parse_test_outcome(
+            candidate_outcome = _parse_declared_probe_outcome(
+                command,
                 language=language,
-                command=command,
+                parser_kind=parser_kind,
                 actual_returncode=rc,
                 stdout=probe_stdout,
                 stderr=probe_stderr,
-                parser_hint=parser_kind,
             )
             command_sha256 = hashlib.sha256(command.encode("utf-8")).hexdigest()
             if candidate_outcome.structurally_valid:
@@ -2316,13 +2624,13 @@ def _run_declared_test_probes(
                                 parser_kind,
                                 residue_error,
                             )
-                        return parse_test_outcome(
+                        return _parse_declared_probe_outcome(
+                            command,
                             language=language,
-                            command=command,
+                            parser_kind=parser_kind,
                             actual_returncode=baseline_rc,
                             stdout=baseline_stdout,
                             stderr=baseline_stderr,
-                            parser_hint=parser_kind,
                         )
 
                     (

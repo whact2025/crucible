@@ -30,8 +30,6 @@ from __future__ import annotations
 
 import dataclasses
 
-from crucible.common.runners.pytest_policy import PYTEST_DEV_VERIFY_MAXFAIL_ARG
-
 
 @dataclasses.dataclass(frozen=True)
 class JavaScriptProbeProfile:
@@ -109,10 +107,29 @@ _REPO_OVERRIDES: dict[str, str] = {
     # is a gopherjs build the container's build constraints exclude. Set
     # the env var, drop js, skip the update check → green at base_commit
     # (evaluator/parser/ast/etc. — the packages both abs tasks touch — run).
+    # evaluator/TestMisc (cd, pwd) calls user.Current(); the runtime uid has
+    # no passwd entry, so cgo's lookup fails ("unknown userid"). The
+    # osusergo tag selects Go's pure os/user, which falls back to $USER and
+    # $HOME; cgo stays on for the rest. evaluator/TestCommand starts a
+    # background `sleep 10` that it never ends (`echo 123; sleep 10 &`), and
+    # the exec supervisor fails a command that leaves a descendant behind,
+    # so that test cannot pass in the supervised container: left out, by
+    # its whole name. Green at base_commit with TestMisc included
+    # (recalibrated 2026-11-28).
     "abs-lang/abs": (
-        'cd /app && CONTEXT=abs go test -json '
+        'cd /app && CONTEXT=abs USER=crucible go test -tags osusergo -json '
         '$(go list ./... | grep -v "/js$") '
-        "-skip TestUpdateAvailable"
+        "-skip '^(TestUpdateAvailable|TestCommand)$'"
+    ),
+    # alecthomas/participle: lexer/internal/conformance
+    # TestLexerConformanceGenerated `go run`s a program of the nested
+    # _examples module, which requires github.com/alecthomas/kong v1.6.1;
+    # the image never downloaded it, so the test cannot pass without
+    # network (it fails as root in the image too). Skip that one test →
+    # green at base_commit (168 passed; calibrated 2026-11-27).
+    "alecthomas/participle": (
+        "cd /app && go build ./... && go test -json ./... "
+        "-skip TestLexerConformanceGenerated"
     ),
     # rhysd/actionlint: the network-dependent scripts/generate-* codegen
     # tests (fetch remote YAML / detect releases) fail under
@@ -149,14 +166,12 @@ _REPO_OVERRIDES: dict[str, str] = {
     #     baseline even in "validated" languages — dev_verify is
     #     per-project, not per-language). ---
     #
-    # PyCQA/bandit (py): root `pytest` collects bandit's lint-SAMPLE data
-    # files (bandit/core/test_properties.py etc. — code meant to be
-    # analyzed, not run) → fixture-not-found errors. The real suite is
-    # tests/ → 274 passed.
-    "PyCQA/bandit": (
-        f"cd /app && pytest tests/ {PYTEST_DEV_VERIFY_MAXFAIL_ARG} "
-        "--tb=short -q"
-    ),
+    # PyCQA/bandit (py) has no entry, on purpose. A root `pytest` collects
+    # one of bandit's lint-sample files (bandit/core/test_properties.py) and
+    # reports one error for it; the default command prints failed and
+    # errored ids, so that error is compared as one that was there before.
+    # A command override would keep the task out of the adversarial phase,
+    # which refuses one on a Python task.
     # noahbald/oxvg (rust): a cargo WORKSPACE — root `cargo test` collects
     # 0 tests (no-op gate). --workspace runs the member crates' tests.
     "noahbald/oxvg": "cd /app && cargo test --workspace",

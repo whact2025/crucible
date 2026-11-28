@@ -545,6 +545,81 @@ def test_tier_rejects_python_deepswe_override_before_backend(
     ) == 2
 
 
+@pytest.mark.parametrize(
+    ("task_id", "task_repo"),
+    (
+        ("httpx-streaming-json-iteration", "encode/httpx"),
+        ("httpx-multipart-response-parsing", "encode/httpx"),
+        ("bandit-interprocedural-taint-checks", "PyCQA/bandit"),
+    ),
+)
+def test_tier_admits_python_deepswe_task_without_override_to_backend(
+    tmp_path: Path,
+    monkeypatch,
+    task_id: str,
+    task_repo: str,
+):
+    # A Python DeepSWE task whose gate is the language default passes the
+    # breach boundary with DeepSWE's own breach policy; an override would
+    # stop the tier before the backend.
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+    from crucible.products.deepswe.spec_synthesis import (
+        resolve_deepswe_breach_policy,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = _init_repo(repo)
+    spec = _spec_with_two_slice_tier(base)
+    spec = replace(
+        spec,
+        constraints=(LanguagesConstraint(languages=("python",)),),
+        project_context=replace(
+            spec.project_context,
+            runners={
+                "dev_verify": (
+                    "crucible.products.deepswe.runners.deepswe_dev_verify"
+                ),
+            },
+        ),
+    )
+    corpus_dir = tmp_path / "corpus" / "spec1"
+    corpus_dir.mkdir(parents=True)
+    Corpus(corpus_dir).put_spec(spec)
+
+    class _BackendReached(Exception):
+        pass
+
+    def reached(*args, **kwargs):  # noqa: ARG001
+        raise _BackendReached
+
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        reached,
+    )
+    metadata = {"language": "python", "container_id": "authoring-container"}
+    command = resolve_dev_verify_command(task_id=task_id, repo=task_repo)
+    if command:
+        metadata["dev_verify_command"] = command
+    from crucible.workflows.tier import run_tier
+
+    with pytest.raises(_BackendReached):
+        run_tier(
+            spec=corpus_dir,
+            tier_id="t0",
+            cwd=str(repo),
+            breach_policy=resolve_deepswe_breach_policy(enabled=True),
+            extra_parameters={"deepswe_metadata": metadata},
+            skip_build_verify=True,
+            skip_smoke_check=True,
+            skip_mutation_scope=True,
+            skip_smoke_bench=True,
+            skip_review=True,
+        )
+
+
 def test_tier_rejects_spec_runner_controls_before_backend(
     tmp_path: Path,
     monkeypatch,

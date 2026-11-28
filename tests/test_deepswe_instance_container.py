@@ -21,6 +21,8 @@ Coverage:
 from __future__ import annotations
 
 import io
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +32,9 @@ import pytest
 
 from crucible.products.deepswe import instance_container as ic
 from crucible.products.deepswe.dataset import DeepSWEInstance
+from crucible.products.deepswe.git_safety import (
+    hermetic_container_git_environment,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -460,7 +465,7 @@ def test_rust_setup_stages_nonroot_toolchain_and_probes_exact_environment(
     assert "/root/.ssh" not in immutable[-1]
     mutable = next(
         call for call in fake.calls
-        if "--no-preserve=ownership,mode" in call[-1]
+        if "cp -R" in call[-1] and "/tmp/crucible-cargo-home" in call[-1]
     )
     runtime_user = f"{ic.os.getuid()}:{ic.os.getgid()}"
     assert mutable[1:4] == ["exec", "--user", runtime_user]
@@ -470,6 +475,50 @@ def test_rust_setup_stages_nonroot_toolchain_and_probes_exact_environment(
     assert probe[1:4] == ["exec", "--user", runtime_user]
     assert "CARGO_HOME=/tmp/crucible-cargo-home" in probe
     assert "CARGO_TARGET_DIR=/app/target" in probe
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="GNU cp and POSIX modes")
+def test_rust_cargo_seed_copy_keeps_execute_bits_and_stays_private(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Registry build scripts (jemalloc's ``*.sh``) keep their execute bit
+    for the runtime uid; the staged Cargo home stays private to it."""
+
+    real_run = subprocess.run
+    fake = _fake_subprocess(rc=0, stdout="abc123\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="rust"),
+        host_logs_dir=tmp_path / "logs",
+    )
+    mutable = next(
+        call for call in fake.calls
+        if "cp -R" in call[-1] and "/tmp/crucible-cargo-home" in call[-1]
+    )
+
+    seed = tmp_path / "seed"
+    script = seed / "registry" / "src" / "jemalloc" / "private_symbols.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/bin/sh\n", encoding="ascii")
+    os.chmod(script, 0o755)
+    source = seed / "registry" / "src" / "jemalloc" / "lib.rs"
+    source.write_text("", encoding="ascii")
+    os.chmod(source, 0o644)
+    cargo_home = tmp_path / "cargo-home"
+    (tmp_path / "app").mkdir()
+    rendered = (
+        mutable[-1]
+        .replace("/tmp/crucible-rust-cargo-seed", str(seed))
+        .replace("/tmp/crucible-cargo-home", str(cargo_home))
+        .replace("/app/target", str(tmp_path / "app" / "target"))
+    )
+    real_run(["/bin/sh", "-c", rendered], check=True)
+
+    staged = cargo_home / "registry" / "src" / "jemalloc"
+    assert (staged / "private_symbols.sh").stat().st_mode & 0o777 == 0o700
+    assert (staged / "lib.rs").stat().st_mode & 0o777 == 0o600
+    assert cargo_home.stat().st_mode & 0o077 == 0
 
 
 def test_rust_toolchain_probe_failure_removes_started_container(
@@ -531,6 +580,293 @@ def test_rust_patch_renderer_skips_large_toolchain_stage(
         "test -x /root/.cargo/bin/cargo" in call[-1]
         for call in fake.calls
     )
+
+
+def _go_fake(*, has_module_cache: bool = True, probe_rc: int = 0):
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):  # noqa: ARG001
+        call = list(args)
+        calls.append(call)
+        stdout = "abc123\n"
+        if call[:2] == ["docker", "inspect"] and "{{.State.Running}}" in call:
+            stdout = "true\n"
+        elif call[:2] == ["docker", "create"]:
+            stdout = "goprobe\n"
+        elif call[:3] == ["docker", "start", "-a"]:
+            stdout = "present\n" if has_module_cache else "absent\n"
+        elif "go env GOMODCACHE" in call[-1] and probe_rc:
+            return subprocess.CompletedProcess(
+                args=args, returncode=probe_rc, stdout="",
+                stderr="go: command not found",
+            )
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout=stdout, stderr="",
+        )
+
+    fake.calls = calls  # type: ignore[attr-defined]
+    return fake
+
+
+def test_go_setup_stages_module_cache_for_runtime_user(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _go_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    assert ic.setup_instance_container(
+        _instance(language="go"),
+        host_logs_dir=tmp_path / "logs",
+    ) == "abc123"
+
+    # The image is asked first, in a registered, offline, read-only
+    # throwaway that is removed again, whether it has root's module cache.
+    create = next(call for call in fake.calls if call[:2] == ["docker", "create"])
+    assert "--network=none" in create and "--read-only" in create
+    assert create[create.index("--cap-drop") + 1] == "ALL"
+    assert "test -d /root/go/pkg/mod" in create[-1]
+    assert ["docker", "start", "-a", "goprobe"] in fake.calls
+    assert ["docker", "rm", "-f", "goprobe"] in fake.calls
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    assert fake.calls.index(run_args) > fake.calls.index(
+        ["docker", "rm", "-f", "goprobe"],
+    )
+    assert "GOMODCACHE=/tmp/crucible-go-mod" in run_args
+    assert "PATH=/tmp/crucible-go-immutable/bin:" + (
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ) in run_args
+    runtime_user = f"{ic.os.getuid()}:{ic.os.getgid()}"
+    assert run_args[run_args.index("--user") + 1] == runtime_user
+    assert "--network=none" in run_args and "--read-only" in run_args
+    # No new mount: the logs bind stays the only one.
+    assert run_args.count("-v") == 1
+    assert "--mount" not in run_args
+    assert run_args.count("--tmpfs") == 1
+
+    seed = next(
+        call for call in fake.calls
+        if call[:2] == ["docker", "exec"] and "/root/go/pkg/mod" in call[-1]
+    )
+    assert seed[1:4] == ["exec", "--user", "0:0"]
+    assert "/root/go/bin" in seed[-1]
+    assert "/root/.ssh" not in seed[-1]
+    copy = next(
+        call for call in fake.calls
+        if "/tmp/crucible-go-mod" in call[-1] and "cp -R" in call[-1]
+    )
+    assert copy[1:4] == ["exec", "--user", runtime_user]
+    assert "go-rwx" in copy[-1]
+    cleanup = fake.calls[fake.calls.index(copy) + 1]
+    assert cleanup[1:4] == ["exec", "--user", "0:0"]
+    # Go writes its cache read-only and root holds no CAP_DAC_OVERRIDE.
+    assert "chmod -R u+w" in cleanup[-1] and "rm -rf" in cleanup[-1]
+    assert cleanup[-1].index("chmod -R u+w") < cleanup[-1].index("rm -rf")
+    probe = next(call for call in fake.calls if "go env GOMODCACHE" in call[-1])
+    assert probe[1:4] == ["exec", "--user", runtime_user]
+    assert "GOMODCACHE=/tmp/crucible-go-mod" in probe
+    assert "go list" not in probe[-1]
+
+
+def test_go_staging_turns_toolchain_telemetry_off_before_any_go_command(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """With telemetry in its default mode, every ``go`` command may start a
+    detached upload child that outlives its ``docker exec``; under the
+    container's ``sleep`` it stays as a zombie, and the exec supervisor then
+    refuses the gate's first command.  Go reads the mode only from its
+    config file under the runtime ``HOME``, so the staging turns it off
+    there before anything else runs ``go``, and the probe proves it."""
+
+    fake = _go_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="go"),
+        host_logs_dir=tmp_path / "logs",
+    )
+
+    runtime_user = f"{ic.os.getuid()}:{ic.os.getgid()}"
+    go_commands = [
+        call for call in fake.calls
+        if call[:2] == ["docker", "exec"]
+        and ("go" in call or re.search(r"(^|[\s;&|(])go\s", call[-1]))
+    ]
+    assert go_commands, "the staging and the probe run go"
+    assert go_commands[0] == [
+        "docker", "exec", "--user", runtime_user, "abc123",
+        "go", "telemetry", "off",
+    ]
+    probe = next(call for call in fake.calls if "go env GOMODCACHE" in call[-1])
+    assert go_commands[1] == probe
+    assert 'test "$(go env GOTELEMETRY)" = "off"' in probe[-1]
+
+
+def test_go_runtime_environment_keeps_telemetry_child_off_under_any_home(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The mode file covers only ``go`` run with ``HOME=/tmp/home``; a project
+    test or a command that sets its own HOME would start the upload child
+    again.  x/telemetry starts no child when ``GO_TELEMETRY_CHILD=2``, so the
+    staged Go environment carries it into the container, the probe and the
+    hermetic lane."""
+
+    fake = _go_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="go"),
+        host_logs_dir=tmp_path / "logs",
+    )
+
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    assert "GO_TELEMETRY_CHILD=2" in run_args
+    probe = next(call for call in fake.calls if "go env GOMODCACHE" in call[-1])
+    assert "GO_TELEMETRY_CHILD=2" in probe
+    container_env = [
+        run_args[index + 1]
+        for index, argument in enumerate(run_args)
+        if argument == "--env"
+    ]
+    hermetic = hermetic_container_git_environment(container_env)
+    assert hermetic["GO_TELEMETRY_CHILD"] == "2"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="GNU cp and POSIX modes")
+def test_go_module_seed_copy_keeps_execute_bits_and_stays_private(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A module file that ships with its execute bit keeps it for the
+    runtime uid; the staged cache stays private to it and the read-only
+    seed can still be removed afterwards."""
+
+    real_run = subprocess.run
+    fake = _go_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="go"),
+        host_logs_dir=tmp_path / "logs",
+    )
+    copy = next(
+        call for call in fake.calls
+        if "/tmp/crucible-go-mod" in call[-1] and "cp -R" in call[-1]
+    )
+    cleanup = fake.calls[fake.calls.index(copy) + 1]
+
+    seed = tmp_path / "seed"
+    module = seed / "example.com" / "tool@v1.0.0"
+    module.mkdir(parents=True)
+    script = module / "gen.sh"
+    script.write_text("#!/bin/sh\n", encoding="ascii")
+    os.chmod(script, 0o555)
+    source = module / "tool.go"
+    source.write_text("package tool\n", encoding="ascii")
+    os.chmod(source, 0o444)
+    # Go leaves its module directories read-only.
+    for directory in (module, module.parent):
+        os.chmod(directory, 0o555)
+    modcache = tmp_path / "go-mod"
+
+    def _render(command: str) -> str:
+        return (
+            command
+            .replace("/tmp/crucible-go-mod-seed", str(seed))
+            .replace("/tmp/crucible-go-mod", str(modcache))
+        )
+
+    real_run(["/bin/sh", "-c", _render(copy[-1])], check=True)
+
+    staged = modcache / "example.com" / "tool@v1.0.0"
+    assert (staged / "gen.sh").stat().st_mode & 0o777 == 0o700
+    assert (staged / "tool.go").stat().st_mode & 0o777 == 0o600
+    assert all(
+        path.stat().st_mode & 0o077 == 0
+        for path in (modcache, *modcache.rglob("*"))
+    )
+
+    real_run(["/bin/sh", "-c", _render(cleanup[-1])], check=True)
+    assert not seed.exists()
+
+
+def test_go_setup_without_module_cache_starts_as_before(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """An image without root's module cache gets the run arguments of
+    before (no Go environment, so its own GOMODCACHE and PATH stay), and
+    no staging or probe follows the run."""
+
+    fake = _go_fake(has_module_cache=False)
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    assert ic.setup_instance_container(
+        _instance(language="go"),
+        host_logs_dir=tmp_path / "logs",
+    ) == "abc123"
+    go_run = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+
+    plain = _go_fake()
+    monkeypatch.setattr(subprocess, "run", plain)
+    ic.setup_instance_container(
+        _instance(language="python"),
+        host_logs_dir=tmp_path / "logs",
+    )
+    python_run = next(call for call in plain.calls if call[:2] == ["docker", "run"])
+
+    def _timeless(call: list[str]) -> list[str]:
+        return [a for a in call if not a.startswith("io.crucible.started-ns=")]
+
+    assert _timeless(go_run) == _timeless(python_run)
+    assert not any(
+        argument.startswith(("GOMODCACHE=", "PATH=")) for argument in go_run
+    )
+    assert fake.calls[fake.calls.index(go_run) + 1:] == [
+        ["docker", "inspect", "--format", "{{.State.Running}}", "abc123"],
+    ]
+
+
+def test_go_probe_failure_removes_started_container(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _go_fake(probe_rc=127)
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(
+        ic.InstanceContainerSetupError,
+        match=r"go_module_cache_probe.*go: command not found",
+    ):
+        ic.setup_instance_container(
+            _instance(language="go"),
+            host_logs_dir=tmp_path / "logs",
+        )
+
+    assert ["docker", "rm", "-f", "abc123"] in fake.calls
+
+
+def test_go_patch_renderer_and_other_languages_skip_module_cache_stage(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _go_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    ic.start_patch_render_container(
+        _instance(language="go"), host_workspace=workspace,
+    )
+    ic.setup_instance_container(
+        _instance(language="python"), host_logs_dir=tmp_path / "logs",
+    )
+
+    assert not any("/root/go/pkg/mod" in call[-1] for call in fake.calls)
+    assert not any(call[:2] == ["docker", "create"] for call in fake.calls)
+    render_run = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    assert not any(argument.startswith("GOMODCACHE=") for argument in render_run)
+    python_run = [call for call in fake.calls if call[1:2] == ["run"]][-1]
+    assert not any(argument.startswith("GOMODCACHE=") for argument in python_run)
 
 
 def test_setup_creates_missing_logs_dir(tmp_path: Path, monkeypatch):
@@ -1637,6 +1973,244 @@ def test_populate_workspace_custom_image_path(tmp_path: Path, monkeypatch):
     assert fake.calls[1] == [
         "docker", "cp", "throwaway_xyz:/testbed/.", f"{ws}/",
     ]
+
+
+def _copy_with_hard_links(workspace: Path, outside: Path) -> dict[str, Any]:
+    """Imitate ``docker cp`` of an image tree that shares inodes.
+
+    A Cargo build output keeps one inode under three names; a second file
+    shares its inode with a file outside the copy; a single-link file, a
+    symbolic link and a FIFO must stay exactly as they are.
+    """
+
+    deps = workspace / "target" / "debug" / "deps"
+    deps.mkdir(parents=True)
+    binary = deps / "fd-0123"
+    binary.write_bytes(b"\x7fELF build output")
+    os.chmod(binary, 0o751)
+    os.utime(binary, ns=(1_000_000_000, 2_000_000_000))
+    os.link(binary, workspace / "target" / "debug" / "fd")
+    os.link(binary, workspace / "target" / "debug" / "fd-alias")
+    outside.write_bytes(b"shared with a file outside the copy")
+    os.link(outside, workspace / "outside-alias.txt")
+    single = workspace / "single.txt"
+    single.write_text("one link", encoding="ascii")
+    os.symlink("single.txt", workspace / "single-symlink")
+    os.mkfifo(workspace / "fifo")
+    directory_times = {
+        workspace: (5_000_000_000, 6_000_000_000),
+        workspace / "target": (7_000_000_000, 8_000_000_000),
+        workspace / "target" / "debug": (9_000_000_000, 10_000_000_000),
+        deps: (11_000_000_000, 12_000_000_000),
+    }
+    for directory, times in directory_times.items():
+        os.utime(directory, ns=times)
+    return {
+        "directory_times": directory_times,
+        "single_inode": single.lstat().st_ino,
+        "symlink_inode": (workspace / "single-symlink").lstat().st_ino,
+        "fifo_inode": (workspace / "fifo").lstat().st_ino,
+    }
+
+
+def _docker_cp_fake(workspace: Path, outside: Path, observed: dict[str, Any]):
+    def _fake(args, **kwargs):  # noqa: ARG001
+        if list(args[:2]) == ["docker", "cp"]:
+            observed.update(_copy_with_hard_links(workspace, outside))
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout="throwaway_abc123\n", stderr="",
+        )
+
+    return _fake
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX hard links and FIFOs")
+def test_populate_gives_every_hard_linked_file_its_own_inode(
+    tmp_path: Path, monkeypatch,
+):
+    """The mutation journal refuses hard-linked files; the copy has none."""
+
+    workspace = tmp_path / "ws"
+    outside = tmp_path / "outside.bin"
+    observed: dict[str, Any] = {}
+    monkeypatch.setattr(
+        subprocess, "run", _docker_cp_fake(workspace, outside, observed),
+    )
+    monkeypatch.setattr(ic, "_sanitize_workspace_history", lambda *a, **k: "f" * 40)
+
+    assert ic.populate_workspace_from_image(
+        "img:tag", workspace, base_commit="f" * 40,
+    ) == "f" * 40
+
+    regular = [
+        path for path in workspace.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    ]
+    assert sorted(path.relative_to(workspace).as_posix() for path in regular) == [
+        "outside-alias.txt",
+        "single.txt",
+        "target/debug/deps/fd-0123",
+        "target/debug/fd",
+        "target/debug/fd-alias",
+    ]
+    assert all(path.lstat().st_nlink == 1 for path in regular)
+    for name in (
+        "target/debug/deps/fd-0123", "target/debug/fd", "target/debug/fd-alias",
+    ):
+        status = (workspace / name).lstat()
+        assert (workspace / name).read_bytes() == b"\x7fELF build output"
+        assert status.st_mode & 0o7777 == 0o751
+        assert status.st_mtime_ns == 2_000_000_000
+    assert (workspace / "outside-alias.txt").read_bytes() == (
+        b"shared with a file outside the copy"
+    )
+    assert outside.read_bytes() == b"shared with a file outside the copy"
+    assert outside.lstat().st_nlink == 1
+    assert (workspace / "single.txt").lstat().st_ino == observed["single_inode"]
+    assert (workspace / "single-symlink").lstat().st_ino == (
+        observed["symlink_inode"]
+    )
+    assert os.readlink(workspace / "single-symlink") == "single.txt"
+    assert (workspace / "fifo").lstat().st_ino == observed["fifo_inode"]
+    for directory, (_, mtime_ns) in observed["directory_times"].items():
+        assert directory.lstat().st_mtime_ns == mtime_ns
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX hard links and FIFOs")
+def test_populate_hard_link_replacement_is_atomic(tmp_path: Path, monkeypatch):
+    """An interrupted replacement leaves the old file and no temporary."""
+
+    workspace = tmp_path / "ws"
+    outside = tmp_path / "outside.bin"
+    monkeypatch.setattr(
+        subprocess, "run", _docker_cp_fake(workspace, outside, {}),
+    )
+    monkeypatch.setattr(ic, "_sanitize_workspace_history", lambda *a, **k: "f" * 40)
+
+    def _interrupted(source, destination):  # noqa: ARG001
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(ic.os, "replace", _interrupted)
+
+    with pytest.raises(ic.InstanceContainerSetupError, match="own inode"):
+        ic.populate_workspace_from_image(
+            "img:tag", workspace, base_commit="f" * 40,
+        )
+
+    names = sorted(
+        path.relative_to(workspace).as_posix()
+        for path in workspace.rglob("*")
+    )
+    assert names == [
+        "fifo",
+        "outside-alias.txt",
+        "single-symlink",
+        "single.txt",
+        "target",
+        "target/debug",
+        "target/debug/deps",
+        "target/debug/deps/fd-0123",
+        "target/debug/fd",
+        "target/debug/fd-alias",
+    ]
+    assert (workspace / "target" / "debug" / "fd").read_bytes() == (
+        b"\x7fELF build output"
+    )
+
+
+def _populate_tree(tmp_path: Path, monkeypatch, build) -> Path:
+    workspace = tmp_path / "ws"
+
+    def _fake(args, **kwargs):  # noqa: ARG001
+        if list(args[:2]) == ["docker", "cp"]:
+            build(workspace)
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout="throwaway_abc123\n", stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake)
+    monkeypatch.setattr(ic, "_sanitize_workspace_history", lambda *a, **k: "f" * 40)
+    return workspace
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="POSIX hard links; owner permission bits bind a non-root uid only",
+)
+def test_populate_replaces_hard_links_in_read_only_places(
+    tmp_path: Path, monkeypatch,
+):
+    """A linked pair in a read-only directory and a linked file without
+    owner read permission (modes ``docker cp`` keeps from an image) get
+    their own inodes; directory and file modes and times come back exact."""
+
+    times: dict[Path, tuple[int, int]] = {}
+
+    def _build(workspace: Path) -> None:
+        locked = workspace / "locked"
+        locked.mkdir(parents=True)
+        (locked / "a").write_bytes(b"pair")
+        os.link(locked / "a", locked / "b")
+        os.utime(locked / "a", ns=(1_000_000_000, 2_000_000_000))
+        secret = workspace / "secret"
+        secret.write_bytes(b"write only")
+        os.link(secret, workspace / "secret-alias")
+        os.chmod(secret, 0o200)
+        os.chmod(locked, 0o555)
+        os.utime(locked, ns=(3_000_000_000, 4_000_000_000))
+        os.utime(workspace, ns=(5_000_000_000, 6_000_000_000))
+        times.update({
+            locked: (3_000_000_000, 4_000_000_000),
+            workspace: (5_000_000_000, 6_000_000_000),
+        })
+
+    workspace = _populate_tree(tmp_path, monkeypatch, _build)
+    ic.populate_workspace_from_image("img:tag", workspace, base_commit="f" * 40)
+
+    locked = workspace / "locked"
+    assert locked.lstat().st_mode & 0o7777 == 0o555
+    for name in ("a", "b"):
+        status = (locked / name).lstat()
+        assert status.st_nlink == 1
+        assert status.st_mtime_ns == 2_000_000_000
+    assert sorted(path.name for path in locked.iterdir()) == ["a", "b"]
+    for name in ("secret", "secret-alias"):
+        status = (workspace / name).lstat()
+        assert status.st_nlink == 1
+        assert status.st_mode & 0o7777 == 0o200
+    os.chmod(workspace / "secret", 0o600)
+    assert (workspace / "secret").read_bytes() == b"write only"
+    for directory, (_, mtime_ns) in times.items():
+        assert directory.lstat().st_mtime_ns == mtime_ns
+    os.chmod(locked, 0o755)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="POSIX hard links; owner permission bits bind a non-root uid only",
+)
+def test_populate_refuses_a_directory_it_cannot_list(
+    tmp_path: Path, monkeypatch,
+):
+    """No directory is skipped silently: links under it would survive."""
+
+    def _build(workspace: Path) -> None:
+        hidden = workspace / "hidden"
+        hidden.mkdir(parents=True)
+        (hidden / "a").write_bytes(b"pair")
+        os.link(hidden / "a", hidden / "b")
+        os.chmod(hidden, 0o311)
+
+    workspace = _populate_tree(tmp_path, monkeypatch, _build)
+    try:
+        with pytest.raises(
+            ic.InstanceContainerSetupError, match="cannot list directory",
+        ):
+            ic.populate_workspace_from_image(
+                "img:tag", workspace, base_commit="f" * 40,
+            )
+    finally:
+        os.chmod(workspace / "hidden", 0o755)
 
 
 def test_populate_workspace_create_empty_id_fails(tmp_path: Path, monkeypatch):

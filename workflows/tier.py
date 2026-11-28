@@ -12140,12 +12140,22 @@ def _run_tier_locked_body(
                 rust_crate=requested_rust_selection.crate,
             )
             if breach_language == "rust":
+                breach_metadata = (
+                    extra_parameters.get("deepswe_metadata")
+                    if isinstance(extra_parameters, dict) else None
+                )
                 breach_workflow._resolve_rust_breach_crate(
                     cwd=cwd,
                     diff_files=breach_diff_files,
                     test_file=predicted_breach_test,
                     explicit_crate=requested_rust_selection.crate,
                     enabled_features=requested_rust_selection.features,
+                    container_id=(
+                        str(breach_metadata["container_id"])
+                        if isinstance(breach_metadata, dict)
+                        and breach_metadata.get("container_id")
+                        else None
+                    ),
                 )
             try:
                 predicted_breach_test_relative = (

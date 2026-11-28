@@ -756,3 +756,256 @@ def test_deepswe_go_missing_exact_event_is_runner_error(
         },
     )
     assert observations[0]["status"] == "runner_error"
+
+
+def _without_host_programs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Make every host program lookup fail, as on a host without Cargo."""
+    empty = tmp_path / "no-host-programs"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+
+
+def test_missing_host_cargo_is_the_typed_membership_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, _spec_dir, _diff = _setup_rust_command(tmp_path)
+    _without_host_programs(tmp_path, monkeypatch)
+
+    with pytest.raises(ValueError, match="program 'cargo' was not found"):
+        breach_workflow._cargo_workspace_members(str(repo))
+
+
+_CONTAINER_ID = "c" * 64
+_CONTAINED_CARGO_METADATA = (
+    "set -eu; toolchain=\"$(cd / && rustup default)\"; "
+    "toolchain=\"${toolchain%% *}\"; test -n \"$toolchain\"; "
+    "cd /app && RUSTUP_TOOLCHAIN=\"$toolchain\" "
+    "cargo metadata --no-deps --format-version 1 --offline"
+)
+
+
+def _bind_contained_cargo_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict,
+    *,
+    returncode: int = 0,
+) -> list[tuple[str, str]]:
+    """Answer the contained Cargo query as the task container would."""
+    calls: list[tuple[str, str]] = []
+
+    def _contained(container_id: str, command: str, *, timeout: float):
+        assert timeout > 0
+        calls.append((container_id, command))
+        return returncode, json.dumps(payload), "contained diagnostic"
+
+    monkeypatch.setattr(
+        breach_workflow,
+        "run_contained_docker_exec",
+        _contained,
+        raising=False,
+    )
+    return calls
+
+
+def _container_payload(*manifests: tuple[str, str]) -> dict:
+    packages = [
+        {
+            "id": f"path+file:///app/{directory}#{name}@0.1.0",
+            "name": name,
+            "manifest_path": f"/app/{directory}/Cargo.toml",
+        }
+        for directory, name in manifests
+    ]
+    return {
+        "workspace_members": [package["id"] for package in packages],
+        "packages": packages,
+    }
+
+
+def test_container_run_resolves_members_with_the_task_cargo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, _spec_dir, _diff = _setup_rust_command(tmp_path)
+    _without_host_programs(tmp_path, monkeypatch)
+    payload = _container_payload(("crates/foo", "foo-package"))
+    calls = _bind_contained_cargo_metadata(monkeypatch, payload)
+
+    assert breach_workflow._cargo_workspace_members(
+        str(repo), container_id=_CONTAINER_ID,
+    ) == {
+        (repo / "crates/foo/Cargo.toml").resolve(): (
+            "foo-package",
+            "path+file:///app/crates/foo#foo-package@0.1.0",
+        ),
+    }
+    assert breach_workflow._resolve_rust_breach_crate(
+        cwd=str(repo),
+        diff_files=("crates/foo/src/lib.rs",),
+        test_file=repo / "crates/foo/tests/breach_round.rs",
+        explicit_crate="foo-package",
+        container_id=_CONTAINER_ID,
+    ) == "foo-package"
+    assert calls == [(_CONTAINER_ID, _CONTAINED_CARGO_METADATA)] * 2
+
+
+def test_container_cargo_failure_is_the_typed_membership_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, _spec_dir, _diff = _setup_rust_command(tmp_path)
+    _without_host_programs(tmp_path, monkeypatch)
+    _bind_contained_cargo_metadata(monkeypatch, {}, returncode=101)
+
+    with pytest.raises(ValueError, match="task container"):
+        breach_workflow._cargo_workspace_members(
+            str(repo), container_id=_CONTAINER_ID,
+        )
+
+
+def test_container_manifest_outside_the_workspace_is_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, _spec_dir, _diff = _setup_rust_command(tmp_path)
+    _without_host_programs(tmp_path, monkeypatch)
+    payload = _container_payload(("crates/foo", "foo-package"))
+    payload["packages"][0]["manifest_path"] = "/elsewhere/Cargo.toml"
+    _bind_contained_cargo_metadata(monkeypatch, payload)
+
+    with pytest.raises(ValueError, match="outside /app"):
+        breach_workflow._cargo_workspace_members(
+            str(repo), container_id=_CONTAINER_ID,
+        )
+
+
+def test_deepswe_preflight_asks_the_authoring_container(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, spec_dir, diff = _setup_rust_command(tmp_path)
+    spec = Corpus(spec_dir).latest_spec()
+    spec = replace(
+        spec,
+        project_context=replace(
+            spec.project_context,
+            runners={
+                **spec.project_context.runners,
+                "dev_verify": (
+                    "crucible.products.deepswe.runners.deepswe_dev_verify"
+                ),
+            },
+        ),
+    )
+    metadata = tmp_path / "deepswe.json"
+    metadata.write_text(
+        json.dumps({"container_id": _CONTAINER_ID, "language": "rust"}),
+        encoding="utf-8",
+    )
+    calls = _bind_contained_cargo_metadata(
+        monkeypatch,
+        _container_payload(("crates/foo", "foo-package")),
+    )
+    # The diff's paths are read with host Git; only Cargo must not be needed.
+    monkeypatch.setattr(
+        breach_workflow,
+        "_touched_files_from_diff",
+        lambda *_args, **_kwargs: ("crates/foo/src/lib.rs",),
+    )
+    _without_host_programs(tmp_path, monkeypatch)
+
+    preflight = breach_workflow._prepare_breach_execution(
+        args=SimpleNamespace(
+            deepswe_metadata_file=metadata,
+            swebench_metadata_file=None,
+            breach_tests=None,
+            authority_file=None,
+            authority_digest=None,
+            issue_text=None,
+            observation_tier=None,
+        ),
+        cwd=str(repo),
+        diff_artifact=diff,
+        corpus=Corpus(spec_dir),
+        spec=spec,
+        base_treeish="HEAD",
+    )
+
+    assert preflight.rust_selection.crate == "foo-package"
+    assert calls == [(_CONTAINER_ID, _CONTAINED_CARGO_METADATA)]
+
+
+def test_container_query_ignores_a_checkout_toolchain_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A rust-toolchain file in the checkout cannot pick another Cargo.
+
+    rustup honours ``[toolchain] path`` in a checkout's toolchain file, so a
+    model could make its own ``cargo`` answer. The fake rustup below answers
+    like the image's (its default toolchain), and the fake cargo answers like
+    a rustup proxy: the pinned default toolchain wins over the file.
+    """
+    repo, _spec_dir, _diff = _setup_rust_command(tmp_path)
+    (repo / "rust-toolchain.toml").write_text(
+        '[toolchain]\npath = "/app/forged-toolchain"\n',
+        encoding="utf-8",
+    )
+    image_payload = _container_payload(("crates/foo", "foo-package"))
+    forged_payload = _container_payload(("crates/foo", "forged"))
+    programs = tmp_path / "container-programs"
+    programs.mkdir()
+    (programs / "image.json").write_text(
+        json.dumps(image_payload), encoding="utf-8",
+    )
+    (programs / "forged.json").write_text(
+        json.dumps(forged_payload), encoding="utf-8",
+    )
+    default = "1.92.0-x86_64-unknown-linux-gnu"
+    (programs / "rustup").write_text(
+        "#!/bin/sh\n"
+        '[ "$*" = default ] || exit 64\n'
+        f'echo "{default} (default)"\n',
+        encoding="utf-8",
+    )
+    (programs / "cargo").write_text(
+        "#!/bin/sh\n"
+        f'if [ "${{RUSTUP_TOOLCHAIN:-}}" = "{default}" ]; then\n'
+        f'  exec cat "{programs}/image.json"\n'
+        "elif [ -f rust-toolchain.toml ]; then\n"
+        f'  exec cat "{programs}/forged.json"\n'
+        "fi\n"
+        f'exec cat "{programs}/image.json"\n',
+        encoding="utf-8",
+    )
+    (programs / "rustup").chmod(0o755)
+    (programs / "cargo").chmod(0o755)
+
+    def _contained(container_id: str, command: str, *, timeout: float):
+        import subprocess
+
+        assert container_id == _CONTAINER_ID and timeout > 0
+        # The checkout stands in for the container's /app mount.
+        result = subprocess.run(
+            ["/bin/bash", "-c", command.replace("cd /app &&", f"cd {repo} &&")],
+            env={"PATH": f"{programs}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    monkeypatch.setattr(
+        breach_workflow, "run_contained_docker_exec", _contained,
+        raising=False,
+    )
+
+    members = breach_workflow._cargo_workspace_members(
+        str(repo), container_id=_CONTAINER_ID,
+    )
+
+    assert [name for name, _id in members.values()] == ["foo-package"]
