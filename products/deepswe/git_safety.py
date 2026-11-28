@@ -23,7 +23,7 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from .rust_toolchain import RUST_CARGO_BIN
+from .rust_toolchain import GO_BIN, RUST_CARGO_BIN
 
 
 class GitMetadataSafetyError(RuntimeError):
@@ -108,10 +108,11 @@ def _hermetic_container_path(value: str) -> str:
         if not entry.startswith("/"):
             continue
         normalized = "/" + posixpath.normpath(entry).lstrip("/")
-        # The Rust bootstrap creates this exact root-owned executable
-        # directory from immutable image bytes.  Mutable Cargo state lives in
-        # a separate /tmp directory and is never executable PATH authority.
-        if normalized == RUST_CARGO_BIN:
+        # The Rust and Go bootstraps create these exact root-owned executable
+        # directories from immutable image bytes.  Mutable Cargo and Go module
+        # state lives in separate /tmp directories and is never executable
+        # PATH authority.
+        if normalized in (RUST_CARGO_BIN, GO_BIN):
             if normalized not in safe:
                 safe.append(normalized)
             continue

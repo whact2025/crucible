@@ -64,7 +64,9 @@ import os
 import re
 import selectors
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -92,11 +94,16 @@ from crucible.products.deepswe.patch_limits import (
     validate_patch_byte_limit,
 )
 from crucible.products.deepswe.rust_toolchain import (
+    GO_BIN,
+    GO_IMMUTABLE_ROOT,
+    GO_MODCACHE,
     RUST_CARGO_BIN,
     RUST_CARGO_HOME,
     RUST_IMMUTABLE_ROOT,
     RUSTUP_HOME,
     environment_args as rust_environment_args,
+    go_environment_args,
+    go_runtime_environment,
     runtime_environment as rust_runtime_environment,
 )
 
@@ -215,8 +222,10 @@ def _bootstrap_rust_toolchain(
         "set -eu",
         f"/bin/rm -rf {RUST_CARGO_HOME}",
         f"/bin/mkdir -p {RUST_CARGO_HOME} /app/target",
+        # Keep the seed's mode bits: registry build scripts must stay
+        # executable.  The chmod below keeps the copy private to this uid.
         (
-            f"/bin/cp -R --no-preserve=ownership,mode "
+            f"/bin/cp -R --no-preserve=ownership "
             f"{cargo_seed}/. {RUST_CARGO_HOME}/"
         ),
         f"/bin/chmod -R u+rwX,go-rwx {RUST_CARGO_HOME}",
@@ -265,6 +274,187 @@ def _probe_rust_toolchain(
             ),
         ],
         step_name="rust_toolchain_probe",
+        timeout=120,
+    )
+
+
+def _image_has_go_module_cache(
+    immutable_image: str,
+    *,
+    labels: Mapping[str, str],
+    register_container: ContainerRegistrationCallback | None,
+) -> bool:
+    """Ask the image, before the task container starts, whether root's Go
+    module cache exists.  The throwaway is offline, read-only, holds no
+    capabilities, is registered like every created container and is removed
+    again."""
+
+    create_result = _run_docker(
+        [
+            "create", *label_args(labels),
+            "--network=none",
+            "--read-only",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--user", "0:0",
+            "--entrypoint", "/bin/sh",
+            immutable_image,
+            "-c",
+            "if test -d /root/go/pkg/mod; then echo present; "
+            "else echo absent; fi",
+        ],
+        step_name="go_module_cache_check_create",
+        timeout=60,
+    )
+    probe_id = (create_result.stdout or "").strip()
+    if not probe_id:
+        raise InstanceContainerSetupError(
+            "deepswe_container: docker create returned empty id for the Go "
+            f"module cache check of {immutable_image}"
+        )
+    _register_created_container(
+        probe_id,
+        register_container=register_container,
+        step_name="go_module_cache_check_create",
+    )
+    try:
+        started = _run_docker(
+            ["start", "-a", probe_id],
+            step_name="go_module_cache_check",
+            timeout=60,
+        )
+    finally:
+        try:
+            _run_docker(
+                ["rm", "-f", probe_id],
+                step_name="go_module_cache_check_rm",
+                timeout=30,
+            )
+        except InstanceContainerSetupError as e:
+            logger.info(
+                "deepswe_container: Go module cache check %s rm failed: %s",
+                probe_id[:12], e,
+            )
+    answer = (started.stdout or "").strip()
+    if answer not in ("present", "absent"):
+        raise InstanceContainerSetupError(
+            "deepswe_container: Go module cache check gave no answer "
+            f"({answer[-200:]!r}) for {immutable_image}"
+        )
+    return answer == "present"
+
+
+def _bootstrap_go_module_cache(
+    container_id: str,
+    *,
+    runtime_user: str,
+) -> None:
+    """Stage root's Go module cache and tools for the non-root uid.
+
+    Go DeepSWE images download their modules as root into ``/root/go`` and
+    set no ``GOPATH``; the runtime's ``HOME`` is ``/tmp/home``, so Go would
+    look for them in an empty tmpfs.  As for Rust, root copies the image's
+    ``/root/go/bin`` into a root-owned executable directory and the module
+    cache into a readable seed; the runtime uid copies the seed into its own
+    private directory; the seed is removed.  The seed and the copy coexist
+    in the ``/tmp`` tmpfs until the cleanup step, so staging needs about
+    twice the cache's size there for a moment.
+    """
+
+    module_seed = "/tmp/crucible-go-mod-seed"
+    immutable_script = "\n".join((
+        "set -eu",
+        "test -d /root/go/pkg/mod",
+        f"/bin/rm -rf {GO_IMMUTABLE_ROOT} {module_seed}",
+        f"/bin/mkdir -p {GO_IMMUTABLE_ROOT}",
+        (
+            f"if test -d /root/go/bin; then /bin/cp -a /root/go/bin {GO_BIN}; "
+            f"else /bin/mkdir {GO_BIN}; fi"
+        ),
+        f"/bin/cp -a /root/go/pkg/mod {module_seed}",
+        f"/bin/chmod -R a+rX,go-w {GO_IMMUTABLE_ROOT} {module_seed}",
+    ))
+    _run_docker(
+        [
+            "exec", "--user", "0:0", container_id,
+            "/bin/sh", "-c", immutable_script,
+        ],
+        step_name="go_module_cache_stage_immutable",
+    )
+
+    mutable_script = "\n".join((
+        "set -eu",
+        f"/bin/rm -rf {GO_MODCACHE}",
+        f"/bin/mkdir -p {GO_MODCACHE}",
+        # Keep the seed's mode bits, as for Cargo: a module's executable
+        # files stay executable.  The chmod below keeps the copy private.
+        (
+            f"/bin/cp -R --no-preserve=ownership "
+            f"{module_seed}/. {GO_MODCACHE}/"
+        ),
+        f"/bin/chmod -R u+rwX,go-rwx {GO_MODCACHE}",
+    ))
+    _run_docker(
+        [
+            "exec", "--user", runtime_user, container_id,
+            "/bin/sh", "-c", mutable_script,
+        ],
+        step_name="go_module_cache_stage_mutable",
+    )
+    # Go writes its cache read-only, and root holds no CAP_DAC_OVERRIDE.
+    _run_docker(
+        [
+            "exec", "--user", "0:0", container_id,
+            "/bin/sh", "-c",
+            f"/bin/chmod -R u+w {module_seed} && /bin/rm -rf {module_seed}",
+        ],
+        step_name="go_module_cache_stage_cleanup",
+    )
+    # In its default mode Go's telemetry lets any go command start a detached
+    # upload child that outlives its exec and stays a zombie under the
+    # container's sleep; the exec supervisor then refuses every contained
+    # command.  Go reads the mode only from its config file under HOME
+    # (GOTELEMETRY is read-only), so turn it off there, for the runtime uid,
+    # before anything else runs go.  A go run under another HOME is covered
+    # by GO_TELEMETRY_CHILD in the staged environment.  Needs Go >= 1.23.
+    _run_docker(
+        [
+            "exec", "--user", runtime_user, container_id,
+            "go", "telemetry", "off",
+        ],
+        step_name="go_telemetry_off",
+    )
+
+
+def _probe_go_module_cache(
+    container_id: str,
+    *,
+    runtime_user: str,
+) -> None:
+    """Prove Go executes under the exact non-root runner env and resolves
+    modules from the staged cache, with its telemetry off."""
+
+    environment = {
+        "HOME": "/tmp/home",
+        "LANG": "C.UTF-8",
+        **go_runtime_environment(),
+    }
+    prefix = [
+        "/usr/bin/env", "-i", "--",
+        *(f"{key}={environment[key]}" for key in sorted(environment)),
+    ]
+    _run_docker(
+        [
+            "exec", "--user", runtime_user, container_id,
+            *prefix,
+            "/bin/sh", "-c",
+            (
+                "set -eu; go version >/dev/null; "
+                f'test "$(go env GOMODCACHE)" = "{GO_MODCACHE}"; '
+                'test "$(go env GOTELEMETRY)" = "off"'
+            ),
+        ],
+        step_name="go_module_cache_probe",
         timeout=120,
     )
 
@@ -530,7 +720,102 @@ def populate_workspace_from_image(
                 "may have been removed already",
                 throwaway_id[:12], e,
             )
-    return _sanitize_workspace_history(host_workspace, base_commit=base_commit)
+    full_base_commit = _sanitize_workspace_history(
+        host_workspace, base_commit=base_commit,
+    )
+    _give_hard_linked_files_own_inodes(host_workspace)
+    return full_base_commit
+
+
+def _give_hard_linked_files_own_inodes(workspace: Path) -> None:
+    """Give every regular file of the copy that has more than one link an
+    inode of its own, with the same bytes, mode bits and timestamps.
+
+    ``docker cp`` keeps hard links between files that both lie inside the
+    copied tree (pnpm package trees, Cargo build outputs), and the mutation
+    journal refuses any file whose link count is not 1.  It creates every
+    file anew below an empty directory, so a copied file cannot share an
+    inode with a file outside the checkout; this step does not rely on that,
+    because it only ever replaces the name inside the checkout.
+
+    Each replacement is a new file beside the old one, then a rename, so an
+    interruption leaves either the old or the new file.  The modification
+    times of the directories touched are restored, since build tools compare
+    them.  Symbolic links, directories, special files and single-link files
+    are left exactly as they are.  Image modes kept by ``docker cp`` are
+    honoured: a directory without owner write permission, or a linked file
+    without owner read permission, gets it only for the replacement and then
+    its exact mode back; a directory that cannot be listed is an error, not
+    a silent skip.
+    """
+
+    def _unlistable(exc: OSError) -> None:
+        raise InstanceContainerSetupError(
+            f"deepswe_container: cannot list directory {exc.filename!r} "
+            f"to give its hard-linked files their own inodes: {exc}"
+        ) from exc
+
+    for directory, _, file_names in os.walk(workspace, onerror=_unlistable):
+        directory_status: os.stat_result | None = None
+        try:
+            for name in file_names:
+                path = os.path.join(directory, name)
+                temporary = None
+                try:
+                    status = os.lstat(path)
+                    if (
+                        not stat.S_ISREG(status.st_mode)
+                        or status.st_nlink <= 1
+                    ):
+                        continue
+                    mode = stat.S_IMODE(status.st_mode)
+                    if directory_status is None:
+                        directory_status = os.lstat(directory)
+                        if not directory_status.st_mode & stat.S_IWUSR:
+                            os.chmod(
+                                directory,
+                                stat.S_IMODE(directory_status.st_mode)
+                                | stat.S_IWUSR,
+                            )
+                    descriptor, temporary = tempfile.mkstemp(
+                        prefix=".crucible-own-inode-", dir=directory,
+                    )
+                    os.close(descriptor)
+                    if not mode & stat.S_IRUSR:
+                        os.chmod(path, mode | stat.S_IRUSR)
+                    try:
+                        shutil.copyfile(path, temporary, follow_symlinks=False)
+                    finally:
+                        if not mode & stat.S_IRUSR:
+                            os.chmod(path, mode)
+                    os.chmod(temporary, mode)
+                    os.utime(
+                        temporary,
+                        ns=(status.st_atime_ns, status.st_mtime_ns),
+                    )
+                    os.replace(temporary, path)
+                    temporary = None
+                except OSError as exc:
+                    raise InstanceContainerSetupError(
+                        "deepswe_container: cannot give hard-linked file "
+                        f"{path!r} its own inode: {exc}"
+                    ) from exc
+                finally:
+                    if temporary is not None:
+                        try:
+                            os.unlink(temporary)
+                        except FileNotFoundError:
+                            pass
+        finally:
+            if directory_status is not None:
+                os.chmod(directory, stat.S_IMODE(directory_status.st_mode))
+                os.utime(
+                    directory,
+                    ns=(
+                        directory_status.st_atime_ns,
+                        directory_status.st_mtime_ns,
+                    ),
+                )
 
 
 def is_full_commit_id(value: object) -> bool:
@@ -855,6 +1140,20 @@ def setup_instance_container(
     ]
     if inst.language.strip().lower() == "rust":
         run_args.extend(rust_environment_args())
+    # As for Rust, patch rendering needs Git only.  The Go environment is
+    # fixed at docker run, so the image is asked first whether it has the
+    # module cache to stage; an image without it starts as before.
+    stage_go_module_cache = (
+        inst.language.strip().lower() == "go"
+        and host_logs_dir is not None
+        and _image_has_go_module_cache(
+            immutable_image,
+            labels=container_labels,
+            register_container=register_container,
+        )
+    )
+    if stage_go_module_cache:
+        run_args.extend(go_environment_args())
     if host_logs_dir is not None:
         run_args.extend(["-v", f"{host_logs_dir}:/logs:rw"])
     if host_workspace is not None:
@@ -933,6 +1232,20 @@ def setup_instance_container(
         except InstanceContainerSetupError as exc:
             _remove_failed_setup_container(container_id, cause=exc)
             raise RustToolchainUnavailable(str(exc)) from exc
+    if stage_go_module_cache:
+        runtime_user = f"{os.getuid()}:{os.getgid()}"
+        try:
+            _bootstrap_go_module_cache(
+                container_id,
+                runtime_user=runtime_user,
+            )
+            _probe_go_module_cache(
+                container_id,
+                runtime_user=runtime_user,
+            )
+        except InstanceContainerSetupError as exc:
+            _remove_failed_setup_container(container_id, cause=exc)
+            raise
     logger.info(
         "deepswe_container: ready at container %s (image=%s, task=%s)",
         container_id[:12], immutable_image, inst.task_id,

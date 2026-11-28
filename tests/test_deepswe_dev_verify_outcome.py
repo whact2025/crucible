@@ -8,7 +8,10 @@ from __future__ import annotations
 import io
 import hashlib
 import json
+from pathlib import Path, PurePosixPath
+import shlex
 import subprocess
+import sys
 
 import pytest
 
@@ -157,6 +160,44 @@ def test_clean_base_forgives_only_identical_pytest_failure():
     assert rejected.mode == "regressed"
     assert rejected.effective_returncode == 1
     assert rejected.worsened_failures == 1
+
+
+_HTTPX_BASE_SKIPPED_ONLY = (
+    "=========================== short test summary info "
+    "============================\n"
+    "SKIPPED [1] tests/client/test_auth.py:273: netrc files without a "
+    "password are valid from Python >= 3.11\n"
+    "4 failed, 1413 passed, 1 skipped in 8.90s\n"
+)
+_HTTPX_BASE_FAILED_IDS = (
+    "=========================== short test summary info "
+    "============================\n"
+    "FAILED tests/client/test_proxies.py::test_async_proxy_close[asyncio] "
+    "- httpx....\n"
+    "FAILED tests/client/test_proxies.py::test_async_proxy_close[trio] "
+    "- httpx.Con...\n"
+    "FAILED tests/client/test_proxies.py::test_sync_proxy_close "
+    "- httpx.ConnectErr...\n"
+    "FAILED tests/test_timeouts.py::test_write_timeout[trio] "
+    "- pytest.PytestUnrais...\n"
+    "4 failed, 1413 passed, 1 skipped in 8.84s\n"
+)
+
+
+def test_red_clean_base_is_comparable_only_with_failed_ids_reported():
+    # Real httpx summaries at its base commit offline: its addopts -rxXs
+    # leaves only SKIPPED lines; -rfE on the command line restores the ids.
+    hidden = _parse("python", _HTTPX_BASE_SKIPPED_ONLY, rc=1)
+    assert not hidden.structurally_valid
+
+    baseline = _parse("python", _HTTPX_BASE_FAILED_IDS, rc=1)
+    candidate = _parse("python", _HTTPX_BASE_FAILED_IDS, rc=1)
+    assert baseline.structurally_valid and baseline.failure_set_complete
+    assert len(baseline.failures) == 4
+    comparison = outcome.compare_outcomes(candidate, baseline)
+    assert comparison.mode == "preexisting_only"
+    assert comparison.effective_returncode == 0
+    assert comparison.preexisting_failures == 4
 
 
 def test_clean_base_rejects_test_count_loss_but_allows_proved_breach_delta():
@@ -580,6 +621,807 @@ def test_ava_requires_runner_owned_tap_reporter():
     assert "deterministic --tap reporter" in unsupported.structural_error
     assert tap.structurally_valid
     assert tap.parser_kind == "ava-tap"
+
+
+_JS_DEFAULT_COMMAND = (
+    "cd /app && npm run build --if-present && npm test --silent"
+)
+
+
+def _lib0_fixture(name: str) -> str:
+    # stdout of the yjs suite (lib0/testing) at its base commit, captured
+    # under the release's container flags.  The indented logs of tests that
+    # passed or were skipped are left out and trailing spaces are stripped;
+    # every other line is as captured.
+    return (Path(__file__).parent / "fixtures" / name).read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["deepswe_lib0_yjs_base.stdout", "deepswe_lib0_yjs_two_failures.stdout"],
+)
+def test_lib0_fixtures_keep_the_yjs_notice(name):
+    # The captured output holds yjs's test names: its sidecar keeps yjs's
+    # own copyright beside this repository's.
+    sidecar = (
+        Path(__file__).parent / "fixtures" / f"{name}.license"
+    ).read_text(encoding="utf-8").splitlines()
+
+    assert "SPDX-FileCopyrightText: 2026 Whact Inc." in sidecar
+    assert "SPDX-FileCopyrightText: 2023 Kevin Jahns" in sidecar
+    assert sidecar[-1] == "SPDX-License-Identifier: MIT"
+
+
+def _lib0(*tests: tuple[str, str, str, str], terminal: str | None = None) -> str:
+    """Render a lib0/testing frame from ``(module, name, status, log)``."""
+
+    lines = []
+    for number, (module, name, status, log) in enumerate(tests, start=1):
+        lines.append(f"[{number}/{len(tests)}] {module}: {name}")
+        lines.extend(f"  {line}" for line in log.splitlines())
+        if status == "Skipped":
+            lines.append(f"Skipped: {name}")
+        else:
+            lines.append(f"{status}: {name} in 1.2ms")
+            lines.append(f'repeat: npm run test -- --filter "\\[{number}/" ')
+    failed = sum(status == "Failure" for _m, _n, status, _l in tests)
+    if terminal is None:
+        terminal = (
+            "All tests successful! in 9ms" if not failed
+            else f"> {failed} test{'s' if failed > 1 else ''} failed"
+        )
+    return "\n".join(lines) + "\n\n" + terminal + "\n"
+
+
+def test_lib0_parses_real_yjs_suite_frames():
+    base = _parse(
+        "javascript",
+        _lib0_fixture("deepswe_lib0_yjs_base.stdout"),
+        rc=0,
+        command=_JS_DEFAULT_COMMAND,
+    )
+    red = _parse(
+        "javascript",
+        _lib0_fixture("deepswe_lib0_yjs_two_failures.stdout"),
+        rc=1,
+        command=_JS_DEFAULT_COMMAND,
+    )
+
+    assert base.parser_kind == "lib0"
+    assert base.structurally_valid and base.returncode == 0
+    assert base.tests_run == 237
+    assert dict(base.summary) == {
+        "tests_failed": 0,
+        "tests_passed": 231,
+        "tests_skipped": 6,
+    }
+    assert red.parser_kind == "lib0"
+    assert red.structurally_valid and red.returncode == 1
+    assert red.tests_run == 237
+    assert [failure[0] for failure in red.failures] == [
+        "doc: after transaction recursion",
+        "map: iterators",
+    ]
+    regressed = outcome.compare_outcomes(red, base)
+    assert regressed.mode == "regressed"
+    assert regressed.new_failures == 2
+    unchanged = outcome.compare_outcomes(red, red)
+    assert unchanged.mode == "preexisting_only"
+    assert unchanged.preexisting_failures == 2
+
+
+def test_lib0_failure_reason_is_the_tests_own_stdout_log():
+    # lib0 prints an assertion's message in the test's group on stdout, but
+    # a thrown error and its stack on stderr, where no line names its test.
+    base = _parse("javascript", _lib0(
+        ("map", "iterators", "Failure", "X Values 1 and 2 don't match"),
+        ("map", "set", "Success", ""),
+    ), rc=1, parser_hint="lib0")
+    worsened = _parse("javascript", _lib0(
+        ("map", "iterators", "Failure", "X Values 1 and 3 don't match"),
+        ("map", "set", "Success", ""),
+    ), rc=1, parser_hint="lib0")
+    thrown = outcome.parse_test_outcome(
+        language="javascript",
+        command="",
+        actual_returncode=1,
+        stdout=_lib0(
+            ("map", "iterators", "Failure", "X Values 1 and 2 don't match"),
+            ("map", "set", "Success", ""),
+        ),
+        stderr="  Error: a different thrown error\n",
+        parser_hint="lib0",
+    )
+
+    assert base.failures[0][0] == "map: iterators"
+    assert outcome.compare_outcomes(worsened, base).worsened_failures == 1
+    assert outcome.compare_outcomes(thrown, base).mode == "preexisting_only"
+
+
+@pytest.mark.parametrize(
+    ("text", "rc"),
+    [
+        # Truncated: no terminal line.
+        ("[1/2] map: set\nSuccess: set in 1ms\n[2/2] map: get\n", 1),
+        # Vacuous: a terminal line without any test.
+        ("All tests successful! in 1ms\n", 0),
+        # Terminal success with a failing process, and the reverse.
+        (_lib0(("map", "set", "Success", "")), 1),
+        (_lib0(("map", "set", "Failure", "")), 0),
+        # Terminal count disagrees with the failed tests.
+        (_lib0(("map", "set", "Failure", ""), terminal="> 2 tests failed"), 1),
+        (_lib0(("map", "set", "Failure", ""), terminal="All tests successful!"), 1),
+        # Numbering that is not 1..N of one N.
+        ("[1/2] map: set\nSuccess: set in 1ms\n\nAll tests successful! in 1ms\n", 0),
+        (
+            "[1/2] map: set\nSuccess: set in 1ms\n"
+            "[3/2] map: get\nSuccess: get in 1ms\n\nAll tests successful!\n",
+            0,
+        ),
+        # A test without a result, with two results, or another test's result.
+        (
+            "[1/2] map: set\n[2/2] map: get\nSuccess: get in 1ms\n\n"
+            "All tests successful! in 1ms\n",
+            0,
+        ),
+        (
+            "[1/1] map: set\nSuccess: set in 1ms\nSuccess: set in 1ms\n\n"
+            "All tests successful! in 1ms\n",
+            0,
+        ),
+        ("[1/1] map: set\nSuccess: get in 1ms\n\nAll tests successful!\n", 0),
+        # Output after the terminal line.
+        (_lib0(("map", "set", "Success", "")) + "[1/1] map: set\n", 0),
+    ],
+)
+def test_lib0_rejects_vacuous_or_inconsistent_frames(text, rc):
+    parsed = _parse("javascript", text, rc=rc, parser_hint="lib0")
+
+    assert parsed.parser_kind == "lib0"
+    assert not parsed.structurally_valid
+    assert parsed.returncode == 2
+
+
+def test_lib0_is_detected_only_from_a_complete_frame():
+    frame = _lib0(("map", "set", "Success", ""), ("map", "get", "Skipped", ""))
+    detected = _parse("javascript", frame, command=_JS_DEFAULT_COMMAND)
+    truncated = _parse(
+        "javascript",
+        "[1/2] map: set\nSuccess: set in 1ms\n",
+        command=_JS_DEFAULT_COMMAND,
+    )
+
+    assert detected.parser_kind == "lib0" and detected.structurally_valid
+    assert dict(detected.summary)["tests_skipped"] == 1
+    assert truncated.parser_kind == "unsupported"
+
+
+def _lib0_runner_parameters(test_file: str) -> dict:
+    parameters = _baseline_parameters()
+    parameters["deepswe_metadata"].update({
+        "language": "javascript",
+        "task_id": "yjs-map-conflict-detection",
+        "dev_verify_command": _JS_DEFAULT_COMMAND,
+    })
+    parameters["declared_verification_surface"] = _declared_surface(test_file)
+    return parameters
+
+
+def test_declared_lib0_file_runs_alone_under_a_runner_owned_harness(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    test_file = "tests/y-map.tests.js"
+    commands = []
+
+    def fake_exec(container_id, command, **_kwargs):
+        commands.append((container_id, command))
+        if "readlink -f" in command:
+            return 0, "safe\n", ""
+        if "--input-type=module" in command:
+            return 0, _lib0((test_file, "iterators", "Success", "")), ""
+        if "package.json" in command:
+            return 0, "/app\n", ""
+        assert command == _JS_DEFAULT_COMMAND
+        return 0, _lib0(("map", "iterators", "Success", "")), ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner,
+        "_probe_clean_baseline_container",
+        lambda _baseline, **_kwargs: "",
+    )
+
+    rc, payload = _run_runner(_lib0_runner_parameters(test_file))
+
+    assert rc == 0
+    assert payload["values"]["dev_verify_declared_test_files_passed"] == 1.0
+    probe = [
+        command for container_id, command in commands
+        if container_id == "candidate" and test_file in command
+    ][-1]
+    harness = " ".join(
+        shlex.quote(arg)
+        for arg in (
+            "node", "--input-type=module", "--eval", runner._LIB0_FILE_HARNESS,
+            test_file,
+        )
+    )
+    assert probe == f"cd /app && {harness}"
+    assert "lib0/testing" in runner._LIB0_FILE_HARNESS
+
+
+def _run_lib0_probe(
+    monkeypatch,
+    tmp_path: Path,
+    test_file: str,
+    node_script: str,
+    files: dict[str, str] | None = None,
+    *,
+    base_files: dict[str, str] | None = None,
+    base_node_script: str | None = None,
+    base_missing: tuple[str, ...] = (),
+) -> outcome.TestOutcome:
+    """Build the lib0 probe of ``test_file`` and run it with bash in a
+    package directory whose ``node`` is a stub and whose configured suite is
+    ``npm test`` of a package whose test script runs ``tests/index.js``.
+
+    The ``npm`` stub runs the package's own ``test`` script.  ``node``
+    given a file (as that script calls it) prints a one-test failure when
+    the file mentions ``crucibleRed`` and the two-test frame of the suite
+    otherwise; given the harness or the export check it runs the script of
+    the test.  The candidate checkout is the base package plus ``files``;
+    the clean base is the base package plus ``base_files`` less
+    ``base_missing``, with its own ``node`` stub (``base_node_script``, by
+    default the candidate's)."""
+
+    package_json = json.dumps({
+        "name": "yjs",
+        "scripts": {
+            "test": "NODE_ENV=development node ./tests/index.js "
+            "--repetition-time 50",
+        },
+    })
+    packages = {}
+    for container_id, extra, script in (
+        ("candidate", files, node_script),
+        (
+            "baseline",
+            base_files,
+            node_script if base_node_script is None else base_node_script,
+        ),
+    ):
+        package = tmp_path / container_id / "app"
+        (package / "tests").mkdir(parents=True)
+        (package / "package.json").write_text(package_json, encoding="utf-8")
+        # The suite entry calls lib0's runTests under another name: the
+        # probe knows it by its path, not by its text.
+        (package / "tests" / "index.js").write_text(
+            "import { runTests as run } from 'lib0/testing'\n"
+            "import * as map from './y-map.tests.js'\n"
+            "const success = await run({ map })\n"
+            "process.exit(success ? 0 : 1)\n",
+            encoding="utf-8",
+        )
+        (package / "tests" / "testHelper.js").write_text(
+            "export * from '../src/index.js'\nexport const init = () => {}\n",
+            encoding="utf-8",
+        )
+        (package / "tests" / "y-map.tests.js").write_text(
+            "export const testIterators = tc => {}\n", encoding="utf-8",
+        )
+        for name, text in (extra or {}).items():
+            (package / name).parent.mkdir(parents=True, exist_ok=True)
+            (package / name).write_text(text, encoding="utf-8")
+        if container_id == "baseline":
+            for name in base_missing:
+                (package / name).unlink()
+        (package / "suite.out").write_text(
+            _lib0(("map", "set", "Success", ""), ("map", "get", "Success", "")),
+            encoding="utf-8",
+        )
+        (package / "red.out").write_text(
+            _lib0(("crucibleRed", "crucible red", "Failure", "crucible red")),
+            encoding="utf-8",
+        )
+        bin_dir = tmp_path / container_id / "bin"
+        bin_dir.mkdir()
+        node = bin_dir / "node"
+        node.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" != --input-type=module ]; then\n'
+            '  if grep -q crucibleRed "$1"; then cat red.out; exit 1; fi\n'
+            "  cat suite.out; exit 0\n"
+            "fi\n" + script,
+            encoding="utf-8",
+        )
+        node.chmod(0o755)
+        npm = bin_dir / "npm"
+        read_script = (
+            "import json; "
+            "scripts = json.load(open('package.json'))['scripts']; "
+            "print(scripts.get('pretest', 'true') + ' && ' + scripts['test'])"
+        )
+        npm.write_text(
+            '#!/bin/sh\nif [ "$1" = test ]; then exec sh -c "$('
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(read_script)}"
+            ')"; fi\n',
+            encoding="utf-8",
+        )
+        npm.chmod(0o755)
+        packages[container_id] = (package, bin_dir)
+
+    def run_in_package(
+        container_id: str, command: str,
+    ) -> subprocess.CompletedProcess:
+        package, bin_dir = packages[container_id]
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                command.replace("cd /app", f"cd {shlex.quote(str(package))}"),
+            ],
+            capture_output=True,
+            text=True,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            check=False,
+        )
+
+    def fake_exec(container_id, command, **_kwargs):
+        package = packages[container_id][0]
+        if command.startswith("cat "):
+            local = package / PurePosixPath(shlex.split(command)[1]).relative_to(
+                "/app"
+            )
+            if not local.is_file():
+                return 1, "", "No such file or directory"
+            return 0, local.read_text(encoding="utf-8"), ""
+        if "readlink -f" in command:
+            path = PurePosixPath(
+                shlex.split(command.split(";", 1)[0].partition("=")[2])[0]
+            ).relative_to("/app")
+            return 0, ("safe\n" if (package / path).is_file() else "absent\n"), ""
+        if command.startswith("cd /app && node "):
+            completed = run_in_package(container_id, command)
+            return completed.returncode, completed.stdout, completed.stderr
+        return 0, "/app\n", ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    command = runner._declared_test_probe_command(
+        "candidate",
+        test_file,
+        language="javascript",
+        parser_kind="lib0",
+        metadata={"dev_verify_command": _JS_DEFAULT_COMMAND},
+        parameters={},
+        baseline_container_id="baseline",
+    )
+    assert command.startswith("cd /app && ")
+    completed = run_in_package("candidate", command)
+    return outcome.parse_test_outcome(
+        language="javascript",
+        command=command,
+        actual_returncode=completed.returncode,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+        parser_hint="lib0",
+    )
+
+
+# What the per-file harness did with yjs's suite entry at its base commit:
+# importing tests/index.js starts the project's own runTests, and the
+# harness ends the process while that run is at its sixth test.
+_LIB0_SUITE_ENTRY_UNDER_HARNESS = (
+    'printf "[1/237] map: basic map tests\\nSuccess: basic map tests in 1ms\\n'
+    '\\nAll tests successful! in 725ns\\n[2/237] map: get and map\\n"; exit 0\n'
+)
+
+
+def test_declared_lib0_suite_entry_is_probed_by_the_configured_suite(
+    monkeypatch, tmp_path,
+):
+    # tests/index.js is the file the configured suite (npm test) runs.
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        "tests/index.js",
+        _LIB0_SUITE_ENTRY_UNDER_HARNESS,
+    )
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.returncode == 0
+    assert parsed.tests_run == 2
+
+
+@pytest.mark.parametrize(
+    "test_file", ["tests/sub/index.js", "tests/index.tests.js", "tests/main.js"],
+)
+def test_declared_lib0_file_like_the_suite_entry_runs_under_the_harness(
+    monkeypatch, tmp_path, test_file,
+):
+    # Another directory or another name than the suite entry, though the
+    # file calls runTests: it runs under the harness, where importing it
+    # starts a second run, and the probe stays red.
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        test_file,
+        _LIB0_SUITE_ENTRY_UNDER_HARNESS,
+        files={
+            test_file: "import { runTests } from 'lib0/testing'\n"
+            "await runTests({})\n",
+        },
+    )
+
+    assert not parsed.structurally_valid
+    assert parsed.tests_run != 2
+
+
+def test_declared_lib0_test_module_mentioning_run_tests_runs_alone(
+    monkeypatch, tmp_path,
+):
+    # A new test module whose only test fails, with a comment that mentions
+    # runTests(: the suite does not import it, so only its own run counts.
+    test_file = "tests/crucibleprobe.tests.js"
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        test_file,
+        f'printf "[1/1] {test_file}: crucible red\\n  X crucible red\\n'
+        'Failure: crucible red in 1ms\\n\\n> 1 test failed\\n"; exit 1\n',
+        files={
+            test_file: "import * as t from 'lib0/testing'\n"
+            "// registered for runTests() through tests/index.js\n"
+            "export const testCrucibleRed = tc => { t.fail('crucible red') }\n",
+        },
+    )
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert [test_id for test_id, _kind, _reason in parsed.failures] == [
+        f"{test_file}: crucible red"
+    ]
+
+
+@pytest.mark.parametrize(
+    "test_file",
+    [
+        "tests/crucibleprobe.tests.js",
+        "tests/sub/other.tests.js",
+        "tests/crucibleprobe.test.js",
+        "tests/crucibleprobe.spec.js",
+        "tests/crucibleprobe_test.js",
+        "tests/util.js",
+    ],
+)
+def test_declared_lib0_module_without_tests_is_invalid(
+    monkeypatch, tmp_path, test_file,
+):
+    # A new file that exports no test* or benchmark* name, whatever its
+    # name: it is absent at base, so it runs under the harness, and the
+    # suite's result does not stand in for it.
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        test_file,
+        f"exit {runner._LIB0_NOT_A_TEST_MODULE}\n",
+        files={test_file: "export const crucibleRed = tc => {}\n"},
+    )
+
+    assert not parsed.structurally_valid
+    assert parsed.tests_run is None
+
+
+@pytest.mark.parametrize("test_file", ["tests/testHelper.js", "tests/util.js"])
+def test_declared_lib0_helper_without_tests_is_probed_by_the_suite(
+    monkeypatch, tmp_path, test_file,
+):
+    # A file of the clean base that exports no test there (yjs's
+    # tests/testHelper.js): it is shown only through the suite's tests.
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        test_file,
+        f"exit {runner._LIB0_NOT_A_TEST_MODULE}\n",
+        files={test_file: "export const init = () => {}\n"},
+        base_files={test_file: "export const init = () => {}\n"},
+    )
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.tests_run == 2
+
+
+def test_declared_lib0_new_file_ending_its_own_import_is_not_a_pass(
+    monkeypatch, tmp_path,
+):
+    # A new helper-named file with a failing test export that ends the
+    # process with the harness's no-test status as it is imported: the
+    # status is the candidate's own, so the file runs under the harness
+    # and its outcome has no frame.
+    test_file = "tests/crucibleHelper.js"
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        test_file,
+        f"exit {runner._LIB0_NOT_A_TEST_MODULE}\n",
+        files={
+            test_file: "import * as t from 'lib0/testing'\n"
+            "export const testCrucibleRed = tc => { t.fail('crucible red') }\n"
+            f"process.exit({runner._LIB0_NOT_A_TEST_MODULE})\n",
+        },
+    )
+
+    assert not parsed.structurally_valid
+    assert parsed.tests_run is None
+
+
+def test_declared_lib0_existing_test_module_ending_its_import_is_invalid(
+    monkeypatch, tmp_path,
+):
+    # The file exports a test at base; in the candidate it ends its own
+    # import with the no-test status: under the harness that is no frame.
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        "tests/y-map.tests.js",
+        f"exit {runner._LIB0_NOT_A_TEST_MODULE}\n",
+        base_node_script="exit 0\n",
+    )
+
+    assert not parsed.structurally_valid
+    assert parsed.tests_run is None
+
+
+def test_declared_lib0_candidate_suite_entry_does_not_route_its_module(
+    monkeypatch, tmp_path,
+):
+    # The candidate's package.json names the new test module as the suite's
+    # entry; the entry is read from the clean base, so the module runs
+    # under the harness and its failing test is reported.
+    test_file = "tests/crucibleprobe.tests.js"
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        test_file,
+        f'printf "[1/1] {test_file}: crucible red\\n  X crucible red\\n'
+        'Failure: crucible red in 1ms\\n\\n> 1 test failed\\n"; exit 1\n',
+        files={
+            "package.json": json.dumps({
+                "name": "yjs",
+                "scripts": {
+                    "test": "NODE_ENV=development node "
+                    f"./{test_file} --repetition-time 50",
+                },
+            }),
+            test_file: "import './index.js'\n"
+            "import * as t from 'lib0/testing'\n"
+            "export const testCrucibleRed = tc => { t.fail('crucible red') }\n",
+        },
+    )
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.returncode == 1
+    assert [test_id for test_id, _kind, _reason in parsed.failures] == [
+        f"{test_file}: crucible red"
+    ]
+
+
+_LIB0_RED_SUITE_ENTRY = {
+    # The suite entry registers a new module whose test fails.
+    "tests/index.js": "import { runTests as run } from 'lib0/testing'\n"
+    "import * as map from './y-map.tests.js'\n"
+    "import * as crucibleRed from './crucibleRed.tests.js'\n"
+    "const success = await run({ map, crucibleRed })\n"
+    "process.exit(success ? 0 : 1)\n",
+    "tests/crucibleRed.tests.js": "import * as t from 'lib0/testing'\n"
+    "export const testCrucibleRed = tc => { t.fail('crucible red') }\n",
+}
+
+
+def test_declared_lib0_base_suite_entry_is_probed_by_the_suite(
+    monkeypatch, tmp_path,
+):
+    # The candidate changes its package.json but not its scripts:
+    # tests/index.js, the clean base's entry, is probed by the suite, which
+    # runs it, and its new failing test is reported.
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        "tests/index.js",
+        _LIB0_SUITE_ENTRY_UNDER_HARNESS,
+        files={
+            **_LIB0_RED_SUITE_ENTRY,
+            "package.json": json.dumps({
+                "name": "yjs",
+                "version": "2.0.0",
+                "scripts": {
+                    "test": "NODE_ENV=development node ./tests/index.js "
+                    "--repetition-time 50",
+                },
+            }),
+        },
+    )
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.returncode == 1
+    assert parsed.tests_run == 1
+
+
+@pytest.mark.parametrize("test_file", ["tests/index.js", "tests/testHelper.js"])
+@pytest.mark.parametrize("script", ["test", "pretest"])
+def test_declared_lib0_file_on_the_suite_with_changed_scripts_is_refused(
+    monkeypatch, tmp_path, test_file, script,
+):
+    # The suite command runs the candidate's own package.json scripts: a
+    # candidate whose scripts differ from the clean base's would choose what
+    # the suite runs (here an undeclared copy of the base entry), so a file
+    # routed to the suite is refused.
+    scripts = {
+        "test": "NODE_ENV=development node ./tests/index.js "
+        "--repetition-time 50",
+    }
+    if script == "test":
+        scripts["test"] = "node ./tests/index-base.js"
+    else:
+        scripts["pretest"] = "cp tests/index-base.js tests/index.js"
+    with pytest.raises(ValueError, match="scripts"):
+        _run_lib0_probe(
+            monkeypatch,
+            tmp_path,
+            test_file,
+            f"exit {runner._LIB0_NOT_A_TEST_MODULE}\n",
+            files={
+                **_LIB0_RED_SUITE_ENTRY,
+                "tests/index-base.js": "import './y-map.tests.js'\n",
+                "package.json": json.dumps({"name": "yjs", "scripts": scripts}),
+            },
+        )
+
+
+def test_declared_lib0_suite_entry_absent_at_base_runs_under_the_harness(
+    monkeypatch, tmp_path,
+):
+    # The clean base's test script names tests/index.js, which the base
+    # lacks: the candidate's new file is absent at base, so it runs under
+    # the harness and never reaches the suite.
+    parsed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path,
+        "tests/index.js",
+        _LIB0_SUITE_ENTRY_UNDER_HARNESS,
+        base_missing=("tests/index.js",),
+    )
+
+    assert not parsed.structurally_valid
+    assert parsed.tests_run != 2
+
+
+@pytest.mark.parametrize("test_file", ["tests/x.tests.js", "tests/runner.js"])
+def test_declared_lib0_frame_of_another_module_is_invalid(
+    monkeypatch, tmp_path, test_file,
+):
+    # Under the harness, a frame whose tests belong to another module (the
+    # file ran other modules' tests while it was imported and ended the
+    # process) does not show the declared file's own tests.
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+
+    def fake_exec(_container_id, command, **_kwargs):
+        if "readlink -f" in command:
+            return 0, "safe\n", ""
+        if "--input-type=module" in command:
+            return 0, _lib0(("map", "set", "Success", "")), ""
+        if "package.json" in command:
+            return 0, "/app\n", ""
+        assert command == _JS_DEFAULT_COMMAND
+        return 0, _lib0(("map", "set", "Success", "")), ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner,
+        "_probe_clean_baseline_container",
+        lambda _baseline, **_kwargs: "",
+    )
+    rc, payload = _run_runner(_lib0_runner_parameters(test_file))
+
+    assert rc == 2
+    values = payload["values"]
+    assert values["dev_verify_declared_test_files_passed"] == 0.0
+    assert values["dev_verify_declared_test_files_structural_failures"] == 1.0
+
+
+def test_declared_lib0_file_without_a_clean_base_is_refused(monkeypatch):
+    # The route of a declared lib0 file is decided on the clean base; with
+    # no clean-base container the probe refuses it as the strict adapters
+    # refuse an unsupported parser.
+    test_file = "tests/y-map.tests.js"
+    commands = []
+
+    def fake_exec(container_id, command, **_kwargs):
+        commands.append(command)
+        if "readlink -f" in command:
+            return 0, "safe\n", ""
+        if "--input-type=module" in command:
+            return 0, _lib0((test_file, "iterators", "Success", "")), ""
+        if "package.json" in command:
+            return 0, "/app\n", ""
+        assert command == _JS_DEFAULT_COMMAND
+        return 0, _lib0(("map", "iterators", "Success", "")), ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    rc, payload = _run_runner({
+        "role": "dev_verify",
+        "deepswe_metadata": {
+            "container_id": "candidate",
+            "language": "javascript",
+            "task_id": "yjs-map-conflict-detection",
+            "dev_verify_command": _JS_DEFAULT_COMMAND,
+        },
+        "declared_verification_surface": _declared_surface(test_file),
+    })
+
+    assert rc == 2
+    values = payload["values"]
+    assert values["dev_verify_declared_test_files_passed"] == 0.0
+    assert values["dev_verify_declared_test_files_structural_failures"] == 1.0
+    assert "status=runner_error" in payload["raw_output"]
+    assert "requires a strict" in payload["raw_output"]
+    assert "parser='lib0'" in payload["raw_output"]
+    assert not any("--input-type=module" in command for command in commands)
+
+
+def test_declared_lib0_test_module_runs_alone_and_its_crash_stays_red(
+    monkeypatch, tmp_path,
+):
+    alone = _run_lib0_probe(
+        monkeypatch,
+        tmp_path / "alone",
+        "tests/y-map.tests.js",
+        'printf "[1/1] tests/y-map.tests.js: iterators\\n'
+        'Success: iterators in 1ms\\n\\nAll tests successful! in 1ms\\n"\n',
+    )
+    crashed = _run_lib0_probe(
+        monkeypatch,
+        tmp_path / "crashed",
+        "tests/y-map.tests.js",
+        'echo "ReferenceError: Cannot access x before initialization" >&2\n'
+        "exit 1\n",
+    )
+
+    assert alone.structurally_valid and alone.tests_run == 1
+    assert alone.failures == ()
+    assert not crashed.structurally_valid
+    assert crashed.returncode == 2
+
+
+def test_lib0_file_harness_loads_the_package_entry_first():
+    # yjs's tests/IdSet.tests.js imports src/utils/IdSet.js directly; alone,
+    # that order crashes in a module-initialisation cycle that the package
+    # entry, which the suite loads first, resolves.
+    harness = runner._LIB0_FILE_HARNESS
+
+    assert harness.index("await import(pkg.name)") < harness.index(
+        "await import(pathToFileURL(file).href)"
+    )
+    assert f"process.exit({runner._LIB0_NOT_A_TEST_MODULE})" in harness
+
+
+def test_declared_lib0_probe_is_javascript_only(monkeypatch):
+    monkeypatch.setattr(
+        runner,
+        "_run_docker_exec",
+        lambda _container_id, _command, **_kwargs: (0, "/app\n", ""),
+    )
+
+    with pytest.raises(ValueError, match="parser='lib0'"):
+        runner._declared_test_probe_command(
+            "candidate",
+            "tests/map.test.ts",
+            language="typescript",
+            parser_kind="lib0",
+            metadata={},
+            parameters={},
+        )
 
 
 def test_vitest_failure_identity_is_stable_and_nonvacuous():
@@ -1340,6 +2182,8 @@ def test_declared_python_file_uses_strict_exact_candidate_probe(monkeypatch):
     exact = [command for command in commands if test_file in command]
     assert len(exact) == 2  # sandbox path proof plus the one-file pytest probe
     assert "pytest tests/test_declared.py" in exact[-1]
+    # The project's addopts must not hide the ids of failed tests.
+    assert exact[-1].split()[-1] == "-rfE"
 
 
 def test_repair_progress_envelope_rejection_preserves_verifier_failure(

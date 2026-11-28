@@ -105,6 +105,7 @@ from crucible.common.runners.capabilities import (
     EXACT_PYTEST_OBSERVATION_V1,
     trusted_runner_has_capability,
 )
+from crucible.common.runners.container_exec import run_contained_docker_exec
 from crucible.common.runners.observations import (
     canonical_attack_test_id,
     canonical_attack_test_ids,
@@ -3271,6 +3272,18 @@ def resolve_breach_test_target(
         raise ValueError(f"breach test path escapes --cwd: {target}") from exc
 
 
+# A metadata query reads manifests only; it compiles and fetches nothing.
+_CARGO_METADATA_TIMEOUT_SEC = 120.0
+# The image's default toolchain is read outside /app and pinned, so a
+# rust-toolchain file written into the checkout cannot pick another Cargo.
+_CONTAINED_CARGO_METADATA = (
+    "set -eu; toolchain=\"$(cd / && rustup default)\"; "
+    "toolchain=\"${toolchain%% *}\"; test -n \"$toolchain\"; "
+    "cd /app && RUSTUP_TOOLCHAIN=\"$toolchain\" "
+    "cargo metadata --no-deps --format-version 1 --offline"
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class _CargoPackage:
     name: str
@@ -3281,23 +3294,55 @@ class _CargoPackage:
     default_features: tuple[str, ...]
 
 
-def _cargo_workspace_members(cwd: str) -> dict[Path, tuple[str, str]]:
-    """Resolve exact Cargo workspace-member manifests under the lock."""
-    result = subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-        cwd=cwd,
-        env=_sanitized_git_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise ValueError(
-            "cargo metadata could not prove workspace membership: "
-            + result.stderr.strip()[-1000:]
+def _cargo_workspace_members(
+    cwd: str,
+    *,
+    container_id: str | None = None,
+) -> dict[Path, tuple[str, str]]:
+    """Resolve exact Cargo workspace-member manifests under the lock.
+
+    With ``container_id`` (a DeepSWE authoring container that mounts ``cwd``
+    at ``/app``) the image's own Cargo (its rustup default toolchain, pinned
+    against toolchain files in the checkout) answers, offline, as the
+    container's non-root user under the same supervisor and environment as
+    the gate commands; a benchmark host has no toolchain. Manifest paths come
+    back as host paths of ``cwd``.
+    """
+    if container_id is not None:
+        returncode, stdout, stderr = run_contained_docker_exec(
+            container_id,
+            _CONTAINED_CARGO_METADATA,
+            timeout=_CARGO_METADATA_TIMEOUT_SEC,
         )
+        if returncode != 0:
+            raise ValueError(
+                "cargo metadata in the task container could not prove "
+                f"workspace membership (rc={returncode}): "
+                + (stdout + stderr).strip()[-1000:]
+            )
+    else:
+        try:
+            result = subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                cwd=cwd,
+                env=_sanitized_git_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise ValueError(
+                "cargo metadata could not prove workspace membership: "
+                "program 'cargo' was not found on the host PATH"
+            ) from exc
+        if result.returncode != 0:
+            raise ValueError(
+                "cargo metadata could not prove workspace membership: "
+                + result.stderr.strip()[-1000:]
+            )
+        stdout = result.stdout
     try:
-        payload = json.loads(result.stdout)
+        payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
         raise ValueError("cargo metadata returned malformed JSON") from exc
     members = set(payload.get("workspace_members") or ())
@@ -3310,7 +3355,17 @@ def _cargo_workspace_members(cwd: str) -> dict[Path, tuple[str, str]]:
         manifest = package.get("manifest_path")
         package_id = package.get("id")
         if all(isinstance(item, str) and item for item in (name, manifest, package_id)):
-            resolved[Path(manifest).resolve()] = (name, package_id)
+            if container_id is not None:
+                try:
+                    relative = PurePosixPath(manifest).relative_to("/app")
+                except ValueError as exc:
+                    raise ValueError(
+                        "cargo metadata named a workspace member outside "
+                        f"/app: {manifest}"
+                    ) from exc
+                resolved[(Path(cwd) / relative).resolve()] = (name, package_id)
+            else:
+                resolved[Path(manifest).resolve()] = (name, package_id)
     return resolved
 
 
@@ -3417,6 +3472,7 @@ def _resolve_rust_breach_crate(
     test_file: Path,
     explicit_crate: str | None,
     enabled_features: tuple[str, ...] = (),
+    container_id: str | None = None,
 ) -> str:
     """Prove one Rust package contains both the diff and breach test.
 
@@ -3432,7 +3488,10 @@ def _resolve_rust_breach_crate(
             "cannot prove which Cargo package contains the generated breach "
             f"test {test_file}"
         )
-    workspace_members = _cargo_workspace_members(cwd)
+    workspace_members = _cargo_workspace_members(
+        cwd,
+        container_id=container_id,
+    )
     member_identity = workspace_members.get(test_package.manifest.resolve())
     if member_identity is None or member_identity[0] != test_package.name:
         raise ValueError(
@@ -3677,6 +3736,11 @@ def _prepare_breach_execution(
             test_file=test_file,
             explicit_crate=rust_selection.crate,
             enabled_features=rust_selection.features,
+            container_id=(
+                str(deepswe_metadata["container_id"])
+                if deepswe_metadata is not None
+                else None
+            ),
         )
     else:
         breach_verify_crate = None

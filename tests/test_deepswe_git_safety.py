@@ -102,6 +102,17 @@ def test_hermetic_container_path_drops_candidate_writable_entries():
     )
 
 
+def test_hermetic_container_path_keeps_the_staged_go_bin_only():
+    env = git_safety.hermetic_container_git_environment((
+        "PATH=/tmp/crucible-go-immutable/bin:/tmp/crucible-go-mod/bin:"
+        "/tmp/crucible-go-immutable/other:/usr/bin:/bin",
+        "GOMODCACHE=/tmp/crucible-go-mod",
+    ))
+
+    assert env["PATH"] == "/tmp/crucible-go-immutable/bin:/usr/bin:/bin"
+    assert env["GOMODCACHE"] == "/tmp/crucible-go-mod"
+
+
 def test_inspect_container_environment_uses_option_terminator(monkeypatch):
     observed: dict[str, object] = {}
 

@@ -28,6 +28,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -1676,11 +1677,35 @@ def test_calibrated_go_overrides_present():
     abs_cmd = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
     assert abs_cmd is not None
     assert "CONTEXT=abs" in abs_cmd            # env fix for TestEnv/TestCommand
-    assert "go test -json" in abs_cmd and "/js" in abs_cmd
+    assert "go test -tags osusergo -json" in abs_cmd and "/js" in abs_cmd
 
     al_cmd = resolve_dev_verify_command(task_id="x", repo="rhysd/actionlint")
     assert al_cmd is not None
     assert "go test -json" in al_cmd and "/scripts/" in al_cmd
+
+
+def test_go_overrides_keep_user_lookup_and_name_the_offline_skip():
+    """The runtime uid has no passwd entry: abs's TestMisc passes with Go's
+    pure os/user, which falls back to $USER and $HOME.  Its TestCommand
+    leaves a background process, which the exec supervisor does not allow.
+    participle's image lacks a module only its nested _examples module
+    requires."""
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+
+    abs_cmd = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
+    assert abs_cmd is not None
+    assert " USER=crucible go test -tags osusergo -json " in abs_cmd
+    assert "CGO_ENABLED" not in abs_cmd and "TestMisc" not in abs_cmd
+    assert abs_cmd.endswith("-skip '^(TestUpdateAvailable|TestCommand)$'")
+    participle = resolve_dev_verify_command(
+        task_id="participle-grammar-conflict-analysis",
+        repo="alecthomas/participle",
+    )
+    assert participle == (
+        dv._LANG_TO_COMMAND["go"] + " -skip TestLexerConformanceGenerated"
+    )
 
 
 def test_calibrated_typescript_overrides_present():
@@ -1735,11 +1760,11 @@ def test_calibrated_per_project_default_misfire_overrides():
     from crucible.products.deepswe.dev_verify_overrides import (
         resolve_dev_verify_command,
     )
-    # bandit: real suite is tests/ (root pytest collects lint-sample data).
-    b = resolve_dev_verify_command(task_id="x", repo="PyCQA/bandit")
-    assert b is not None and "pytest tests/" in b
-    assert PYTEST_DEV_VERIFY_MAXFAIL_ARG in b
-    assert " -x" not in b
+    # bandit: no override (the adversarial phase refuses one on a Python
+    # task); the default command compares its one base error by id.
+    assert resolve_dev_verify_command(
+        task_id="bandit-interprocedural-taint-checks", repo="PyCQA/bandit",
+    ) is None
     # oxvg: workspace — root cargo test collects 0 tests.
     o = resolve_dev_verify_command(task_id="x", repo="noahbald/oxvg")
     assert o is not None and "--workspace" in o
@@ -1756,6 +1781,72 @@ def test_calibrated_per_project_default_misfire_overrides():
     # globs *_tests.js → breach.py writes tests/breach_tests.js) so the
     # per-round breach gate actually runs the adversarial tests.
     assert "breach_tests.js" in t
+
+
+def test_python_gate_commands_report_failed_and_errored_ids():
+    """A project's ``addopts`` can drop pytest's FAILED/ERROR short-summary
+    lines (httpx sets ``-rxXs``); the strict parser then sees failures
+    without ids, and a red clean base cannot be compared.  The ``-r`` given
+    on the command line replaces the one from ``addopts``."""
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+
+    assert dv._LANG_TO_COMMAND["python"].split()[-1] == "-rfE"
+    assert resolve_dev_verify_command(task_id="x", repo="PyCQA/bandit") is None
+
+
+def test_python_gate_command_restores_failed_ids_hidden_by_addopts(tmp_path):
+    from crucible.common.runners.pytest_policy import (
+        PYTEST_DEV_VERIFY_REPORT_ARG,
+    )
+    from crucible.products.deepswe.runners.dev_verify_outcome import (
+        parse_test_outcome,
+    )
+
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = -rxXs\n", encoding="utf-8",
+    )
+    (tmp_path / "test_project.py").write_text(
+        "def test_passes():\n    assert True\n\n"
+        "def test_fails():\n    assert False\n",
+        encoding="utf-8",
+    )
+    command = dv._LANG_TO_COMMAND["python"]
+    gate_args = shlex.split(command.split(" && ", 1)[1])
+    assert gate_args[0] == "pytest"
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("PYTEST_")
+    }
+
+    def _outcome(args: list[str]):
+        completed = subprocess.run(
+            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        return parse_test_outcome(
+            language="python",
+            command=command,
+            actual_returncode=completed.returncode,
+            stdout=completed.stdout,
+            stderr=completed.stderr,
+        )
+
+    reported = _outcome(gate_args[1:])
+    hidden = _outcome([
+        arg for arg in gate_args[1:] if arg != PYTEST_DEV_VERIFY_REPORT_ARG
+    ])
+
+    assert reported.structurally_valid, reported.structural_error
+    assert [failure[0] for failure in reported.failures] == [
+        "test_project.py::test_fails"
+    ]
+    assert not hidden.structurally_valid
 
 
 # ---------- paths the gate command itself creates in the checkout ----------

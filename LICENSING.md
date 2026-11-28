@@ -13,7 +13,9 @@ sidecars so their tool-consumed bytes remain intact.
 
 The captured upstream SWE-bench material in
 `products/swebench/tests/fixtures/harness_outputs/` retains its original
-third-party copyrights and license terms. The Whact notices do not replace
+third-party copyrights and license terms. The captured yjs test output in
+`tests/fixtures/deepswe_lib0_yjs_*.stdout` keeps yjs's MIT copyright notice
+in its `.license` sidecars. The Whact notices do not replace
 those upstream notices or license third-party dependencies.
 
 The root distribution and each isolated worker distribution include the MIT

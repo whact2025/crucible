@@ -9,6 +9,10 @@ Rust toolchain and Cargo state into its private ``/tmp`` tmpfs.  Executable
 toolchain bytes remain root-owned; mutable Cargo registry/cache state belongs
 to the runtime uid.  These fixed paths are shared by container setup and every
 runner environment so visible and hidden verification cannot drift.
+
+The Go module cache that DeepSWE's Go images download as root below
+``/root/go`` is staged the same way, and its paths live here for the same
+reason.
 """
 
 from __future__ import annotations
@@ -21,6 +25,9 @@ RUST_CARGO_HOME = "/tmp/crucible-cargo-home"
 # can carry nearly 2 GiB of toolchain/cache state and /tmp is deliberately
 # capped, so placing target/ there can exhaust the isolation tmpfs.
 RUST_CARGO_TARGET_DIR = "/app/target"
+GO_IMMUTABLE_ROOT = "/tmp/crucible-go-immutable"
+GO_BIN = f"{GO_IMMUTABLE_ROOT}/bin"
+GO_MODCACHE = "/tmp/crucible-go-mod"
 
 _SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -46,12 +53,41 @@ def environment_args() -> tuple[str, ...]:
     )
 
 
+def go_runtime_environment() -> dict[str, str]:
+    """Return the exact staged Go environment used by all runner lanes."""
+
+    # x/telemetry's internal "started by a child" value: a go command run
+    # with it starts no detached upload child, whatever HOME it runs under
+    # (that child would outlive its exec as a zombie under the container's
+    # sleep).  ``go telemetry off`` stays the documented setting for HOME.
+    return {
+        "GO_TELEMETRY_CHILD": "2",
+        "GOMODCACHE": GO_MODCACHE,
+        "PATH": f"{GO_BIN}:{_SYSTEM_PATH}",
+    }
+
+
+def go_environment_args() -> tuple[str, ...]:
+    """Render deterministic ``docker run/exec --env`` arguments for Go."""
+
+    return tuple(
+        argument
+        for key, value in go_runtime_environment().items()
+        for argument in ("--env", f"{key}={value}")
+    )
+
+
 __all__ = [
+    "GO_BIN",
+    "GO_IMMUTABLE_ROOT",
+    "GO_MODCACHE",
     "RUST_CARGO_BIN",
     "RUST_CARGO_HOME",
     "RUST_CARGO_TARGET_DIR",
     "RUST_IMMUTABLE_ROOT",
     "RUSTUP_HOME",
     "environment_args",
+    "go_environment_args",
+    "go_runtime_environment",
     "runtime_environment",
 ]
