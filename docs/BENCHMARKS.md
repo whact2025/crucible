@@ -112,6 +112,20 @@ review. Comparison selects a plan or proposes a synthesis that must pass fresh
 review and validation. All branches, including failed proposals, consume the
 same task allowance.
 
+Requirement references must be exact excerpts of the task text. As runner
+policy, a reference in any draft, synthesis or single-track plan that copied a
+task sentence word for word but lost only whole backtick pairs or whole
+double-quote pairs inside code spans, and matches one place in the task text,
+is replaced by that exact span before the check (see the
+[plan reference](workflows/plan.md)). It costs no model call. Each replacement
+is recorded as a `plan_reference_repairs` artifact and counted under
+`reference_repairs` in the task's Architect `summary.json`, for any planner
+count, on every terminal the run writes itself (an uncaught exception's generic
+failed summary carries it only inside `partial_summary`, when planning had
+written a summary first); a competition's `plan_competition.json` also counts
+them per draft. Anything else that is not an exact excerpt still ends that
+draft before review.
+
 Competition receives at most 40% of the task budget for drafts, reviews,
 comparison, and synthesis gates combined. For a $20 task, that is at most $8
 across planning roles, further bounded by remaining funds and the development
@@ -131,7 +145,8 @@ Allow for nested requests when sizing provider concurrency. One active task
 can issue three draft requests, so two SWE-bench instance workers can issue six.
 DeepSWE's serial task loop still permits three drafts inside its active task.
 Convergence limits on active cells do not limit those nested requests. Planner
-source-call and result-byte ceilings are shared across the task's planners.
+source-call and result-byte ceilings apply per planner: each competing draft has
+its own ledger, so a task can dispatch up to the planner count times each limit.
 
 ## Inspect evidence and resume deliberately
 

@@ -63,10 +63,10 @@ from assay import (
     ValidationRuleset,
     Verdict,
 )
-from assay.canonical import hash_record
+from assay.canonical import hash_record, serialize
 from assay.corpus.runs import RunResult
 from assay.corpus.store import ConcurrentSpecError, Corpus
-from assay.primitives.plan import plan
+from assay.primitives.plan import markup_only_requirement_repair, plan
 from assay.primitives.prompt_abi import PROMPT_ABI_VERSION
 from assay.primitives.validate import validate
 from assay.types.policy import PlanPolicy
@@ -271,6 +271,7 @@ def _plan_accounting_summary(
     costs: CostAccumulator,
     expected_cost_usd: float,
     outcome: PlanOutcome | None = None,
+    reference_repairs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Persist the actual call ledger without deriving authority from prose.
 
@@ -307,15 +308,22 @@ def _plan_accounting_summary(
             "pricing_evidence": CostAccumulator._pricing_evidence_dict(pricing)
             if pricing is not None else None,
         }
+    if reference_repairs is not None:
+        result["reference_repairs"] = _reference_repair_summary(reference_repairs)
     return result
 
 
-def _plan_failure_accounting(costs: CostAccumulator, spent_usd: float) -> FailureTerminal:
+def _plan_failure_accounting(
+    costs: CostAccumulator,
+    spent_usd: float,
+    reference_repairs: list[dict[str, Any]] | None = None,
+) -> FailureTerminal:
     return FailureTerminal(
         status="failed",
         summary_fields=_plan_accounting_summary(
             {}, costs=costs,
             expected_cost_usd=max(spent_usd, costs.total_cost_usd),
+            reference_repairs=reference_repairs,
         ),
     )
 
@@ -1924,6 +1932,126 @@ def _compose_plan_candidate_transform(
     return apply_crucible_plan_policy
 
 
+_REFERENCE_REPAIR_POLICY = "runner_markup_only_reference_repair"
+
+
+def _compose_reference_repair(
+    spec: Any,
+    candidate_transform: Callable[[TierDAG], TierDAG] | None,
+    *,
+    corpus: Corpus,
+    records: list[dict[str, Any]] | None,
+    label: str | None,
+) -> Callable[[TierDAG], TierDAG]:
+    """Substitute the unique root span for each markup-only reference slip.
+
+    Runner policy, applied after the caller transform and language projection
+    and before every Assay gate. A requirement reference that fails the exact
+    source check and is, at exactly one place in the root sources, that span
+    with only whole backtick pairs or whole code-span double-quote pairs lost
+    (``markup_only_requirement_repair``) is replaced by the span. Anything
+    else is left as written, so the unchanged exact check still rejects it.
+    Each repaired candidate is recorded as one artifact: the candidate label,
+    every substitution with its position, original, span, source id and
+    offsets, the bytes of the candidate as it entered the repair with their
+    digest, and the transformed candidate's digest. The label is readable
+    only; ``record_ref`` identifies the record. A candidate with nothing to
+    repair is returned as the same object and records nothing.
+    """
+
+    seen = 0
+
+    def repair_requirement_references(candidate: TierDAG) -> TierDAG:
+        nonlocal seen
+        seen += 1
+        raw = (
+            candidate_transform(candidate)
+            if candidate_transform is not None
+            else candidate
+        )
+        substitutions: list[dict[str, Any]] = []
+        tiers: list[Tier] = []
+        for tier_index, tier in enumerate(raw.tiers):
+            slices: list[Slice] = []
+            for slice_index, slice_ in enumerate(tier.slices):
+                refs = list(slice_.directive.requirement_refs)
+                for ref_index, ref in enumerate(refs):
+                    found = markup_only_requirement_repair(ref, root_spec=spec)
+                    if found is None:
+                        continue
+                    refs[ref_index] = found.span
+                    substitutions.append({
+                        "tier_index": tier_index,
+                        "tier_id": tier.tier_id,
+                        "slice_index": slice_index,
+                        "slice_id": slice_.id,
+                        "reference_index": ref_index,
+                        "original": ref,
+                        "span": found.span,
+                        "source_id": found.source_id,
+                        "start": found.start,
+                        "end": found.end,
+                    })
+                if tuple(refs) != slice_.directive.requirement_refs:
+                    slice_ = replace(
+                        slice_,
+                        directive=replace(
+                            slice_.directive, requirement_refs=tuple(refs),
+                        ),
+                    )
+                slices.append(slice_)
+            tiers.append(replace(tier, slices=tuple(slices)))
+        if not substitutions:
+            return raw
+        repaired = replace(raw, tiers=tuple(tiers))
+        candidate_label = label if label is not None else f"candidate_{seen}"
+        raw_ref = corpus.put_artifact(
+            serialize(raw),
+            kind="plan_candidates",
+            name_hint=f"{candidate_label}_before_reference_repair.json",
+        )
+        record_ref = corpus.put_artifact(
+            json.dumps(
+                {
+                    "policy": _REFERENCE_REPAIR_POLICY,
+                    "candidate": candidate_label,
+                    "raw_candidate_ref": str(raw_ref),
+                    "raw_candidate_digest": str(hash_record(raw)),
+                    "transformed_candidate_digest": str(hash_record(repaired)),
+                    "substitutions": substitutions,
+                },
+                sort_keys=True,
+                indent=2,
+            ).encode("utf-8"),
+            kind="plan_reference_repairs",
+            name_hint=f"{candidate_label}_reference_repairs.json",
+        )
+        logger.warning(
+            "plan: runner reference repair substituted %d markup-only "
+            "requirement reference(s) in %s",
+            len(substitutions),
+            candidate_label,
+        )
+        if records is not None:
+            records.append({
+                "candidate": candidate_label,
+                "record_ref": str(record_ref),
+                "substitutions": len(substitutions),
+            })
+        return repaired
+
+    return repair_requirement_references
+
+
+def _reference_repair_summary(
+    records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "count": sum(entry["substitutions"] for entry in records),
+        "records": list(records),
+    }
+
+
 def _source_evidence_rubric(rubric):
     if rubric is None:
         return None
@@ -2012,6 +2140,8 @@ def run_plan(
     ) = None,
     max_candidate_validation_repairs: int = 0,
     diagnostic_cost_policy: str | None = None,
+    reference_repairs: list[dict[str, Any]] | None = None,
+    candidate_label: str | None = None,
 ):
     """Programmatic entry to ``assay.primitives.plan``.
 
@@ -2047,6 +2177,15 @@ def run_plan(
     language override, then projects a nonempty typed
     ``LanguagesConstraint`` into missing overrides before deterministic gates
     and semantic review.
+
+    Runner reference repair then runs on every candidate, generated or
+    fixed: a requirement reference that only lost whole backtick pairs or
+    whole double-quote pairs inside code spans, and matches exactly one root
+    span, is replaced by that span before Assay's unchanged exact check. Each
+    repaired candidate is stored as a ``plan_reference_repairs`` artifact
+    labelled ``candidate_label`` (default ``candidate_<n>``, the n-th
+    candidate of this call); ``reference_repairs``, when given, receives one
+    ``{"candidate", "record_ref", "substitutions"}`` entry per record.
 
     ``candidate_dag`` selects Assay's fixed-candidate path. Exactly one of
     ``planner_backend`` and ``candidate_dag`` is required. Fixed candidates
@@ -2087,9 +2226,12 @@ def run_plan(
     # The adapter module and root constraints are plan-fingerprint inputs.
     # The caller transform remains separately fingerprinted; this product-owned
     # projection is therefore bound without teaching Assay a Crucible field.
-    effective_candidate_transform = _compose_plan_candidate_transform(
+    effective_candidate_transform = _compose_reference_repair(
         spec,
-        candidate_transform,
+        _compose_plan_candidate_transform(spec, candidate_transform),
+        corpus=corpus,
+        records=reference_repairs,
+        label=candidate_label,
     )
     completed_usage_calls: list[
         tuple[
@@ -2368,6 +2510,7 @@ def main(argv: list[str] | None = None) -> int:
     # because RuleContext owns that composition.
     project_cwd = str(project_root)
     completed_call_costs = CostAccumulator()
+    reference_repairs: list[dict[str, Any]] = []
     spent_usd = 0.0
     with (
         open_run_with_capture(
@@ -2379,7 +2522,7 @@ def main(argv: list[str] | None = None) -> int:
                 completed_call_costs.total_cost_usd,
             ),
             failure_terminal=lambda _error: _plan_failure_accounting(
-                completed_call_costs, spent_usd,
+                completed_call_costs, spent_usd, reference_repairs,
             ),
         ) as handle,
         ExitStack() as terminal_resources,
@@ -2594,6 +2737,7 @@ def main(argv: list[str] | None = None) -> int:
             handle.write_summary(_plan_accounting_summary(
                 summary, costs=completed_call_costs,
                 expected_cost_usd=spent_usd, outcome=plan_outcome,
+                reference_repairs=reference_repairs,
             ))
             handle.finalize(RunResult(
                 status="concurrent_spec_change",
@@ -2687,6 +2831,7 @@ def main(argv: list[str] | None = None) -> int:
                             backend, role=role, costs=completed_call_costs,
                         ),
                         call_ledger=completed_call_costs,
+                        reference_repairs=reference_repairs,
                     )
                 else:
                     outcome = run_plan(
@@ -2712,6 +2857,7 @@ def main(argv: list[str] | None = None) -> int:
                             )
                         ),
                         max_candidate_validation_repairs=args.max_validate_replan_attempts,
+                        reference_repairs=reference_repairs,
                     )
             except (
                 PlannerWorkflowPaused,
@@ -2754,6 +2900,7 @@ def main(argv: list[str] | None = None) -> int:
                 handle.write_summary(_plan_accounting_summary(
                     summary, costs=completed_call_costs,
                     expected_cost_usd=spent_usd, outcome=outcome,
+                    reference_repairs=reference_repairs,
                 ))
                 handle.finalize(
                     RunResult(
@@ -2827,6 +2974,7 @@ def main(argv: list[str] | None = None) -> int:
                 handle.write_summary(_plan_accounting_summary(
                     summary, costs=completed_call_costs,
                     expected_cost_usd=spent_usd, outcome=outcome,
+                    reference_repairs=reference_repairs,
                 ))
                 logger.error(
                     "plan: terminal decision=%s status=%s",
@@ -3007,6 +3155,7 @@ def main(argv: list[str] | None = None) -> int:
             handle.write_summary(_plan_accounting_summary(
                 summary, costs=completed_call_costs,
                 expected_cost_usd=spent_usd, outcome=outcome,
+                reference_repairs=reference_repairs,
             ))
             logger.error(
                 "plan: validate-gate REJECTED stamp after %d attempt(s); "
@@ -3065,7 +3214,8 @@ def main(argv: list[str] | None = None) -> int:
                 "version": spec.version, "status": "validate_blocked",
                 "decision": "rejected", "reason": str(exc),
                 "candidate_ref": str(outcome.candidate_ref or ""),
-            }, costs=completed_call_costs, expected_cost_usd=spent_usd, outcome=outcome))
+            }, costs=completed_call_costs, expected_cost_usd=spent_usd, outcome=outcome,
+                reference_repairs=reference_repairs))
             handle.finalize_elapsed(RunResult(status="validate_blocked", cost_usd=spent_usd))
             return 1
         except ConcurrentSpecError as exc:
@@ -3102,6 +3252,7 @@ def main(argv: list[str] | None = None) -> int:
         handle.write_summary(_plan_accounting_summary(
             summary, costs=completed_call_costs,
             expected_cost_usd=spent_usd, outcome=outcome,
+            reference_repairs=reference_repairs,
         ))
         logger.info(
             "plan: stamped v%d (tiers=%d slices=%d) after %d validate attempt(s)",

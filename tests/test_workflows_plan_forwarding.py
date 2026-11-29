@@ -416,6 +416,277 @@ def test_run_plan_rejects_malformed_override_without_spec_default(monkeypatch):
         captured["candidate_transform"](_candidate_with_languages("cpp"))
 
 
+# Runner reference repair. The intent and every reference below are written
+# for these tests; each reference reproduces one class of copying slip.
+_REPAIR_INTENT = (
+    'Read settings with `load_settings()` and store the `"region"` key as '
+    '`"auto"` when it is absent. Store the `"zone"` key as `"auto"` too. '
+    'The plain "draft" marker stays as written.'
+)
+_REPAIRED = {
+    # a dropped backtick pair
+    "Read settings with load_settings() and":
+        "Read settings with `load_settings()` and",
+    # a dropped double-quote pair inside a code span
+    "store the `region` key": 'store the `"region"` key',
+    # both
+    "store the region key as auto when it is absent":
+        'store the `"region"` key as `"auto"` when it is absent',
+}
+_NOT_REPAIRED = (
+    "key as auto",  # ambiguous: two places in the intent
+    "Read settings with load_settings() quickly and",  # an addition
+    "read settings with load_settings() and",  # a case change
+    "The plain draft marker stays",  # a dropped quote pair in prose
+    'store the `\\"region\\"` key',  # a backslash escape
+    'The plain "draft" marker stays as written.',  # already exact
+)
+
+
+def _repair_spec(intent: str = _REPAIR_INTENT) -> Spec:
+    return replace(_language_spec(), constraints=(), intent=intent)
+
+
+def _candidate_with_refs(*refs: str) -> TierDAG:
+    candidate = _candidate_with_languages()
+    slice_ = candidate.tiers[0].slices[0]
+    directive = replace(slice_.directive, requirement_refs=refs)
+    return replace(
+        candidate,
+        tiers=(
+            replace(
+                candidate.tiers[0],
+                slices=(replace(slice_, directive=directive),),
+            ),
+        ),
+    )
+
+
+def _captured_transform(monkeypatch, spec, corpus, **kwargs):
+    captured = {}
+
+    def fake_plan(_spec, **plan_kwargs):
+        captured.update(plan_kwargs)
+        return _forwarding_outcome(_spec)
+
+    monkeypatch.setattr(plan_workflow, "plan", fake_plan)
+    plan_workflow.run_plan(
+        spec,
+        planner_backend=SimpleNamespace(),
+        critic_backend=SimpleNamespace(),
+        judge_backend=None,
+        corpus=corpus,
+        critic_rubric=SimpleNamespace(),
+        **kwargs,
+    )
+    return captured["candidate_transform"]
+
+
+def test_run_plan_repairs_markup_only_references_and_records_each(
+    monkeypatch, tmp_path,
+):
+    from assay.canonical import hash_record, serialize
+
+    corpus = Corpus(tmp_path / "corpus")
+    repairs: list[dict] = []
+    transform = _captured_transform(
+        monkeypatch, _repair_spec(), corpus, reference_repairs=repairs,
+    )
+    refs = (*_REPAIRED, *_NOT_REPAIRED)
+    candidate = _candidate_with_refs(*refs)
+
+    transformed = transform(candidate)
+
+    assert transformed.tiers[0].slices[0].directive.requirement_refs == (
+        *_REPAIRED.values(), *_NOT_REPAIRED,
+    )
+    (entry,) = repairs
+    assert entry["candidate"] == "candidate_1"
+    assert entry["substitutions"] == 3
+    record = json.loads(
+        (
+            corpus.spec_dir / "artifacts" / "plan_reference_repairs"
+            / (entry["record_ref"].split(":", 1)[1] + ".bin")
+        ).read_text()
+    )
+    assert record["policy"] == "runner_markup_only_reference_repair"
+    assert record["candidate"] == "candidate_1"
+    raw_ref = record["raw_candidate_ref"]
+    raw = (
+        corpus.spec_dir / "artifacts" / "plan_candidates"
+        / (raw_ref.split(":", 1)[1] + ".bin")
+    ).read_bytes()
+    assert raw == serialize(candidate)
+    assert record["raw_candidate_digest"] == str(hash_record(candidate))
+    assert record["transformed_candidate_digest"] == str(hash_record(transformed))
+    source = " ".join(_REPAIR_INTENT.split())
+    assert [
+        (
+            row["tier_index"], row["tier_id"], row["slice_index"],
+            row["slice_id"], row["reference_index"], row["original"],
+            row["span"], row["source_id"],
+        )
+        for row in record["substitutions"]
+    ] == [
+        (0, "t0", 0, "s0", index, original, span, "intent")
+        for index, (original, span) in enumerate(_REPAIRED.items())
+    ]
+    for row in record["substitutions"]:
+        assert source[row["start"]:row["end"]] == row["span"]
+
+
+def test_run_plan_reference_repair_leaves_clean_candidate_identical(monkeypatch):
+    repairs: list[dict] = []
+    # The corpus must not be touched when nothing is repaired.
+    transform = _captured_transform(
+        monkeypatch, _repair_spec(), SimpleNamespace(), reference_repairs=repairs,
+    )
+    candidate = _candidate_with_refs(*_NOT_REPAIRED)
+
+    assert transform(candidate) is candidate
+    assert repairs == []
+
+
+def test_run_plan_reference_repair_follows_caller_transform(monkeypatch, tmp_path):
+    """The caller transform runs first; repair sees what the gates will see."""
+
+    repairs: list[dict] = []
+    transform = _captured_transform(
+        monkeypatch,
+        _repair_spec(),
+        Corpus(tmp_path / "corpus"),
+        reference_repairs=repairs,
+        candidate_transform=lambda _dag: _candidate_with_refs(
+            "store the `region` key"
+        ),
+    )
+
+    transformed = transform(_candidate_with_refs('store the `"region"` key'))
+
+    assert transformed.tiers[0].slices[0].directive.requirement_refs == (
+        'store the `"region"` key',
+    )
+    assert [entry["substitutions"] for entry in repairs] == [1]
+
+
+def test_reference_repair_without_an_inner_transform_repairs_the_candidate(
+    tmp_path,
+):
+    repairs: list[dict] = []
+    transform = plan_workflow._compose_reference_repair(
+        _repair_spec(),
+        None,
+        corpus=Corpus(tmp_path / "corpus"),
+        records=repairs,
+        label="bare",
+    )
+
+    transformed = transform(_candidate_with_refs("store the `region` key"))
+
+    assert transformed.tiers[0].slices[0].directive.requirement_refs == (
+        'store the `"region"` key',
+    )
+    assert [(e["candidate"], e["substitutions"]) for e in repairs] == [("bare", 1)]
+
+
+def _review_fixed_or_planned(
+    monkeypatch, tmp_path, *refs, planner=False, label=None, corrections=0,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    reviews: list[str] = []
+
+    def passing_review(artifact, rubric, **kwargs):
+        reviews.append(kwargs["kind"])
+        return Verdict(
+            rubric=rubric.name, decision="pass", findings=(),
+            artifact_ref=corpus.put_artifact(artifact, kind="reviewed_artifacts"),
+            artifact_commit=None, reasoning="fixture review",
+            coverage=ReviewCoverage(
+                complete=True, sources_reviewed=("artifact",), omissions=(),
+                artifact_chars_total=len(artifact),
+                artifact_chars_reviewed=len(artifact),
+            ),
+            backend_name="fixture", transcript_ref=None, cost_usd=0,
+            execution=None, kind=kwargs["kind"],
+            cache_creation_tokens=0, cache_read_tokens=0,
+            execution_completeness=ExecutionCompleteness(
+                token_usage_complete=True, cost_complete=True,
+                terminal_complete=True, trace_complete=True,
+            ),
+        )
+
+    monkeypatch.setattr(plan_workflow, "strict_review", passing_review)
+    spec = replace(_spec(), intent=_REPAIR_INTENT)
+    payload = _candidate_payload()
+    payload["tiers"][0]["slices"][0]["directive"]["requirement_refs"] = list(refs)
+    planner_backend = _Backend(json.dumps(payload)) if planner else None
+    repairs: list[dict] = []
+    outcome = plan_workflow.run_plan(
+        spec,
+        corpus=corpus,
+        planner_backend=planner_backend,
+        candidate_dag=(
+            None
+            if planner
+            else plan_workflow._decode_review_candidate(json.dumps(payload).encode())
+        ),
+        critic_backend=_Backend(),
+        judge_backend=_Backend(),
+        critic_rubric=load_rubric("spec_clarity"),
+        judge_rubric=load_rubric("spec_clarity"),
+        candidate_validator=lambda _dag: (),
+        max_candidate_validation_repairs=corrections,
+        reference_repairs=repairs,
+        **({"candidate_label": label} if label is not None else {}),
+    )
+    return outcome, repairs, reviews, planner_backend
+
+
+@pytest.mark.parametrize(
+    "planner,corrections", [(False, 0), (True, 0), (True, 1)],
+)
+def test_run_plan_markup_slip_reaches_review_without_a_correction(
+    monkeypatch, tmp_path, planner, corrections,
+):
+    """Fixed candidates and planner rounds pass the exact check.
+
+    With one correction allowed (the single-track default) the slip is
+    repaired instead of spending that correction on a hinted re-plan.
+    """
+
+    outcome, repairs, reviews, backend = _review_fixed_or_planned(
+        monkeypatch, tmp_path, *_REPAIRED, planner=planner, label="draft_a",
+        corrections=corrections,
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason)
+    assert outcome.spec.tier_dag.tiers[0].slices[0].directive.requirement_refs == (
+        tuple(_REPAIRED.values())
+    )
+    assert reviews == ["critic", "judge"]
+    assert [(e["candidate"], e["substitutions"]) for e in repairs] == [
+        ("draft_a", 3)
+    ]
+    if planner:
+        assert len(backend.invocations) == 1
+
+
+@pytest.mark.parametrize("reference", _NOT_REPAIRED[:-1])
+def test_run_plan_unrepaired_reference_still_fails_exact_check(
+    monkeypatch, tmp_path, caplog, reference,
+):
+    outcome, repairs, reviews, _ = _review_fixed_or_planned(
+        monkeypatch, tmp_path, *_REPAIRED, reference,
+    )
+
+    assert not outcome.accepted
+    assert reviews == []
+    assert "1 deterministic candidate check(s) at requirement_ref_source_gate" in (
+        caplog.text
+    )
+    assert [e["substitutions"] for e in repairs] == [3]
+
+
 def test_run_plan_forwards_prompt_toolset_as_metadata(monkeypatch):
     captured = {}
     toolset = object()

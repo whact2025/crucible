@@ -42,8 +42,9 @@ diagnostic path without the competition's 40% partition.
 
 Task-worker concurrency is separate from planner concurrency. Each active
 instance can issue three simultaneous draft requests; two workers can issue
-six. Source-discovery limits remain shared across the instance's planning
-operation. The planner count does not expand mutation or verifier authority.
+six. Any configured source-discovery limit applies per competing planner: each
+draft has its own ledger. The planner count does not expand mutation or
+verifier authority.
 
 Patch capture admits production source and rejects test-only, out-of-scope,
 metadata, or ambiguous candidates according to suite policy. Exact captured

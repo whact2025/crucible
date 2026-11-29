@@ -44,8 +44,20 @@ rerun rules.
 
 Each active benchmark task can make three concurrent draft requests even when
 task/cell scheduling concurrency is one. Planner source-call and result-byte
-limits span all children. A single-track override does not establish evidence
-for the three-planner recipe.
+limits apply to each competing planner separately. A single-track override
+does not establish evidence for the three-planner recipe.
+
+The same holds outside the benchmarks. In any `run_architect` or
+`crucible architect` run with more than one planner, `planner_tool_call_limit`
+and `planner_tool_result_bytes` apply to each draft in its own ledger, so the
+run can dispatch up to the planner count times each limit. Each draft's result
+bytes are capped at 245,760 (its 262,144-byte context minus the 16 KiB
+tool-control allowance); a smaller request is kept, the same cap applies to the
+run's own (parent) ledger, and when a request was capped the configured
+`planner_tool_budget` event records the request and `clamped_by`. With more
+than one planner, that event's top-level counters describe the parent ledger,
+which drafts do not use; the drafts' spend is in `planner_ledgers` and
+`planner_ledger_sum`.
 
 The injected-backend `run_plan` entrypoint remains a single-candidate primitive.
 It can generate with `planner_backend` or adjudicate `candidate_dag` without a

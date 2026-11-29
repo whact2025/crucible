@@ -44,10 +44,11 @@ diagnostic route before a benchmark Corpus exists.
   Any synthesis receives fresh review and validation. Retain losing and failed
   branches as evidence without granting them execution authority.
 - Benchmark competitions share at most 40% of the unchanged task allowance;
-  source limits are shared across planners. Each active task can issue three
-  concurrent draft requests even when task scheduling is serial. An explicit
-  single-track diagnostic stays identified as such. See the
-  [benchmark guide](../../../docs/BENCHMARKS.md) for suite-specific reserves.
+  source call and byte limits apply per competing planner, each in its own
+  ledger. Each active task can issue three concurrent draft requests even when
+  task scheduling is serial. An explicit single-track diagnostic stays
+  identified as such. See the [benchmark guide](../../../docs/BENCHMARKS.md)
+  for suite-specific reserves.
 - Completed benchmark checkpoint conflicts require the suite's explicit rerun
   selection.
   During an authorized attempt, a retained DAG with a mismatched planning

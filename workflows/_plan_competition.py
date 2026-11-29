@@ -355,6 +355,13 @@ def _terminal_without_ruling(
     )
 
 
+def _repair_fields(repairs: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "reference_repairs": sum(entry["substitutions"] for entry in repairs),
+        "reference_repair_refs": [entry["record_ref"] for entry in repairs],
+    }
+
+
 def run_plan_competition(
     spec: Any,
     *,
@@ -377,6 +384,7 @@ def run_plan_competition(
     source_toolset_factory: Callable[[Any], Any] | None = None,
     call_ledger: Any = None,
     cancel_event: threading.Event | None = None,
+    reference_repairs: list[dict[str, Any]] | None = None,
 ) -> PlanOutcome:
     """Stage one competition result; never advance Corpus manifest authority.
 
@@ -387,6 +395,12 @@ def run_plan_competition(
     Each draft and each proposed synthesis is decoded with canonical scope
     paths against ``cwd`` before any caller transform, gate, review, comparison
     or record sees it; the raw draft stays stored as written.
+
+    Runner reference repair (see ``plan.run_plan``) applies to every draft
+    and to a proposed synthesis before their gates. Each candidate row and
+    the synthesis record count their substitutions and name the repair
+    records; ``reference_repair_count`` totals them, and ``reference_repairs``
+    (when given) receives every record entry.
 
     A run that ends without a plan and without a typed stop keeps
     ``plan_competition_inconclusive`` when a ruling ended it, and when the
@@ -493,7 +507,9 @@ def run_plan_competition(
         "candidates": [],
         "status": "running",
         "selected_id": None,
+        "reference_repair_count": 0,
     }
+    candidate_repairs: dict[str, list[dict[str, Any]]] = {}
     calls: list[tuple[Any, Any, Any]] = []
     physical_receipts: list[dict[str, Any]] = []
     initial_ledger = call_ledger.to_dict() if call_ledger is not None else {}
@@ -745,21 +761,32 @@ def run_plan_competition(
                 candidate_id + "_judge",
             ) as judge,
         ):
-            outcome = plan_workflow.run_plan(
-                spec,
-                candidate_dag=dag,
-                critic_backend=critic,
-                judge_backend=judge,
-                corpus=corpus,
-                critic_rubric=critic_rubric,
-                judge_rubric=judge_rubric,
-                cwd=str(root),
-                max_turns=max_turns,
-                budget_usd=cap,
-                candidate_transform=candidate_transform,
-                candidate_validator=validate_candidate,
-                max_candidate_validation_repairs=0,
-            )
+            repairs = candidate_repairs.setdefault(candidate_id, [])
+            try:
+                outcome = plan_workflow.run_plan(
+                    spec,
+                    candidate_dag=dag,
+                    critic_backend=critic,
+                    judge_backend=judge,
+                    corpus=corpus,
+                    critic_rubric=critic_rubric,
+                    judge_rubric=judge_rubric,
+                    cwd=str(root),
+                    max_turns=max_turns,
+                    budget_usd=cap,
+                    candidate_transform=candidate_transform,
+                    candidate_validator=validate_candidate,
+                    max_candidate_validation_repairs=0,
+                    reference_repairs=repairs,
+                    candidate_label=candidate_id,
+                )
+            finally:
+                # A recorded repair is counted even when review raises.
+                report["reference_repair_count"] += sum(
+                    entry["substitutions"] for entry in repairs
+                )
+                if reference_repairs is not None:
+                    reference_repairs.extend(repairs)
         add_refs(outcome.spec.verdict_refs[len(spec.verdict_refs) :])
         candidate = outcome.candidate_dag
         if candidate is not None:
@@ -895,7 +922,11 @@ def run_plan_competition(
             )
         else:
             for child in drafted.children:
-                row: dict[str, Any] = {"id": child.child_id, "status": child.status}
+                row: dict[str, Any] = {
+                    "id": child.child_id,
+                    "status": child.status,
+                    **_repair_fields([]),
+                }
                 report["candidates"].append(row)
                 if not child.successful or child.result is None:
                     row["reason"] = child.error_message
@@ -937,6 +968,7 @@ def run_plan_competition(
                     else None,
                     verdict_refs=[str(ref) for ref in refs],
                     reason=outcome.reason,
+                    **_repair_fields(candidate_repairs[child.child_id]),
                 )
                 save_progress()
                 if cancelled():
@@ -1039,6 +1071,9 @@ def run_plan_competition(
                                             len(spec.verdict_refs) :
                                         ]
                                     ],
+                                    **_repair_fields(
+                                        candidate_repairs["synthesis"]
+                                    ),
                                 }
                                 if cancelled():
                                     status, reason, winner = (

@@ -46,7 +46,7 @@ COMPLETE = ExecutionCompleteness(
 )
 
 
-def _repo(tmp_path, *, submodule=False):
+def _repo(tmp_path, *, submodule=False, intent=None):
     workspace = tmp_path / "workspace"
     root = workspace / "project" if submodule else workspace
     (root / "src").mkdir(parents=True)
@@ -73,6 +73,7 @@ def _repo(tmp_path, *, submodule=False):
     spec = _spec()
     spec = replace(
         spec,
+        intent=spec.intent if intent is None else intent,
         project_context=replace(
             spec.project_context,
             base_commit=head,
@@ -324,8 +325,8 @@ class Backend:
             raise RuntimeError("retained provider cleanup")
 
 
-def _run(tmp_path, **kwargs):
-    workspace, root, corpus, spec = _repo(tmp_path)
+def _run(tmp_path, *, intent=None, **kwargs):
+    workspace, root, corpus, spec = _repo(tmp_path, intent=intent)
     pool = Pool(**kwargs)
     ledger = CostAccumulator()
     outcome = competition.run_plan_competition(
@@ -389,6 +390,97 @@ def test_synthesized_plan_gets_fresh_critic_judge_and_deterministic_gates(tmp_pa
     ]
     assert report["synthesis"]["accepted"] is True
     assert len(report["synthesis"]["verdict_refs"]) >= 3
+
+
+# Every fixture draft cites "implement the thing"; this intent holds that
+# sentence with a code span, so each draft has dropped one backtick pair.
+_MARKUP_INTENT = "implement the `thing`"
+
+
+@pytest.mark.parametrize("synthesis", [False, True])
+def test_competition_drafts_and_synthesis_get_runner_reference_repair(
+    tmp_path, synthesis,
+):
+    _, _, corpus, _, outcome, report = _run(
+        tmp_path, intent=_MARKUP_INTENT, synthesis=synthesis,
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert outcome.spec.tier_dag.tiers[0].slices[0].directive.requirement_refs == (
+        _MARKUP_INTENT,
+    )
+    assert [row["reference_repairs"] for row in report["candidates"]] == [1, 1, 1]
+    for row in report["candidates"]:
+        (ref,) = row["reference_repair_refs"]
+        record = json.loads(
+            (
+                corpus.spec_dir / "artifacts/plan_reference_repairs"
+                / (ref.split(":", 1)[1] + ".bin")
+            ).read_text()
+        )
+        assert record["candidate"] == row["id"]
+        assert record["transformed_candidate_digest"] == row["digest"]
+        assert [
+            (s["original"], s["span"], s["source_id"], s["start"], s["end"])
+            for s in record["substitutions"]
+        ] == [("implement the thing", _MARKUP_INTENT, "intent", 0, 21)]
+    if synthesis:
+        assert report["synthesis"]["reference_repairs"] == 1
+        assert report["reference_repair_count"] == 4
+    else:
+        assert report["reference_repair_count"] == 3
+
+
+def test_competition_without_slips_records_no_reference_repair(tmp_path):
+    _, _, corpus, _, outcome, report = _run(tmp_path)
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert report["reference_repair_count"] == 0
+    assert [row["reference_repairs"] for row in report["candidates"]] == [0, 0, 0]
+    assert not (corpus.spec_dir / "artifacts/plan_reference_repairs").exists()
+
+
+def test_unreviewed_draft_row_carries_zero_reference_repairs(tmp_path):
+    _, _, _, _, outcome, report = _run(
+        tmp_path, intent=_MARKUP_INTENT, defect="invalid",
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_2"]["status"] == "invalid_candidate"
+    assert [
+        (rows[name]["reference_repairs"], len(rows[name]["reference_repair_refs"]))
+        for name in ("plan_1", "plan_2", "plan_3")
+    ] == [(1, 1), (0, 0), (1, 1)]
+    assert report["reference_repair_count"] == 2
+
+
+def test_reference_repair_is_counted_when_review_raises(tmp_path):
+    _, root, corpus, spec = _repo(tmp_path, intent=_MARKUP_INTENT)
+    sink: list[dict] = []
+    with pytest.raises(RuntimeError, match="cleanup"):
+        competition.run_plan_competition(
+            spec,
+            pool=Pool(defect="cleanup"),
+            corpus=corpus,
+            cwd=str(root),
+            run_dir=corpus.spec_dir / "runs/competition",
+            planner_role="plan_planner",
+            critic_role="plan_critic",
+            judge_role="plan_judge",
+            critic_rubric=load("plan_critic"),
+            judge_rubric=load("plan_judge"),
+            budget_usd=10,
+            reference_repairs=sink,
+        )
+    report = json.loads(
+        (corpus.spec_dir / "runs/competition/plan_competition.json").read_text()
+    )
+    recorded = list((corpus.spec_dir / "artifacts/plan_reference_repairs").iterdir())
+
+    assert len(recorded) == 1
+    assert [entry["candidate"] for entry in sink] == ["plan_1"]
+    assert report["reference_repair_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -489,6 +581,53 @@ def test_default_plan_cli_uses_three_planners_and_resolves_submodule_once(
     summary = json.loads((run / "summary.json").read_text())
     assert summary["costs"]["rollup_incomplete"] is False
     assert summary["cost_usd_is_lower_bound"] is False
+    assert summary["reference_repairs"] == {"count": 0, "records": []}
+
+
+def test_plan_cli_summary_counts_runner_reference_repairs(tmp_path, monkeypatch):
+    workspace, root, corpus, spec = _repo(tmp_path, intent=_MARKUP_INTENT)
+    pool = Pool()
+
+    @contextmanager
+    def backend_pool(*args, **kwargs):
+        yield pool
+
+    monkeypatch.setattr(plan, "backend_pool", backend_pool)
+    assert plan.main([
+        "--spec", str(corpus.spec_dir), "--cwd", str(root),
+        "--budget-usd", "10", "--enable-source-tools",
+    ]) == 0
+    (run,) = corpus.spec_dir.glob("runs/*_plan_*")
+    summary = json.loads((run / "summary.json").read_text())
+    assert summary["reference_repairs"]["count"] == 3
+    assert sorted(
+        entry["candidate"] for entry in summary["reference_repairs"]["records"]
+    ) == ["plan_1", "plan_2", "plan_3"]
+
+
+def test_plan_cli_failure_summary_counts_runner_reference_repairs(
+    tmp_path, monkeypatch,
+):
+    _, root, corpus, _ = _repo(tmp_path, intent=_MARKUP_INTENT)
+    pool = Pool(defect="cleanup")
+
+    @contextmanager
+    def backend_pool(*args, **kwargs):
+        yield pool
+
+    monkeypatch.setattr(plan, "backend_pool", backend_pool)
+    with pytest.raises(RuntimeError, match="cleanup"):
+        plan.main([
+            "--spec", str(corpus.spec_dir), "--cwd", str(root),
+            "--budget-usd", "10", "--enable-source-tools",
+        ])
+    (run,) = corpus.spec_dir.glob("runs/*_plan_*")
+    summary = json.loads((run / "summary.json").read_text())
+    assert summary["status"] == "failed"
+    assert summary["reference_repairs"]["count"] == 1
+    assert [
+        entry["candidate"] for entry in summary["reference_repairs"]["records"]
+    ] == ["plan_1"]
 
 
 def test_default_architect_accepts_fresh_synthesis_with_one_total_budget_before_tier_dispatch(

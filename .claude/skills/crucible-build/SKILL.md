@@ -168,12 +168,12 @@ remaining tiers.
   stages. Do not multiply the cap per role.
 - For benchmark execution, use the suite runner described in the
   [benchmark guide](../../../docs/BENCHMARKS.md). Its three planners share at
-  most 40% of the same task budget, with task-wide source limits. Account for
-  three nested draft requests per active task. A changed benchmark planning
-  identity requires a fresh plan during an authorized attempt. A matching stamp
-  permits normal plan reuse; typed benchmark policy rejects exact digest
-  reacceptance. DeepSWE's `--replan` or programmatic Architect's `replan=True`
-  requests fresh planning.
+  most 40% of the same task budget; source call and byte limits apply per
+  planner, each in its own ledger. Account for three nested draft requests per
+  active task. A changed benchmark planning identity requires a fresh plan
+  during an authorized attempt. A matching stamp permits normal plan reuse;
+  typed benchmark policy rejects exact digest reacceptance. DeepSWE's
+  `--replan` or programmatic Architect's `replan=True` requests fresh planning.
 - Planner, reviewers, and mutating roles resolve independently through the
   routing registry. Confined roles receive only their classified ToolSets;
   adapter-native executors remain disabled on scoped mutation paths.

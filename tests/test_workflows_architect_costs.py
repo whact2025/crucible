@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -82,6 +83,11 @@ from crucible.workflows import breach as breach_mod
 from crucible.workflows import tier as tier_mod
 from crucible.workflows._run import exec_ctx_now
 from tests.test_backends_openai_compat import _StubToolSet, _stub_response, _tool_call
+from tests.test_plan_competition import (
+    Backend as _CompetitionBackend,
+    Pool as _CompetitionPool,
+    _repo as _competition_repo,
+)
 from tests.test_workflows_tier_budget_terminal import _init_repo
 
 
@@ -1716,6 +1722,29 @@ def test_architect_attaches_one_shared_planner_dispatch_budget(
         json.loads(line)
         for line in event_paths[0].read_text(encoding="utf-8").splitlines()
     ]
+    # One planner keeps the exact single-ledger event shape.
+    configured = [
+        event
+        for event in events
+        if event.get("phase") == "planner_tool_budget"
+        and event.get("status") == "configured"
+    ]
+    assert configured == [{
+        "phase": "planner_tool_budget",
+        "status": "configured",
+        "max_calls": 1,
+        "call_tranches": [1],
+        "max_result_bytes": 11,
+        "adapter_context_budget_bytes": (
+            11 + PLANNER_TOOL_CONTROL_ALLOWANCE_BYTES
+        ),
+        "control_allowance_bytes": PLANNER_TOOL_CONTROL_ALLOWANCE_BYTES,
+        "calls_used": 0,
+        "result_bytes_used": 0,
+        "exhausted_by": None,
+        "dispatch_in_flight": False,
+        "enforcement": "workflow_dispatch_boundary",
+    }]
     terminal = [
         event
         for event in events
@@ -1743,6 +1772,553 @@ def test_architect_attaches_one_shared_planner_dispatch_budget(
         "dispatch_in_flight": False,
         "enforcement": "workflow_dispatch_boundary",
     }]
+
+
+def test_competition_gives_each_planner_its_own_source_ledger(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A heavy draft cannot spend, read, or announce another draft's budget."""
+
+    corpus = _make_corpus(tmp_path)
+    call_limit, byte_limit = 4, 64
+    payloads = {
+        "heavy": "heavy-x",
+        "bulk": "B" * 100,
+        "light-1": "light-1",
+        "light-2": "light-2",
+    }
+
+    class _SourceTools:
+        read_only_names = {"read"}
+        write_names: set[str] = set()
+
+        def to_anthropic_tools(self):
+            return [{
+                "name": "read",
+                "description": "read",
+                "input_schema": {"type": "object"},
+            }]
+
+        def to_openai_tools(self):
+            return [{
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "description": "read",
+                    "parameters": {"type": "object"},
+                },
+            }]
+
+        def dispatch(self, name, arguments):
+            return payloads[arguments["path"]]
+
+    class _Backend:
+        name = "codex"
+        model = "gpt-test"
+        features = SimpleNamespace(usd_limit="post_hoc")
+
+    class _Pool:
+        def get(self, role, **kwargs):
+            return _Backend()
+
+    class _Lease:
+        """One exclusive draft or reviewer lease with a scripted tool loop."""
+
+        name = "codex"
+        model = "gpt-test"
+
+        def __init__(self, toolset, reads):
+            self.toolset, self.reads = toolset, reads
+            self.system = self.user = None
+            self.results: list[str] = []
+            self.refused = 0
+
+        def invoke(self, invocation):
+            self.system, self.user = invocation.system, invocation.user
+            for path in self.reads:
+                try:
+                    self.results.append(
+                        self.toolset.dispatch("read", {"path": path})
+                    )
+                except ToolDispatchBudgetExceeded:
+                    self.refused += 1
+                    break
+            return SimpleNamespace(
+                usage=Usage(input_tokens=1, output_tokens=1),
+                error=None,
+                completeness=_COMPLETE_EXECUTION,
+                final_message="",
+            )
+
+    drafts: list[_Lease] = []
+    reviewers: list[_Lease] = []
+
+    def _competition(spec, **kwargs):
+        factory = kwargs["source_toolset_factory"]
+        wrap = kwargs["wrap_backend"]
+        # Sequential drafts make the old shared-ledger starvation exact: the
+        # first two exhaust calls and bytes before the light draft starts.
+        for reads in (
+            ("heavy",) * (call_limit + 1),
+            ("bulk", "bulk"),
+            ("light-1", "light-2"),
+        ):
+            toolset = factory(SimpleNamespace())
+            lease = _Lease(toolset, reads)
+            drafts.append(lease)
+            wrap("architect_planner", lease, toolset).invoke(Invocation(
+                system="DRAFT SYSTEM", user="DRAFT USER", tools=None,
+                max_turns=4, budget_usd=None,
+            ))
+        reviewer = _Lease(None, ())
+        reviewers.append(reviewer)
+        wrap("architect_critic", reviewer, None).invoke(Invocation(
+            system="REVIEW SYSTEM", user="REVIEW USER", tools=None,
+            max_turns=4, budget_usd=None,
+        ))
+        raise RuntimeError("drafts recorded")
+
+    monkeypatch.setattr(arch, "backend_pool", lambda *a, **k: _ctx(_Pool()))
+    monkeypatch.setattr(arch, "build_source_tools", lambda ctx: _SourceTools())
+    monkeypatch.setattr(arch, "load_rubric", lambda name: name)
+    monkeypatch.setattr(arch, "run_plan_competition", _competition)
+
+    policy = DevelopmentBudgetPolicy(
+        task_budget_usd=1.0,
+        planning_review_cap_usd=0.4,
+        implementation_verifier_reserve_usd=0.5,
+        contingency_usd=0.1,
+        roles=(
+            RoleAllocation(
+                role="architect_planner",
+                group="planning_review",
+                max_calls=3,
+                max_output_tokens=100,
+                max_wall_seconds=60.0,
+                max_cost_usd=0.4,
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="drafts recorded"):
+        arch.run_architect(
+            planner_count=3,
+            spec=Path(corpus.spec_dir),
+            cwd=str(tmp_path),
+            budget_usd=1.0,
+            enable_source_tools=True,
+            planner_tool_call_limit=call_limit,
+            planner_tool_result_bytes=byte_limit,
+            development_budget_policy=policy,
+        )
+
+    heavy, bulk, light = drafts
+    # Separate ledgers, not views of one pool.
+    assert len({id(lease.toolset) for lease in drafts}) == 3
+    assert heavy.refused == 1 and len(heavy.results) == call_limit
+    assert bulk.refused == 1 and len(bulk.results) == 1
+    assert "[PLANNER TOOL RESULT TRUNCATED]" in bulk.results[0]
+    # The light draft keeps its whole call and byte budget.
+    assert light.refused == 0
+    assert [result.split("\n", 1)[0] for result in light.results] == [
+        "light-1", "light-2",
+    ]
+    assert (
+        "[PLANNER SOURCE BUDGET] 3 source dispatch call(s) remain in this "
+        "invocation;" in light.results[0]
+    )
+    assert (
+        "[PLANNER SOURCE BUDGET] 2 source dispatch call(s) remain in this "
+        "invocation;" in light.results[1]
+    )
+    # Each draft's system prompt carries its own contract; reviewers none.
+    contract = (
+        "\n\nPLANNER SOURCE TOOL BUDGET CONTRACT:\nThis invocation has "
+        f"{call_limit} source dispatch call(s) currently available "
+        f"(0/{call_limit} active cumulative calls used;"
+    )
+    for lease in drafts:
+        assert lease.system.startswith("DRAFT SYSTEM" + contract)
+        # No grounding excerpt from another planner reaches a prompt.
+        assert lease.user == "DRAFT USER"
+    assert reviewers[0].system == "REVIEW SYSTEM"
+    assert reviewers[0].user == "REVIEW USER"
+
+    event_paths = [
+        path
+        for path in (Path(corpus.spec_dir) / "runs").glob("*/events.jsonl")
+        if "_architect_" in path.parent.name
+    ]
+    events = [
+        json.loads(line)
+        for line in event_paths[0].read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    budget_events = {
+        event["status"]: event
+        for event in events
+        if event.get("phase") == "planner_tool_budget"
+    }
+    configured = budget_events["configured"]
+    assert configured["max_calls"] == call_limit
+    assert configured["max_result_bytes"] == byte_limit
+    assert configured["source_ledger_scope"] == "per_planner"
+    assert configured["planner_count"] == 3
+    assert [
+        (
+            entry["max_calls"], entry["max_result_bytes"],
+            entry["calls_used"], entry["result_bytes_used"],
+        )
+        for entry in configured["planner_ledgers"]
+    ] == [(call_limit, byte_limit, 0, 0)] * 3
+    assert configured["planner_ledger_sum"] == {
+        "max_calls": 3 * call_limit,
+        "max_result_bytes": 3 * byte_limit,
+        "calls_used": 0,
+        "result_bytes_used": 0,
+        "denied_calls": 0,
+    }
+    terminal = budget_events["terminal"]
+    assert terminal["terminal_reason"] == "planning_exception"
+    assert terminal["source_ledger_scope"] == "per_planner"
+    ledgers = terminal["planner_ledgers"]
+    assert [
+        (entry["calls_used"], entry["result_bytes_used"], entry["denied_calls"])
+        for entry in ledgers
+    ] == [
+        (call_limit, call_limit * 7, 1),
+        (1, byte_limit, 1),
+        (2, 14, 0),
+    ]
+    assert [entry["exhausted_by"] for entry in ledgers] == [
+        "call_count", "result_bytes", None,
+    ]
+    for entry in ledgers:
+        assert entry["max_calls"] == call_limit
+        assert entry["max_result_bytes"] == byte_limit
+        assert entry["calls_used"] <= entry["max_calls"]
+        assert entry["result_bytes_used"] <= entry["max_result_bytes"]
+    total = terminal["planner_ledger_sum"]
+    assert total == {
+        "max_calls": 3 * call_limit,
+        "max_result_bytes": 3 * byte_limit,
+        "calls_used": call_limit + 3,
+        "result_bytes_used": call_limit * 7 + byte_limit + 14,
+        "denied_calls": 2,
+    }
+    development_metrics = _architect_summary(corpus)["partial_summary"][
+        "development_budget"
+    ]["autonomous_development_metrics"]
+    assert development_metrics["source_calls_dispatched"] == call_limit + 3
+    assert development_metrics["source_calls_denied"] == 2
+
+
+@contextmanager
+def _ctx(value):
+    yield value
+
+
+_BUDGET_CONTRACT = "PLANNER SOURCE TOOL BUDGET CONTRACT:"
+_GROUNDING_REPLAY = "CACHED GROUNDED SOURCE EXCERPTS"
+
+
+class _CompetitionSourceTools:
+    """Read-only source surface whose results are fixed-size text."""
+
+    read_only_names = {"read"}
+    write_names: set[str] = set()
+
+    def __init__(self, payload: str) -> None:
+        self.payload = payload
+
+    def to_anthropic_tools(self):
+        return [{
+            "name": "read",
+            "description": "read",
+            "input_schema": {"type": "object"},
+        }]
+
+    def to_openai_tools(self):
+        return [{
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "read",
+                "parameters": {"type": "object"},
+            },
+        }]
+
+    def dispatch(self, name, arguments):
+        return self.payload
+
+
+class _LedgerPool(_CompetitionPool):
+    """Competition fixture whose draft leases dispatch through their toolset."""
+
+    def __init__(self, reads, *, first=None):
+        super().__init__(synthesis=True, exhaust=True)
+        self.reads, self.first = reads, first
+        self.records: dict[str, dict] = {}
+        self.lease_kwargs: dict[str, dict] = {}
+        self.first_done = threading.Event()
+
+    def new_exclusive(self, role, *, log_dir, cwd, toolset=None, **kwargs):
+        label = Path(log_dir).name
+        self.lease_kwargs[label] = {"toolset": toolset, **kwargs}
+        backend = _LedgerBackend(self, role, label, Path(cwd), toolset)
+        self.backends.append(backend)
+        return backend
+
+
+class _LedgerBackend(_CompetitionBackend):
+    def invoke(self, invocation):
+        record = {"system": invocation.system, "user": invocation.user}
+        if self.label in self.pool.finished:
+            first = self.pool.first
+            if first is not None and self.label != first:
+                assert self.pool.first_done.wait(10)
+            results, refused = [], 0
+            for _ in range(self.pool.reads[self.label]):
+                try:
+                    results.append(self.toolset.dispatch("read", {}))
+                except ToolDispatchBudgetExceeded:
+                    refused += 1
+                    break
+            if self.label == first:
+                self.pool.first_done.set()
+            record.update(results=results, refused=refused)
+        self.pool.records[self.label] = record
+        return super().invoke(invocation)
+
+
+def _run_competition_with_ledgers(
+    tmp_path, monkeypatch, pool, payload, *, calls, nbytes,
+):
+    _, root, corpus, _ = _competition_repo(tmp_path, submodule=True)
+    monkeypatch.setattr(arch, "backend_pool", lambda *a, **k: _ctx(pool))
+    monkeypatch.setattr(
+        arch, "build_source_tools",
+        lambda ctx: _CompetitionSourceTools(payload),
+    )
+    monkeypatch.setattr(
+        arch, "run_tier", lambda **kw: pytest.fail("no tier expected"),
+    )
+    arch.run_architect(
+        spec=corpus.spec_dir,
+        cwd=str(root),
+        budget_usd=10,
+        enable_source_tools=True,
+        planner_count=3,
+        planner_tool_call_limit=calls,
+        planner_tool_result_bytes=nbytes,
+    )
+    (run,) = Path(corpus.spec_dir).glob("runs/*_architect_*")
+    return {
+        event["status"]: event
+        for event in (
+            json.loads(line)
+            for line in (run / "events.jsonl").read_text().splitlines()
+            if line.strip()
+        )
+        if event.get("phase") == "planner_tool_budget"
+    }
+
+
+def test_real_competition_gives_each_draft_lease_its_own_source_ledger(
+    tmp_path, monkeypatch,
+):
+    """The fan-out, draft wrapper and observer hand each lease its own ledger."""
+
+    pool = _LedgerPool(
+        {"plan_1": 5, "plan_2": 4, "plan_3": 2}, first="plan_1",
+    )
+    events = _run_competition_with_ledgers(
+        tmp_path, monkeypatch, pool, "source text", calls=4, nbytes=100_000,
+    )
+    drafts = ("plan_1", "plan_2", "plan_3")
+    records = pool.records
+    # The heavy first draft is refused on its fifth call; the others still
+    # get every call of their own limit.
+    assert [
+        (len(records[k]["results"]), records[k]["refused"]) for k in drafts
+    ] == [(4, 1), (4, 0), (2, 0)]
+    remainders = [
+        result.split("[PLANNER SOURCE BUDGET] ", 1)[1].split(" ", 1)[0]
+        for result in records["plan_3"]["results"]
+    ]
+    assert remainders == ["3", "2"]
+    for label in drafts:
+        assert records[label]["system"].count(_BUDGET_CONTRACT) == 1
+        assert _GROUNDING_REPLAY not in records[label]["user"]
+        assert isinstance(
+            pool.lease_kwargs[label]["toolset"], BoundedReadOnlyToolSet,
+        )
+    reviewers = [label for label in records if label not in pool.finished]
+    assert reviewers
+    for label in reviewers:
+        assert _BUDGET_CONTRACT not in records[label]["system"]
+        assert pool.lease_kwargs[label]["toolset"] is None
+
+    terminal = events["terminal"]
+    assert terminal["source_ledger_scope"] == "per_planner"
+    # The top-level counters describe the parent ledger, which a
+    # competition does not use; the drafts' spend is in the per-planner sum.
+    assert terminal["top_level_counters_scope"] == "parent_ledger"
+    assert (
+        terminal["calls_used"],
+        terminal["result_bytes_used"],
+        terminal["denied_calls"],
+        terminal["invocations_started"],
+        terminal["exhausted_by"],
+    ) == (0, 0, 0, 0, None)
+    assert sorted(
+        (entry["calls_used"], entry["denied_calls"], entry["exhausted_by"])
+        for entry in terminal["planner_ledgers"]
+    ) == [(2, 0, None), (4, 0, "call_count"), (4, 1, "call_count")]
+    assert terminal["planner_ledger_sum"]["calls_used"] == 10
+    assert terminal["planner_ledger_sum"]["denied_calls"] == 1
+
+
+def test_competition_draft_source_results_fit_the_draft_context_budget(
+    tmp_path, monkeypatch,
+):
+    """Results a draft's ledger admits, with their annotations, fit its lease."""
+
+    pool = _LedgerPool({"plan_1": 40, "plan_2": 40, "plan_3": 40})
+    lease_context = OrchestrationPolicy().max_child_context_bytes
+    events = _run_competition_with_ledgers(
+        tmp_path, monkeypatch, pool, "x" * 8_000,
+        calls=32, nbytes=lease_context,
+    )
+    clamped = lease_context - PLANNER_TOOL_CONTROL_ALLOWANCE_BYTES
+    for label in ("plan_1", "plan_2", "plan_3"):
+        assert pool.lease_kwargs[label]["context_budget"] == lease_context
+        visible = sum(
+            len(result.encode("utf-8"))
+            for result in pool.records[label]["results"]
+        )
+        assert visible <= lease_context
+        assert pool.lease_kwargs[label]["toolset"].snapshot() \
+            .max_result_bytes == clamped
+    configured = events["configured"]
+    assert configured["max_result_bytes"] == clamped
+    assert configured["requested_max_result_bytes"] == lease_context
+    assert configured["clamped_by"] == "plan_competition.max_child_context_bytes"
+    assert configured["adapter_context_budget_bytes"] == lease_context
+    assert [
+        entry["max_result_bytes"] for entry in configured["planner_ledgers"]
+    ] == [clamped] * 3
+    assert configured["planner_ledger_sum"]["max_result_bytes"] == 3 * clamped
+
+
+def test_competition_drafts_keep_own_ledgers_and_reach_review_after_repair(
+    tmp_path, monkeypatch,
+):
+    """Per-draft ledgers and the runner reference repair work in one run."""
+
+    # Every fixture draft cites "implement the thing"; this intent holds that
+    # sentence with a code span, so each draft dropped one backtick pair.
+    intent = "implement the `thing`"
+    _, root, corpus, _ = _competition_repo(
+        tmp_path, submodule=True, intent=intent,
+    )
+    pool = _LedgerPool({"plan_1": 3, "plan_2": 2, "plan_3": 1}, first="plan_1")
+    monkeypatch.setattr(arch, "backend_pool", lambda *a, **k: _ctx(pool))
+    monkeypatch.setattr(
+        arch, "build_source_tools", lambda ctx: _CompetitionSourceTools("src"),
+    )
+    monkeypatch.setattr(
+        arch, "run_tier", lambda **kw: pytest.fail("no tier expected"),
+    )
+    arch.run_architect(
+        spec=corpus.spec_dir,
+        cwd=str(root),
+        budget_usd=10,
+        enable_source_tools=True,
+        planner_count=3,
+        planner_tool_call_limit=2,
+        planner_tool_result_bytes=100_000,
+    )
+
+    drafts = ("plan_1", "plan_2", "plan_3")
+    ledgers = [pool.lease_kwargs[label]["toolset"] for label in drafts]
+    assert len({id(ledger) for ledger in ledgers}) == 3
+    # The first draft is refused on its third call; the others still get
+    # their own calls.
+    assert [
+        (len(pool.records[k]["results"]), pool.records[k]["refused"])
+        for k in drafts
+    ] == [(2, 1), (2, 0), (1, 0)]
+    assert [ledger.snapshot().calls_used for ledger in ledgers] == [2, 2, 1]
+
+    (report_path,) = Path(corpus.spec_dir).glob("runs/**/plan_competition.json")
+    report = json.loads(report_path.read_text())
+    rows = {row["id"]: row for row in report["candidates"]}
+    for label in drafts:
+        (ref,) = rows[label]["reference_repair_refs"]
+        record = json.loads(
+            (
+                Path(corpus.spec_dir) / "artifacts/plan_reference_repairs"
+                / (ref.split(":", 1)[1] + ".bin")
+            ).read_text()
+        )
+        # Recorded under its own draft, and the repaired draft was reviewed.
+        assert record["candidate"] == label
+        assert rows[label]["reference_repairs"] == 1
+        assert {f"{label}_critic", f"{label}_judge"} <= set(pool.records)
+
+    summary = _architect_summary(corpus)
+    repairs = summary["reference_repairs"]
+    assert repairs["count"] == report["reference_repair_count"]
+    assert {entry["candidate"] for entry in repairs["records"]} >= set(drafts)
+
+
+def test_real_competition_repairs_reach_source_changed_summary(
+    tmp_path, monkeypatch,
+):
+    """A real competition's own repairs are counted when publication is blocked."""
+
+    intent = "implement the `thing`"
+    _, root, corpus, _ = _competition_repo(
+        tmp_path, submodule=True, intent=intent,
+    )
+    pool = _LedgerPool({"plan_1": 1, "plan_2": 1, "plan_3": 1}, first="plan_1")
+    monkeypatch.setattr(arch, "backend_pool", lambda *a, **k: _ctx(pool))
+    monkeypatch.setattr(
+        arch, "build_source_tools", lambda ctx: _CompetitionSourceTools("src"),
+    )
+    monkeypatch.setattr(
+        arch, "run_tier", lambda **kw: pytest.fail("no tier expected"),
+    )
+    real_commit = arch.commit_staged_spec
+    guarded = []
+
+    def _commit(*args, **kwargs):
+        # Only the guarded competition publication sees the source move.
+        if "publication_guard" in kwargs:
+            guarded.append(True)
+            raise arch.PlanCompetitionSourceChanged("source moved")
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(arch, "commit_staged_spec", _commit)
+    rc = arch.run_architect(
+        spec=corpus.spec_dir,
+        cwd=str(root),
+        budget_usd=10,
+        enable_source_tools=True,
+        planner_count=3,
+        planner_tool_call_limit=2,
+        planner_tool_result_bytes=100_000,
+    )
+
+    assert guarded == [True]
+    assert rc == 2
+    (report_path,) = Path(corpus.spec_dir).glob("runs/**/plan_competition.json")
+    report = json.loads(report_path.read_text())
+    summary = _architect_summary(corpus)
+    assert summary["status"] == "validate_blocked"
+    assert report["reference_repair_count"] >= 3
+    assert summary["reference_repairs"]["count"] == report["reference_repair_count"]
 
 
 @pytest.mark.parametrize(
@@ -2682,6 +3258,152 @@ def test_architect_forwards_build_retries_to_every_tier(
 
     assert rc == 0
     assert [call["build_retries"] for call in calls] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("planner_count", [1, 3])
+def test_architect_summary_counts_runner_reference_repairs(
+    tmp_path: Path,
+    monkeypatch,
+    planner_count: int,
+):
+    corpus = _make_corpus(tmp_path)
+    dag = _three_tier_dag()
+    _install_architect_stubs(
+        monkeypatch, dag=dag, plan_cost=0.0, tier_costs=[0.0, 0.0, 0.0],
+    )
+    entry = {"candidate": "plan_1", "record_ref": "sha256:ab", "substitutions": 2}
+
+    def _repairing_plan(spec, **kwargs):
+        kwargs.get("reference_repairs", []).append(dict(entry))
+        return PlanOutcome(
+            spec=spec.with_tier_dag(dag), candidate_dag=dag, candidate_ref=None,
+            decision="accepted", status="accepted", rounds_used=1,
+            final_critic_decision="pass", final_judge_decision="pass",
+            reason="test", cost_usd=0.0,
+        )
+
+    monkeypatch.setattr(
+        arch, "run_plan_competition" if planner_count > 1 else "run_plan",
+        _repairing_plan,
+    )
+    # Competition admission needs validation and a finite budget; the gate
+    # itself is not under test here.
+    monkeypatch.setattr(
+        arch, "_validation_gate",
+        lambda **kwargs: (kwargs["planned"], "passed", 0.0),
+    )
+    # The fixture directory is no Git checkout; source identity is not
+    # under test here either.
+    monkeypatch.setattr(
+        arch, "competition_publication_guard", lambda **_kwargs: lambda: None,
+    )
+
+    rc = arch.run_architect(
+        planner_count=planner_count,
+        spec=Path(corpus.spec_dir),
+        cwd=str(tmp_path),
+        budget_usd=10.0,
+    )
+
+    summary = _architect_summary(corpus)
+    assert rc == 0, (summary["status"], summary.get("failure_kind"))
+    assert summary["reference_repairs"] == {
+        "count": 2, "records": [entry],
+    }
+
+
+def _install_repairing_planner(monkeypatch, *, dag, planner_count, entry):
+    """Planning that records one runner reference repair, then passes."""
+
+    def _repairing_plan(spec, **kwargs):
+        kwargs.get("reference_repairs", []).append(dict(entry))
+        return PlanOutcome(
+            spec=spec.with_tier_dag(dag), candidate_dag=dag, candidate_ref=None,
+            decision="accepted", status="accepted", rounds_used=1,
+            final_critic_decision="pass", final_judge_decision="pass",
+            reason="test", cost_usd=0.0,
+        )
+
+    monkeypatch.setattr(
+        arch, "run_plan_competition" if planner_count > 1 else "run_plan",
+        _repairing_plan,
+    )
+    monkeypatch.setattr(
+        arch, "_validation_gate",
+        lambda **kwargs: (kwargs["planned"], "passed", 0.0),
+    )
+
+
+def test_competition_source_change_summary_counts_reference_repairs(
+    tmp_path: Path,
+    monkeypatch,
+):
+    corpus = _make_corpus(tmp_path)
+    dag = _three_tier_dag()
+    _install_architect_stubs(
+        monkeypatch, dag=dag, plan_cost=0.0, tier_costs=[0.0, 0.0, 0.0],
+    )
+    entry = {"candidate": "plan_2", "record_ref": "sha256:cd", "substitutions": 3}
+    _install_repairing_planner(
+        monkeypatch, dag=dag, planner_count=3, entry=entry,
+    )
+    monkeypatch.setattr(
+        arch, "competition_publication_guard", lambda **_kwargs: lambda: None,
+    )
+
+    def _source_changed(*_args, **_kwargs):
+        raise arch.PlanCompetitionSourceChanged("source moved before publication")
+
+    monkeypatch.setattr(arch, "commit_staged_spec", _source_changed)
+
+    rc = arch.run_architect(
+        planner_count=3,
+        spec=Path(corpus.spec_dir),
+        cwd=str(tmp_path),
+        budget_usd=10.0,
+    )
+
+    summary = _architect_summary(corpus)
+    assert rc == 2
+    assert summary["status"] == "validate_blocked"
+    assert summary["reference_repairs"] == {"count": 3, "records": [entry]}
+
+
+def test_diagnostic_shape_terminal_summary_counts_reference_repairs(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.backends.cost_bounds import DIAGNOSTIC_COST_POLICY
+
+    corpus = _make_corpus(tmp_path)
+    dag = _three_tier_dag()
+    _install_architect_stubs(
+        monkeypatch, dag=dag, plan_cost=0.0, tier_costs=[0.0, 0.0, 0.0],
+    )
+    entry = {"candidate": "candidate_1", "record_ref": "sha256:ef", "substitutions": 1}
+    _install_repairing_planner(
+        monkeypatch, dag=dag, planner_count=1, entry=entry,
+    )
+    # Diagnostic call bounds are not under test; the shape terminal is.
+    monkeypatch.setattr(
+        arch, "_require_plan_outcome_pricing_reconciliation",
+        lambda **_kwargs: None,
+    )
+
+    rc = arch.run_architect(
+        planner_count=1,
+        spec=Path(corpus.spec_dir),
+        cwd=str(tmp_path),
+        budget_usd=12.0,
+        diagnostic_cost_policy=DIAGNOSTIC_COST_POLICY,
+        backend_limit_mode="diagnostic",
+        backend_limit_deadline_seconds=1200,
+    )
+
+    summary = _architect_summary(corpus)
+    assert rc == 1
+    assert summary["status"] == "diagnostic_plan_shape_unsupported"
+    assert summary["reference_repairs"] == {"count": 1, "records": [entry]}
 
 
 def _architect_summary(corpus: Corpus) -> dict:

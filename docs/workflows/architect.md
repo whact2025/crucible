@@ -38,11 +38,37 @@ accepted terminal, DAG, count, budget share, execution identity, and source
 recipe. A matching stamp permits normal plan reuse without planning calls;
 a mismatch requires fresh planning. Typed benchmark policy rejects exact digest
 reacceptance, and `replan=True` requests a fresh benchmark plan.
+Planning applies the runner reference repair described in [Plan](plan.md) to
+every candidate, single-track or competing: a requirement reference that only
+lost whole backtick pairs or whole code-span double-quote pairs, at one unique
+root span, is replaced by that span before the unchanged exact check. This is
+Crucible runner policy; it replaces the one paid hinted correction a
+single-track Planner received for such a slip, and lets such a competition
+draft reach review. Each repair is a `plan_reference_repairs` artifact. The
+Architect `summary.json` counts the repairs of every planning call of the run
+(single-track, competition and validation repair re-plans, labelled
+`validation_repair_<n>`; one such label can cover both the re-plan's reply and
+its one correction) under `reference_repairs`, on every terminal the run
+writes itself. A run that ends in an uncaught exception gets the generic failed
+summary instead, without a top-level `reference_repairs`: the count is then
+inside its `partial_summary` only when planning had already written a summary,
+and otherwise only in the `plan_reference_repairs` artifacts and
+`plan_competition.json`. A competition's `plan_competition.json` also counts
+them per candidate.
+With more than one planner, the planner source-call and result-byte limits
+apply to each draft in its own ledger, in any run, not only a benchmark: the
+run can dispatch up to the planner count times each limit, and each draft's
+result bytes are capped at 245,760 (the draft's 262,144-byte context minus the
+16 KiB tool-control allowance); a smaller request is kept, and the same cap
+applies to the run's own (parent) ledger. The `planner_tool_budget` events
+then list each draft's ledger in `planner_ledgers` and their sum in
+`planner_ledger_sum`; their top-level counters describe the parent ledger,
+which drafts do not use.
 Programmatic `run_architect(..., cwd=...)` requires an explicit repository root.
 Its separate opt-in read-only analysis fan-out joins reports into one planner
 and therefore requires `planner_count=1`; it does not produce competing complete plans.
 Diagnostic cost pilots likewise require explicit single-track planning.
-Discovery budgets cover all participating children. Shared-checkout writes
+The fan-out's discovery budgets cover all its children. Shared-checkout writes
 remain serialized; separate
 `worktree=True` invocations isolate concurrent solutions.
 
@@ -79,8 +105,8 @@ exclusions, and the precise invocation scope.
 | `--no-reap` | Skill-internal postmortem opt-out: skip exact mutation-journal recovery and lifecycle-ordered retained-state reconciliation at each tier's startup. Default behavior restores dead journals first, then atomically reconciles eligible retained failed state. Forward only when an operator must preserve the crashed intermediate state. |
 | `--persistence-veto-threshold` | Override how many surviving rounds halt the tier. |
 | `--planner-count` | Independent concurrent complete proposals, 1–8; default 3. One finite planning/build budget covers drafting, adversarial review, comparison, synthesis gates, and execution. Reuse and exact reacceptance make no draft calls. |
-| `--planner-tool-call-limit` | Hard workflow-owned ceiling on planner source-tool dispatches. Must be paired with --planner-tool-result-bytes. |
-| `--planner-tool-result-bytes` | Hard cumulative UTF-8 ceiling on successful planner tool payload bytes (workflow control/error annotations excluded). Must be paired with --planner-tool-call-limit. |
+| `--planner-tool-call-limit` | Hard workflow-owned ceiling on planner source-tool dispatches, per planner: each competing draft has its own ledger. Must be paired with --planner-tool-result-bytes. |
+| `--planner-tool-result-bytes` | Hard cumulative UTF-8 ceiling on successful planner tool payload bytes per planner (workflow control/error annotations excluded). With more than one planner, each draft's ceiling is clamped so it plus the 16 KiB tool-control allowance fits the draft's 262,144-byte context (245,760). Must be paired with --planner-tool-call-limit. |
 | `--reaccept-plan-digest` | For ordinary solutions, explicitly reaccept the retained DAG only when its canonical digest exactly matches this value. No planning models are called; current deterministic validation and v3 provenance binding remain mandatory. Rejected with typed benchmark planning policy. |
 | `--replan` | Force re-planning even when the spec already carries an accepted tier_dag. Reuse is allowed only when its root/planner/reviewer provenance fingerprint still matches; stale plans fail closed until --replan explicitly authorizes replacement. |
 | `--replan-on-validate-fail` | If the existing tier_dag fails the validation gate, re-run plan() to produce a fresh tier_dag and validate that. Without this flag, a failing validation aborts. |
