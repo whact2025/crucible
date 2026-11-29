@@ -4116,6 +4116,9 @@ def _difference(document: dict[str, Any], name: str) -> dict[str, Any]:
     return next(item for item in document["declared_differences"] if item["id"] == name)
 
 
+# About 90 s of ledger rule checks on a CI runner: the 120 s default leaves a
+# slow runner no room.
+@pytest.mark.timeout(300)
 def test_h03_declared_difference_rules() -> None:
     shipped = {item.id: item for item in LEDGER.differences}
     hosted = matrix_columns.HOSTED_GATEWAY_KIND
