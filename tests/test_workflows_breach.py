@@ -15048,3 +15048,179 @@ def test_strip_dispatch_container_routes_write_through_docker(
     # The docker-routed payload has the dismissed test removed, kept test in.
     assert "gone" not in seen["input"]
     assert "test('keep'" in seen["input"]
+
+
+# ---------- breach admission: one function, every site ----------
+
+_DEEPSWE_DEV_VERIFY = "crucible.products.deepswe.runners.deepswe_dev_verify"
+
+
+def _rust_selection_not_asked():
+    pytest.fail("only a Rust admission asks for the Cargo selection")
+
+
+@pytest.mark.parametrize(
+    ("language", "parser_kind", "refused"),
+    (
+        ("javascript", "lib0", True),
+        ("typescript", "unsupported", True),
+        ("javascript", None, True),
+        ("javascript", "mocha", False),
+        ("typescript", "jest", False),
+        # Another language's parser kind is not the JavaScript adapter's.
+        ("python", "pytest", False),
+    ),
+)
+def test_breach_admission_reads_the_recorded_javascript_parser(
+    language: str,
+    parser_kind: str | None,
+    refused: bool,
+):
+    from crucible.workflows import breach as breach_mod
+    from crucible.workflows import tier as tier_mod
+
+    spec = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
+    metadata = {
+        "container_id": "authoring",
+        "language": language,
+        breach_mod.DEEPSWE_CLEAN_PARSER_KIND_KEY: parser_kind,
+    }
+    parameters = {"deepswe_metadata": metadata}
+    if refused:
+        with pytest.raises(ValueError, match="strict"):
+            tier_mod.validate_breach_admission_for_parameters(
+                spec, parameters, cwd="/unused",
+            )
+        with pytest.raises(ValueError, match="strict"):
+            breach_mod.validate_breach_admission(
+                spec,
+                language=language,
+                gate="dev_verify",
+                deepswe_metadata=metadata,
+                rust_selection=_rust_selection_not_asked,
+            )
+    else:
+        tier_mod.validate_breach_admission_for_parameters(
+            spec, parameters, cwd="/unused",
+        )
+
+
+def test_breach_admission_and_probe_read_one_strict_parser_set(monkeypatch):
+    """The admission and the exact JavaScript probe share one constant."""
+
+    from crucible.products.deepswe.runners import deepswe_dev_verify
+    from crucible.workflows import breach as breach_mod
+
+    assert deepswe_dev_verify.EXACT_JAVASCRIPT_PARSER_KINDS == frozenset({
+        "jest", "vitest", "mocha", "node-tap", "ava-tap",
+    })
+    monkeypatch.setattr(
+        deepswe_dev_verify,
+        "EXACT_JAVASCRIPT_PARSER_KINDS",
+        frozenset({"lib0"}),
+    )
+    spec = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
+
+    def metadata(parser_kind: str) -> dict:
+        return {
+            "container_id": "authoring",
+            "language": "javascript",
+            breach_mod.DEEPSWE_CLEAN_PARSER_KIND_KEY: parser_kind,
+        }
+
+    breach_mod.validate_breach_admission(
+        spec,
+        language="javascript",
+        gate="dev_verify",
+        deepswe_metadata=metadata("lib0"),
+        rust_selection=_rust_selection_not_asked,
+    )
+    with pytest.raises(ValueError, match="strict"):
+        breach_mod.validate_breach_admission(
+            spec,
+            language="javascript",
+            gate="dev_verify",
+            deepswe_metadata=metadata("mocha"),
+            rust_selection=_rust_selection_not_asked,
+        )
+    with pytest.raises(ValueError, match="strict"):
+        deepswe_dev_verify._javascript_probe_context(
+            "authoring",
+            "tests/breach.test.js",
+            language="javascript",
+            parser_kind="mocha",
+            metadata={},
+        )
+
+
+def test_breach_admission_without_recorded_parser_leaves_probe_check():
+    """Metadata from before the preflight records a parser is not refused here.
+
+    The exact probe still refuses an unsupported parser when it runs.
+    """
+
+    from crucible.workflows import breach as breach_mod
+
+    breach_mod.validate_breach_admission(
+        _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY}),
+        language="javascript",
+        gate="dev_verify",
+        deepswe_metadata={"container_id": "authoring", "language": "javascript"},
+        rust_selection=_rust_selection_not_asked,
+    )
+
+
+@pytest.mark.parametrize("override", (None, "cd /app && python -m pytest -q x"))
+def test_breach_admission_refuses_only_a_python_gate_override(
+    override: str | None,
+):
+    from crucible.workflows import breach as breach_mod
+    from crucible.workflows import tier as tier_mod
+
+    metadata: dict[str, object] = {
+        "container_id": "authoring",
+        "language": "python",
+    }
+    if override is not None:
+        metadata["dev_verify_command"] = override
+    spec = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
+    if override is None:
+        tier_mod.validate_breach_admission_for_parameters(
+            spec, {"deepswe_metadata": metadata}, cwd="/unused",
+        )
+        return
+    with pytest.raises(ValueError, match="dev_verify_command override"):
+        tier_mod.validate_breach_admission_for_parameters(
+            spec, {"deepswe_metadata": metadata}, cwd="/unused",
+        )
+
+
+def test_breach_admission_applies_the_rust_runner_checks(tmp_path: Path):
+    from crucible.workflows import breach as breach_mod
+    from crucible.workflows import tier as tier_mod
+
+    parameters = {
+        "deepswe_metadata": {"container_id": "authoring", "language": "rust"},
+    }
+    admitted = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
+    tier_mod.validate_breach_admission_for_parameters(
+        admitted, parameters, cwd=str(tmp_path),
+    )
+    unsafe_selection = _starter_spec(
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY},
+        runner_parameters={
+            "per_language": {
+                "rust": {"cargo_test_args": ["--", "--nocapture"]},
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="--test-threads=1"):
+        tier_mod.validate_breach_admission_for_parameters(
+            unsafe_selection, parameters, cwd=str(tmp_path),
+        )
+    with pytest.raises(ValueError, match="runtime-controlled"):
+        tier_mod.validate_breach_admission_for_parameters(
+            admitted,
+            {**parameters, "crate": "forged"},
+            cwd=str(tmp_path),
+        )

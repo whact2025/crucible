@@ -107,7 +107,7 @@ def test_pytest_outcome_schema_tracks_failure_set_completeness():
         rc=1,
     )
 
-    assert outcome.PARSER_SCHEMA == "crucible.deepswe.dev-verify-outcome.v4"
+    assert outcome.PARSER_SCHEMA == "crucible.deepswe.dev-verify-outcome.v5"
     assert complete.failure_set_complete
     assert not truncated.failure_set_complete
     assert truncated.structurally_valid
@@ -118,6 +118,25 @@ def test_pytest_outcome_schema_tracks_failure_set_completeness():
     legacy.pop("failure_set_complete")
     with pytest.raises(ValueError, match="unsupported.*schema"):
         outcome.TestOutcome.from_payload(legacy)
+
+
+def test_outcomes_parsed_before_file_scoped_jest_ids_are_refused():
+    # v4 named a jest failure by its bare title and kept rustc's thread id in
+    # a libtest fingerprint; a baseline cached under v4 cannot be compared
+    # with a candidate parsed now.
+    parsed = _parse("python", _PYTEST_FAILURE, rc=1)
+    cached = parsed.to_payload()
+    cached["schema"] = "crucible.deepswe.dev-verify-outcome.v4"
+
+    with pytest.raises(ValueError, match="unsupported.*schema"):
+        outcome.TestOutcome.from_payload(cached)
+    assert outcome.baseline_identity(
+        image_digest="sha256:" + "0" * 64,
+        base_commit="0" * 40,
+        command="npx jest",
+        language="typescript",
+        parser_hint=None,
+    )["parser_schema"] == "crucible.deepswe.dev-verify-outcome.v5"
 
 
 @pytest.mark.parametrize(
@@ -273,6 +292,92 @@ def test_libtest_qualifies_duplicate_failure_names_by_cargo_harness():
     assert parsed.failures[0][2] != parsed.failures[1][2]
 
 
+def _pest(name: str) -> outcome.TestOutcome:
+    # `cargo build --quiet && cargo test ...` on pest at its base commit
+    # under default features, where pest_vm's surround.rs `quote` fails;
+    # captured whole (stdout and stderr) under the release's container flags.
+    fixtures = Path(__file__).parent / "fixtures"
+    return outcome.parse_test_outcome(
+        language="rust",
+        command="cd /app && cargo build --quiet && cargo test",
+        actual_returncode=101,
+        stdout=(fixtures / f"deepswe_libtest_pest_{name}.stdout").read_text(
+            encoding="utf-8"
+        ),
+        stderr=(fixtures / f"deepswe_libtest_pest_{name}.stderr").read_text(
+            encoding="utf-8"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        f"deepswe_libtest_pest_{run}.{stream}"
+        for run in ("default", "default2", "quiet", "nff")
+        for stream in ("stdout", "stderr")
+    ],
+)
+def test_libtest_fixtures_keep_the_pest_notice(name):
+    sidecar = (
+        Path(__file__).parent / "fixtures" / f"{name}.license"
+    ).read_text(encoding="utf-8").splitlines()
+
+    assert "SPDX-FileCopyrightText: 2026 Whact Inc." in sidecar
+    assert "SPDX-FileCopyrightText: 2018 Dragoș Tiselice" in sidecar
+    assert sidecar[-1] == "SPDX-License-Identifier: MIT"
+
+
+def test_libtest_base_failure_compares_as_preexisting_in_a_second_run():
+    # rustc 1.92 names the panicking thread with its id, which differs in
+    # every run: "thread 'quote' (8368) panicked at vm/tests/surround.rs".
+    first, second = _pest("default"), _pest("default2")
+
+    assert first.structurally_valid and second.structurally_valid
+    assert [failure[0] for failure in first.failures] == [
+        "tests/surround.rs@surround::quote"
+    ]
+    assert first.failures == second.failures
+    comparison = outcome.compare_outcomes(second, first)
+    assert comparison.mode == "preexisting_only"
+    assert comparison.preexisting_failures == 1
+
+
+def test_libtest_quiet_failure_line_is_a_failure_record():
+    # `cargo test --quiet` prints "quote --- FAILED" for a failing test.
+    quiet = _pest("quiet")
+
+    assert quiet.structurally_valid, quiet.structural_error
+    assert quiet.failure_set_complete
+    assert dict(quiet.summary)["tests_failed"] == 1
+    assert len(quiet.failures) == 1
+    assert quiet.failures[0][0].endswith("::quote")
+
+
+def test_libtest_no_fail_fast_run_counts_every_test_binary():
+    # Without --no-fail-fast cargo stopped after surround.rs, the 27th of 34
+    # test binaries; with it every binary and doc-test target reports.
+    fail_fast, every = _pest("default"), _pest("nff")
+    stdout = (
+        Path(__file__).parent / "fixtures" / "deepswe_libtest_pest_nff.stdout"
+    ).read_text(encoding="utf-8")
+    stderr = (
+        Path(__file__).parent / "fixtures" / "deepswe_libtest_pest_nff.stderr"
+    ).read_text(encoding="utf-8")
+
+    assert fail_fast.tests_run == 510
+    assert every.structurally_valid
+    assert every.tests_run == 611
+    assert stdout.count("test result:") == 34
+    assert len(
+        [line for line in stderr.splitlines()
+         if line.lstrip().startswith(("Running ", "Doc-tests "))]
+    ) == 34
+    assert [failure[0] for failure in every.failures] == [
+        "tests/surround.rs@surround::quote"
+    ]
+
+
 def test_go_json_requires_unique_terminal_test_records():
     record = json.dumps(
         {
@@ -322,6 +427,160 @@ def test_jest_vitest_and_mocha_have_strict_nonvacuous_adapters():
     assert vitest.parser_kind == "vitest"
     assert unknown.returncode == 2
     assert "no strict parser" in unknown.structural_error
+
+
+_KEA_JEST_COMMAND = "cd /app && NODE_ENV=test BABEL_ENV=test pnpm exec jest"
+
+
+def _captured(name: str) -> str:
+    # Captured whole, under the release's container flags.
+    return (Path(__file__).parent / "fixtures" / name).read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "deepswe_jest_kea_production.stderr",
+        "deepswe_jest_kea_production2.stderr",
+        "deepswe_jest_kea_green.stderr",
+    ],
+)
+def test_jest_fixtures_keep_the_kea_notice(name):
+    sidecar = (
+        Path(__file__).parent / "fixtures" / f"{name}.license"
+    ).read_text(encoding="utf-8").splitlines()
+
+    assert "SPDX-FileCopyrightText: 2026 Whact Inc." in sidecar
+    assert "SPDX-FileCopyrightText: 2016 Marius Andra" in sidecar
+    assert sidecar[-1] == "SPDX-License-Identifier: MIT"
+
+
+def test_jest_red_base_names_each_failing_test_once_by_file_and_title():
+    # kea at its base commit under the image's NODE_ENV=production: 45 tests
+    # fail; jest prints a block per error (most tests have two) and repeats
+    # every block under "Summary of all failing tests".
+    parsed = _parse(
+        "typescript",
+        _captured("deepswe_jest_kea_production.stderr"),
+        rc=1,
+        command=_KEA_JEST_COMMAND,
+    )
+
+    assert parsed.parser_kind == "jest"
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.failure_set_complete
+    assert dict(parsed.summary) == {"tests_failed": 45, "tests_passed": 111}
+    ids = [failure[0] for failure in parsed.failures]
+    assert len(ids) == 45
+    assert "test/jest/defaults.js::defaults › defaults from props for lazy" in ids
+    assert "test/jest/store.js::store › can use createStore on resetContext" in ids
+    assert all(
+        failure_id.startswith("test/jest/") and ".js::" in failure_id
+        for failure_id in ids
+    )
+    comparison = outcome.compare_outcomes(parsed, parsed)
+    assert comparison.mode == "preexisting_only"
+    assert comparison.preexisting_failures == 45
+
+
+def test_jest_two_independent_red_base_runs_compare_as_preexisting():
+    # Two runs of kea's base under NODE_ENV=production.  Jest's own line "A
+    # worker process has failed to exit gracefully ..." lands where it may:
+    # after a passing suite in the first run, after a failure block in the
+    # second.  It is not part of any failure.
+    worker = "\nA worker process has failed to exit gracefully"
+    first_text = _captured("deepswe_jest_kea_production.stderr")
+    second_text = _captured("deepswe_jest_kea_production2.stderr")
+    assert "\nPASS test/jest/async-actions.js" + worker in first_text
+    assert "react/dist/index.js:35:25)\n" + worker in second_text
+    first = _parse("typescript", first_text, rc=1, command=_KEA_JEST_COMMAND)
+    second = _parse("typescript", second_text, rc=1, command=_KEA_JEST_COMMAND)
+
+    assert first.structurally_valid and second.structurally_valid
+    for candidate, baseline in ((second, first), (first, second)):
+        comparison = outcome.compare_outcomes(candidate, baseline)
+        assert comparison.mode == "preexisting_only"
+        assert comparison.preexisting_failures == 45
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # kea, jest 28: "FAIL test/jest/defaults.js (15.621 s)".
+        "FAIL test/a.test.js (15.621 s)",
+        # jest 25 and older print the time without a space.
+        "FAIL test/a.test.js (5.123s)",
+        # kea, jest 28 --logHeapUsage: "FAIL test/jest/defaults.js (130 MB
+        # heap size)"; a slow suite joins its time before the heap.
+        "FAIL test/a.test.js (130 MB heap size)",
+        "FAIL test/a.test.js (5.12 s, 81 MB heap size)",
+    ],
+)
+def test_jest_suite_time_and_heap_are_not_part_of_the_failure_id(header):
+    parsed = _parse(
+        "typescript",
+        f"{header}\n  ● suite › one\n\n    error\n\n"
+        "Tests:       1 failed, 1 total\n",
+        rc=1,
+        command="npx jest",
+    )
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert [failure[0] for failure in parsed.failures] == [
+        "test/a.test.js::suite › one"
+    ]
+
+
+def test_jest_suite_that_failed_to_run_fails_closed():
+    # Jest's Tests line does not count a suite that failed to load, so its
+    # block could stand in for two same-title failures merged into one id.
+    parsed = _parse(
+        "typescript",
+        "FAIL test/a.test.js\n"
+        "  ● suite › t\n\n    first\n\n"
+        "  ● suite › t\n\n    second\n\n"
+        "FAIL test/b.test.js\n"
+        "  ● Test suite failed to run\n\n    Cannot find module\n\n"
+        "Tests:       2 failed, 2 total\n",
+        rc=1,
+        command="npx jest",
+    )
+
+    assert not parsed.structurally_valid
+
+
+def test_jest_console_blocks_of_a_green_run_are_not_failures():
+    # kea at its base commit with NODE_ENV=test, without --silent: passing
+    # suites print "● Console" blocks for React's warnings.
+    text = _captured("deepswe_jest_kea_green.stderr")
+    assert "  ● Console" in text
+    parsed = _parse("typescript", text, rc=0, command=_KEA_JEST_COMMAND)
+
+    assert parsed.parser_kind == "jest"
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.tests_run == 156
+    assert parsed.failures == ()
+
+
+def test_jest_same_title_failures_of_one_file_fail_closed():
+    # Two failing tests of one file with one title cannot be told apart from
+    # one test with two errors: fewer ids than failed tests is invalid.
+    parsed = _parse(
+        "typescript",
+        "FAIL test/a.test.js\n"
+        "  ● suite › same title\n\n    first error\n\n"
+        "  ● suite › same title\n\n    second error\n\n"
+        "Tests:       2 failed, 2 total\n",
+        rc=1,
+        command="npx jest",
+    )
+
+    assert not parsed.structurally_valid
+    assert [failure[0] for failure in parsed.failures] == [
+        "test/a.test.js::suite › same title"
+    ]
 
 
 def test_mocha_failure_identity_includes_indented_test_title():

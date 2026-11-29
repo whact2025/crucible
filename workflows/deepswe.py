@@ -137,6 +137,7 @@ from crucible.products.deepswe.instance_container import (
     populate_workspace_from_image,
     pull_image,
     reconcile_orphans,
+    remove_rust_build_output_directory,
     start_authoring_container,
     start_patch_render_container,
     start_verifier_container,
@@ -1002,6 +1003,39 @@ def _clean_infrastructure_provenance_from_runner(
         "command_sha256": raw["command_sha256"],
         "flags": dict(flags),
     }
+
+
+_RUNNER_OUTCOME_MARKER = "\n[crucible dev-verify outcome]\nparser="
+
+
+def _clean_parser_kind_from_runner(runner: Any) -> str | None:
+    """Return the suite parser the trusted clean preflight runner recorded.
+
+    The runner appends its outcome trailer after the bounded project output,
+    so the last marker is the runner's own.
+    """
+
+    try:
+        payload = json.loads(runner.raw_output.decode("utf-8"))
+    except (
+        AttributeError,
+        RecursionError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ):
+        return None
+    raw_output = payload.get("raw_output") if isinstance(payload, dict) else None
+    if not isinstance(raw_output, str):
+        return None
+    start = raw_output.rfind(_RUNNER_OUTCOME_MARKER)
+    if start < 0:
+        return None
+    parser_kind = raw_output[start + len(_RUNNER_OUTCOME_MARKER):].split(
+        "\n", 1
+    )[0]
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", parser_kind) is None:
+        return None
+    return parser_kind
 
 
 _VERIFIER_OBSERVABILITY_FIELDS = (
@@ -2963,6 +2997,50 @@ def _run_task_cascade(
             architect_parameters["deepswe_metadata"] = architect_metadata
             kwargs["extra_parameters"] = architect_parameters
             summary["dev_verify_preflight"]["gate_created_paths_bound"] = True
+        from crucible.workflows import breach as breach_workflow  # noqa: PLC0415
+
+        clean_parser_kind = _clean_parser_kind_from_runner(preflight_runner)
+        if clean_parser_kind is not None:
+            # Bound like the evidence above: only what the runner recorded.
+            architect_parameters = dict(kwargs["extra_parameters"])
+            architect_metadata = dict(architect_parameters["deepswe_metadata"])
+            architect_metadata[breach_workflow.DEEPSWE_CLEAN_PARSER_KIND_KEY] = (
+                clean_parser_kind
+            )
+            architect_parameters["deepswe_metadata"] = architect_metadata
+            kwargs["extra_parameters"] = architect_parameters
+        if kwargs["breach_policy"].enabled:
+            # The tier's admission, asked with the inputs Architect will pass
+            # to it: a task the adversarial phase would refuse at tier entry
+            # stops here, before any provider invocation.
+            from crucible.workflows import tier as tier_workflow  # noqa: PLC0415
+
+            try:
+                tier_workflow.validate_breach_admission_for_parameters(
+                    instance_corpus.latest_spec(),
+                    kwargs["extra_parameters"],
+                    cwd=kwargs["cwd"],
+                )
+            except ValueError as exc:
+                summary.update({
+                    "rc": 2,
+                    "cascade_status": "failed",
+                    "authoring_status": "failed",
+                    "status": "setup_failed",
+                    "failure_phase": "breach_admission",
+                    "failure_kind": "unsafe_breach_runner_parameters",
+                    "error": (
+                        "breach admission refused the task before provider "
+                        f"invocation: {exc}"
+                    )[:2000],
+                })
+                logger.warning(
+                    "deepswe: task %s refused by breach admission (%s); "
+                    "skipping Architect",
+                    inst.task_id,
+                    exc,
+                )
+                return summary
         operation_id = _architect_operation_id(inst.task_id)
         summary["architect_operation_id"] = operation_id
         architect_error: Exception | None = None
@@ -3097,6 +3175,17 @@ def _run_task_cascade(
         stop_instance_container_strict(baseline_id)
         baseline_id = None
         active_container_id = None
+        # Nothing uses a Rust task's build directories after these stops;
+        # they leave the storage quota before rendering and verification.
+        # A failure here is retried and recorded by the final cleanup.
+        for checkout in ("baseline", "candidate"):
+            try:
+                remove_rust_build_output_directory(workspace_root / checkout)
+            except OSError as exc:
+                logger.warning(
+                    "deepswe: task %s %s build output not removed yet (%s)",
+                    inst.task_id, checkout, exc,
+                )
 
         try:
             summary["mutation_journal_settlement"] = (
@@ -3622,6 +3711,17 @@ def _run_task_cascade(
                 teardown_instance_container(container_id, image=image)
             except Exception as exc:  # noqa: BLE001 — preserve outer summary
                 message = f"{label}: {type(exc).__name__}: {exc}"[:500]
+                summary["cleanup_errors"].append(message)
+                logger.error(
+                    "deepswe: task %s cleanup failed (%s)",
+                    inst.task_id, message,
+                )
+        # A Rust task's baseline and authoring containers built into these.
+        for checkout in ("baseline", "candidate"):
+            try:
+                remove_rust_build_output_directory(workspace_root / checkout)
+            except OSError as exc:
+                message = f"{checkout} build output: {exc}"[:500]
                 summary["cleanup_errors"].append(message)
                 logger.error(
                     "deepswe: task %s cleanup failed (%s)",

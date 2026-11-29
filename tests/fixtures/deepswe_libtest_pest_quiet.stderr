@@ -1,0 +1,70 @@
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> pest/examples/parens.rs:20:33
+   |
+20 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<Rule>, Error<Rule>> {
+   |                                 ^^^^            ^^^^^^^^^^^ the same lifetime is hidden here
+   |                                 |
+   |                                 the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+20 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<'_, Rule>, Error<Rule>> {
+   |                                                       +++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> pest/tests/json.rs:43:33
+   |
+43 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<Rule>, Error<Rule>> {
+   |                                 ^^^^            ^^^^^^^^^^^ the same lifetime is hidden here
+   |                                 |
+   |                                 the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+43 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<'_, Rule>, Error<Rule>> {
+   |                                                       +++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> pest/tests/calculator.rs:37:33
+   |
+37 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<Rule>, Error<Rule>> {
+   |                                 ^^^^            ^^^^^^^^^^^ the same lifetime is hidden here
+   |                                 |
+   |                                 the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+37 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<'_, Rule>, Error<Rule>> {
+   |                                                       +++
+
+warning: struct `TestOptParser` is never constructed
+  --> derive/tests/opt.rs:18:8
+   |
+18 | struct TestOptParser;
+   |        ^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused `#[macro_use]` import
+  --> derive/tests/surround.rs:14:1
+   |
+14 | #[macro_use]
+   | ^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `TestImplicitParser` is never constructed
+  --> derive/tests/implicit.rs:18:8
+   |
+18 | struct TestImplicitParser;
+   |        ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+error: test failed, to rerun pass `-p pest_vm --test surround`

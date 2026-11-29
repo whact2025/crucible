@@ -308,7 +308,9 @@ _LANG_TO_COMMAND: dict[str, str] = {
         f"cd /app && pytest {PYTEST_DEV_VERIFY_MAXFAIL_ARG} --tb=short -q "
         f"{PYTEST_DEV_VERIFY_REPORT_ARG}"
     ),
-    "rust": "cd /app && cargo build --quiet && cargo test --quiet",
+    # --no-fail-fast: cargo otherwise stops at the first failing test binary
+    # and the later binaries' tests are never seen.
+    "rust": "cd /app && cargo build --quiet && cargo test --quiet --no-fail-fast",
     "go": "cd /app && go build ./... && go test -json ./...",
     "typescript": "cd /app && npm run build --if-present && npm test --silent",
     "javascript": "cd /app && npm run build --if-present && npm test --silent",
@@ -632,9 +634,10 @@ def _rust_breach_command(parameters: dict[str, Any]) -> str:
         " " + " ".join(shlex.quote(str(arg)) for arg in raw_test_args)
         if raw_test_args else ""
     )
+    # --no-fail-fast: every test binary runs even after one fails.
     return (
         f"cd /app && cargo build --quiet{scope}{feature_args} && "
-        f"cargo test{scope}{feature_args}{test_args}"
+        f"cargo test{scope}{feature_args} --no-fail-fast{test_args}"
     )
 
 # pytest summary parsing — shared shape with
@@ -1963,6 +1966,13 @@ def _javascript_package_prefix(configured_command: str) -> tuple[str, ...]:
     return ("npx", "--no-install")
 
 
+# Suite parsers with a strict exact-probe adapter for one JS/TS test file.
+# Breach admission reads the same set before any provider call.
+EXACT_JAVASCRIPT_PARSER_KINDS = frozenset({
+    "jest", "vitest", "mocha", "node-tap", "ava-tap",
+})
+
+
 def _javascript_probe_context(
     container_id: str,
     test_file: str,
@@ -1974,7 +1984,7 @@ def _javascript_probe_context(
 ) -> tuple[str, tuple[str, ...], str, str]:
     """Resolve one runner-owned package context for an exact JS/TS file."""
 
-    if parser_kind not in {"jest", "vitest", "mocha", "node-tap", "ava-tap"}:
+    if parser_kind not in EXACT_JAVASCRIPT_PARSER_KINDS:
         raise ValueError(
             "JavaScript/TypeScript exact verification requires a strict "
             "Jest, Vitest, Mocha, node:test, or AVA TAP adapter; "

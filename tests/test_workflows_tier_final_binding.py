@@ -438,6 +438,7 @@ def _setup(
     seed_initial: bool = True,
     seed_initial_delete: bool = False,
     extra_creates_paths: tuple[str, ...] = (),
+    seed_files: dict[str, str] | None = None,
 ) -> tuple[Path, Corpus, Tier, Slice]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -525,6 +526,9 @@ def _setup(
             plan_path.unlink()
         else:
             plan_path.write_text("value = 'initial implementation'\n")
+        for relative, text in (seed_files or {}).items():
+            (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+            (repo / relative).write_text(text, encoding="utf-8")
         diff, files, captured_base = capture_workspace_delta(
             cwd=str(repo),
             path_scope=tuple(dict.fromkeys((
@@ -966,6 +970,323 @@ def test_deepswe_rust_breach_prediction_asks_the_authoring_container(
 
     assert contained
     assert {container for container, _command in contained} == {container_id}
+
+
+_TIER_CRATE_MANIFEST = (
+    '[package]\nname = "tier-crate"\nversion = "0.1.0"\nedition = "2021"\n'
+)
+
+
+def _contained_cargo_metadata(returncode: int, stderr: str = ""):
+    def _contained(container: str, command: str, *, timeout: float):
+        assert timeout > 0
+        if returncode != 0:
+            return returncode, "", stderr
+        package_id = "path+file:///app#tier-crate@0.1.0"
+        return 0, json.dumps({
+            "workspace_members": [package_id],
+            "packages": [{
+                "id": package_id,
+                "name": "tier-crate",
+                "manifest_path": "/app/Cargo.toml",
+            }],
+        }), ""
+
+    return _contained
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("two_packages", "unprovable_package", "metadata_failed", "metadata_timeout"),
+)
+def test_deepswe_unprovable_rust_crate_ends_breach_inconclusive(
+    tmp_path: Path,
+    monkeypatch,
+    case: str,
+):
+    """An unprovable crate is an adversarial phase that could not judge.
+
+    It is neither a passed tier nor a failed adversarial phase, and the bytes
+    the slices wrote stay in the checkout the hidden verification captures.
+    """
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+
+    two_packages = case == "two_packages"
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+        extra_creates_paths=(
+            ("inner/src/lib.rs",) if two_packages else ()
+        ),
+        seed_files=(
+            {"inner/src/lib.rs": "pub fn inner() {}\n"}
+            if two_packages else None
+        ),
+    )
+    container_id = "c" * 64
+    if two_packages:
+        (repo / "Cargo.toml").write_text(
+            _TIER_CRATE_MANIFEST + '\n[workspace]\nmembers = ["inner"]\n',
+            encoding="utf-8",
+        )
+        (repo / "inner" / "Cargo.toml").write_text(
+            '[package]\nname = "inner-crate"\nversion = "0.1.0"\n'
+            'edition = "2021"\n',
+            encoding="utf-8",
+        )
+        expected = (
+            "Rust breach diff spans multiple Cargo packages; an exact "
+            "generated test target is ambiguous: "
+            "['inner-crate', 'tier-crate']"
+        )
+        contained = _contained_cargo_metadata(0)
+    elif case == "unprovable_package":
+        # A virtual workspace manifest owns no package for a.py.
+        (repo / "Cargo.toml").write_text(
+            "[workspace]\nmembers = []\n",
+            encoding="utf-8",
+        )
+        expected = (
+            "cannot prove which Cargo package contains the generated breach "
+            f"test {repo / 'tests' / 'breach_round.rs'}"
+        )
+        contained = _contained_cargo_metadata(0)
+    else:
+        (repo / "Cargo.toml").write_text(
+            _TIER_CRATE_MANIFEST, encoding="utf-8",
+        )
+        # The contained exec reports a closed execution window as rc 124;
+        # it does not raise.
+        returncode, stderr = (
+            (101, "error: failed to parse manifest")
+            if case == "metadata_failed"
+            else (124, "contained command exceeded its execution window")
+        )
+        expected = (
+            "cargo metadata in the task container could not prove "
+            f"workspace membership (rc={returncode}): {stderr}"
+        )
+        contained = _contained_cargo_metadata(returncode, stderr)
+    monkeypatch.setattr(
+        breach_workflow, "run_contained_docker_exec", contained,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+
+    def _no_breach_child(*_args, **_kwargs):
+        pytest.fail("no adversarial model call may follow an unprovable crate")
+
+    monkeypatch.setattr(
+        "crucible.workflows.tier.breach_workflow.main",
+        _no_breach_child,
+    )
+    _install_successful_final_gate(monkeypatch)
+
+    rc = _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        breach_policy=DEEPSWE_BREACH_POLICY,
+        extra_parameters={
+            "deepswe_metadata": {
+                "container_id": container_id,
+                "language": "rust",
+            },
+        },
+    )
+
+    assert rc == 1
+    tier_run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    summary = json.loads((tier_run / "summary.json").read_text())
+    assert summary["status"] == "breach_inconclusive"
+    assert summary["phase_3_breach"] == {
+        "status": "not_started",
+        "reason": "crate_unprovable",
+        "message": expected,
+    }
+    result = json.loads((tier_run / "result.json").read_text())
+    assert result["status"] == "breach_inconclusive"
+    # The slices' bytes stay in the checkout: DeepSWE renders the candidate
+    # patch from this workspace with Git after Architect stops, once the
+    # capture attestation below proves no tier journal is left to restore.
+    assert (repo / "a.py").read_text() == "value = 'initial implementation'\n"
+    assert "+value = 'initial implementation'" in _git(repo, "diff", "--", "a.py")
+    from crucible.workflows.tier import attest_mutation_journal_settlement
+
+    capture = attest_mutation_journal_settlement(
+        corpus=corpus,
+        cwd=repo,
+        tier_id="__deepswe_capture__",
+        operation_id="deepswe-capture",
+        tier_run_dir=tier_run,
+    )
+    assert capture["settled"] is True
+    assert "a.py" in capture["workspace_files_modified"]
+    if two_packages:
+        assert (repo / "inner" / "src" / "lib.rs").read_text() == (
+            "pub fn inner() {}\n"
+        )
+
+
+def test_deepswe_breach_target_value_error_of_another_language_propagates(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Only the Rust crate proof is turned into breach_inconclusive.
+
+    In the guarded region ``_resolve_test_file`` also serves the other
+    languages; a ValueError it raises there is not the crate proof's.
+    """
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+
+    def _unrelated(*_args, **_kwargs):
+        raise ValueError("unrelated breach target failure")
+
+    monkeypatch.setattr(breach_workflow, "_resolve_test_file", _unrelated)
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_successful_final_gate(monkeypatch)
+
+    with pytest.raises(ValueError, match="unrelated breach target failure"):
+        _run_tier(
+            repo,
+            corpus,
+            tier,
+            skip_build=True,
+            breach_policy=DEEPSWE_BREACH_POLICY,
+            extra_parameters={
+                "deepswe_metadata": {
+                    "container_id": "c" * 64,
+                    "language": "go",
+                },
+            },
+        )
+
+
+def test_deepswe_rust_refusal_outside_the_crate_proof_propagates(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A Rust test-target refusal is not an unprovable crate.
+
+    The package is proven; its manifest only forbids the generated target.
+    The refusal leaves the tier as it did before the typed terminal.
+    """
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+    (repo / "Cargo.toml").write_text(
+        _TIER_CRATE_MANIFEST + "autotests = false\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        breach_workflow, "run_contained_docker_exec", _contained_cargo_metadata(0),
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+
+    def _no_breach_child(*_args, **_kwargs):
+        pytest.fail("no adversarial model call may follow a target refusal")
+
+    monkeypatch.setattr(
+        "crucible.workflows.tier.breach_workflow.main",
+        _no_breach_child,
+    )
+    _install_successful_final_gate(monkeypatch)
+
+    with pytest.raises(ValueError, match="autotests=false") as refused:
+        _run_tier(
+            repo,
+            corpus,
+            tier,
+            skip_build=True,
+            breach_policy=DEEPSWE_BREACH_POLICY,
+            extra_parameters={
+                "deepswe_metadata": {
+                    "container_id": "c" * 64,
+                    "language": "rust",
+                },
+            },
+        )
+    assert not isinstance(
+        refused.value, breach_workflow.RustCrateUnprovableError,
+    )
+
+
+def test_native_rust_unprovable_crate_propagates_without_a_container(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The typed crate terminal is a benchmark tier's only.
+
+    A native Rust tier, with no authoring container, keeps the decision it
+    had before: the crate proof's refusal leaves the tier.
+    """
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_mod
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        extra_creates_paths=("inner/src/lib.rs",),
+        seed_files={"inner/src/lib.rs": "pub fn inner() {}\n"},
+    )
+    (repo / "Cargo.toml").write_text(
+        _TIER_CRATE_MANIFEST + '\n[workspace]\nmembers = ["inner"]\n',
+        encoding="utf-8",
+    )
+    (repo / "inner" / "Cargo.toml").write_text(
+        '[package]\nname = "inner-crate"\nversion = "0.1.0"\n'
+        'edition = "2021"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_language", lambda *args, **kwargs: "rust",
+    )
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_admission", lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+
+    def _no_breach_child(*_args, **_kwargs):
+        pytest.fail("no adversarial model call may follow a crate refusal")
+
+    monkeypatch.setattr(
+        "crucible.workflows.tier.breach_workflow.main",
+        _no_breach_child,
+    )
+    _install_successful_final_gate(monkeypatch)
+
+    with pytest.raises(
+        breach_workflow.RustCrateUnprovableError,
+        match="spans multiple Cargo packages",
+    ):
+        _run_tier(repo, corpus, tier, skip_build=True)
 
 
 def test_explicit_legacy_breach_opt_out_omits_authority_packet(

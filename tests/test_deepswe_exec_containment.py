@@ -356,6 +356,141 @@ def test_source_validation_rejects_missing_or_extra_mounts(monkeypatch, mounts):
         )
 
 
+_STANDARD_MOUNTS = [
+    {
+        "Destination": "/app", "Source": "/host/ws/candidate",
+        "RW": True, "Type": "bind",
+    },
+    {
+        "Destination": "/app/.git", "Source": "/host/ws/candidate/.git",
+        "RW": False, "Type": "bind",
+    },
+    {
+        "Destination": "/logs", "Source": "/host/logs",
+        "RW": True, "Type": "bind",
+    },
+]
+_CARGO_TARGET_ENV = {"Env": ["HOME=/tmp/home", "CARGO_TARGET_DIR=/cargo-target"]}
+
+
+def _cargo_target_mount(**updates) -> dict:
+    mount = {
+        "Destination": "/cargo-target",
+        "Source": "/host/ws/candidate.cargo-target",
+        "RW": True, "Type": "bind",
+    }
+    mount.update(updates)
+    return mount
+
+
+@pytest.mark.parametrize("phase", ["authoring", "baseline"])
+def test_source_validation_accepts_the_rust_build_output_mount(
+    monkeypatch, phase,
+):
+    """A Rust task's baseline and authoring containers build into an empty
+    host directory outside the journaled checkout, bound writable at one
+    fixed path that CARGO_TARGET_DIR names; the profile accepts exactly that
+    one extra mount."""
+
+    monkeypatch.setattr(
+        containment,
+        "_run_docker",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [], 0,
+            stdout=_inspect_payload(
+                phase=phase,
+                mounts=[*_STANDARD_MOUNTS, _cargo_target_mount()],
+                config_updates=_CARGO_TARGET_ENV,
+            ),
+            stderr="",
+        ),
+    )
+
+    assert containment._validate_source_container(
+        "candidate", deadline=time.monotonic() + 1,
+    ) == (
+        1000,
+        1000,
+        _CANONICAL_ID,
+        Path("/host/ws/candidate"),
+        Path("/host/logs"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mount", "config_updates"),
+    [
+        (_cargo_target_mount(RW=False), _CARGO_TARGET_ENV),
+        (_cargo_target_mount(Type="volume"), _CARGO_TARGET_ENV),
+        (_cargo_target_mount(Source="cargo-target"), _CARGO_TARGET_ENV),
+        (_cargo_target_mount(Source="/"), _CARGO_TARGET_ENV),
+        (
+            _cargo_target_mount(Source="/host/ws/candidate/target"),
+            _CARGO_TARGET_ENV,
+        ),
+        (_cargo_target_mount(Source="/host/ws"), _CARGO_TARGET_ENV),
+        (_cargo_target_mount(Source="/host/logs/target"), _CARGO_TARGET_ENV),
+        (_cargo_target_mount(), {"Env": ["CARGO_TARGET_DIR=/app/target"]}),
+        (_cargo_target_mount(), {}),
+        (_cargo_target_mount(Destination="/app/target"), _CARGO_TARGET_ENV),
+        (_cargo_target_mount(Destination="/cargo"), _CARGO_TARGET_ENV),
+    ],
+)
+def test_source_validation_refuses_any_other_build_output_mount(
+    monkeypatch, mount, config_updates,
+):
+    monkeypatch.setattr(
+        containment,
+        "_run_docker",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [], 0,
+            stdout=_inspect_payload(
+                mounts=[*_STANDARD_MOUNTS, mount],
+                config_updates=config_updates,
+            ),
+            stderr="",
+        ),
+    )
+
+    with pytest.raises(containment.ExecContainmentError, match="mount"):
+        containment._validate_source_container(
+            "candidate", deadline=time.monotonic() + 1,
+        )
+
+
+def test_source_validation_refuses_helper_cache_inside_build_output(
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "CRUCIBLE_DEEPSWE_HELPER_DIR", "/host/ws/candidate.cargo-target/h",
+    )
+    monkeypatch.setattr(
+        containment,
+        "_run_docker",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [], 0,
+            stdout=_inspect_payload(
+                mounts=[*_STANDARD_MOUNTS, _cargo_target_mount()],
+                config_updates=_CARGO_TARGET_ENV,
+            ),
+            stderr="",
+        ),
+    )
+
+    with pytest.raises(containment.ExecContainmentError, match="overlaps"):
+        containment._validate_source_container(
+            "candidate", deadline=time.monotonic() + 1,
+        )
+
+
+def test_swebench_profile_has_no_build_output_mount(monkeypatch):
+    from crucible.products.swebench.runners.swebench_pytest import (
+        SWEBENCH_EXEC_PROFILE,
+    )
+
+    assert SWEBENCH_EXEC_PROFILE.build_output_destination is None
+
+
 def test_stage_supervisor_recreates_private_dir_without_root_shell(
     monkeypatch, tmp_path,
 ):

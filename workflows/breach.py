@@ -2595,6 +2595,73 @@ def validate_rust_breach_runners(
         )
 
 
+# DeepSWE metadata: the suite parser the clean development-verifier preflight
+# read the untouched checkout's gate output with (``None`` when it recorded
+# none).
+DEEPSWE_CLEAN_PARSER_KIND_KEY = "dev_verify_clean_parser_kind"
+
+
+def validate_breach_admission(
+    spec,
+    *,
+    language: str,
+    gate: str,
+    deepswe_metadata: dict | None,
+    parameters: dict | None = None,
+    cwd: str | None = None,
+    rust_selection: Callable[[], object],
+) -> None:
+    """Refuse a run whose attacks the adversarial phase cannot judge exactly.
+
+    Everything read here is known once the clean baseline gate has ended, so
+    DeepSWE asks before planning, Tier asks at entry and again under its
+    workspace lock, and the breach child asks under its own lock; each site
+    turns the ``ValueError`` into its own typed setup terminal. Each caller
+    passes the language, gate and Rust selection it routes by; the selection
+    is called only for a Rust run. Tier's entry site also passes its
+    runtime ``parameters`` and ``cwd`` for the Rust overrides.
+    """
+    validate_breach_observation_runner(spec, language=language, gate=gate)
+    if (
+        language == "python"
+        and deepswe_metadata is not None
+        and deepswe_metadata.get("dev_verify_command")
+    ):
+        raise ValueError(
+            "Python breach cannot prove exact attack execution through a "
+            "DeepSWE dev_verify_command override"
+        )
+    if (
+        language in {"javascript", "typescript"}
+        and deepswe_metadata is not None
+        and DEEPSWE_CLEAN_PARSER_KIND_KEY in deepswe_metadata
+    ):
+        from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+            EXACT_JAVASCRIPT_PARSER_KINDS,
+        )
+
+        parser_kind = deepswe_metadata[DEEPSWE_CLEAN_PARSER_KIND_KEY]
+        if (
+            not isinstance(parser_kind, str)
+            or parser_kind not in EXACT_JAVASCRIPT_PARSER_KINDS
+        ):
+            raise ValueError(
+                "JavaScript/TypeScript breach requires a suite read by a "
+                "strict exact-probe adapter "
+                f"{sorted(EXACT_JAVASCRIPT_PARSER_KINDS)!r}; the clean "
+                f"preflight recorded parser={parser_kind!r}"
+            )
+    if language == "rust":
+        rust_selection()
+        if parameters is not None:
+            validate_breach_rust_parameters(parameters, cwd=str(cwd))
+        validate_rust_breach_runners(
+            spec,
+            gate=gate,
+            deepswe_metadata=deepswe_metadata,
+        )
+
+
 # ----------------------------------------------------------------------
 # Argument parsing
 # ----------------------------------------------------------------------
@@ -3178,7 +3245,7 @@ def _resolve_test_file(
             return package.root / "tests" / "breach_round.rs"
         if len(packages) > 1:
             names = sorted(package.name for package in packages.values())
-            raise ValueError(
+            raise RustCrateUnprovableError(
                 "Rust breach diff spans multiple Cargo packages; an exact "
                 f"generated test target is ambiguous: {names!r}"
             )
@@ -3284,6 +3351,16 @@ _CONTAINED_CARGO_METADATA = (
 )
 
 
+class RustCrateUnprovableError(ValueError):
+    """The Rust crate proof cannot name one Cargo package for the diff.
+
+    Raised where the diff spans several packages, a package cannot be proven
+    or is not a member of the locked workspace, or the workspace query fails
+    or times out. Refusals about the test target or the operator's paths stay
+    plain ``ValueError``.
+    """
+
+
 @dataclasses.dataclass(frozen=True)
 class _CargoPackage:
     name: str
@@ -3315,7 +3392,7 @@ def _cargo_workspace_members(
             timeout=_CARGO_METADATA_TIMEOUT_SEC,
         )
         if returncode != 0:
-            raise ValueError(
+            raise RustCrateUnprovableError(
                 "cargo metadata in the task container could not prove "
                 f"workspace membership (rc={returncode}): "
                 + (stdout + stderr).strip()[-1000:]
@@ -3331,12 +3408,12 @@ def _cargo_workspace_members(
                 check=False,
             )
         except FileNotFoundError as exc:
-            raise ValueError(
+            raise RustCrateUnprovableError(
                 "cargo metadata could not prove workspace membership: "
                 "program 'cargo' was not found on the host PATH"
             ) from exc
         if result.returncode != 0:
-            raise ValueError(
+            raise RustCrateUnprovableError(
                 "cargo metadata could not prove workspace membership: "
                 + result.stderr.strip()[-1000:]
             )
@@ -3344,7 +3421,9 @@ def _cargo_workspace_members(
     try:
         payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        raise ValueError("cargo metadata returned malformed JSON") from exc
+        raise RustCrateUnprovableError(
+            "cargo metadata returned malformed JSON"
+        ) from exc
     members = set(payload.get("workspace_members") or ())
     packages = payload.get("packages") or ()
     resolved: dict[Path, tuple[str, str]] = {}
@@ -3359,7 +3438,7 @@ def _cargo_workspace_members(
                 try:
                     relative = PurePosixPath(manifest).relative_to("/app")
                 except ValueError as exc:
-                    raise ValueError(
+                    raise RustCrateUnprovableError(
                         "cargo metadata named a workspace member outside "
                         f"/app: {manifest}"
                     ) from exc
@@ -3416,7 +3495,7 @@ def _cargo_package_for_path(cwd: str, path: Path) -> _CargoPackage | None:
             try:
                 data = tomllib.loads(manifest.read_text(encoding="utf-8"))
             except (OSError, tomllib.TOMLDecodeError) as exc:
-                raise ValueError(
+                raise RustCrateUnprovableError(
                     f"cannot prove Cargo package identity from {manifest}: {exc}"
                 ) from exc
             package = data.get("package")
@@ -3484,7 +3563,7 @@ def _resolve_rust_breach_crate(
     workspace = Path(cwd).resolve()
     test_package = _cargo_package_for_path(cwd, test_file)
     if test_package is None:
-        raise ValueError(
+        raise RustCrateUnprovableError(
             "cannot prove which Cargo package contains the generated breach "
             f"test {test_file}"
         )
@@ -3494,7 +3573,7 @@ def _resolve_rust_breach_crate(
     )
     member_identity = workspace_members.get(test_package.manifest.resolve())
     if member_identity is None or member_identity[0] != test_package.name:
-        raise ValueError(
+        raise RustCrateUnprovableError(
             "generated breach test package is not an exact member of the "
             f"locked Cargo workspace: {test_package.manifest}"
         )
@@ -3574,13 +3653,13 @@ def _resolve_rust_breach_crate(
             ):
                 unmapped_cargo_paths.append(diff_file)
     if unmapped_cargo_paths:
-        raise ValueError(
+        raise RustCrateUnprovableError(
             "cannot prove Cargo package ownership for touched Rust/package "
             f"paths: {sorted(unmapped_cargo_paths)!r}"
         )
     if len(touched) > 1:
         names = sorted(package.name for package in touched.values())
-        raise ValueError(
+        raise RustCrateUnprovableError(
             "Rust breach diff spans multiple Cargo packages and cannot be "
             f"safely scoped to one generated test target: {names!r}"
         )
@@ -3710,26 +3789,15 @@ def _prepare_breach_execution(
         if deepswe_metadata is not None or swebench_metadata is not None
         else "verify"
     )
-    validate_breach_observation_runner(
+    validate_breach_admission(
         spec,
         language=breach_language,
         gate=observation_gate,
+        deepswe_metadata=deepswe_metadata,
+        # The selection resolved above for this run's slice binding.
+        rust_selection=lambda: rust_selection,
     )
-    if (
-        breach_language == "python"
-        and deepswe_metadata is not None
-        and deepswe_metadata.get("dev_verify_command")
-    ):
-        raise ValueError(
-            "Python breach cannot prove exact attack execution through a "
-            "DeepSWE dev_verify_command override"
-        )
     if breach_language == "rust":
-        validate_rust_breach_runners(
-            spec,
-            gate=observation_gate,
-            deepswe_metadata=deepswe_metadata,
-        )
         breach_verify_crate = _resolve_rust_breach_crate(
             cwd=cwd,
             diff_files=diff_files,

@@ -23,7 +23,7 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from .rust_toolchain import GO_BIN, RUST_CARGO_BIN
+from .rust_toolchain import GO_BIN, RUST_BUILD_TARGET_DIR, RUST_CARGO_BIN
 
 
 class GitMetadataSafetyError(RuntimeError):
@@ -99,6 +99,7 @@ _WRITABLE_OR_AUTHORITY_MOUNTS = (
     "/tests",
     "/solution",
     "/tmp",
+    RUST_BUILD_TARGET_DIR,
 )
 
 

@@ -883,6 +883,80 @@ def test_container_manifest_outside_the_workspace_is_rejected(
         )
 
 
+def test_only_the_crate_proof_raises_its_own_error_type(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Tier turns this type alone into an unjudged terminal; it stays a ValueError."""
+    unprovable = breach_workflow.RustCrateUnprovableError
+    assert issubclass(unprovable, ValueError)
+    repo, _spec_dir, _diff = _setup_rust_command(
+        tmp_path,
+        crates=(("foo", "foo-package"), ("bar", "bar-package")),
+    )
+    _without_host_programs(tmp_path, monkeypatch)
+
+    with pytest.raises(unprovable, match="multiple Cargo packages"):
+        breach_workflow._resolve_test_file(
+            str(repo),
+            None,
+            language="rust",
+            diff_files=("crates/foo/src/lib.rs", "crates/bar/src/lib.rs"),
+        )
+    with pytest.raises(unprovable, match="cannot prove which Cargo package"):
+        breach_workflow._resolve_rust_breach_crate(
+            cwd=str(repo),
+            diff_files=("README.md",),
+            test_file=repo / "tests/breach_round.rs",
+            explicit_crate=None,
+            container_id=_CONTAINER_ID,
+        )
+    _bind_contained_cargo_metadata(monkeypatch, {}, returncode=124)
+    with pytest.raises(unprovable, match="task container"):
+        breach_workflow._resolve_rust_breach_crate(
+            cwd=str(repo),
+            diff_files=("crates/foo/src/lib.rs",),
+            test_file=repo / "crates/foo/tests/breach_round.rs",
+            explicit_crate=None,
+            container_id=_CONTAINER_ID,
+        )
+    _bind_contained_cargo_metadata(
+        monkeypatch, _container_payload(("crates/bar", "bar-package")),
+    )
+    with pytest.raises(unprovable, match="not an exact member"):
+        breach_workflow._resolve_rust_breach_crate(
+            cwd=str(repo),
+            diff_files=("crates/foo/src/lib.rs",),
+            test_file=repo / "crates/foo/tests/breach_round.rs",
+            explicit_crate=None,
+            container_id=_CONTAINER_ID,
+        )
+
+    # Refusals about the test target or the operator's path are not the
+    # crate proof's: they stay plain ValueErrors.
+    _bind_contained_cargo_metadata(
+        monkeypatch, _container_payload(("crates/foo", "foo-package")),
+    )
+    manifest = repo / "crates/foo/Cargo.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8") + "autotests = false\n",
+        encoding="utf-8",
+    )
+    for test_file, message in (
+        (repo / "crates/foo/tests/breach_round.rs", "autotests=false"),
+        (tmp_path / "outside.rs", "escapes --cwd"),
+    ):
+        with pytest.raises(ValueError, match=message) as refused:
+            breach_workflow._resolve_rust_breach_crate(
+                cwd=str(repo),
+                diff_files=("crates/foo/src/lib.rs",),
+                test_file=test_file,
+                explicit_crate=None,
+                container_id=_CONTAINER_ID,
+            )
+        assert not isinstance(refused.value, unprovable)
+
+
 def test_deepswe_preflight_asks_the_authoring_container(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

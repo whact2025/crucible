@@ -24,13 +24,17 @@ import tempfile
 from typing import Callable
 
 
-PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v4"
+PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v5"
 BASELINE_CACHE_SCHEMA = "crucible.deepswe.dev-verify-baseline.v1"
 _CACHE_ENV = "CRUCIBLE_DEEPSWE_BASELINE_CACHE"
 _MAX_FAILURES = 2_048
 _MAX_FAILURE_FIELD_CHARS = 4_096
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_VOLATILE_RE = re.compile(r"(?:0x[0-9a-fA-F]+|\b\d+(?:\.\d+)?(?:ms|s)\b)")
+# rustc names a panicking thread with its id, which differs in every run:
+# "thread 'quote' (8368) panicked at vm/tests/surround.rs:22:44:".
+_VOLATILE_RE = re.compile(
+    r"(?:0x[0-9a-fA-F]+|\b\d+(?:\.\d+)?(?:ms|s)\b|\(\d+\)(?= panicked at\b))"
+)
 _COUNT_RE = re.compile(
     r"(?P<count>\d{1,9})\s+"
     r"(?P<kind>passed|failed|errors?|skipped|xfailed|xpassed|deselected|"
@@ -58,12 +62,34 @@ _LIBTEST_RESULT_RE = re.compile(
     r"(?P<ignored>\d{1,9}) ignored(?:;|$)",
     re.IGNORECASE,
 )
-_LIBTEST_FAILURE_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+FAILED$")
+# "test quote ... FAILED", or under `cargo test --quiet` "quote --- FAILED".
+_LIBTEST_FAILURE_RE = re.compile(
+    r"^(?:test\s+(.+?)\s+\.\.\.\s+FAILED|(\S.*?) --- FAILED)$"
+)
 _LIBTEST_FAILURE_BODY_RE = re.compile(r"^----\s+(.+?)\s+stdout\s+----$")
 _CARGO_RUNNING_RE = re.compile(r"^\s*Running\s+(.+?)\s*$")
 _CARGO_DOC_TEST_RE = re.compile(r"^\s*Doc-tests\s+(.+?)\s*$")
 _JEST_TESTS_RE = re.compile(r"^Tests:\s+(?P<body>.+)$", re.IGNORECASE)
 _JEST_FAILURE_RE = re.compile(r"^\s*●\s+(.+?)\s*$")
+# A suite's result line, e.g. "FAIL test/jest/defaults.js (33.42 s)" or,
+# under --logHeapUsage, "FAIL test/jest/defaults.js (130 MB heap size)"; the
+# slow-suite time (jest 25 and older print it as "(5.123s)") and the heap
+# are not part of the file's name.
+_JEST_TIME = r"\d+(?:\.\d+)? ?m?s"
+_JEST_HEAP = r"\d+ MB heap size"
+_JEST_FILE_RE = re.compile(
+    r"^(?:PASS|FAIL) (?P<file>\S.*?)"
+    rf"(?: \((?:{_JEST_TIME}|{_JEST_HEAP}|{_JEST_TIME}, {_JEST_HEAP})\))?$"
+)
+# Lines after which no failure block continues: jest's repeat of every
+# failure, its terminal suite count, and its own notice of a worker it killed,
+# which it prints wherever the run happens to be.
+_JEST_BLOCK_END_RE = re.compile(
+    r"^(?:Summary of all failing tests|Test Suites: .*|"
+    r"A worker process has failed to exit gracefully .*)$"
+)
+# Jest's Tests line does not count a suite that failed to load.
+_JEST_SUITE_FAILED_TITLE = "Test suite failed to run"
 _VITEST_TESTS_RE = re.compile(
     r"^\s*Tests\s+(?P<body>.+?)\s+\((?P<total>\d{1,9})\)\s*$",
     re.IGNORECASE,
@@ -545,7 +571,7 @@ def _libtest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOu
             failure_match = _LIBTEST_FAILURE_RE.match(line.strip())
             if failure_match is None:
                 continue
-            raw_id = failure_match.group(1).strip()
+            raw_id = (failure_match.group(1) or failure_match.group(2)).strip()
             failures.append(
                 (
                     f"{harness}::{raw_id}",
@@ -649,25 +675,57 @@ def _jest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutco
         )
     summary = _count_summary(matches[-1].group("body"))
     lines = combined.splitlines()
-    failure_indexes = [
-        (index, match.group(1).strip())
-        for index, line in enumerate(lines)
-        if (match := _JEST_FAILURE_RE.match(line)) is not None
-    ]
-    failures: list[tuple[str, str, str]] = []
-    for position, (index, node_id) in enumerate(failure_indexes):
+    # A failure is named by its suite's file and the test's title.  Jest
+    # prints one block per error of a test and repeats every block under
+    # "Summary of all failing tests", so the blocks of one id are one
+    # failure.  A "● Console" block holds a suite's console output, not a
+    # failure.  Two failing tests of one file with one title therefore give
+    # fewer ids than failed tests, and the outcome is invalid.
+    boundaries: list[tuple[int, str | None]] = []
+    current_file = ""
+    for index, line in enumerate(lines):
+        if (file_match := _JEST_FILE_RE.match(line)) is not None:
+            current_file = file_match.group("file")
+            boundaries.append((index, None))
+        elif _JEST_BLOCK_END_RE.match(line) is not None:
+            boundaries.append((index, None))
+        elif (match := _JEST_FAILURE_RE.match(line)) is not None:
+            title = match.group(1).strip()
+            boundaries.append(
+                (
+                    index,
+                    None if title == "Console"
+                    else f"{current_file}::{title}" if current_file
+                    else title,
+                )
+            )
+    if any(
+        node_id is not None
+        and node_id.rpartition("::")[2] == _JEST_SUITE_FAILED_TITLE
+        for _index, node_id in boundaries
+    ):
+        # Its block would stand outside the Tests count and could make up
+        # for two same-title failures merged into one id.
+        return _invalid(
+            "jest",
+            actual_returncode,
+            combined,
+            "a Jest suite failed to run; its tests are not counted",
+        )
+    bodies: dict[str, list[str]] = {}
+    for position, (index, node_id) in enumerate(boundaries):
+        if node_id is None:
+            continue
         end = (
-            failure_indexes[position + 1][0]
-            if position + 1 < len(failure_indexes)
+            boundaries[position + 1][0]
+            if position + 1 < len(boundaries)
             else len(lines)
         )
-        failures.append(
-            (
-                node_id,
-                "FAILED",
-                _fingerprint("\n".join(lines[index + 1 : end])),
-            )
-        )
+        bodies.setdefault(node_id, []).append("\n".join(lines[index + 1 : end]))
+    failures = [
+        (node_id, "FAILED", _fingerprint("\n".join(blocks)))
+        for node_id, blocks in bodies.items()
+    ]
     return _finish_outcome(
         parser_kind="jest",
         actual_returncode=actual_returncode,

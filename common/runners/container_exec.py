@@ -77,6 +77,9 @@ class ContainerExecProfile:
     logs_destination: str | None
     allowed_phases: frozenset[str]
     helper_cache_env: str
+    # One optional writable bind outside the workspace for build output,
+    # accepted only together with ``CARGO_TARGET_DIR`` naming it.
+    build_output_destination: str | None = None
 
 
 DEEPSWE_EXEC_PROFILE = ContainerExecProfile(
@@ -86,6 +89,7 @@ DEEPSWE_EXEC_PROFILE = ContainerExecProfile(
     logs_destination="/logs",
     allowed_phases=frozenset({"authoring", "baseline"}),
     helper_cache_env="CRUCIBLE_DEEPSWE_HELPER_DIR",
+    build_output_destination="/cargo-target",
 )
 
 
@@ -731,6 +735,10 @@ def _validate_source_container(
     }
     if logs_destination is not None:
         required_mounts[logs_destination] = True
+    build_destination = (
+        PurePosixPath(profile.build_output_destination)
+        if profile.build_output_destination is not None else None
+    )
     destinations: dict[PurePosixPath, dict[str, Any]] = {}
     for mount in mounts:
         if not isinstance(mount, dict):
@@ -749,6 +757,33 @@ def _validate_source_container(
                 f"{profile.name} contained-exec source exposes hidden-test "
                 "mounts"
             )
+    # A Rust task's baseline and authoring containers also bind an empty host
+    # directory for Cargo's build output, outside the journaled workspace.
+    # It is accepted only where the container's own environment points Cargo
+    # at it, as a writable bind isolated from every other host mount.
+    build_source: PurePosixPath | None = None
+    if build_destination is not None and build_destination in destinations:
+        build_mount = destinations[build_destination]
+        environment = config.get("Env") or []
+        if (
+            not build_destination.is_absolute()
+            or workspace_destination == build_destination
+            or workspace_destination in build_destination.parents
+            or not isinstance(environment, list)
+            or f"CARGO_TARGET_DIR={build_destination}" not in environment
+            or build_mount.get("Type") != "bind"
+            or build_mount.get("RW") is not True
+            or not PurePosixPath(
+                str(build_mount.get("Source") or "")
+            ).is_absolute()
+        ):
+            raise ExecContainmentError(
+                f"{profile.name} contained execution accepts a build output "
+                f"mount only as a writable host bind at {build_destination} "
+                "that CARGO_TARGET_DIR names"
+            )
+        build_source = PurePosixPath(str(build_mount["Source"]))
+        required_mounts[build_destination] = True
     if set(destinations) != set(required_mounts):
         raise ExecContainmentError(
             f"{profile.name} contained-exec source has an unexpected host "
@@ -793,6 +828,27 @@ def _validate_source_container(
         raise ExecContainmentError(
             f"{profile.name} contained-exec host mount sources are not isolated"
         )
+    if build_source is not None:
+        others = [app_source] + ([logs_source] if logs_source is not None else [])
+        if build_source == PurePosixPath("/") or any(
+            build_source == other
+            or other in build_source.parents
+            or build_source in other.parents
+            for other in others
+        ):
+            raise ExecContainmentError(
+                f"{profile.name} contained-exec build output mount source is "
+                "not isolated"
+            )
+        helper_directory = _helper_cache_directory(profile).resolve()
+        resolved_build_source = Path(str(build_source)).resolve()
+        if (
+            helper_directory == resolved_build_source
+            or resolved_build_source in helper_directory.parents
+        ):
+            raise ExecContainmentError(
+                "exec-helper cache overlaps a candidate-writable host mount"
+            )
 
     cap_drop = {str(value).upper() for value in host_config.get("CapDrop") or []}
     cap_add = {str(value).upper().removeprefix("CAP_") for value in (
