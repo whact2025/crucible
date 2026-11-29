@@ -218,7 +218,12 @@ continues the run, retries, or lands anything:
   stay in the checkout. A refusal of the package's test target, of the
   Spec's `crate` or of an operator's `--breach-tests` path is not that proof
   and still raises out of the tier; so does the crate proof's own refusal in
-  a tier without an authoring container.
+  a tier without an authoring container. A DeepSWE JavaScript tier whose
+  clean preflight parser is lib0 ends the same way, before any adversarial
+  call, when the attack file cannot be placed from the clean base (the clean
+  base gives no single place, or a placement command could not run): then
+  `phase_3_breach` is `{status: not_started, reason:
+  lib0_placement_unavailable, message}`.
 - `review_inconclusive` (exit `3`): a gating reviewer returned no verdict and
   no gating reviewer ruled against the candidate under review.
   `phase_4_review_inconclusive` names the rubric and the cause (`protocol`,

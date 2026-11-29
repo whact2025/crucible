@@ -1179,6 +1179,79 @@ def test_deepswe_breach_target_value_error_of_another_language_propagates(
         )
 
 
+@pytest.mark.parametrize(
+    "error",
+    (
+        ValueError("the clean base's lib0 suite entry cannot be resolved"),
+        RuntimeError("Docker exec did not start"),
+        OSError("helper cache"),
+    ),
+)
+def test_deepswe_lib0_placement_failure_is_breach_inconclusive(
+    tmp_path: Path,
+    monkeypatch,
+    error: Exception,
+):
+    """A lib0 attack file that cannot be placed ends the tier typed."""
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_mod
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+
+    def _placement_fails(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(breach_workflow, "_resolve_test_file", _placement_fails)
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_admission", lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+
+    def _no_breach_child(*_args, **_kwargs):
+        pytest.fail("no adversarial model call may follow a placement failure")
+
+    monkeypatch.setattr(
+        "crucible.workflows.tier.breach_workflow.main",
+        _no_breach_child,
+    )
+    _install_successful_final_gate(monkeypatch)
+
+    rc = _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        breach_policy=DEEPSWE_BREACH_POLICY,
+        extra_parameters={
+            "deepswe_metadata": {
+                "container_id": "c" * 64,
+                "baseline_container_id": "b" * 64,
+                "language": "javascript",
+                breach_workflow.DEEPSWE_CLEAN_PARSER_KIND_KEY: "lib0",
+            },
+        },
+    )
+
+    assert rc == 1
+    tier_run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    summary = json.loads((tier_run / "summary.json").read_text())
+    assert summary["status"] == "breach_inconclusive"
+    assert summary["phase_3_breach"] == {
+        "status": "not_started",
+        "reason": "lib0_placement_unavailable",
+        "message": f"{type(error).__name__}: {error}",
+    }
+
+
 def test_deepswe_rust_refusal_outside_the_crate_proof_propagates(
     tmp_path: Path,
     monkeypatch,

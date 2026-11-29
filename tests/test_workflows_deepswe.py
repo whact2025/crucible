@@ -3042,7 +3042,9 @@ def test_breach_admission_admits_python_without_override(
 @pytest.mark.parametrize(
     ("language", "parser_kind", "refused"),
     (
-        ("javascript", "lib0", True),
+        # lib0 has an exact adapter for JavaScript only.
+        ("javascript", "lib0", False),
+        ("typescript", "lib0", True),
         ("typescript", "unsupported", True),
         ("javascript", "mocha", False),
         ("typescript", "vitest", False),
@@ -3055,8 +3057,17 @@ def test_breach_admission_reads_the_parser_the_clean_preflight_recorded(
     parser_kind: str,
     refused: bool,
 ):
+    from crucible.products.deepswe.runners import deepswe_dev_verify
     from crucible.workflows.breach import DEEPSWE_CLEAN_PARSER_KIND_KEY
 
+    # A lib0 admission places the attack file from the clean base before
+    # Architect.
+    placed: list[dict] = []
+    monkeypatch.setattr(
+        deepswe_dev_verify, "lib0_breach_test_path",
+        lambda metadata, **_kwargs: placed.append(metadata)
+        or "tests/breach.tests.js",
+    )
     summary, architect_calls, calls = _breach_admission_task(
         tmp_path,
         monkeypatch,
@@ -3067,10 +3078,87 @@ def test_breach_admission_reads_the_parser_the_clean_preflight_recorded(
     if refused:
         _assert_refused_before_architect(summary, architect_calls, calls)
         assert f"parser={parser_kind!r}" in summary["error"]
+        assert placed == []
         return
     assert len(architect_calls) == 1
     metadata = architect_calls[0]["extra_parameters"]["deepswe_metadata"]
     assert metadata[DEEPSWE_CLEAN_PARSER_KIND_KEY] == parser_kind
+    assert len(placed) == (1 if parser_kind == "lib0" else 0)
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind"),
+    (
+        # What the clean base holds: the task is refused.
+        (
+            ValueError("the clean base's lib0 suite entry cannot be resolved"),
+            "unsafe_breach_runner_parameters",
+        ),
+        # The exec did not start, ran out of time (124), found no Docker
+        # client (127) or no usable containment: an infrastructure stop, read
+        # from the real placement path with only the contained exec patched.
+        ("not_started", "dev_verify_unavailable"),
+        ("rc_124", "dev_verify_unavailable"),
+        ("rc_127", "dev_verify_unavailable"),
+        ("rc_unusable", "dev_verify_unavailable"),
+        # The exec supervisor's other verdicts of its own: the command's
+        # process was signalled (120), or left descendants behind (125).
+        ("rc_120", "dev_verify_unavailable"),
+        ("rc_125", "dev_verify_unavailable"),
+        # The clean base has no package.json to read: a refusal.
+        ("rc_1", "unsafe_breach_runner_parameters"),
+    ),
+)
+def test_breach_admission_lib0_placement_failure_stops_before_architect(
+    tmp_path: Path,
+    monkeypatch,
+    failure,
+    kind: str,
+):
+    from crucible.products.deepswe.runners import deepswe_dev_verify
+
+    def place(_metadata, **_kwargs):
+        if failure == "not_started":
+            raise deepswe_dev_verify._ContainedCommandNotStarted(
+                "contained command never started: docker daemon"
+            )
+        raise failure
+
+    if isinstance(failure, str) and failure.startswith("rc_"):
+        status = {
+            "rc_120": 120,
+            "rc_124": 124,
+            "rc_125": 125,
+            "rc_127": 127,
+            "rc_unusable": deepswe_dev_verify.CONTAINMENT_UNUSABLE_RC,
+            "rc_1": 1,
+        }[failure]
+        execs: list[str] = []
+        monkeypatch.setattr(
+            deepswe_dev_verify,
+            "run_contained_docker_exec",
+            lambda _cid, command, **_kwargs: (
+                execs.append(command) or (status, "", "exec status")
+            ),
+        )
+    else:
+        monkeypatch.setattr(deepswe_dev_verify, "lib0_breach_test_path", place)
+    summary, architect_calls, calls = _breach_admission_task(
+        tmp_path, monkeypatch, language="javascript", parser_kind="lib0",
+    )
+
+    assert architect_calls == []
+    assert summary["status"] == "setup_failed"
+    assert summary["failure_phase"] == "breach_admission"
+    assert summary["failure_kind"] == kind
+    assert summary["cost_usd"] == 0.0
+    assert "verifier" not in calls
+    assert "architect_operation_id" not in summary
+    assert "lib0" in summary["error"]
+    assert wf._all_task_failures_are_unjudged([summary]) is True
+    if isinstance(failure, str) and failure.startswith("rc_"):
+        # The placement's first read is the clean base's package.json.
+        assert execs and "package.json" in execs[0]
 
 
 def test_breach_admission_refuses_unsafe_rust_selection_before_architect(

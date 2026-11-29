@@ -1,0 +1,156 @@
+[1/40] map: attributed content
+  initial value
+    {
+      type: 'delta',
+      attrs: { test: { type: 'insert', value: 42, attribution: [Object] } }
+    }
+  overwrite value
+    DeltaBuilder {
+      name: null,
+      '$schema': null,
+      attrs: {
+        test: SetAttrOp {
+          key: 'test',
+          value: 'fourtytwo',
+          prevValue: undefined,
+          attribution: [Object],
+          _fingerprint: null
+        },
+        Symbol(Symbol.iterator): [GeneratorFunction: [Symbol.iterator]]
+      },
+      children: List { start: null, end: null, len: 0 },
+      childCnt: 0,
+      origin: null,
+      _fingerprint: null,
+      isDone: false,
+      usedAttributes: null,
+      usedAttribution: null
+    }
+  delete value
+    {
+      type: 'delta',
+      attrs: { test: { type: 'delete', attribution: [Object] } }
+    }
+Success: attributed content in 10.46ms
+repeat: npm run test -- --filter "\[1/"
+[2/40] map: basic map tests
+Success: basic map tests in 10.11ms
+repeat: npm run test -- --filter "\[2/" --seed 4111738471
+[3/40] map: change event
+Success: change event in 4.06ms
+repeat: npm run test -- --filter "\[3/" --seed 2434005740
+[4/40] map: get and set and delete of map property
+Success: get and set and delete of map property in 2.11ms
+repeat: npm run test -- --filter "\[4/" --seed 341627666
+[5/40] map: get and set and delete of map property with three conflicts
+Success: get and set and delete of map property with three conflicts in 5.5ms
+repeat: npm run test -- --filter "\[5/" --seed 2717629263
+[6/40] map: get and set of map property
+Success: get and set of map property in 864.77μs
+repeat: npm run test -- --filter "\[6/" --seed 1802409496
+[7/40] map: get and set of map property syncs
+Success: get and set of map property syncs in 468.92μs
+repeat: npm run test -- --filter "\[7/" --seed 3931398439
+[8/40] map: get and set of map property with conflict
+Success: get and set of map property with conflict in 926.35μs
+repeat: npm run test -- --filter "\[8/" --seed 3309162582
+[9/40] map: get and set of map property with three conflicts
+Success: get and set of map property with three conflicts in 1.55ms
+repeat: npm run test -- --filter "\[9/" --seed 296665935
+[10/40] map: iterators
+  [] [] []
+Success: iterators in 312.97μs
+repeat: npm run test -- --filter "\[10/"
+[11/40] map: map event error
+  ⇖ This Error was expected
+  ⇖ This Error was expected
+Success: map event error in 213.69μs
+repeat: npm run test -- --filter "\[11/"
+[12/40] map: map having iterable as constructor param tests
+Success: map having iterable as constructor param tests in 612.59μs
+repeat: npm run test -- --filter "\[12/" --seed 53396077
+[13/40] map: nested map event
+Success: nested map event in 363.71μs
+repeat: npm run test -- --filter "\[13/"
+[14/40] map: nested map event2
+Success: nested map event2 in 681.88μs
+repeat: npm run test -- --filter "\[14/"
+[15/40] map: repeat generating ymap tests10
+Success: repeat generating ymap tests10 - 23 repetitions in 53.4ms (best: 913.56μs, worst: 7.38ms, median: 1.59ms, average: 2.32ms)
+repeat: npm run test -- --filter "\[15/" --seed 163657746
+[16/40] map: repeat generating ymap tests1000
+Success: repeat generating ymap tests1000 - 1 repetitions in 79.74ms (best: 79.74ms, worst: 79.74ms, median: 79.74ms, average: 79.74ms)
+repeat: npm run test -- --filter "\[16/" --seed 1499646578
+[17/40] map: repeat generating ymap tests10000
+Skipped: repeat generating ymap tests10000
+[18/40] map: repeat generating ymap tests100000
+Skipped: repeat generating ymap tests100000
+[19/40] map: repeat generating ymap tests1800
+Success: repeat generating ymap tests1800 - 1 repetitions in 177.71ms (best: 177.71ms, worst: 177.71ms, median: 177.71ms, average: 177.71ms)
+repeat: npm run test -- --filter "\[19/" --seed 2135848667
+[20/40] map: repeat generating ymap tests300
+Success: repeat generating ymap tests300 - 3 repetitions in 70.01ms (best: 17.84ms, worst: 27.3ms, median: 24.87ms, average: 23.34ms)
+repeat: npm run test -- --filter "\[20/" --seed 1210769884
+[21/40] map: repeat generating ymap tests40
+Success: repeat generating ymap tests40 - 10 repetitions in 51.61ms (best: 2.9ms, worst: 11.73ms, median: 4.77ms, average: 5.16ms)
+repeat: npm run test -- --filter "\[21/" --seed 2739240558
+[22/40] map: repeat generating ymap tests400
+Success: repeat generating ymap tests400 - 1 repetitions in 51.5ms (best: 51.5ms, worst: 51.5ms, median: 51.5ms, average: 51.5ms)
+repeat: npm run test -- --filter "\[22/" --seed 314951201
+[23/40] map: repeat generating ymap tests42
+Success: repeat generating ymap tests42 - 11 repetitions in 52.95ms (best: 2.56ms, worst: 6.63ms, median: 4.36ms, average: 4.81ms)
+repeat: npm run test -- --filter "\[23/" --seed 970250547
+[24/40] map: repeat generating ymap tests43
+Success: repeat generating ymap tests43 - 13 repetitions in 51.77ms (best: 2.82ms, worst: 5.79ms, median: 3.73ms, average: 3.98ms)
+repeat: npm run test -- --filter "\[24/" --seed 2766179152
+[25/40] map: repeat generating ymap tests44
+Success: repeat generating ymap tests44 - 12 repetitions in 52.08ms (best: 2.21ms, worst: 8.08ms, median: 3.94ms, average: 4.34ms)
+repeat: npm run test -- --filter "\[25/" --seed 267923952
+[26/40] map: repeat generating ymap tests45
+Success: repeat generating ymap tests45 - 10 repetitions in 53.42ms (best: 2.66ms, worst: 7.57ms, median: 5.41ms, average: 5.34ms)
+repeat: npm run test -- --filter "\[26/" --seed 4214010410
+[27/40] map: repeat generating ymap tests46
+Success: repeat generating ymap tests46 - 8 repetitions in 53.67ms (best: 4.49ms, worst: 9.58ms, median: 6.25ms, average: 6.71ms)
+repeat: npm run test -- --filter "\[27/" --seed 3979346706
+[28/40] map: repeat generating ymap tests500
+Success: repeat generating ymap tests500 - 2 repetitions in 59.29ms (best: 20.6ms, worst: 38.7ms, median: 29.65ms, average: 29.65ms)
+repeat: npm run test -- --filter "\[28/" --seed 4235401045
+[29/40] map: repeat generating ymap tests5000
+Skipped: repeat generating ymap tests5000
+[30/40] map: repeat generating ymap tests600
+Success: repeat generating ymap tests600 - 2 repetitions in 59.44ms (best: 24.53ms, worst: 34.91ms, median: 29.72ms, average: 29.72ms)
+repeat: npm run test -- --filter "\[30/" --seed 2035809833
+[31/40] map: set and clear of map properties
+Success: set and clear of map properties in 527.62μs
+repeat: npm run test -- --filter "\[31/" --seed 523285352
+[32/40] map: set and clear of map properties with conflicts
+Success: set and clear of map properties with conflicts in 1.02ms
+repeat: npm run test -- --filter "\[32/" --seed 997051005
+[33/40] map: size and delete of map property
+Success: size and delete of map property in 172.52μs
+repeat: npm run test -- --filter "\[33/" --seed 3868871084
+[34/40] map: throws add and update and delete events
+Success: throws add and update and delete events in 565.99μs
+repeat: npm run test -- --filter "\[34/" --seed 1162494890
+[35/40] map: throws delete events on clear
+Success: throws delete events on clear in 618.72μs
+repeat: npm run test -- --filter "\[35/" --seed 2921867265
+[36/40] map: ymap event exceptions should complete transaction
+  ⇖ This Error was expected
+  ⇖ This Error was expected
+Success: ymap event exceptions should complete transaction in 1.34ms
+repeat: npm run test -- --filter "\[36/"
+[37/40] map: ymap event has correct value when setting a primitive
+Success: ymap event has correct value when setting a primitive in 1.74ms
+repeat: npm run test -- --filter "\[37/" --seed 681272192
+[38/40] map: ymap event has correct value when setting a primitive from other user
+Success: ymap event has correct value when setting a primitive from other user in 1.54ms
+repeat: npm run test -- --filter "\[38/" --seed 1661641228
+[39/40] map: ymap sets yarray
+Success: ymap sets yarray in 849.61μs
+repeat: npm run test -- --filter "\[39/" --seed 4125286443
+[40/40] map: ymap sets ymap
+Success: ymap sets ymap in 352.65μs
+repeat: npm run test -- --filter "\[40/" --seed 2198399593
+
+All tests successful! in 921.53ms
