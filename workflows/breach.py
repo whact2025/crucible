@@ -2632,6 +2632,17 @@ def validate_breach_admission(
             "DeepSWE dev_verify_command override"
         )
     if (
+        language == "go"
+        and deepswe_metadata is not None
+        and str(deepswe_metadata.get("dev_verify_command") or "").strip()
+        and _go_breach_form(deepswe_metadata) is None
+    ):
+        raise ValueError(
+            "Go breach cannot prove exact attack execution through a free "
+            "DeepSWE dev_verify_command; a Go gate entry must be a "
+            "runner-owned Go form"
+        )
+    if (
         language in {"javascript", "typescript"}
         and deepswe_metadata is not None
         and DEEPSWE_CLEAN_PARSER_KIND_KEY in deepswe_metadata
@@ -2690,6 +2701,45 @@ def validate_lib0_breach_placement(
     )
 
     lib0_breach_test_path(deepswe_metadata)
+
+
+def _go_breach_form(deepswe_metadata: object):
+    """The runner-owned Go form whose gate the metadata carries, or ``None``.
+
+    ``None`` both for a task without a gate entry and for a free command
+    string; ``validate_breach_admission`` refuses the second.
+    """
+
+    if not isinstance(deepswe_metadata, dict):
+        return None
+    command = str(deepswe_metadata.get("dev_verify_command") or "").strip()
+    if not command:
+        return None
+    from crucible.products.deepswe.dev_verify_overrides import (  # noqa: PLC0415
+        resolve_go_test_form,
+    )
+
+    return resolve_go_test_form(command)
+
+
+def _validate_go_breach_test_file(
+    language: str,
+    deepswe_metadata: object,
+    test_file_relative: str,
+) -> None:
+    """Refuse an attack file in a package the Go form leaves out of its gate."""
+
+    if language != "go":
+        return
+    form = _go_breach_form(deepswe_metadata)
+    if form is None:
+        return
+    directory = PurePosixPath(test_file_relative).parent.as_posix()
+    if form.excludes_directory("" if directory == "." else directory):
+        raise ValueError(
+            "Go breach test file is in a package excluded by the Go form "
+            f"of the gate: {test_file_relative!r}"
+        )
 
 
 # ----------------------------------------------------------------------
@@ -3849,6 +3899,9 @@ def _prepare_breach_execution(
         deepswe_metadata=deepswe_metadata,
         # The selection resolved above for this run's slice binding.
         rust_selection=lambda: rust_selection,
+    )
+    _validate_go_breach_test_file(
+        breach_language, deepswe_metadata, test_file_rel,
     )
     if breach_language == "rust":
         breach_verify_crate = _resolve_rust_breach_crate(

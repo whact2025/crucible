@@ -1700,11 +1700,25 @@ def test_calibrated_go_overrides_present():
     abs_cmd = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
     assert abs_cmd is not None
     assert "CONTEXT=abs" in abs_cmd            # env fix for TestEnv/TestCommand
-    assert "go test -tags osusergo -json" in abs_cmd and "/js" in abs_cmd
+    assert "go test -tags osusergo -json" in abs_cmd
+    assert "/app/(js)(/|$)" in abs_cmd
 
     al_cmd = resolve_dev_verify_command(task_id="x", repo="rhysd/actionlint")
     assert al_cmd is not None
-    assert "go test -json" in al_cmd and "/scripts/" in al_cmd
+    assert "go test -json" in al_cmd and "/app/(scripts)(/|$)" in al_cmd
+
+
+_ABS_GATE = (
+    "cd /app && set -o pipefail && "
+    "pkgs=$(CONTEXT=abs USER=crucible go list -tags osusergo "
+    "-e -f '{{.Dir}}' ./... | grep -v -E '^/app/(js)(/|$)') && "
+    "built=$(CONTEXT=abs USER=crucible go list -tags osusergo "
+    "-e -f '{{if or .GoFiles .CgoFiles}}{{.Dir}}{{end}}' ./... | "
+    "grep -v -E '^/app/(js)(/|$)') && "
+    "CONTEXT=abs USER=crucible go build -tags osusergo $built && "
+    "CONTEXT=abs USER=crucible go test -tags osusergo -json $pkgs "
+    "-skip '^(TestUpdateAvailable|TestCommand)$'"
+)
 
 
 def test_go_overrides_keep_user_lookup_and_name_the_offline_skip():
@@ -1712,23 +1726,219 @@ def test_go_overrides_keep_user_lookup_and_name_the_offline_skip():
     pure os/user, which falls back to $USER and $HOME.  Its TestCommand
     leaves a background process, which the exec supervisor does not allow.
     participle's image lacks a module only its nested _examples module
-    requires."""
+    requires.  Both gates are rendered from runner-owned Go forms, with the
+    skipped tests as one anchored expression."""
     from crucible.products.deepswe.dev_verify_overrides import (
         resolve_dev_verify_command,
     )
 
     abs_cmd = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
-    assert abs_cmd is not None
-    assert " USER=crucible go test -tags osusergo -json " in abs_cmd
+    assert abs_cmd == _ABS_GATE
     assert "CGO_ENABLED" not in abs_cmd and "TestMisc" not in abs_cmd
-    assert abs_cmd.endswith("-skip '^(TestUpdateAvailable|TestCommand)$'")
     participle = resolve_dev_verify_command(
         task_id="participle-grammar-conflict-analysis",
         repo="alecthomas/participle",
     )
     assert participle == (
-        dv._LANG_TO_COMMAND["go"] + " -skip TestLexerConformanceGenerated"
+        dv._LANG_TO_COMMAND["go"] + " -skip '^(TestLexerConformanceGenerated)$'"
     )
+    actionlint = resolve_dev_verify_command(
+        task_id="x", repo="rhysd/actionlint",
+    )
+    assert actionlint == (
+        "cd /app && set -o pipefail && "
+        "pkgs=$(go list -e -f '{{.Dir}}' ./... | "
+        "grep -v -E '^/app/(scripts)(/|$)') && "
+        "built=$(go list -e -f '{{if or .GoFiles .CgoFiles}}{{.Dir}}{{end}}' "
+        "./... | grep -v -E '^/app/(scripts)(/|$)') && "
+        "go build $built && go test -json $pkgs"
+    )
+    # A kept package of test files only is tested and not built: go build
+    # refuses an explicit directory without non-test files, as ./... does not.
+    for gate in (abs_cmd, actionlint):
+        assert "go build $pkgs" not in gate and " $pkgs" in gate
+
+
+def test_go_task_without_entry_keeps_the_default_gate_byte_for_byte(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+        resolve_go_test_form,
+    )
+
+    assert resolve_dev_verify_command(
+        task_id="task-task-graph-export", repo="go-task/task",
+    ) is None
+    assert dv._LANG_TO_COMMAND["go"] == (
+        "cd /app && go build ./... && go test -json ./..."
+    )
+    assert resolve_go_test_form(dv._LANG_TO_COMMAND["go"]) is None
+    assert resolve_go_test_form("cd /app && go test -json ./... -skip X") is None
+
+    commands: list[str] = []
+
+    def _docker_exec(_container_id: str, command: str, **_kwargs):
+        commands.append(command)
+        if " list " in command:
+            return 0, "example.com/m/pkg\n", ""
+        event = json.dumps({
+            "Action": "pass", "Package": "example.com/m/pkg",
+            "Test": "TestBreachRaceA",
+        })
+        return 0, event + "\n", ""
+
+    monkeypatch.setattr(dv, "_run_docker_exec", _docker_exec)
+    dv._go_exact_observations("candidate", {
+        "breach_test_file": "pkg/breach_test.go",
+        "breach_attack_ids": ["race_a"],
+        "deepswe_metadata": {"language": "go"},
+    })
+    assert commands == [
+        "cd /app && go list -f '{{.ImportPath}}' ./pkg",
+        "cd /app && go test -json ./pkg -run '^TestBreachRaceA$' -count=1",
+    ]
+
+
+def test_go_forms_render_distinct_gates():
+    """A form is found by its rendered gate, so no two forms render one."""
+    from crucible.products.deepswe import dev_verify_overrides
+
+    forms = tuple(dev_verify_overrides._GO_TEST_FORMS.values())
+    gates = [form.gate_command() for form in forms]
+    assert len(set(gates)) == len(gates)
+    for form, gate in zip(forms, gates):
+        assert dev_verify_overrides.resolve_go_test_form(gate) is form
+
+
+def test_go_form_renders_gate_and_observation_with_one_env_and_tags(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The exact observation of one attack runs `go list` and `go test`
+    with the environment and build tags the form's gate runs with."""
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+        resolve_go_test_form,
+    )
+
+    gate = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
+    assert gate is not None
+    form = resolve_go_test_form(gate)
+    assert form is not None
+    assert form.gate_command() == gate
+    prefix = "CONTEXT=abs USER=crucible go "
+    for verb in ("list", "build", "test"):
+        assert f"{prefix}{verb} -tags osusergo " in gate
+
+    commands: list[str] = []
+
+    def _docker_exec(_container_id: str, command: str, **_kwargs):
+        commands.append(command)
+        if " list " in command:
+            return 0, "github.com/abs-lang/abs/evaluator\n", ""
+        event = json.dumps({
+            "Action": "pass",
+            "Package": "github.com/abs-lang/abs/evaluator",
+            "Test": "TestBreachUserLookup",
+        })
+        return 0, event + "\n", ""
+
+    monkeypatch.setattr(dv, "_run_docker_exec", _docker_exec)
+    observations = dv._go_exact_observations("candidate", {
+        "breach_test_file": "evaluator/breach_test.go",
+        "breach_attack_ids": ["user_lookup"],
+        "deepswe_metadata": {"language": "go", "dev_verify_command": gate},
+    })
+    assert observations[0]["status"] == "passed"
+    assert commands == [
+        "cd /app && CONTEXT=abs USER=crucible go list -tags osusergo "
+        "-f '{{.ImportPath}}' ./evaluator",
+        "cd /app && CONTEXT=abs USER=crucible go test -tags osusergo -json "
+        "./evaluator -run '^TestBreachUserLookup$' -count=1",
+    ]
+
+
+def test_go_observation_refuses_a_free_go_gate_command(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def _docker_exec(*_args, **_kwargs):
+        raise AssertionError("no command may run")
+
+    monkeypatch.setattr(dv, "_run_docker_exec", _docker_exec)
+    with pytest.raises(ValueError, match="runner-owned Go form"):
+        dv._go_exact_observations("candidate", {
+            "breach_test_file": "pkg/breach_test.go",
+            "breach_attack_ids": ["race_a"],
+            "deepswe_metadata": {
+                "language": "go",
+                "dev_verify_command": "cd /app && FOO=1 go test -json ./...",
+            },
+        })
+
+
+@pytest.mark.parametrize(
+    "fields",
+    (
+        {"env": (("PATH", "/tmp"),)},
+        {"env": (("GOFLAGS", "-mod=mod"),)},
+        {"env": (("GOPROXY", "direct"),)},
+        {"env": (("GONOSUMDB", "*"),)},
+        {"env": (("GOMODCACHE", "/tmp/m"),)},
+        {"env": (("GOTOOLCHAIN", "local"),)},
+        {"env": (("CONTEXT", "other"),)},
+        {"env": (("USER", "root"),)},
+        {"env": (("CONTEXT", "abs"), ("CONTEXT", "abs"))},
+        {"build_tags": ("osusergo,netgo",)},
+        {"build_tags": ("",)},
+        {"skip_tests": ("Test.*",)},
+        {"skip_tests": ("TestA|TestB",)},
+        # Every Go attack is TestBreach<Name>: a form cannot skip one, so an
+        # attack is never left out of the suite while observed alone.
+        {"skip_tests": ("TestBreachRaceA",)},
+        {"skip_tests": ("TestBreach",)},
+        {"exclude_packages": ("../x",)},
+        {"exclude_packages": ("/app/js",)},
+        {"exclude_packages": ("a/./b",)},
+        {"exclude_packages": ("js/",)},
+        {"exclude_packages": ("",)},
+        {"exclude_packages": ("a b",)},
+        # Each field is a tuple of str (env: of str pairs); a string is not
+        # read one character at a time, a list is not taken for a tuple.
+        {"build_tags": "osusergo"},
+        {"skip_tests": "TestA"},
+        {"exclude_packages": "scripts"},
+        {"env": "USER=crucible"},
+        {"build_tags": ["osusergo"]},
+        {"skip_tests": ["TestA"]},
+        {"exclude_packages": ["scripts"]},
+        {"env": [("USER", "crucible")]},
+        {"env": (["USER", "crucible"],)},
+        {"build_tags": (1,)},
+        {"skip_tests": (None,)},
+        {"exclude_packages": (b"scripts",)},
+        {"env": (("USER", 1),)},
+        {"env": ((1, "crucible"),)},
+        {"env": (("USER", "crucible", "x"),)},
+        {"env": (("USER",),)},
+        {"env": ("USER",)},
+    ),
+)
+def test_go_form_admits_only_its_closed_lists(fields: dict):
+    from crucible.products.deepswe.dev_verify_overrides import GoTestForm
+
+    with pytest.raises(ValueError, match="Go form"):
+        GoTestForm(**fields)
+
+
+def test_go_form_owns_its_package_exclusions_by_clean_prefix():
+    from crucible.products.deepswe.dev_verify_overrides import GoTestForm
+
+    form = GoTestForm(exclude_packages=("scripts",))
+    assert form.excludes_directory("scripts")
+    assert form.excludes_directory("scripts/check-x")
+    assert not form.excludes_directory("scriptsx")
+    assert not form.excludes_directory("")
+    assert not form.excludes_directory("rule/scripts")
 
 
 def test_calibrated_typescript_overrides_present():

@@ -29,6 +29,9 @@ runs as ``bash -c <command>`` inside the AUTHORING container, so it must
 from __future__ import annotations
 
 import dataclasses
+import re
+import shlex
+from pathlib import PurePosixPath
 
 
 @dataclasses.dataclass(frozen=True)
@@ -39,6 +42,136 @@ class JavaScriptProbeProfile:
     workdir: str
     executable: tuple[str, ...]
     setup_command: str = ""
+
+
+# The only environment a Go form may set: each name with the values the
+# calibrated entries need.  Nothing that changes the toolchain, the module
+# cache, the proxy or the go command's own flags.
+_GO_FORM_ENVIRONMENT: dict[str, frozenset[str]] = {
+    "CONTEXT": frozenset({"abs"}),
+    "USER": frozenset({"crucible"}),
+}
+_GO_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_GO_TAG_RE = re.compile(r"[A-Za-z0-9_.]+")
+_GO_PACKAGE_PREFIX_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+
+
+@dataclasses.dataclass(frozen=True)
+class GoTestForm:
+    """Runner-owned Go gate: the runner renders the gate command from it,
+    and the exact observation of one attack runs ``go list`` and ``go test``
+    with the same environment and build tags.
+
+    ``skip_tests`` are exact top-level test names (one anchored ``-skip``);
+    ``exclude_packages`` are package directories relative to /app, each
+    leaving out itself and everything below it.
+    """
+
+    env: tuple[tuple[str, str], ...] = ()
+    build_tags: tuple[str, ...] = ()
+    skip_tests: tuple[str, ...] = ()
+    exclude_packages: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for field in ("build_tags", "skip_tests", "exclude_packages"):
+            values = getattr(self, field)
+            if not isinstance(values, tuple) or not all(
+                isinstance(value, str) for value in values
+            ):
+                raise ValueError(
+                    f"Go form {field} is not a tuple of str: {values!r}"
+                )
+        if not isinstance(self.env, tuple) or not all(
+            isinstance(item, tuple)
+            and len(item) == 2
+            and all(isinstance(part, str) for part in item)
+            for item in self.env
+        ):
+            raise ValueError(
+                f"Go form env is not a tuple of str pairs: {self.env!r}"
+            )
+        names = [name for name, _value in self.env]
+        if len(set(names)) != len(names):
+            raise ValueError(f"Go form names a variable twice: {names!r}")
+        for name, value in self.env:
+            if value not in _GO_FORM_ENVIRONMENT.get(name, frozenset()):
+                raise ValueError(
+                    f"Go form environment is not allowed: {name}={value!r}"
+                )
+        for tag in self.build_tags:
+            if _GO_TAG_RE.fullmatch(tag) is None:
+                raise ValueError(f"Go form build tag is not one tag: {tag!r}")
+        for name in self.skip_tests:
+            if _GO_IDENTIFIER_RE.fullmatch(name) is None:
+                raise ValueError(f"Go form skip is not a test name: {name!r}")
+            # Every Go attack is named TestBreach<Name>: a form never skips
+            # one, so no attack is left out of the suite yet observed alone.
+            if name.startswith("TestBreach"):
+                raise ValueError(
+                    f"Go form skip is named like a breach attack: {name!r}"
+                )
+        for prefix in self.exclude_packages:
+            if (
+                _GO_PACKAGE_PREFIX_RE.fullmatch(prefix) is None
+                or PurePosixPath(prefix).as_posix() != prefix
+                or any(part in {".", ".."} for part in prefix.split("/"))
+            ):
+                raise ValueError(
+                    f"Go form package exclusion is not a clean path: {prefix!r}"
+                )
+
+    def go(self, verb: str) -> str:
+        """``go <verb>`` with the form's environment and build tags."""
+
+        environment = "".join(
+            f"{name}={shlex.quote(value)} " for name, value in self.env
+        )
+        tags = (
+            " -tags " + shlex.quote(",".join(self.build_tags))
+            if self.build_tags else ""
+        )
+        return f"{environment}go {verb}{tags}"
+
+    def excludes_directory(self, directory: str) -> bool:
+        """True when a package directory (relative to /app) is left out."""
+
+        return any(
+            directory == prefix or directory.startswith(prefix + "/")
+            for prefix in self.exclude_packages
+        )
+
+    def gate_command(self) -> str:
+        """The gate: build and test every package the form keeps."""
+
+        if self.exclude_packages:
+            alternatives = "|".join(
+                prefix.replace(".", "\\.") for prefix in self.exclude_packages
+            )
+            kept = f" ./... | grep -v -E '^/app/({alternatives})(/|$)'"
+            # -e: a package left out may not load (abs's js imports
+            # syscall/js); one that is kept and does not load fails the build.
+            # Only packages with non-test files are built: go build refuses
+            # a named directory of test files only, which ./... passes over.
+            head = (
+                "cd /app && set -o pipefail && "
+                f"pkgs=$({self.go('list')} -e -f '{{{{.Dir}}}}'{kept}) && "
+                f"built=$({self.go('list')} -e -f "
+                f"'{{{{if or .GoFiles .CgoFiles}}}}{{{{.Dir}}}}{{{{end}}}}'"
+                f"{kept}) && "
+            )
+            built, packages = "$built", "$pkgs"
+        else:
+            head = "cd /app && "
+            built = packages = "./..."
+        command = (
+            f"{head}{self.go('build')} {built} && "
+            f"{self.go('test')} -json {packages}"
+        )
+        if self.skip_tests:
+            command += " -skip " + shlex.quote(
+                "^(" + "|".join(self.skip_tests) + ")$"
+            )
+        return command
 
 # task_id → command. Most specific; wins over a repo-level entry.
 _TASK_OVERRIDES: dict[str, str] = {
@@ -116,10 +249,13 @@ _JAVASCRIPT_PROBE_PROFILES: dict[str, JavaScriptProbeProfile] = {
     ),
 }
 
-# repo (``owner/name`` short form, matching ``DeepSWEInstance.repo``) →
-# command. Applies to every task in the repo unless a ``task_id`` entry
-# overrides it.
-_REPO_OVERRIDES: dict[str, str] = {
+# repo (``owner/name`` short form) → runner-owned Go form.  A Go entry is a
+# form, not a command string: the gate is rendered from it, and the
+# adversarial phase observes each attack with the same environment and tags
+# and refuses an attack file in an excluded package; a form cannot skip a
+# test named like an attack.  A free Go command string is refused by that
+# phase.
+_GO_TEST_FORMS: dict[str, GoTestForm] = {
     # --- Go (calibrated 2026-06-16; the per-language default `go test
     #     ./...` fails at BASELINE on these repos, making the gate a
     #     false-negative — see benchmark_logs/dev_verify_calib). ---
@@ -138,30 +274,35 @@ _REPO_OVERRIDES: dict[str, str] = {
     # the exec supervisor fails a command that leaves a descendant behind,
     # so that test cannot pass in the supervised container: left out, by
     # its whole name. Green at base_commit with TestMisc included
-    # (recalibrated 2026-11-28).
-    "abs-lang/abs": (
-        'cd /app && CONTEXT=abs USER=crucible go test -tags osusergo -json '
-        '$(go list ./... | grep -v "/js$") '
-        "-skip '^(TestUpdateAvailable|TestCommand)$'"
+    # (recalibrated 2026-11-28; 168 passed as a form, 2026-11-29).
+    "abs-lang/abs": GoTestForm(
+        env=(("CONTEXT", "abs"), ("USER", "crucible")),
+        build_tags=("osusergo",),
+        skip_tests=("TestUpdateAvailable", "TestCommand"),
+        exclude_packages=("js",),
     ),
     # alecthomas/participle: lexer/internal/conformance
     # TestLexerConformanceGenerated `go run`s a program of the nested
     # _examples module, which requires github.com/alecthomas/kong v1.6.1;
     # the image never downloaded it, so the test cannot pass without
     # network (it fails as root in the image too). Skip that one test →
-    # green at base_commit (168 passed; calibrated 2026-11-27).
-    "alecthomas/participle": (
-        "cd /app && go build ./... && go test -json ./... "
-        "-skip TestLexerConformanceGenerated"
+    # green at base_commit (168 passed; calibrated 2026-11-27; the same as
+    # a form, 2026-11-29).
+    "alecthomas/participle": GoTestForm(
+        skip_tests=("TestLexerConformanceGenerated",),
     ),
     # rhysd/actionlint: the network-dependent scripts/generate-* codegen
     # tests (fetch remote YAML / detect releases) fail under
     # --network=none. Scope past scripts/ — the main package (where
-    # rule_action_pinning + its hidden test live) is green at baseline.
-    "rhysd/actionlint": (
-        'cd /app && go test -json '
-        '$(go list ./... | grep -v "/scripts/")'
-    ),
+    # rule_action_pinning + its hidden test live) is green at baseline
+    # (1732 passed, 16 skipped as a form, offline, 2026-11-29).
+    "rhysd/actionlint": GoTestForm(exclude_packages=("scripts",)),
+}
+
+# repo (``owner/name`` short form, matching ``DeepSWEInstance.repo``) →
+# command. Applies to every task in the repo unless a ``task_id`` entry
+# overrides it.
+_REPO_OVERRIDES: dict[str, str] = {
     # --- TypeScript (calibrated 2026-06-16; the `npm test` default
     #     mis-fires per-project — it runs typechecks/bundle tests that
     #     fail at baseline. Each project's real unit-test runner is green). ---
@@ -252,8 +393,23 @@ def resolve_dev_verify_command(*, task_id: str, repo: str = "") -> str | None:
     """
     if task_id in _TASK_OVERRIDES:
         return _TASK_OVERRIDES[task_id]
+    if repo and repo in _GO_TEST_FORMS:
+        return _GO_TEST_FORMS[repo].gate_command()
     if repo and repo in _REPO_OVERRIDES:
         return _REPO_OVERRIDES[repo]
+    return None
+
+
+def resolve_go_test_form(command: str) -> GoTestForm | None:
+    """Return the Go form whose rendered gate is exactly ``command``.
+
+    A Go gate command that is not one form's rendering is a free command
+    string, which the adversarial phase refuses.
+    """
+
+    for form in _GO_TEST_FORMS.values():
+        if form.gate_command() == command:
+            return form
     return None
 
 
@@ -266,7 +422,9 @@ def resolve_javascript_probe_profile(
 
 
 __all__ = [
+    "GoTestForm",
     "JavaScriptProbeProfile",
     "resolve_dev_verify_command",
+    "resolve_go_test_form",
     "resolve_javascript_probe_profile",
 ]
