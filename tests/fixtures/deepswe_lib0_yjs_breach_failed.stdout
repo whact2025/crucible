@@ -1,0 +1,6 @@
+[1/1] tests/breach.tests.js: breach map conflict
+  X Assertion failed: conflict counter is exported
+Failure: breach map conflict in 1.48ms
+repeat: npm run test -- --filter "\[1/"
+
+> 1 test failed

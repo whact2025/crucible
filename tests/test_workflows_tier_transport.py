@@ -669,11 +669,16 @@ def _run_breach_tier(tmp_path: Path, corpus_dir: Path, metadata: dict) -> int:
     )
 
 
-@pytest.mark.parametrize("language", ("javascript", "typescript"))
+@pytest.mark.parametrize(
+    ("language", "parser_kind"),
+    # lib0 is strict for JavaScript only.
+    (("javascript", "unsupported"), ("typescript", "lib0")),
+)
 def test_tier_rejects_recorded_non_strict_javascript_parser_before_backend(
     tmp_path: Path,
     monkeypatch,
     language: str,
+    parser_kind: str,
 ):
     """The tier refuses the parser the clean preflight recorded, as early."""
 
@@ -692,12 +697,62 @@ def test_tier_rejects_recorded_non_strict_javascript_parser_before_backend(
     assert _run_breach_tier(tmp_path, corpus_dir, {
         "language": language,
         "container_id": "authoring-container",
-        DEEPSWE_CLEAN_PARSER_KIND_KEY: "lib0",
+        DEEPSWE_CLEAN_PARSER_KIND_KEY: parser_kind,
     }) == 2
     terminal = _tier_setup_terminal(corpus_dir)
     assert terminal["status"] == "setup_error"
     assert terminal["error_kind"] == "unsafe_breach_runner_parameters"
-    assert "parser='lib0'" in terminal["message"]
+    assert f"parser={parser_kind!r}" in terminal["message"]
+
+
+def test_tier_admission_does_not_place_the_lib0_attack_file(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A Docker fault in placement is not an unsafe-parameters refusal.
+
+    The placement execs run at the admission before Architect only; the
+    tier's breach target prediction places the file and maps a failure to
+    breach_inconclusive.  Here the exec does not start, and both tier
+    admission sites pass on to the backend.
+    """
+
+    from crucible.products.deepswe.runners import deepswe_dev_verify
+    from crucible.workflows.breach import DEEPSWE_CLEAN_PARSER_KIND_KEY
+
+    corpus_dir = _deepswe_tier_spec(tmp_path, "javascript")
+    placed: list[dict] = []
+
+    def not_started(metadata, **_kwargs):
+        placed.append(metadata)
+        raise deepswe_dev_verify._ContainedCommandNotStarted(
+            "contained command never started: docker daemon"
+        )
+
+    monkeypatch.setattr(deepswe_dev_verify, "lib0_breach_test_path", not_started)
+
+    class _BackendReached(Exception):
+        pass
+
+    def reached(*args, **kwargs):  # noqa: ARG001
+        raise _BackendReached("both admission sites passed")
+
+    monkeypatch.setattr("crucible.workflows._backends.resolve_for_role", reached)
+
+    try:
+        _run_breach_tier(tmp_path, corpus_dir, {
+            "language": "javascript",
+            "container_id": "authoring-container",
+            "baseline_container_id": "baseline-container",
+            DEEPSWE_CLEAN_PARSER_KIND_KEY: "lib0",
+        })
+    except _BackendReached:
+        pass
+    assert placed == []
+    runs = corpus_dir / "runs"
+    if runs.exists() and any("tier" in path.name for path in runs.iterdir()):
+        terminal = _tier_setup_terminal(corpus_dir)
+        assert terminal.get("error_kind") != "unsafe_breach_runner_parameters"
 
 
 def test_tier_rejects_unsafe_rust_selection_with_the_early_verdict(

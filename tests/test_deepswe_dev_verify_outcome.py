@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import subprocess
 import sys
@@ -3056,3 +3058,554 @@ def test_baseline_checkout_that_cannot_be_restored_is_unavailable(
     assert "rc=44" in payload["raw_output"]
     # An outcome from a checkout that was not restored is not cached.
     assert sorted(path.name for path in tmp_path.glob("*.json")) == cached
+
+
+# ---------- lib0 attack file of the adversarial phase ----------
+
+
+def test_lib0_attack_exports_are_one_to_one_with_attack_ids():
+    exports = runner.lib0_attack_exports(["map-conflict", "Array race 2"])
+
+    assert exports == (
+        ("map-conflict", "testBreachMapConflict", "breach map conflict"),
+        ("Array race 2", "testBreachArrayRace2", "breach array race2"),
+    )
+    # Two attack ids that would name one export are refused.
+    with pytest.raises(ValueError, match="give one test export"):
+        runner.lib0_attack_exports(["map-conflict", "map_conflict"])
+    with pytest.raises(ValueError, match="no ASCII identifier"):
+        runner.lib0_attack_exports(["--"])
+
+
+def _lib0_breach_parameters(attack_ids=("map-conflict",)) -> dict:
+    parameters = _baseline_parameters()
+    parameters["deepswe_metadata"].update({
+        "language": "javascript",
+        "task_id": "yjs-map-conflict-detection",
+        runner.CLEAN_PARSER_KIND_KEY: "lib0",
+    })
+    parameters.update({
+        "breach_observations": True,
+        "breach_test_file": "tests/breach.tests.js",
+        "breach_attack_ids": list(attack_ids),
+    })
+    return parameters
+
+
+@pytest.mark.parametrize(
+    ("attack_source", "frame", "gate_rc", "status", "reason"),
+    [
+        # Names the runner in a comment and a string only: observed as any
+        # other attack file.
+        (
+            "// registered for runTests() in tests/index.js\n"
+            "/* runTests */ const note = 'runTests' + \"runTests\"\n"
+            "export const testBreachMapConflict = tc => { t.info(`runTests`) }\n",
+            "passed", 0, "passed", "Success",
+        ),
+        # Calls the runner itself: that attack is a runner error with its
+        # reason, which the Test Author's repair receives.
+        (
+            "export const testBreachMapConflict = tc => {}\n"
+            "await runTests({ x: { testBreachMapConflict } })\n",
+            "passed", 2, "runner_error", "calls the runner",
+        ),
+        # Calls it through a computed name: the lexical check passes it and
+        # the frame checks catch the foreign frame.
+        (
+            "export const testBreachMapConflict = tc => {}\n"
+            "await t['run' + 'Tests']({ map })\n",
+            "foreign", 2, "runner_error", "frame is not one test",
+        ),
+    ],
+    ids=["comment", "direct", "computed"],
+)
+def test_lib0_attack_file_naming_the_runner_is_a_runner_error_per_attack(
+    monkeypatch, tmp_path, attack_source, frame, gate_rc, status, reason,
+):
+    from crucible.workflows import breach as breach_mod
+    from crucible.workflows._build_verify import BuildVerifyOutcome, RunnerResult
+
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    monkeypatch.setattr(runner.secrets, "token_hex", lambda _n: "0" * 32)
+    marker = "crucible-lib0-observed-" + "0" * 32
+    observed = []
+
+    def fake_exec(container_id, command, **_kwargs):
+        if command == "cat /app/tests/breach.tests.js":
+            return 0, attack_source, ""
+        if shlex.quote(runner._LIB0_ENTRY_RESOLVE) in command:
+            return 0, _YJS_ENTRY, ""
+        if "package.json" in command:
+            return 0, "/app\n", ""
+        if shlex.quote(runner._LIB0_ATTACK_FRAME_HARNESS) in command:
+            return 0, _lib0_fixture(
+                f"deepswe_lib0_yjs_breach_frame_{frame}.stdout"
+                if frame == "passed"
+                else f"deepswe_lib0_yjs_breach_{frame}.stdout"
+            ), ""
+        if shlex.quote(runner._LIB0_EXPORT_HARNESS) in command:
+            observed.append(command)
+            return 0, _lib0_fixture(
+                f"deepswe_lib0_yjs_breach_{frame}.stdout"
+            ), f"{marker} testBreachMapConflict passed\n"
+        return 0, _lib0_fixture("deepswe_lib0_yjs_base.stdout"), ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner, "_probe_clean_baseline_container", lambda *_a, **_k: "",
+    )
+
+    rc, payload = _run_runner(_lib0_breach_parameters())
+
+    assert rc == gate_rc
+    # No observation failure ends the round: each attack has its own row.
+    assert "breach_observation_failure" not in payload
+    assert [item["status"] for item in payload["test_observations"]] == [status]
+    assert reason in payload["test_observations"][0]["line"]
+    # A direct call is refused without running the attack.
+    assert len(observed) == (0 if status == "runner_error" and frame == "passed" else 1)
+
+    # The round reads the row as the five tools' runner error: no observation
+    # failure, and the attack goes to the Test Author's repair.
+    gate = BuildVerifyOutcome(
+        "verify_failed" if rc else "success", build=None, verify=None,
+        dev_verify=RunnerResult(
+            role="dev_verify", runner=runner.__name__, returncode=rc,
+            values=payload["values"],
+            raw_output=json.dumps(payload).encode("utf-8"),
+            stderr=b"", duration_s=0.0,
+        ),
+    )
+    assert breach_mod._gate_observation_failure(gate) is None
+    observation = breach_mod._named_attack_observation(
+        gate, "map-conflict", phase="pre_fix", language="javascript",
+    )
+    assert observation["status"] == status
+    blockers = breach_mod._pre_fix_authoring_blockers(
+        ({"attack_id": "map-conflict", "test_id": "map-conflict",
+          "observation": observation},),
+        outcome=gate, language="javascript",
+    )
+    assert len(blockers) == (1 if status == "runner_error" else 0)
+
+
+def test_lib0_runner_name_check_reads_code_only():
+    code = runner._javascript_code_text(
+        "a('x\\'runTests') /* runTests */ b // runTests\n"
+        "c(`runTests ${ d({ e: `${runTests()}` }) } runTests`)\n"
+    )
+
+    # The call inside the template's expression stays code; text does not.
+    assert code.count("runTests") == 1
+    assert "d({ e:" in code
+
+
+@pytest.mark.parametrize(
+    ("source", "calls"),
+    (
+        # A quote or a backtick inside a regular-expression literal opens no
+        # string: the comment after it is still a comment.
+        ("const quote = /'/.test(s) // don't call runTests here\n", False),
+        ("if (/`/.test(s)) { f(`runTests`) }\n", False),
+        ("return /[/'\"]/.test(s) && t('runTests')\n", False),
+        # A regex literal does not hide a real call on the same line.
+        ("const q = /\"/.test(s); t.runTests({})\n", True),
+        ("if (/https?:\\/\\//.test(u)) runTests({})\n", True),
+        # A division is not a regular-expression literal.
+        ("const h = w / 2 / 3; runTests()\n", True),
+        ("const h = 'a'.length / 2; x('/runTests/')\n", False),
+    ),
+)
+def test_lib0_runner_name_check_reads_regex_literals_as_text(
+    source: str, calls: bool,
+):
+    code = runner._javascript_code_text(source)
+
+    assert (runner._LIB0_RUNNER_NAME_RE.search(code) is not None) is calls
+
+
+_LIB0_BREACH_FIXTURES = (
+    "deepswe_lib0_yjs_breach_failed.stdout",
+    "deepswe_lib0_yjs_breach_failed.stderr",
+    "deepswe_lib0_yjs_breach_passed.stdout",
+    "deepswe_lib0_yjs_breach_passed.stderr",
+    "deepswe_lib0_yjs_breach_skipped.stdout",
+    "deepswe_lib0_yjs_breach_skipped.stderr",
+    "deepswe_lib0_yjs_breach_skipped2.stdout",
+    "deepswe_lib0_yjs_breach_foreign.stdout",
+    "deepswe_lib0_yjs_breach_frame_failed.stdout",
+    "deepswe_lib0_yjs_breach_frame_passed.stdout",
+)
+
+
+@pytest.mark.parametrize("name", _LIB0_BREACH_FIXTURES)
+def test_lib0_breach_fixtures_keep_the_yjs_notice(name):
+    # Captured on the yjs image with one attack module added: the output
+    # holds yjs's module and test names, so the sidecar keeps its notice.
+    sidecar = (
+        Path(__file__).parent / "fixtures" / f"{name}.license"
+    ).read_text(encoding="utf-8").splitlines()
+
+    assert "SPDX-FileCopyrightText: 2023 Kevin Jahns" in sidecar
+    assert sidecar[-1] == "SPDX-License-Identifier: MIT"
+
+
+_ATTACK_SOURCE = (
+    "import * as t from 'lib0/testing'\n"
+    "export const testBreachMapConflict = tc => { t.assert(true) }\n"
+)
+# The file URL the clean base resolves for its own package entry.
+_YJS_ENTRY = "file:///app/src/index.js"
+
+
+def _observe_lib0(
+    monkeypatch,
+    stdout: str,
+    stderr: str,
+    rc: int,
+    *,
+    attack_ids=("map-conflict",),
+    language: str = "javascript",
+    entry: str = _YJS_ENTRY,
+):
+    """Observe through the runner with the harness answering a capture."""
+
+    nonce = re.search(r"crucible-lib0-observed-([0-9a-f]+)", stderr)
+    monkeypatch.setattr(
+        runner.secrets, "token_hex",
+        lambda _n: nonce.group(1) if nonce else "0" * 32,
+    )
+    commands = []
+
+    def fake_exec(container_id, command, **_kwargs):
+        commands.append((container_id, command))
+        if command == "cat /app/tests/breach.tests.js":
+            return 0, _ATTACK_SOURCE, ""
+        if shlex.quote(runner._LIB0_ENTRY_RESOLVE) in command:
+            assert container_id == "baseline"
+            return 0, entry, ""
+        if "--input-type=module" in command:
+            assert runner._LIB0_EXPORT_HARNESS in shlex.split(command)
+            return rc, stdout, stderr
+        assert "package.json" in command
+        return 0, "/app\n", ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    parameters = _lib0_breach_parameters(attack_ids)
+    parameters["deepswe_metadata"]["language"] = language
+    observations = runner._javascript_exact_observations(
+        "candidate", parameters, parser_kind="lib0",
+    )
+    return observations, commands
+
+
+@pytest.mark.parametrize(
+    ("capture", "rc", "status"),
+    [
+        ("failed", 1, "failed"),
+        ("passed", 0, "passed"),
+        # A skipped test is not an observation of the attack.
+        ("skipped", 0, "not_observed"),
+    ],
+)
+def test_lib0_attack_export_is_observed_alone(monkeypatch, capture, rc, status):
+    stdout = _lib0_fixture(f"deepswe_lib0_yjs_breach_{capture}.stdout")
+    stderr = _lib0_fixture(f"deepswe_lib0_yjs_breach_{capture}.stderr")
+
+    observations, commands = _observe_lib0(monkeypatch, stdout, stderr, rc)
+
+    assert [item["status"] for item in observations] == [status]
+    assert observations[0]["id"] == "tests/breach.tests.js::map-conflict"
+    assert "breach map conflict" in observations[0]["line"]
+    # The package directory is the clean base's; the harness runs in the
+    # candidate with that one module and that one export.
+    assert commands[0][0] == "baseline"
+    assert commands[-1][0] == "candidate"
+    harness = shlex.split(commands[-1][1].split(" && ", 1)[1])
+    # The package entry imported first is the one the clean base resolved;
+    # nothing is read from the candidate's package.json.
+    assert harness[4:7] == [
+        "tests/breach.tests.js", _YJS_ENTRY, "testBreachMapConflict",
+    ]
+    assert not any(
+        container == "candidate" and "package.json" in command
+        for container, command in commands
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["file:///tmp/forged.js", "file:///app/../tmp/forged.js", "[object Promise]"],
+)
+def test_lib0_attack_package_entry_is_the_clean_base_file_url(
+    monkeypatch, entry,
+):
+    with pytest.raises(ValueError, match="package entry cannot be resolved"):
+        _observe_lib0(monkeypatch, "", "", 0, entry=entry)
+
+
+def test_lib0_attack_harnesses_keep_their_channel_before_project_code():
+    for harness in (
+        runner._LIB0_ATTACK_FRAME_HARNESS, runner._LIB0_EXPORT_HARNESS,
+    ):
+        # No static import is hoisted above the argv splice, and the
+        # candidate's package.json is not read.
+        assert "import {" not in harness
+        assert "package.json" not in harness
+        splice = harness.index("process.argv.splice(2)")
+        assert harness.index("const { writeSync }") < splice
+        assert harness.index("const exit = process.exit.bind") < splice
+        assert splice < harness.index('await import("lib0/testing")')
+        assert splice < harness.index("await import(entry)")
+        assert "console.error" not in harness
+        assert "process.exit(" not in harness
+    assert 'writeSync(2, marker + " " + name' in runner._LIB0_EXPORT_HARNESS
+
+
+def test_lib0_observer_is_chosen_by_the_clean_base_parser(monkeypatch):
+    # A candidate whose own output reads as lib0, on a task whose clean
+    # base is mocha, keeps the refusal: no lib0 harness runs.
+    commands = []
+
+    def fake_exec(container_id, command, **_kwargs):
+        commands.append(command)
+        return 0, "/app\n", ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    parameters = _lib0_breach_parameters()
+    parameters["deepswe_metadata"][runner.CLEAN_PARSER_KIND_KEY] = "mocha"
+
+    with pytest.raises(ValueError, match="strict"):
+        runner._javascript_exact_observations(
+            "candidate", parameters, parser_kind="lib0",
+        )
+    assert not any("--input-type=module" in command for command in commands)
+
+
+def test_lib0_skipped_attack_frame_reads_as_one_skipped_test():
+    skipped = outcome.lib0_skipped_attack_outcome(
+        _lib0_fixture("deepswe_lib0_yjs_breach_skipped.stdout"), "",
+        "tests/breach.tests.js",
+    )
+    assert skipped is not None and skipped.structurally_valid
+    assert skipped.tests_run == 1
+    assert dict(skipped.summary)["tests_skipped"] == 1
+    for name, module in (
+        ("deepswe_lib0_yjs_breach_failed.stdout", "tests/breach.tests.js"),
+        ("deepswe_lib0_yjs_breach_skipped.stdout", "tests/other.tests.js"),
+    ):
+        assert outcome.lib0_skipped_attack_outcome(
+            _lib0_fixture(name), "", module,
+        ) is None
+
+
+def test_lib0_attack_frame_of_skipped_tests_only_reads_as_n_skipped_tests():
+    # Two attacks, both t.skip() first (the prompt's safety form), captured
+    # on the yjs image: two skipped tests of the attack file, as the five
+    # package runners report them.
+    assert "lib0_skipped_attack_outcome" in outcome.__all__
+    frame = _lib0_fixture("deepswe_lib0_yjs_breach_skipped2.stdout")
+    skipped = outcome.lib0_skipped_attack_outcome(
+        frame, "", "tests/breach.tests.js",
+    )
+    assert skipped is not None and skipped.structurally_valid
+    assert skipped.tests_run == 2
+    assert dict(skipped.summary) == {
+        "tests_failed": 0, "tests_passed": 0, "tests_skipped": 2,
+    }
+    lines = frame.splitlines()
+    for other in (
+        # A skipped test of another module.
+        frame.replace(
+            "[2/2] tests/breach.tests.js:", "[2/2] tests/y-map.tests.js:",
+        ),
+        # No success line.
+        "\n".join(lines[:-1]) + "\n",
+        # A run test beside the skipped one keeps the strict reading.
+        "\n".join(lines[:3] + [
+            "Success: breach issue2 map in 1.2ms", *lines[4:],
+        ]) + "\n",
+        # Results out of their tests' order.
+        "\n".join([lines[0], lines[2], lines[1], lines[3], *lines[4:]]) + "\n",
+    ):
+        assert outcome.lib0_skipped_attack_outcome(
+            other, "", "tests/breach.tests.js",
+        ) is None
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "rc"),
+    [
+        # The process status disagrees with the frame.
+        ("passed", "passed", 1),
+        ("failed", "failed", 0),
+        # No marker of the harness: the process ended another way.
+        ("passed", "", 0),
+        # The frame names another module's tests.
+        ("foreign", "", 0),
+        # No frame at all (the file ended the process while imported).
+        ("", "", 0),
+        # The export is missing (the harness exits with its own status).
+        ("", "tests/breach.tests.js has no test export testBreachMapConflict\n", 76),
+    ],
+)
+def test_lib0_attack_observation_needs_its_own_frame_and_marker(
+    monkeypatch, stdout, stderr, rc,
+):
+    def text(name, suffix):
+        if name in {"passed", "failed", "foreign"}:
+            return _lib0_fixture(f"deepswe_lib0_yjs_breach_{name}.{suffix}")
+        return name
+
+    observations, _commands = _observe_lib0(
+        monkeypatch, text(stdout, "stdout"), text(stderr, "stderr"), rc,
+    )
+
+    assert [item["status"] for item in observations] == ["runner_error"]
+
+
+def test_lib0_attack_observation_refuses_colliding_ids_and_typescript(
+    monkeypatch,
+):
+    with pytest.raises(ValueError, match="give one test export"):
+        _observe_lib0(
+            monkeypatch, "", "", 0, attack_ids=("map-conflict", "map conflict"),
+        )
+    with pytest.raises(ValueError, match="JavaScript only"):
+        _observe_lib0(monkeypatch, "", "", 0, language="typescript")
+
+
+@pytest.mark.parametrize(
+    ("frame", "attack_ids", "rc", "mode", "tests_run"),
+    [
+        # Before the fix: red for exactly the attack's test.
+        ("frame_failed", ("map-conflict",), 1, "regressed", 238),
+        # After it: the suite's 237 tests and the attack's.
+        ("frame_passed", ("map-conflict",), 0, "baseline_match", 238),
+        # Two attacks expected, one test in the attack frame: the suite's
+        # tests do not stand in for the missing one.
+        ("frame_passed", ("map-conflict", "array-race"), 1, "incomparable", 238),
+        # No attack frame.
+        ("", ("map-conflict",), 2, "incomparable", None),
+        # One skipped attack: one more skipped test than the clean base, as
+        # for the five package runners (rc 1, not a structural rc 2).
+        ("skipped", ("map-conflict",), 1, "regressed", 238),
+        # Two skipped attacks: two more skipped tests (rc 1, not rc 2).
+        ("skipped2", ("issue-2-map", "CRDT-merge"), 1, "regressed", 239),
+    ],
+)
+def test_lib0_breach_gate_is_the_suite_and_the_attack_file_alone(
+    monkeypatch, tmp_path, frame, attack_ids, rc, mode, tests_run,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    suite = _lib0_fixture("deepswe_lib0_yjs_base.stdout")
+    attack = (
+        _lib0_fixture(f"deepswe_lib0_yjs_breach_{frame}.stdout") if frame else ""
+    )
+    gates = []
+
+    def fake_exec(container_id, command, **_kwargs):
+        if command == "cat /app/tests/breach.tests.js":
+            return 0, _ATTACK_SOURCE, ""
+        if shlex.quote(runner._LIB0_ENTRY_RESOLVE) in command:
+            assert container_id == "baseline"
+            return 0, _YJS_ENTRY, ""
+        if shlex.quote(runner._LIB0_ATTACK_FRAME_HARNESS) in command:
+            gates.append((container_id, command))
+            return (1 if "Failure" in attack else 0), attack, ""
+        if shlex.quote(runner._LIB0_EXPORT_HARNESS) in command:
+            return 2, "", ""
+        if "package.json" in command:
+            return 0, "/app\n", ""
+        assert command == _JS_DEFAULT_COMMAND
+        return 0, suite, ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner, "_probe_clean_baseline_container", lambda *_a, **_k: "",
+    )
+
+    gate_rc, payload = _run_runner(_lib0_breach_parameters(attack_ids))
+    values = payload["values"]
+
+    assert gate_rc == rc
+    assert values["returncode"] == float(rc)
+    assert values.get("dev_verify_tests_run") == (
+        float(tests_run) if tests_run is not None else None
+    )
+    assert values["dev_verify_candidate_incomparable"] == float(
+        mode == "incomparable"
+    )
+    if frame == "frame_failed":
+        assert values["dev_verify_new_failures"] == 1.0
+    assert values["dev_verify_candidate_process_returncode"] == 0.0
+    # The attack frame runs once, alone, in the candidate container, with
+    # the package entry the clean base resolved.
+    assert [container for container, _command in gates] == ["candidate"]
+    assert shlex.split(gates[0][1].split(" && ", 1)[1])[-2:] == [
+        "tests/breach.tests.js", _YJS_ENTRY,
+    ]
+
+
+@pytest.mark.parametrize("how", ["rc", "deadline"])
+def test_lib0_attack_that_never_returns_is_the_gate_timing_out(
+    monkeypatch, tmp_path, how,
+):
+    # The suite ends; the attack frame runs into the runner's window.  The
+    # gate reports the timeout as its command's status (judged, as when the
+    # five package runners run a hanging attack inside the suite).
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    suite = _lib0_fixture("deepswe_lib0_yjs_base.stdout")
+
+    def fake_exec(container_id, command, **_kwargs):
+        if command == "cat /app/tests/breach.tests.js":
+            return 0, _ATTACK_SOURCE, ""
+        if shlex.quote(runner._LIB0_ENTRY_RESOLVE) in command:
+            return 0, _YJS_ENTRY, ""
+        if shlex.quote(runner._LIB0_ATTACK_FRAME_HARNESS) in command:
+            if how == "deadline":
+                raise runner._RunnerDeadlineExceeded("window closed")
+            return 124, "", "contained command exceeded its execution window"
+        if shlex.quote(runner._LIB0_EXPORT_HARNESS) in command:
+            return 2, "", ""
+        if "package.json" in command:
+            return 0, "/app\n", ""
+        assert command == _JS_DEFAULT_COMMAND
+        return 0, suite, ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner, "_probe_clean_baseline_container", lambda *_a, **_k: "",
+    )
+
+    gate_rc, payload = _run_runner(_lib0_breach_parameters())
+    values = payload["values"]
+
+    assert gate_rc == 124
+    assert values["returncode"] == 124.0
+    assert values["dev_verify_candidate_process_returncode"] == 124.0
+    assert values["dev_verify_candidate_incomparable"] == 1.0
+
+
+def test_lib0_breach_frames_merge_only_two_valid_frames():
+    suite = _parse(
+        "javascript", _lib0_fixture("deepswe_lib0_yjs_base.stdout"),
+        parser_hint="lib0",
+    )
+    attack = _parse(
+        "javascript",
+        _lib0_fixture("deepswe_lib0_yjs_breach_frame_failed.stdout"),
+        rc=1, parser_hint="lib0",
+    )
+    merged = outcome.merge_lib0_frames(suite, attack)
+
+    assert merged.structurally_valid and merged.returncode == 1
+    assert merged.tests_run == 238
+    assert [item[0] for item in merged.failures] == [
+        "tests/breach.tests.js: breach map conflict",
+    ]
+    invalid = _parse("javascript", "", parser_hint="lib0")
+    assert not outcome.merge_lib0_frames(suite, invalid).structurally_valid
+    jest = dataclasses.replace(suite, parser_kind="jest")
+    assert not outcome.merge_lib0_frames(jest, attack).structurally_valid

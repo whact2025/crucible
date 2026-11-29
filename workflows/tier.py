@@ -12146,6 +12146,10 @@ def _run_tier_locked_body(
                     language=breach_language,
                     diff_files=breach_diff_files,
                     rust_crate=requested_rust_selection.crate,
+                    deepswe_metadata=(
+                        breach_metadata
+                        if isinstance(breach_metadata, dict) else None
+                    ),
                 )
                 if breach_language == "rust":
                     breach_workflow._resolve_rust_breach_crate(
@@ -12184,6 +12188,29 @@ def _run_tier_locked_body(
                     "status": "not_started",
                     "reason": "crate_unprovable",
                     "message": str(exc),
+                }
+                return _finalize_tier_failure(
+                    handle, run_dir, summary, corpus, cur_spec,
+                    STATUS_BREACH_INCONCLUSIVE,
+                    costs=costs,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                if not breach_workflow._lib0_breach(
+                    breach_language, breach_metadata,
+                ):
+                    raise
+                # A lib0 attack file is placed from the clean-base
+                # container; a placement that fails here (admission placed
+                # it before) leaves the phase unable to judge the candidate.
+                logger.error(
+                    "tier %s: lib0 breach file cannot be placed (%s) — halting",
+                    args.tier_id,
+                    exc,
+                )
+                summary["phase_3_breach"] = {
+                    "status": "not_started",
+                    "reason": "lib0_placement_unavailable",
+                    "message": f"{type(exc).__name__}: {exc}",
                 }
                 return _finalize_tier_failure(
                     handle, run_dir, summary, corpus, cur_spec,

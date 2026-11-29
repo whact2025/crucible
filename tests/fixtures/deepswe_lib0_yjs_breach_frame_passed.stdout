@@ -1,0 +1,5 @@
+[1/1] tests/breach.tests.js: breach map conflict
+Success: breach map conflict in 1.94ms
+repeat: npm run test -- --filter "\[1/"
+
+All tests successful! in 3.21ms

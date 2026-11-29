@@ -3025,6 +3025,41 @@ def _run_task_cascade(
                     kwargs["extra_parameters"],
                     cwd=kwargs["cwd"],
                 )
+                # Placement of a lib0 attack file runs here only (not at
+                # the tier's admission sites): a clean base with no single
+                # place is refused before any provider call.
+                try:
+                    breach_workflow.validate_lib0_breach_placement(
+                        tier_workflow._tier_breach_language(
+                            instance_corpus.latest_spec(), None,
+                            kwargs["extra_parameters"],
+                        ),
+                        kwargs["extra_parameters"]["deepswe_metadata"],
+                    )
+                except (OSError, RuntimeError) as exc:
+                    # A placement exec could not run (not started, no Docker
+                    # client, or one of the exec supervisor's own verdicts):
+                    # nothing about the task was judged.
+                    summary.update({
+                        "rc": 2,
+                        "cascade_status": "failed",
+                        "authoring_status": "failed",
+                        "status": "setup_failed",
+                        "failure_phase": "breach_admission",
+                        "failure_kind": "dev_verify_unavailable",
+                        "error": (
+                            "lib0 attack file cannot be placed from the clean "
+                            "base before provider invocation: "
+                            f"{type(exc).__name__}: {exc}"
+                        )[:2000],
+                    })
+                    logger.warning(
+                        "deepswe: task %s lib0 placement unavailable (%s); "
+                        "skipping Architect",
+                        inst.task_id,
+                        exc,
+                    )
+                    return summary
             except ValueError as exc:
                 summary.update({
                     "rc": 2,

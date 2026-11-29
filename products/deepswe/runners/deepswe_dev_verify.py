@@ -96,11 +96,12 @@ import logging
 import math
 import posixpath
 import re
+import secrets
 import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -136,8 +137,13 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     TestOutcome,
     baseline_identity,
     cached_baseline_outcome,
+    compare_lib0_breach_outcomes,
     compare_outcomes,
     lib0_frame_modules,
+    lib0_frame_tests,
+    lib0_single_skipped,
+    lib0_skipped_attack_outcome,
+    merge_lib0_frames,
     parse_test_outcome,
     strict_tap_test_records,
 )
@@ -364,12 +370,429 @@ _LIB0_FILE_HARNESS = (
 # chosen.
 _LIB0_EXPORT_CHECK = _LIB0_LOAD_FILE + "process.exit(0)"
 
+# The adversarial phase's attack file of a lib0 project.  The suite runs
+# only the modules its entry imports and the entry is never edited, so the
+# phase's gate is the suite and ``_LIB0_ATTACK_FRAME_HARNESS`` over the
+# attack file alone (two frames), and one attack is observed by
+# ``_LIB0_EXPORT_HARNESS``: lib0's ``runTests`` called with that one module
+# and that one export, after which the harness writes the runner's marker
+# for that export to stderr.  Both load the file as ``_LIB0_FILE_HARNESS``
+# does, except that the package entry imported first is the file URL the
+# clean base resolves for its own package (``_lib0_base_entry``), passed as
+# an argument: the candidate's package.json is not read.  An export of
+# another name, or a file that exports no test, exits with its own status and
+# writes no marker.
+#
+# What an observation proves, and what it does not: every module the attack
+# file loads (the project's source, node_modules, lib0/testing itself, which
+# is the candidate checkout's own copy, and the package entry) runs in the
+# harness's process and can rewrite its output, its marker and its exit
+# status, or read the marker (/proc) and print it.  The harness keeps
+# ``writeSync`` and ``process.exit`` from before any of them loads, which does
+# not close this.  An observation therefore shows only that the process the
+# runner started for one export printed one lib0 frame of that one test of
+# the attack file with the runner's marker and a status agreeing with it;
+# it binds that output to the harness, not to an untampered runner.  The
+# five package runners share this limit: their reporters run in the
+# candidate's node_modules too.
+#
+# Weaker than the five package runners, each in one sentence:
+# - After the phase no later gate runs the attack file: the suite never
+#   imports it and the two-frame gate exists only while breach observations
+#   are on.
+# - The gate's attack frame, like the suite, is output the candidate can
+#   forge (the attack file or code it imports can print a passing frame);
+#   only the observation binds each attack.
+# - An export that matches no attack id runs in the attack frame and is
+#   counted there as an expected attack test; only the observation of each
+#   attack's own export catches a misnamed one (``runner_error``).
+# - An attack frame whose tests are all skipped is read by
+#   ``lib0_skipped_attack_outcome``, not by the strict parser (which holds a
+#   frame without a run test vacuous); its N skipped tests give rc 1, as
+#   for the five runners.
+_LIB0_NO_SUCH_EXPORT = 76
+_LIB0_ATTACK_LOAD = (
+    'const { writeSync } = await import("node:fs"); '
+    "const exit = process.exit.bind(process); "
+    "const [, file, entry, name, marker] = process.argv; "
+    "process.argv.splice(2); "
+    'const { pathToFileURL } = await import("node:url"); '
+    'const { runTests } = await import("lib0/testing"); '
+    "if (entry) await import(entry); "
+    "const tests = await import(pathToFileURL(file).href); "
+    "if (!Object.keys(tests).some(key => "
+    'key.startsWith("test") || key.startsWith("benchmark"))) { '
+    'writeSync(2, file + " exports no test* or benchmark* name\\n"); '
+    f"exit({_LIB0_NOT_A_TEST_MODULE}); }} "
+)
+_LIB0_ATTACK_FRAME_HARNESS = (
+    _LIB0_ATTACK_LOAD + "exit((await runTests({ [file]: tests })) ? 0 : 1)"
+)
+_LIB0_EXPORT_HARNESS = (
+    _LIB0_ATTACK_LOAD
+    + 'if (typeof tests[name] !== "function") { '
+    + 'writeSync(2, file + " has no test export " + name + "\\n"); '
+    + f"exit({_LIB0_NO_SUCH_EXPORT}); }} "
+    + "const passed = await runTests({ [file]: { [name]: tests[name] } }); "
+    + 'writeSync(2, marker + " " + name + " " '
+    + '+ (passed ? "passed" : "failed") + "\\n"); '
+    + "exit(passed ? 0 : 1)"
+)
+# Run in the clean-base container from the attack file's package directory:
+# the file URL of the package's own entry (the condition of
+# ``_LIB0_LOAD_FILE``), or nothing.
+_LIB0_ENTRY_RESOLVE = (
+    'import { readFileSync } from "node:fs"; '
+    "let pkg = {}; "
+    'try { pkg = JSON.parse(readFileSync("package.json", "utf8")); } '
+    "catch { pkg = {}; } "
+    "const entry = pkg.exports; "
+    'if (typeof pkg.name === "string" && (typeof entry === "string" || '
+    '(entry !== null && typeof entry === "object" && !Array.isArray(entry) '
+    '&& ("." in entry || Object.keys(entry).some(key => !key.startsWith("."))'
+    ")))) process.stdout.write(String(import.meta.resolve(pkg.name)));"
+)
+_LIB0_ENTRY_URL_RE = re.compile(r"file:///app/[^\s\\]+")
+# An attack file never runs lib0 itself (its export would run outside the
+# harness).  This check is lexical: the runner's name in the file's code,
+# comments and string and template text left out, makes each attack a
+# ``runner_error`` with that reason, which the Test Author can repair.  It is
+# not what binds an attack: a call through a computed name, or from a module
+# the file imports, passes it, and the observation's rule (exactly one test
+# of that export, the runner's marker, a status agreeing with the frame) is
+# what refuses such a run.
+_LIB0_RUNNER_NAME_RE = re.compile(r"\brunTests\b")
+
+
+def lib0_attack_exports(
+    attack_ids: object,
+) -> tuple[tuple[str, str, str], ...]:
+    """Return ``(attack_id, export, lib0 name)`` for each attack, one to one.
+
+    The export is ``testBreach`` and the ASCII words of the attack id, each
+    with its first letter upper-cased; the lib0 name is the name lib0's
+    ``runTests`` prints for it.  Two attack ids that give one export are
+    refused.
+    """
+
+    from crucible.common.runners.observations import canonical_attack_test_ids
+
+    owners: dict[str, str] = {}
+    exports: list[tuple[str, str, str]] = []
+    for attack_id, _test_id in canonical_attack_test_ids(
+        attack_ids, "javascript",
+    ):
+        words = re.findall(r"[A-Za-z0-9]+", attack_id)
+        if not words:
+            raise ValueError(
+                f"lib0 attack id has no ASCII identifier content: {attack_id!r}"
+            )
+        export = "testBreach" + "".join(
+            word[:1].upper() + word[1:] for word in words
+        )
+        prior = owners.setdefault(export, attack_id)
+        if prior != attack_id:
+            raise ValueError(
+                "lib0 attack ids give one test export: "
+                f"{prior!r} and {attack_id!r} -> {export!r}"
+            )
+        # lib0's fromCamelCase over the name after its ``test`` prefix.
+        name = re.sub(
+            r"[A-Z]", lambda match: " " + match.group(0).lower(), export[4:],
+        ).lstrip()
+        exports.append((attack_id, export, name))
+    return tuple(exports)
+
+
+def _lib0_base_package(
+    metadata: dict[str, Any],
+    test_file: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[str, str]:
+    """Return the clean-base container and the attack file's package dir.
+
+    Both are read from the clean base, never from the candidate checkout.
+    """
+
+    baseline = metadata.get("baseline_container_id")
+    if (
+        not isinstance(baseline, str)
+        or _CONTAINER_REFERENCE_RE.fullmatch(baseline) is None
+        or baseline == metadata.get("container_id")
+    ):
+        raise ValueError(
+            "a lib0 attack file is gated and observed only beside a "
+            "clean-base container"
+        )
+    return baseline, _nearest_javascript_package_dir(
+        baseline, test_file, deadline=deadline,
+    )
+
+
+def _lib0_base_entry(
+    baseline: str,
+    workdir: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> str:
+    """Return the file URL of the clean base's package entry, or ``""``.
+
+    Resolved by node in the clean-base container from the package directory,
+    so the candidate's package.json never chooses what the attack harnesses
+    import first.
+    """
+
+    rc, stdout, stderr = _run_started_docker_exec(
+        baseline,
+        f"cd {shlex.quote(workdir)} && "
+        + " ".join(
+            shlex.quote(arg)
+            for arg in ("node", "--input-type=module", "--eval", _LIB0_ENTRY_RESOLVE)
+        ),
+        timeout=60,
+        deadline=deadline,
+    )
+    entry = stdout.strip()
+    if rc != 0 or (
+        entry
+        and (
+            _LIB0_ENTRY_URL_RE.fullmatch(entry) is None
+            or ".." in entry.split("/")
+        )
+    ):
+        raise ValueError(
+            "the clean base's lib0 package entry cannot be resolved: "
+            f"rc={rc}, entry={entry[:200]!r}, stderr={stderr[-300:]!r}"
+        )
+    return entry
+
+
+def _javascript_code_text(source: str) -> str:
+    """Return ``source`` with comments, string, template and regex text blanked.
+
+    Lexical only and best effort: the expressions of a template literal are
+    kept, and a ``/`` after an operator, an opening bracket, a separator or
+    ``return`` (or at the start) opens a regular-expression literal.  Any
+    other ``/`` is a division, so a construct this reading does not know can
+    shift it either way; the observation's rule binds an attack, not this.
+    """
+
+    out: list[str] = []
+    index, length = 0, len(source)
+    depth = 0
+    templates: list[int] = []
+    # The last code token's kind: "" (none yet or an operator, where a
+    # ``/`` opens a regex) or "operand" (where it divides).
+    last = ""
+    while index < length:
+        char = source[index]
+        pair = source[index:index + 2]
+        if char == "/" and pair not in {"//", "/*"} and last != "operand":
+            index += 1
+            in_class = False
+            while index < length and source[index] != "\n":
+                if source[index] == "\\":
+                    index += 2
+                    continue
+                if source[index] == "[":
+                    in_class = True
+                elif source[index] == "]":
+                    in_class = False
+                elif source[index] == "/" and not in_class:
+                    break
+                index += 1
+            index += 1
+            out.append(" ")
+            last = "operand"
+            continue
+        if pair == "//":
+            end = source.find("\n", index)
+            index = length if end < 0 else end
+            out.append(" ")
+            continue
+        if pair == "/*":
+            end = source.find("*/", index + 2)
+            index = length if end < 0 else end + 2
+            out.append(" ")
+            continue
+        if char in {"'", '"'}:
+            index += 1
+            while index < length and source[index] not in {char, "\n"}:
+                index += 2 if source[index] == "\\" else 1
+            index += 1
+            out.append(" ")
+            last = "operand"
+            continue
+        if char == "`" or (char == "}" and templates and templates[-1] == depth):
+            if char == "}":
+                templates.pop()
+            index += 1
+            while index < length:
+                if source[index] == "\\":
+                    index += 2
+                elif source[index] == "`":
+                    index += 1
+                    break
+                elif source.startswith("${", index):
+                    templates.append(depth)
+                    index += 2
+                    break
+                else:
+                    index += 1
+            # A closed template is an operand; ``${`` opens an expression.
+            last = "operand" if source[index - 1] == "`" else ""
+            out.append(" ")
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        if char.isalnum() or char in "_$)]":
+            last = "operand"
+        elif not char.isspace():
+            last = ""
+        out.append(char)
+        index += 1
+        if last == "operand" and source.endswith("return", 0, index) and (
+            index == 6 or not (
+                source[index - 7].isalnum() or source[index - 7] in "_$"
+            )
+        ):
+            last = ""
+    return "".join(out)
+
+
+def _lib0_attack_preflight(
+    container_id: str,
+    test_file: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> str:
+    """Refuse a missing attack file; return why its code calls lib0's runner.
+
+    The reason is ``""`` when the file's code (comments and string text left
+    out) does not name ``runTests``; see ``_LIB0_RUNNER_NAME_RE``.
+    """
+
+    rc, stdout, stderr = _run_started_docker_exec(
+        container_id,
+        f"cat {shlex.quote(posixpath.join(_CONTAINER_WORKSPACE, test_file))}",
+        timeout=30,
+        deadline=deadline,
+    )
+    if rc != 0:
+        raise ValueError(
+            f"lib0 attack file cannot be read: file={test_file!r}, rc={rc}, "
+            f"stderr={stderr[-500:]!r}"
+        )
+    if _LIB0_RUNNER_NAME_RE.search(_javascript_code_text(stdout)) is None:
+        return ""
+    return (
+        "the attack file calls the runner (runTests) itself; the harness "
+        "alone runs its exports"
+    )
+
+
+def lib0_breach_test_path(
+    metadata: dict[str, Any],
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> str:
+    """Return the attack file of a lib0 project, relative to ``/app``.
+
+    It lies in the directory of the clean base's suite entry and is named
+    ``breach`` with the one compound suffix (``.tests.js`` for yjs) of the
+    modules that entry imports from its own directory.  Everything is read
+    in the clean-base container; the file must be absent there.  An exec
+    that could not run raises ``RuntimeError`` (see
+    ``_run_placement_docker_exec``); only what the clean base holds is
+    refused with ``ValueError``.
+    """
+
+    baseline = metadata.get("baseline_container_id")
+    if not isinstance(baseline, str) or not baseline:
+        raise ValueError(
+            "a lib0 attack file is placed only from a clean-base container"
+        )
+    suite = (
+        str(metadata.get("dev_verify_command") or "").strip()
+        or _LANG_TO_COMMAND["javascript"]
+    )
+    entry = _lib0_suite_entry(
+        baseline, suite, deadline=deadline, run=_run_placement_docker_exec,
+    )
+    if entry is None or not entry.startswith(_CONTAINER_WORKSPACE + "/"):
+        raise ValueError("the clean base's lib0 suite entry cannot be resolved")
+    rc, text, _stderr = _run_placement_docker_exec(
+        baseline, f"cat {shlex.quote(entry)}", timeout=30, deadline=deadline,
+    )
+    if rc != 0:
+        raise ValueError(f"the clean base's lib0 suite entry is unreadable: {entry!r}")
+    suffixes = {
+        "." + ".".join(parts[-2:])
+        for specifier in re.findall(
+            r"""\b(?:import|export)\b[^'"`;]*?['"]\./([^'"/]+)['"]""", text,
+        )
+        if len(parts := specifier.split(".")) >= 3 and all(parts)
+    }
+    if len(suffixes) != 1:
+        raise ValueError(
+            "the clean base's lib0 suite entry imports no test modules of one "
+            f"naming: suffixes={sorted(suffixes)!r}"
+        )
+    path = posixpath.join(
+        posixpath.dirname(entry), "breach" + next(iter(suffixes)),
+    )
+    relative = posixpath.relpath(path, _CONTAINER_WORKSPACE)
+    if _declared_container_path_state(
+        baseline, relative, deadline=deadline, run=_run_placement_docker_exec,
+    ) != "absent":
+        raise ValueError(f"lib0 attack file exists at the clean base: {relative!r}")
+    return relative
+
+
+# Statuses that say a placement exec itself failed, not what the clean base
+# holds: the exec supervisor's own verdicts (the command's process was
+# signalled, 120; the window closed, 124; descendants were left behind, 125;
+# no usable containment) and no Docker client (127).  A not-started exec
+# already raises.
+_PLACEMENT_INFRASTRUCTURE_RCS = frozenset(
+    {120, 124, 125, 127, CONTAINMENT_UNUSABLE_RC}
+)
+
+
+def _run_placement_docker_exec(
+    container_id: str,
+    command: str,
+    *,
+    timeout: float = _DEV_VERIFY_TIMEOUT_SEC,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[int, str, str]:
+    """Run one exec of the lib0 placement; raise when it could not run.
+
+    The placement reads facts of the clean base, so a status in
+    ``_PLACEMENT_INFRASTRUCTURE_RCS`` raises ``RuntimeError`` instead of
+    being read as one.  The gate's own reads keep ``_run_started_docker_exec``.
+    """
+
+    rc, stdout, stderr = _run_started_docker_exec(
+        container_id, command, timeout=timeout, deadline=deadline,
+    )
+    if rc in _PLACEMENT_INFRASTRUCTURE_RCS:
+        raise RuntimeError(
+            f"lib0 placement exec could not run: rc={rc}, "
+            f"stderr={(stdout + stderr).strip()[-300:]!r}"
+        )
+    return rc, stdout, stderr
+
 
 def _lib0_suite_entry(
     container_id: str,
     suite: str,
     *,
     deadline: _RunnerDeadline | None = None,
+    run: Callable[..., tuple[int, str, str]] | None = None,
 ) -> str | None:
     """Return the absolute path of the one file the suite command runs.
 
@@ -378,7 +801,8 @@ def _lib0_suite_entry(
     from the directory the command changes to.  Anything else resolves to
     no entry, and no file is probed as the entry.  The caller reads it from
     the clean-base container, so a candidate's change to its ``test``
-    script does not decide which file the suite probes.
+    script does not decide which file the suite probes.  ``run`` is the
+    exec (the gate's by default; the placement passes its own).
     """
 
     try:
@@ -415,7 +839,7 @@ def _lib0_suite_entry(
     )
     if runs_npm_test:
         package_json = posixpath.join(base, "package.json")
-        rc, stdout, _stderr = _run_started_docker_exec(
+        rc, stdout, _stderr = (run or _run_started_docker_exec)(
             container_id,
             f"cat {shlex.quote(package_json)}",
             timeout=30,
@@ -481,7 +905,9 @@ def _lib0_harness_module(command: str) -> str | None:
     except ValueError:
         return None
     for index, word in enumerate(words[:-2]):
-        if word == "--eval" and words[index + 1] == _LIB0_FILE_HARNESS:
+        if word == "--eval" and words[index + 1] in {
+            _LIB0_FILE_HARNESS, _LIB0_ATTACK_FRAME_HARNESS,
+        }:
             return words[index + 2]
     return None
 
@@ -730,8 +1156,12 @@ def _declared_container_path_state(
     test_file: str,
     *,
     deadline: _RunnerDeadline | None = None,
+    run: Callable[..., tuple[int, str, str]] | None = None,
 ) -> str:
-    """Return ``safe``/``absent`` or reject an unsafe ``/app`` path."""
+    """Return ``safe``/``absent`` or reject an unsafe ``/app`` path.
+
+    ``run`` is the exec (the gate's by default; the placement passes its own).
+    """
 
     absolute = (PurePosixPath("/app") / PurePosixPath(test_file)).as_posix()
     quoted = shlex.quote(absolute)
@@ -745,7 +1175,7 @@ def _declared_container_path_state(
         '[ "$resolved" = "$candidate" ] || exit 44; '
         'printf "safe\\n"'
     )
-    rc, stdout, stderr = _run_started_docker_exec(
+    rc, stdout, stderr = (run or _run_started_docker_exec)(
         container_id,
         command,
         timeout=30,
@@ -1966,11 +2396,19 @@ def _javascript_package_prefix(configured_command: str) -> tuple[str, ...]:
     return ("npx", "--no-install")
 
 
+# The suite parser the clean preflight recorded for the task (the key breach
+# admission reads, ``workflows.breach.DEEPSWE_CLEAN_PARSER_KIND_KEY``).
+CLEAN_PARSER_KIND_KEY = "dev_verify_clean_parser_kind"
+
+
 # Suite parsers with a strict exact-probe adapter for one JS/TS test file.
-# Breach admission reads the same set before any provider call.
+# Breach admission reads the same set before any provider call.  lib0's
+# adapter is a plain ``node`` harness, which cannot import a TypeScript file:
+# it is admitted for JavaScript only (``JAVASCRIPT_ONLY_PARSER_KINDS``).
 EXACT_JAVASCRIPT_PARSER_KINDS = frozenset({
-    "jest", "vitest", "mocha", "node-tap", "ava-tap",
+    "jest", "vitest", "mocha", "node-tap", "ava-tap", "lib0",
 })
+JAVASCRIPT_ONLY_PARSER_KINDS = frozenset({"lib0"})
 
 
 def _javascript_probe_context(
@@ -1984,7 +2422,8 @@ def _javascript_probe_context(
 ) -> tuple[str, tuple[str, ...], str, str]:
     """Resolve one runner-owned package context for an exact JS/TS file."""
 
-    if parser_kind not in EXACT_JAVASCRIPT_PARSER_KINDS:
+    # lib0 has no package runner here: its harness is chosen before this.
+    if parser_kind not in EXACT_JAVASCRIPT_PARSER_KINDS - {"lib0"}:
         raise ValueError(
             "JavaScript/TypeScript exact verification requires a strict "
             "Jest, Vitest, Mocha, node:test, or AVA TAP adapter; "
@@ -2056,6 +2495,19 @@ def _javascript_exact_observations(
     path = PurePosixPath(test_file)
     if path.is_absolute() or ".." in path.parts:
         raise ValueError("breach_test_file must be relative to /app")
+    # The lib0 observer is chosen by the clean base's parser only: a
+    # candidate whose own output reads as lib0 keeps the refusal below.
+    if (
+        (parameters.get("deepswe_metadata") or {}).get(CLEAN_PARSER_KIND_KEY)
+        == "lib0"
+    ):
+        return _lib0_exact_observations(
+            container_id,
+            parameters,
+            language=language,
+            test_file=test_file,
+            deadline=deadline,
+        )
     identities = canonical_attack_test_ids(
         parameters.get("breach_attack_ids"), language
     )
@@ -2192,6 +2644,176 @@ def _javascript_exact_observations(
             "id": f"{test_file}::{test_id}",
             "status": status,
             "line": line,
+        })
+    return observations
+
+
+def _lib0_attack_frame(
+    container_id: str,
+    metadata: dict[str, Any],
+    test_file: object,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[int, str, str, TestOutcome]:
+    """Run the attack file alone under the attack harness; parse its frame.
+
+    The harness, its package directory and its package entry are the
+    runner's and the clean base's; the frame must be lib0's, valid, and name
+    the attack file's tests only.  A frame of skipped tests of the attack
+    file only (which the strict parser holds vacuous) is read as those N
+    skipped tests, so the gate is regressed (rc 1) as for the five package
+    runners, not structurally invalid.  Returns the process status, its
+    output and the outcome.
+    """
+
+    if (
+        not isinstance(test_file, str)
+        or not test_file
+        or PurePosixPath(test_file).is_absolute()
+        or ".." in PurePosixPath(test_file).parts
+    ):
+        raise ValueError("breach_test_file must be relative to /app")
+    baseline, workdir = _lib0_base_package(
+        metadata, test_file, deadline=deadline,
+    )
+    entry = _lib0_base_entry(baseline, workdir, deadline=deadline)
+    relative = _relative_javascript_test_file(test_file, workdir)
+    runner_call = _lib0_attack_preflight(container_id, test_file, deadline=deadline)
+    if runner_call:
+        # The observation reports it per attack; the frame is not run.
+        raise ValueError(f"{runner_call}: file={test_file!r}")
+    command = f"cd {shlex.quote(workdir)} && " + " ".join(
+        shlex.quote(arg)
+        for arg in (
+            "node", "--input-type=module", "--eval", _LIB0_ATTACK_FRAME_HARNESS,
+            relative, entry,
+        )
+    )
+    rc, stdout, stderr = _run_docker_exec(
+        container_id, command, deadline=deadline,
+    )
+    parsed = _parse_declared_probe_outcome(
+        command,
+        language="javascript",
+        parser_kind="lib0",
+        actual_returncode=rc,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    if not parsed.structurally_valid and rc == 0:
+        skipped = lib0_skipped_attack_outcome(stdout, stderr, relative)
+        if skipped is not None:
+            parsed = skipped
+    return rc, stdout, stderr, parsed
+
+
+def _lib0_exact_observations(
+    container_id: str,
+    parameters: dict[str, Any],
+    *,
+    language: str,
+    test_file: str,
+    deadline: _RunnerDeadline | None = None,
+) -> list[dict[str, str]]:
+    """Observe each attack export of a lib0 attack file alone.
+
+    lib0 selects no test by name: the harness passes ``runTests`` exactly
+    one module holding exactly one export.  An attack is ``passed`` or
+    ``failed`` only when the frame on stdout names exactly one test, it is
+    that export of the attack file, the process status agrees with the frame
+    and stderr holds exactly one line with the runner's marker for that
+    export and that result (the order of stdout and stderr is not checked);
+    a skipped test is ``not_observed``.  What this proves is stated above
+    ``_LIB0_NO_SUCH_EXPORT``: the output of the process the runner started,
+    not an untampered lib0.  Weaker than the five package runners: lib0 has
+    no structured report, so the frame is the text the process printed.
+    """
+
+    if language != "javascript":
+        raise ValueError(
+            "lib0 exact observation is JavaScript only; "
+            f"language={language!r}"
+        )
+    exports = lib0_attack_exports(parameters.get("breach_attack_ids"))
+    metadata = parameters.get("deepswe_metadata") or {}
+    baseline, workdir = _lib0_base_package(
+        metadata, test_file, deadline=deadline,
+    )
+    entry = _lib0_base_entry(baseline, workdir, deadline=deadline)
+    relative = _relative_javascript_test_file(test_file, workdir)
+    runner_call = _lib0_attack_preflight(container_id, test_file, deadline=deadline)
+    observations: list[dict[str, str]] = []
+    for attack_id, export, name in exports:
+        if runner_call:
+            # A runner error of each attack, as the five tools report a test
+            # file that cannot run: the Test Author's repair receives it.
+            observations.append({
+                "language": language,
+                "id": f"{test_file}::{attack_id}",
+                "status": "runner_error",
+                "line": f"{relative}: {name} ({export}, {runner_call})",
+            })
+            continue
+        # The marker is an argument: the contained exec feeds no standard
+        # input, so it cannot be passed there.  Spliced out of process.argv,
+        # it stays readable in /proc/self/cmdline (and in the bash -c line
+        # of the exec); code the attack file loads can read it there, which
+        # is inside the in-process limit stated above _LIB0_NO_SUCH_EXPORT.
+        marker = "crucible-lib0-observed-" + secrets.token_hex(16)
+        command = f"cd {shlex.quote(workdir)} && " + " ".join(
+            shlex.quote(arg)
+            for arg in (
+                "node", "--input-type=module", "--eval",
+                _LIB0_EXPORT_HARNESS, relative, entry, export, marker,
+            )
+        )
+        rc, stdout, stderr = _run_started_docker_exec(
+            container_id, command, deadline=deadline,
+        )
+        parsed = parse_test_outcome(
+            language="javascript",
+            command=command,
+            actual_returncode=rc,
+            stdout=stdout,
+            stderr=stderr,
+            parser_hint="lib0",
+        )
+        summary = dict(parsed.summary)
+        tests = lib0_frame_tests(stdout)
+        markers = [
+            line.strip() for line in stderr.splitlines()
+            if line.strip().startswith(marker)
+        ]
+        status = "runner_error"
+        if rc == 0 and lib0_single_skipped(stdout, relative, name):
+            # The strict parser holds a frame of one skipped test vacuous.
+            status, reason = "not_observed", "skipped"
+        elif not parsed.structurally_valid:
+            reason = parsed.structural_error or "invalid lib0 frame"
+        elif tests != ((relative, name),):
+            reason = f"frame is not one test {relative}: {name}; tests={tests[:3]!r}"
+        elif summary.get("tests_passed", 0) == 1 and rc == 0:
+            status, reason = "passed", "Success"
+        elif summary.get("tests_failed", 0) == 1 and rc == 1:
+            status, reason = "failed", "Failure"
+        else:
+            reason = "frame disagrees with process status"
+        expected_marker = (
+            f"{marker} {export} {'failed' if status == 'failed' else 'passed'}"
+        )
+        if status != "runner_error" and markers != [expected_marker]:
+            status = "runner_error"
+            reason = "the harness did not end with its marker for this export"
+        observations.append({
+            "language": language,
+            "id": f"{test_file}::{attack_id}",
+            "status": status,
+            "line": (
+                f"{relative}: {name} ({export}, {reason}, rc={rc}, "
+                f"stderr={stderr[-300:]!r})"
+                if status == "runner_error"
+                else f"{relative}: {name} ({export}, {reason})"
+            ),
         })
     return observations
 
@@ -3005,6 +3627,13 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
     # Recorded paths that do not exist now can only be created by the
     # commands of this invocation; those are removed again after them.
     restorable_paths: tuple[str, ...] = ()
+    # A lib0 project's breach gate (read from the clean preflight's parser).
+    lib0_gate = (
+        breach_observations
+        and language == "javascript"
+        and metadata.get(CLEAN_PARSER_KIND_KEY) == "lib0"
+    )
+    lib0_attack: tuple[int, str, str, TestOutcome] | None = None
     try:
         if gate_created_paths:
             try:
@@ -3033,6 +3662,58 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             command,
             deadline=deadline,
         )
+        if lib0_gate and rc not in {
+            124, CONTAINMENT_NOT_STARTED_RC, CONTAINMENT_UNUSABLE_RC,
+        }:
+            # The suite never imports the attack file: the phase's gate is
+            # the suite and the attack file alone under the runner's
+            # harness, as two frames.  The suite above is the candidate's
+            # own npm in the candidate's checkout, as in every JavaScript
+            # gate; the harness and its package directory are the runner's
+            # and the clean base's.
+            try:
+                attack_rc, attack_stdout, attack_stderr, attack_outcome = (
+                    _lib0_attack_frame(
+                        str(container_id),
+                        metadata,
+                        parameters.get("breach_test_file"),
+                        deadline=deadline,
+                    )
+                )
+            except _ContainedCommandNotStarted as exc:
+                rc, exec_stdout, exec_stderr = (
+                    CONTAINMENT_NOT_STARTED_RC, "", str(exc),
+                )
+            except _RunnerDeadlineExceeded as exc:
+                attack_rc, attack_stdout, attack_stderr = 124, "", str(exc)
+            except ValueError as exc:
+                attack_rc, attack_stdout, attack_stderr = 2, "", str(exc)
+                attack_outcome = _invalid_baseline_outcome(
+                    "lib0", f"lib0 attack frame refused: {exc}",
+                )
+            if rc not in {
+                CONTAINMENT_NOT_STARTED_RC, CONTAINMENT_UNUSABLE_RC,
+            } and attack_rc == 124:
+                # An attack that never returns is the gate command timing
+                # out, as it is when the five package runners run the
+                # attack inside the suite: the gate keeps rc 124 and is
+                # judged, not unavailable.
+                rc = 124
+                attack_outcome = _invalid_baseline_outcome(
+                    "lib0", "lib0 attack frame timed out",
+                )
+            if rc in {CONTAINMENT_NOT_STARTED_RC, CONTAINMENT_UNUSABLE_RC}:
+                pass
+            elif attack_rc in {
+                CONTAINMENT_NOT_STARTED_RC, CONTAINMENT_UNUSABLE_RC,
+            }:
+                rc, exec_stdout, exec_stderr = (
+                    attack_rc, attack_stdout, attack_stderr,
+                )
+            else:
+                lib0_attack = (
+                    attack_rc, attack_stdout, attack_stderr, attack_outcome,
+                )
     except _RunnerDeadlineExceeded as exc:
         _emit_kpi(
             stdout,
@@ -3121,6 +3802,15 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         stderr=exec_stderr,
         parser_hint=parser_hint,
     )
+    lib0_frames: tuple[TestOutcome, TestOutcome] | None = None
+    if lib0_attack is not None:
+        attack_rc, attack_stdout, attack_stderr, attack_outcome = lib0_attack
+        lib0_frames = (candidate, attack_outcome)
+        candidate = merge_lib0_frames(candidate, attack_outcome)
+        combined += (
+            f"\n[crucible lib0 attack frame rc={attack_rc}]\n"
+            + attack_stdout + attack_stderr
+        )
     clean_probe = metadata.get("dev_verify_clean_probe") is True
     proven_clean_flags = _validated_clean_infrastructure_flags(
         metadata,
@@ -3232,6 +3922,18 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                         baseline_outcome.returncode
                         if baseline_outcome is not None else None
                     ),
+                )
+            elif lib0_frames is not None:
+                # The expected attack tests are counted against the attack
+                # frame, the clean base's against the suite.
+                comparison = compare_lib0_breach_outcomes(
+                    *lib0_frames,
+                    baseline_outcome,
+                    expected_extra_tests=(
+                        _expected_breach_test_delta(parameters)
+                    ),
+                    cache_hit=cache_hit,
+                    cache_key=cache_key,
                 )
             else:
                 comparison = compare_outcomes(
