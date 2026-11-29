@@ -1,0 +1,6 @@
+[1/2] tests/breach.tests.js: breach c r d t merge
+Skipped: breach c r d t merge
+[2/2] tests/breach.tests.js: breach issue2 map
+Skipped: breach issue2 map
+
+All tests successful! in 1.53ms

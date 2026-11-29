@@ -14,7 +14,7 @@ sidecars so their tool-consumed bytes remain intact.
 The captured upstream SWE-bench material in
 `products/swebench/tests/fixtures/harness_outputs/` retains its original
 third-party copyrights and license terms. The captured yjs test output in
-`tests/fixtures/deepswe_lib0_yjs_*.stdout` keeps yjs's MIT copyright notice
+`tests/fixtures/deepswe_lib0_yjs_*` keeps yjs's MIT copyright notice
 in its `.license` sidecars; the captured kea and pest test output in
 `tests/fixtures/deepswe_jest_kea_*` and `tests/fixtures/deepswe_libtest_pest_*`
 keeps kea's and pest's in the same way. The Whact notices do not replace

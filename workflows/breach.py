@@ -2638,18 +2638,24 @@ def validate_breach_admission(
     ):
         from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
             EXACT_JAVASCRIPT_PARSER_KINDS,
+            JAVASCRIPT_ONLY_PARSER_KINDS,
         )
 
         parser_kind = deepswe_metadata[DEEPSWE_CLEAN_PARSER_KIND_KEY]
         if (
             not isinstance(parser_kind, str)
             or parser_kind not in EXACT_JAVASCRIPT_PARSER_KINDS
+            or (
+                language == "typescript"
+                and parser_kind in JAVASCRIPT_ONLY_PARSER_KINDS
+            )
         ):
             raise ValueError(
                 "JavaScript/TypeScript breach requires a suite read by a "
                 "strict exact-probe adapter "
-                f"{sorted(EXACT_JAVASCRIPT_PARSER_KINDS)!r}; the clean "
-                f"preflight recorded parser={parser_kind!r}"
+                f"{sorted(EXACT_JAVASCRIPT_PARSER_KINDS)!r} (of which "
+                f"{sorted(JAVASCRIPT_ONLY_PARSER_KINDS)!r} for JavaScript "
+                f"only); the clean preflight recorded parser={parser_kind!r}"
             )
     if language == "rust":
         rust_selection()
@@ -2660,6 +2666,30 @@ def validate_breach_admission(
             gate=gate,
             deepswe_metadata=deepswe_metadata,
         )
+
+
+def validate_lib0_breach_placement(
+    language: str,
+    deepswe_metadata: dict | None,
+) -> None:
+    """Place a lib0 attack file from the clean base, before Architect only.
+
+    Moved out of ``validate_breach_admission``: it runs execs in the
+    clean-base container, so DeepSWE asks it once before any provider call;
+    Tier's breach target prediction places the file again and maps a failure
+    to its inconclusive result.  A clean base with no single place is
+    refused with ``ValueError``; an exec that could not run (not started,
+    no Docker client, or one of the exec supervisor's own verdicts)
+    propagates as ``RuntimeError`` (or ``OSError``), an infrastructure stop
+    rather than a refusal.
+    """
+    if deepswe_metadata is None or not _lib0_breach(language, deepswe_metadata):
+        return
+    from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+        lib0_breach_test_path,
+    )
+
+    lib0_breach_test_path(deepswe_metadata)
 
 
 # ----------------------------------------------------------------------
@@ -3194,6 +3224,16 @@ def _first_source_dir(diff_files: tuple[str, ...], exts: tuple[str, ...]) -> str
     return None
 
 
+def _lib0_breach(language: str, deepswe_metadata: object) -> bool:
+    """True for a JavaScript task whose clean preflight read lib0 output."""
+
+    return (
+        language == "javascript"
+        and isinstance(deepswe_metadata, dict)
+        and deepswe_metadata.get(DEEPSWE_CLEAN_PARSER_KIND_KEY) == "lib0"
+    )
+
+
 def _resolve_test_file(
     cwd: str,
     breach_tests_arg: "Path | None",
@@ -3201,6 +3241,7 @@ def _resolve_test_file(
     language: str = "python",
     diff_files: tuple[str, ...] = (),
     rust_crate: str | None = None,
+    deepswe_metadata: dict | None = None,
 ) -> Path:
     """Resolve the per-run breach test file path, anchored at cwd.
 
@@ -3272,6 +3313,17 @@ def _resolve_test_file(
         d = _first_source_dir(diff_files, (".go",))
         base = Path(cwd) if not d else Path(cwd) / d
         return base / "breach_test.go"
+
+    if _lib0_breach(language, deepswe_metadata):
+        # lib0 discovers no file: the attack file is the runner's path beside
+        # the clean base's suite entry, read in the clean-base container, and
+        # the entry is never edited to import it (the gate runs it alone).
+        from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+            lib0_breach_test_path,
+        )
+
+        assert deepswe_metadata is not None
+        return Path(cwd) / lib0_breach_test_path(deepswe_metadata)
 
     if language in ("typescript", "javascript"):
         ext = "ts" if language == "typescript" else "js"
@@ -3772,6 +3824,7 @@ def _prepare_breach_execution(
         language=breach_language,
         diff_files=diff_files,
         rust_crate=rust_selection.crate,
+        deepswe_metadata=deepswe_metadata,
     )
     try:
         test_file_rel = (
@@ -5686,6 +5739,33 @@ def _attack_entailment_response_contract_errors(
     return tuple(dict.fromkeys((*candidate_errors, *ledger)))
 
 
+def _validate_round_attack_identities(
+    attack_ids: list[str], language: str, *, lib0: bool,
+) -> None:
+    """Refuse a round's attack ids that collide as tests (``ValueError``).
+
+    A lib0 attack is also its export, so ids that give one export collide.
+    """
+
+    canonical_attack_test_ids(attack_ids, language)
+    _lib0_exports_by_attack(attack_ids, lib0)
+
+
+def _lib0_exports_by_attack(attack_ids, lib0: bool) -> dict[str, str]:
+    """Map each attack id to its lib0 export (empty unless ``lib0``)."""
+
+    if not lib0:
+        return {}
+    from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+        lib0_attack_exports,
+    )
+
+    return {
+        attack_id: export
+        for attack_id, export, _name in lib0_attack_exports(list(attack_ids))
+    }
+
+
 def _build_defender_intent(
     breaker_findings: tuple[Finding, ...],
     test_file_rel: str,
@@ -5696,6 +5776,7 @@ def _build_defender_intent(
     repair_diagnostics: str | None = None,
     authority: BreachAuthority | None = None,
     admission_records: tuple[dict[str, object], ...] = (),
+    lib0: bool = False,
 ) -> str:
     """Build an initial or bounded-repair test-author directive."""
     return _build_defender_intent_general(
@@ -5707,6 +5788,7 @@ def _build_defender_intent(
         repair_diagnostics=repair_diagnostics,
         authority=authority,
         admission_records=admission_records,
+        lib0=lib0,
     )
 
 
@@ -5868,6 +5950,32 @@ _BREACH_LANG_PROMPT: dict[str, dict[str, str]] = {
         ),
     },
 }
+# A lib0/testing project (JavaScript only): lib0 runs exported functions,
+# not titled nodes, so each attack is the export ``lib0_export`` that
+# ``lib0_attack_exports`` derives from its id, and the file is run alone by
+# the runner's harness, never registered in the suite's entry.
+_LIB0_BREACH_PROMPT: dict[str, str] = {
+    "fence": "javascript",
+    "decl": "export const <lib0_export> = tc => { ... }",
+    "framework_label": "lib0/testing",
+    "observation_contract": _EXACT_SKIP_OBSERVATION_CONTRACT,
+    "framework_note": (
+        "The project runs lib0/testing. The workflow already resolved the "
+        "canonical breach file to `{test_file_rel}`; write that exact path. "
+        "Each attack is one top-level exported function named exactly its "
+        "record's `lib0_export` (copy it character-for-character; the "
+        "`test_id` is the identity Crucible reports it under), taking lib0's "
+        "test case `tc`, and using `import * as t from 'lib0/testing'` for "
+        "assertions. Do not call `runTests` and do not edit the suite's "
+        "index: Crucible's harness runs this file alone. Export no other "
+        "name starting with `test` or `benchmark`. Do NOT use `t.skip()` to "
+        "mask flaky attacks — the Judge needs to see real failures. The sole "
+        "exception is the safety-unexecutable case below: retain the exact "
+        "export and call `t.skip()` first, with a specific `SAFETY:` reason "
+        "in a comment immediately above it, so lib0 reports the named "
+        "skipped test that Crucible records as `not_observed`."
+    ),
+}
 
 
 def _build_missing_canonical_node_completion_intent(
@@ -5878,6 +5986,7 @@ def _build_missing_canonical_node_completion_intent(
     language: str,
     authority: BreachAuthority | None = None,
     admission_records: tuple[dict[str, object], ...] = (),
+    lib0: bool = False,
 ) -> str:
     """Build one tight, write-first turn for observer-proven missing nodes.
 
@@ -5902,6 +6011,7 @@ def _build_missing_canonical_node_completion_intent(
         missing_attack_ids,
         language,
     ))
+    lib0_exports = _lib0_exports_by_attack(missing_attack_ids, lib0)
     admission_by_id = {
         str(record.get("attack_id")): record
         for record in admission_records
@@ -5910,6 +6020,10 @@ def _build_missing_canonical_node_completion_intent(
     for attack_id in missing_attack_ids:
         finding = findings_by_id[attack_id]
         attacks.append({
+            **(
+                {"lib0_export": lib0_exports[attack_id]}
+                if lib0_exports else {}
+            ),
             "attack_id": attack_id,
             "test_id": identities[attack_id],
             "authority": admission_by_id.get(attack_id),
@@ -5934,7 +6048,13 @@ def _build_missing_canonical_node_completion_intent(
         "attacks": attacks,
     }, ensure_ascii=True, sort_keys=True)
 
-    if language in {"javascript", "typescript"}:
+    if lib0:
+        node_form = (
+            "Each node is one top-level `export const <lib0_export> = tc => "
+            "{ ... }` named exactly its record's `lib0_export`; never call "
+            "`runTests`."
+        )
+    elif language in {"javascript", "typescript"}:
         node_form = (
             "Use the framework already established by the current file: "
             "Mocha uses top-level `it(...)`; Jest/Vitest use `test(...)` or "
@@ -5990,6 +6110,7 @@ def _build_defender_intent_general(
     repair_diagnostics: str | None = None,
     authority: BreachAuthority | None = None,
     admission_records: tuple[dict[str, object], ...] = (),
+    lib0: bool = False,
 ) -> str:
     """Render the directive the dedicated test author runs under implement.
 
@@ -6013,7 +6134,10 @@ def _build_defender_intent_general(
     constructs the API surface the diff touched, drives inputs that
     would trigger the attack, and asserts the post-condition.
     """
-    cfg = _BREACH_LANG_PROMPT.get(language, _BREACH_LANG_PROMPT["python"])
+    cfg = (
+        _LIB0_BREACH_PROMPT if lib0
+        else _BREACH_LANG_PROMPT.get(language, _BREACH_LANG_PROMPT["python"])
+    )
     test_decl_pattern = cfg["decl"]
     framework_note = cfg["framework_note"].replace(
         "{test_file_rel}",
@@ -6024,6 +6148,9 @@ def _build_defender_intent_general(
         [finding.id for finding in breaker_findings],
         language,
     ))
+    lib0_exports = _lib0_exports_by_attack(
+        [finding.id for finding in breaker_findings], lib0,
+    )
     attack_records: list[dict[str, object]] = []
     admission_by_id = {
         str(record.get("attack_id")): record
@@ -6039,6 +6166,9 @@ def _build_defender_intent_general(
             "setup": f.attack_spec.setup if f.attack_spec else None,
             "stimulus": f.attack_spec.stimulus if f.attack_spec else None,
             "oracle": f.attack_spec.oracle if f.attack_spec else None,
+            **(
+                {"lib0_export": lib0_exports[f.id]} if lib0_exports else {}
+            ),
         })
     attack_envelope = json.dumps({
         "schema_version": "crucible.attack_plan.v1",
@@ -6519,7 +6649,7 @@ def _consume_preceding_attrs(source: str, start: int) -> int:
 
 
 def _locate_ts_js_spans(
-    source: str, ids: set[str], language: str
+    source: str, ids: set[str], language: str, *, lib0: bool = False,
 ) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for aid in ids:
@@ -6532,6 +6662,54 @@ def _locate_ts_js_spans(
             continue
         paren = source.index("(", m.start())
         end = _match_delim(source, paren, "(", ")", language)
+        if end == -1:
+            continue
+        while end < len(source) and source[end] in " \t":
+            end += 1
+        if end < len(source) and source[end] == ";":
+            end += 1
+        spans.append((m.start(), end))
+    if lib0 and language == "javascript":
+        spans.extend(_locate_lib0_export_spans(source, ids))
+    return spans
+
+
+def _locate_lib0_export_spans(
+    source: str, ids: set[str],
+) -> list[tuple[int, int]]:
+    """Locate the lib0 attack exports (``lib0_attack_exports``) of ``ids``.
+
+    Only ``export [async] function NAME(...) {...}`` and ``export const NAME
+    = [async] (...) => {...}`` are located; another form is left in place.
+    """
+
+    from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+        lib0_attack_exports,
+    )
+
+    spans: list[tuple[int, int]] = []
+    for aid in ids:
+        try:
+            ((_aid, export, _name),) = lib0_attack_exports([aid])
+        except ValueError:
+            continue
+        name = re.escape(export)
+        m = re.search(
+            rf"^export\s+(?:async\s+)?function\s+{name}\s*\(", source, re.M,
+        )
+        if m is not None:
+            close = _match_delim(source, m.end() - 1, "(", ")", "javascript")
+            brace = source.find("{", close) if close != -1 else -1
+        else:
+            m = re.search(rf"^export\s+const\s+{name}\s*=", source, re.M)
+            if m is None:
+                continue
+            arrow = re.compile(r"\s*(?:async\s+)?(?:\w+|\([^()]*\))\s*=>\s*\{")
+            head = arrow.match(source, m.end())
+            brace = head.end() - 1 if head is not None else -1
+        if brace == -1:
+            continue
+        end = _match_delim(source, brace, "{", "}", "javascript")
         if end == -1:
             continue
         while end < len(source) and source[end] in " \t":
@@ -6606,14 +6784,14 @@ def _remove_spans(
 
 
 def _strip_text_test_blocks(
-    source: str, language: str, ids: set[str]
+    source: str, language: str, ids: set[str], *, lib0: bool = False,
 ) -> tuple[str, int]:
     test_ids = {
         canonical_attack_test_id(attack_id, language)
         for attack_id in ids
     }
     if language in ("typescript", "javascript"):
-        spans = _locate_ts_js_spans(source, test_ids, language)
+        spans = _locate_ts_js_spans(source, test_ids, language, lib0=lib0)
     elif language == "rust":
         spans = _locate_rust_spans(source, test_ids)
     elif language == "go":
@@ -6632,6 +6810,7 @@ def _strip_dismissed_tests(
     language: str | None,
     container_id: str | None = None,
     container_path: str | None = None,
+    lib0: bool = False,
 ) -> int:
     """Remove breach-test functions for ``dismissed_ids`` in the file's actual
     language. Python keeps the ``ast``-based path; rust/go/ts/js use a
@@ -6659,7 +6838,7 @@ def _strip_dismissed_tests(
         return 0
     source = test_file.read_text(encoding="utf-8")
     new_source, stripped = _strip_text_test_blocks(
-        source, lang, set(dismissed_ids)
+        source, lang, set(dismissed_ids), lib0=lib0,
     )
     if stripped == 0 or new_source == source:
         return 0
@@ -7728,6 +7907,7 @@ def _observer_proven_missing_canonical_ids(
     *,
     test_file: Path,
     language: str,
+    lib0: bool = False,
 ) -> tuple[str, ...]:
     """Return blocker ids whose exact canonical nodes are absent on disk.
 
@@ -7785,6 +7965,21 @@ def _observer_proven_missing_canonical_ids(
         # this file cannot currently define the requested canonical node.
         if test_id in source:
             return ()
+        # A lib0 attack is the export ``lib0_attack_exports`` names, as a
+        # whole identifier of an exported declaration.
+        if lib0:
+            try:
+                lib0_export = _lib0_exports_by_attack(
+                    (attack_id,), True,
+                )[attack_id]
+            except ValueError:
+                return ()
+            if re.search(
+                r"\bexport\s+(?:const|let|var|(?:async\s+)?function\*?)\s+"
+                + re.escape(lib0_export) + r"(?![\w$])",
+                source,
+            ) is not None:
+                return ()
         missing.append(attack_id)
     return tuple(missing)
 
@@ -10263,9 +10458,10 @@ def _main(
                 final_status = "inconclusive_breaker"
                 break
             try:
-                canonical_attack_test_ids(
+                _validate_round_attack_identities(
                     [finding.id for finding in execution_candidates],
                     breach_language,
+                    lib0=_lib0_breach(breach_language, deepswe_metadata),
                 )
             except ValueError as exc:
                 logger.error(
@@ -10818,6 +11014,7 @@ def _main(
                     language=breach_language,
                     authority=authority,
                     admission_records=admitted_authority_records,
+                    lib0=_lib0_breach(breach_language, deepswe_metadata),
                 ),
                 files_in_scope=(test_file_rel,),
                 creates_paths=(
@@ -11112,6 +11309,7 @@ def _main(
                         authoring_blockers,
                         test_file=test_file,
                         language=breach_language,
+                        lib0=_lib0_breach(breach_language, deepswe_metadata),
                     )
                     missing_node_completion = bool(missing_node_ids)
                 if (
@@ -11173,6 +11371,9 @@ def _main(
                                 admission_records=(
                                     admitted_authority_records
                                 ),
+                                lib0=_lib0_breach(
+                                    breach_language, deepswe_metadata,
+                                ),
                             )
                         ),
                         files_in_scope=(test_file_rel,),
@@ -11214,6 +11415,9 @@ def _main(
                             repair_diagnostics=diagnostics,
                             authority=authority,
                             admission_records=admitted_authority_records,
+                            lib0=_lib0_breach(
+                                breach_language, deepswe_metadata,
+                            ),
                         ),
                         files_in_scope=(test_file_rel,),
                         creates_paths=(),
@@ -12546,6 +12750,7 @@ def _main(
                 language=breach_language,
                 container_id=deepswe_container_id,
                 container_path=strip_container_path,
+                lib0=_lib0_breach(breach_language, deepswe_metadata),
             )
             if stripped_count:
                 logger.info(

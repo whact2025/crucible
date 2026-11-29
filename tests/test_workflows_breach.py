@@ -15062,7 +15062,9 @@ def _rust_selection_not_asked():
 @pytest.mark.parametrize(
     ("language", "parser_kind", "refused"),
     (
-        ("javascript", "lib0", True),
+        # lib0 has an exact adapter for JavaScript only.
+        ("javascript", "lib0", False),
+        ("typescript", "lib0", True),
         ("typescript", "unsupported", True),
         ("javascript", None, True),
         ("javascript", "mocha", False),
@@ -15072,13 +15074,21 @@ def _rust_selection_not_asked():
     ),
 )
 def test_breach_admission_reads_the_recorded_javascript_parser(
+    monkeypatch,
     language: str,
     parser_kind: str | None,
     refused: bool,
 ):
+    from crucible.products.deepswe.runners import deepswe_dev_verify
     from crucible.workflows import breach as breach_mod
     from crucible.workflows import tier as tier_mod
 
+    # The shared admission places nothing (the placement is DeepSWE's, before
+    # Architect); this patch only keeps an exec out if that ever changes.
+    monkeypatch.setattr(
+        deepswe_dev_verify, "lib0_breach_test_path",
+        lambda _metadata, **_kwargs: "tests/breach.tests.js",
+    )
     spec = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
     metadata = {
         "container_id": "authoring",
@@ -15112,12 +15122,24 @@ def test_breach_admission_and_probe_read_one_strict_parser_set(monkeypatch):
     from crucible.workflows import breach as breach_mod
 
     assert deepswe_dev_verify.EXACT_JAVASCRIPT_PARSER_KINDS == frozenset({
-        "jest", "vitest", "mocha", "node-tap", "ava-tap",
+        "jest", "vitest", "mocha", "node-tap", "ava-tap", "lib0",
     })
+    assert deepswe_dev_verify.JAVASCRIPT_ONLY_PARSER_KINDS == frozenset({
+        "lib0",
+    })
+    # The runner routes a lib0 breach gate by the key admission reads.
+    assert (
+        deepswe_dev_verify.CLEAN_PARSER_KIND_KEY
+        == breach_mod.DEEPSWE_CLEAN_PARSER_KIND_KEY
+    )
     monkeypatch.setattr(
         deepswe_dev_verify,
         "EXACT_JAVASCRIPT_PARSER_KINDS",
         frozenset({"lib0"}),
+    )
+    monkeypatch.setattr(
+        deepswe_dev_verify, "lib0_breach_test_path",
+        lambda _metadata, **_kwargs: "tests/breach.tests.js",
     )
     spec = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
 
@@ -15151,6 +15173,131 @@ def test_breach_admission_and_probe_read_one_strict_parser_set(monkeypatch):
             parser_kind="mocha",
             metadata={},
         )
+
+
+def test_breach_admission_places_the_lib0_attack_file_from_the_clean_base(
+    monkeypatch,
+):
+    """A base with no single place for the attack file is refused early."""
+
+    from crucible.products.deepswe.runners import deepswe_dev_verify
+    from crucible.workflows import breach as breach_mod
+
+    spec = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
+    metadata = _lib0_metadata()
+    asked: list[dict] = []
+    outcomes: list[object] = [
+        "tests/breach.tests.js",
+        ValueError("the clean base's lib0 suite entry imports no test modules"),
+        RuntimeError("Docker exec did not start"),
+        OSError("helper cache"),
+    ]
+
+    def place(seen, **_kwargs):
+        asked.append(seen)
+        result = outcomes.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(deepswe_dev_verify, "lib0_breach_test_path", place)
+
+    # The shared admission (asked again at both tier sites) runs no
+    # placement exec; DeepSWE asks the placement once before Architect.
+    breach_mod.validate_breach_admission(
+        spec, language="javascript", gate="dev_verify",
+        deepswe_metadata=metadata,
+        rust_selection=_rust_selection_not_asked,
+    )
+    assert asked == []
+
+    def place_attack_file():
+        breach_mod.validate_lib0_breach_placement("javascript", metadata)
+
+    place_attack_file()
+    with pytest.raises(ValueError, match="imports no test modules"):
+        place_attack_file()
+    # An exec that did not start is infrastructure, not a refusal.
+    with pytest.raises(RuntimeError, match="did not start"):
+        place_attack_file()
+    with pytest.raises(OSError, match="helper cache"):
+        place_attack_file()
+    assert asked == [metadata] * 4
+    # Another tool's task places nothing.
+    breach_mod.validate_lib0_breach_placement(
+        "javascript", {**metadata, "dev_verify_clean_parser_kind": "mocha"},
+    )
+    breach_mod.validate_lib0_breach_placement("typescript", metadata)
+    assert len(asked) == 4
+    # TypeScript with lib0 is refused before any placement, and says why.
+    with pytest.raises(ValueError, match="for JavaScript only"):
+        breach_mod.validate_breach_admission(
+            spec, language="typescript", gate="dev_verify",
+            deepswe_metadata={**metadata, "language": "typescript"},
+            rust_selection=_rust_selection_not_asked,
+        )
+    assert len(asked) == 4
+
+
+def test_lib0_round_refuses_attack_ids_that_give_one_export():
+    from crucible.workflows.breach import _validate_round_attack_identities
+
+    # Distinct JavaScript test titles, one lib0 export: refused for lib0 at
+    # the round's identity check (invalid_attack_identity), not later.
+    _validate_round_attack_identities(
+        ["map-race", "map_race"], "javascript", lib0=False,
+    )
+    with pytest.raises(ValueError, match="give one test export"):
+        _validate_round_attack_identities(
+            ["map-race", "map_race"], "javascript", lib0=True,
+        )
+    _validate_round_attack_identities(
+        ["map-race", "array-race"], "javascript", lib0=True,
+    )
+
+
+def _lib0_runner_error_blocker(attack_id: str) -> dict[str, object]:
+    return {
+        "attack_id": attack_id,
+        "test_id": attack_id,
+        "observation": {
+            "status": "runner_error",
+            "evidence": {
+                "source": "runner_structured_observations",
+                "records": [{
+                    "id": f"tests/breach.tests.js::{attack_id}",
+                    "language": "javascript",
+                    "status": "runner_error",
+                    "line": "no test export",
+                }],
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "lib0", "missing"),
+    (
+        # A longer export does not stand in for the attack's export.
+        ("export const testBreachMapRaceX = tc => {}\n", True, ("map-race",)),
+        ("export const testBreachMapRace = tc => {}\n", True, ()),
+        ("export async function testBreachMapRace (tc) {}\n", True, ()),
+        # Another JavaScript tool's file is not read for lib0 exports.
+        ("export const testBreachMapRace = tc => {}\n", False, ("map-race",)),
+    ),
+)
+def test_lib0_missing_attack_export_is_read_only_for_lib0(
+    tmp_path: Path, source: str, lib0: bool, missing: tuple[str, ...],
+):
+    from crucible.workflows.breach import _observer_proven_missing_canonical_ids
+
+    test_file = tmp_path / "breach.tests.js"
+    test_file.write_text(source, encoding="utf-8")
+
+    assert _observer_proven_missing_canonical_ids(
+        (_lib0_runner_error_blocker("map-race"),),
+        test_file=test_file, language="javascript", lib0=lib0,
+    ) == missing
 
 
 def test_breach_admission_without_recorded_parser_leaves_probe_check():
@@ -15224,3 +15371,188 @@ def test_breach_admission_applies_the_rust_runner_checks(tmp_path: Path):
             {**parameters, "crate": "forged"},
             cwd=str(tmp_path),
         )
+
+
+# ---------- lib0 attack file: placement, author contract, strip ----------
+
+_YJS_INDEX = (
+    "import * as map from './y-map.tests.js'\n"
+    "import * as idmap from './IdMap.tests.js'\n"
+    "import { runTests } from 'lib0/testing'\n"
+    "const tests = { map, idmap }\n"
+    "runTests(tests)\n"
+)
+
+
+def _lib0_base_exec(monkeypatch, *, index: str = _YJS_INDEX, present=()):
+    """Serve the clean-base container of a yjs-like package; record calls."""
+
+    import shlex
+
+    from crucible.products.deepswe.runners import deepswe_dev_verify
+
+    package = json.dumps({"scripts": {
+        "test": "NODE_ENV=development node ./tests/index.js "
+        "--repetition-time 50",
+    }})
+    calls: list[tuple[str, str]] = []
+
+    def fake_exec(container_id, command, **_kwargs):
+        calls.append((container_id, command))
+        if container_id != "baseline":
+            raise AssertionError(f"candidate container asked: {command!r}")
+        if command == "cat /app/package.json":
+            return 0, package, ""
+        if command == "cat /app/tests/index.js":
+            return 0, index, ""
+        if "readlink -f" in command:
+            path = shlex.split(command.split(";", 1)[0].partition("=")[2])[0]
+            return 0, "safe\n" if path in present else "absent\n", ""
+        raise AssertionError(command)
+
+    monkeypatch.setattr(deepswe_dev_verify, "_run_docker_exec", fake_exec)
+    return calls
+
+
+def _lib0_metadata(**extra) -> dict:
+    from crucible.workflows import breach as breach_mod
+
+    return {
+        "container_id": "authoring",
+        "baseline_container_id": "baseline",
+        "language": "javascript",
+        breach_mod.DEEPSWE_CLEAN_PARSER_KIND_KEY: "lib0",
+        **extra,
+    }
+
+
+def test_lib0_attack_file_is_placed_beside_the_clean_base_suite_entry(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.workflows.breach import _resolve_test_file
+
+    # The candidate checkout holds a jest-like test and a package.json whose
+    # test script names another entry: neither decides the placement.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "other.test.js").write_text("// t\n")
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"test": "node ./spec/main.js"},
+    }))
+    calls = _lib0_base_exec(monkeypatch)
+
+    placed = _resolve_test_file(
+        str(tmp_path), None, language="javascript",
+        diff_files=("src/types/YMap.js",), deepswe_metadata=_lib0_metadata(),
+    )
+
+    assert placed == tmp_path / "tests" / "breach.tests.js"
+    assert {container for container, _command in calls} == {"baseline"}
+    # Another parser, or TypeScript, keeps the mirrored placement.
+    for language, kind in (("javascript", "mocha"), ("typescript", "lib0")):
+        metadata = _lib0_metadata(dev_verify_clean_parser_kind=kind)
+        assert _resolve_test_file(
+            str(tmp_path), None, language=language,
+            diff_files=("src/types/YMap.js",), deepswe_metadata=metadata,
+        ).name in {"breach.test.js", "breach.test.ts"}
+
+
+@pytest.mark.parametrize(
+    ("index", "present", "metadata", "match"),
+    (
+        (
+            "import * as a from './a.tests.js'\n"
+            "import * as b from './b.spec.js'\n",
+            (), {}, "one naming",
+        ),
+        ("import { runTests } from 'lib0/testing'\n", (), {}, "one naming"),
+        (_YJS_INDEX, ("/app/tests/breach.tests.js",), {}, "exists at the clean base"),
+        (_YJS_INDEX, (), {"baseline_container_id": None}, "clean-base container"),
+    ),
+)
+def test_lib0_attack_file_placement_is_refused_without_one_base_answer(
+    tmp_path: Path, monkeypatch, index, present, metadata, match,
+):
+    from crucible.workflows.breach import _resolve_test_file
+
+    _lib0_base_exec(monkeypatch, index=index, present=present)
+    with pytest.raises(ValueError, match=match):
+        _resolve_test_file(
+            str(tmp_path), None, language="javascript",
+            diff_files=("src/types/YMap.js",),
+            deepswe_metadata=_lib0_metadata(**metadata),
+        )
+
+
+def test_lib0_test_author_writes_one_named_export_per_attack():
+    from assay import AttackSpec, Evidence, Finding
+    from crucible.workflows.breach import (
+        _build_defender_intent_general,
+        _build_missing_canonical_node_completion_intent,
+    )
+
+    finding = Finding(
+        id="map-conflict", severity="High", category="correctness",
+        evidence=(Evidence(kind="diff_hunk", location="src/types/YMap.js",
+                           excerpt="+new"),),
+        suggested_action="detect conflicts", source="llm",
+        criterion_id="correctness", disposition="confirmed",
+        attack_spec=AttackSpec(
+            setup="Two docs edit one key.", stimulus="Sync them.",
+            oracle="The conflict is reported.",
+        ),
+    )
+    intent = _build_defender_intent_general(
+        breaker_findings=(finding,), test_file_rel="tests/breach.tests.js",
+        diff_files=("src/types/YMap.js",), prior_feedback_section="",
+        language="javascript", lib0=True,
+    )
+    completion = _build_missing_canonical_node_completion_intent(
+        breaker_findings=(finding,), missing_attack_ids=("map-conflict",),
+        test_file_rel="tests/breach.tests.js", language="javascript",
+        lib0=True,
+    )
+    plain = _build_defender_intent_general(
+        breaker_findings=(finding,), test_file_rel="tests/breach.test.js",
+        diff_files=("src/types/YMap.js",), prior_feedback_section="",
+        language="javascript",
+    )
+
+    assert '"lib0_export": "testBreachMapConflict"' in intent
+    assert '"test_id": "map-conflict"' in intent
+    assert "export const <lib0_export> = tc =>" in intent
+    assert "Do not call `runTests`" in intent
+    assert "`tests/breach.tests.js`" in intent
+    assert '"lib0_export": "testBreachMapConflict"' in completion
+    assert "never call `runTests`" in completion
+    assert "lib0_export" not in plain
+
+
+def test_lib0_dismissed_attack_export_is_stripped():
+    from crucible.workflows.breach import _strip_text_test_blocks
+
+    source = (
+        "import * as t from 'lib0/testing'\n\n"
+        "export const testBreachMapConflict = tc => {\n"
+        "  t.compare({ a: '}' }, { a: '}' })\n"
+        "}\n\n"
+        "export async function testBreachKeep (tc) {\n"
+        "  t.assert(true)\n"
+        "}\n\n"
+        "export const testBreachArrayRace = async (tc) => {\n"
+        "  t.fail('race')\n"
+        "};\n"
+    )
+
+    # Another JavaScript tool's file is not searched for lib0 exports.
+    assert _strip_text_test_blocks(
+        source, "javascript", {"map-conflict", "array_race"},
+    ) == (source, 0)
+    stripped, located = _strip_text_test_blocks(
+        source, "javascript", {"map-conflict", "array_race"}, lib0=True,
+    )
+
+    assert located == 2
+    assert "testBreachMapConflict" not in stripped
+    assert "testBreachArrayRace" not in stripped
+    assert "export async function testBreachKeep (tc) {" in stripped
+    assert stripped.startswith("import * as t from 'lib0/testing'")

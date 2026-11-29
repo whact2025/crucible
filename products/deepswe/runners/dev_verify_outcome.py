@@ -1298,6 +1298,211 @@ def lib0_frame_modules(stdout: str) -> frozenset[str]:
     )
 
 
+def lib0_frame_tests(stdout: str) -> tuple[tuple[str, str], ...]:
+    """Return ``(module, name)`` of each lib0 test header on ``stdout``."""
+
+    return tuple(
+        (match.group("module"), match.group("name"))
+        for line in _ANSI_RE.sub("", stdout).splitlines()
+        if (match := _LIB0_HEADER_RE.fullmatch(line)) is not None
+    )
+
+
+def lib0_single_skipped(stdout: str, module: str, name: str) -> bool:
+    """True when ``stdout`` is one lib0 frame of one skipped test.
+
+    The strict parser holds a frame without an executed test vacuous; this
+    reads that one shape exactly: the test's header, its own ``Skipped:``
+    line, no other result, and lib0's success line last.
+    """
+
+    lines = _ANSI_RE.sub("", stdout).splitlines()
+    nonempty = [line for line in lines if line.strip()]
+    return (
+        len(nonempty) >= 3
+        and nonempty[-1].startswith("All tests successful!")
+        and _LIB0_TERMINAL_RE.fullmatch(nonempty[-1]) is not None
+        and [
+            match.groups()
+            for line in nonempty
+            if (match := _LIB0_HEADER_RE.fullmatch(line)) is not None
+        ] == [("1", "1", module, name)]
+        and [
+            line for line in nonempty
+            if _LIB0_STATUS_RE.fullmatch(line) is not None
+            or _LIB0_TERMINAL_RE.fullmatch(line) is not None
+        ] == [f"Skipped: {name}", nonempty[-1]]
+    )
+
+
+def lib0_skipped_attack_outcome(
+    stdout: str, stderr: str, module: str,
+) -> TestOutcome | None:
+    """Read a frame of skipped tests of ``module`` only as a valid outcome.
+
+    The frame holds N tests numbered 1..N, every header a test of
+    ``module``, every result that test's own ``Skipped:`` line between its
+    header and the next, and lib0's success line last.  The strict parser
+    holds that frame vacuous (it is not changed).  As the attack frame of the
+    breach gate it is N skipped tests, which the comparison finds as more
+    skipped tests than the clean base (regressed, rc 1), as for the five
+    package runners.  Any other shape, a frame with a run test among them
+    included, returns None and keeps the strict reading.
+    """
+
+    lines = [
+        line for line in _ANSI_RE.sub("", stdout).splitlines() if line.strip()
+    ]
+    if (
+        not lines
+        or not lines[-1].startswith("All tests successful!")
+        or _LIB0_TERMINAL_RE.fullmatch(lines[-1]) is None
+    ):
+        return None
+    headers = [
+        (index, match)
+        for index, line in enumerate(lines)
+        if (match := _LIB0_HEADER_RE.fullmatch(line)) is not None
+    ]
+    total = len(headers)
+    if not total or [
+        (match.group("number"), match.group("total"), match.group("module"))
+        for _index, match in headers
+    ] != [(str(number), str(total), module) for number in range(1, total + 1)]:
+        return None
+    results = [
+        index for index, line in enumerate(lines)
+        if _LIB0_STATUS_RE.fullmatch(line) is not None
+        or _LIB0_TERMINAL_RE.fullmatch(line) is not None
+    ]
+    if results[:-1] != [
+        next(
+            (
+                offset
+                for offset in range(index + 1, end)
+                if lines[offset] == f"Skipped: {match.group('name')}"
+            ),
+            -1,
+        )
+        for (index, match), end in zip(
+            headers,
+            [*(index for index, _match in headers[1:]), len(lines) - 1],
+            strict=True,
+        )
+    ] or results[-1] != len(lines) - 1:
+        return None
+    return TestOutcome(
+        parser_kind="lib0",
+        returncode=0,
+        tests_run=total,
+        summary=(
+            ("tests_failed", 0), ("tests_passed", 0), ("tests_skipped", total),
+        ),
+        failures=(),
+        failure_set_complete=True,
+        output_sha256=hashlib.sha256(
+            _ANSI_RE.sub("", stdout + stderr).encode("utf-8")
+        ).hexdigest(),
+    )
+
+
+def merge_lib0_frames(suite: TestOutcome, attack: TestOutcome) -> TestOutcome:
+    """Merge the suite's frame and the attack file's frame into one outcome.
+
+    Each frame was parsed strictly on its own; the merged outcome is valid
+    only when both are lib0 frames, both valid and no failing test is named
+    by both.  Passing tests are not compared: a suite that also imports the
+    attack module counts its passing tests twice.  Its tests are the suite's
+    and the attack file's.
+    """
+
+    digest = hashlib.sha256(
+        (suite.output_sha256 + attack.output_sha256).encode("ascii")
+    ).hexdigest()
+    reason = ""
+    if suite.parser_kind != "lib0" or attack.parser_kind != "lib0":
+        reason = (
+            "lib0 breach gate needs two lib0 frames; got "
+            f"suite={suite.parser_kind!r}, attack={attack.parser_kind!r}"
+        )
+    elif not suite.structurally_valid:
+        reason = f"suite frame: {suite.structural_error or 'invalid'}"
+    elif not attack.structurally_valid:
+        reason = f"attack frame: {attack.structural_error or 'invalid'}"
+    elif {item[0] for item in suite.failures} & {
+        item[0] for item in attack.failures
+    }:
+        reason = "suite and attack frames name one failing test twice"
+    if reason:
+        return TestOutcome(
+            parser_kind="lib0",
+            returncode=2,
+            tests_run=None,
+            summary=(),
+            failures=(),
+            failure_set_complete=False,
+            output_sha256=digest,
+            structural_error=reason[:2_000],
+        )
+    assert suite.tests_run is not None and attack.tests_run is not None
+    summary = dict(suite.summary)
+    for key, value in attack.summary:
+        summary[key] = summary.get(key, 0) + value
+    return TestOutcome(
+        parser_kind="lib0",
+        returncode=max(suite.returncode, attack.returncode),
+        tests_run=suite.tests_run + attack.tests_run,
+        summary=tuple(sorted(summary.items())),
+        failures=tuple(sorted(suite.failures + attack.failures)),
+        failure_set_complete=(
+            suite.failure_set_complete and attack.failure_set_complete
+        ),
+        output_sha256=digest,
+    )
+
+
+def compare_lib0_breach_outcomes(
+    suite: TestOutcome,
+    attack: TestOutcome,
+    baseline: TestOutcome,
+    *,
+    expected_extra_tests: int,
+    cache_hit: bool = False,
+    cache_key: str = "",
+) -> BaselineComparison:
+    """Compare the two-frame breach gate of a lib0 project with the base.
+
+    The suite must run every clean-base test and the attack frame every
+    expected attack test: one frame's tests never stand in for the other's.
+    """
+
+    merged = merge_lib0_frames(suite, attack)
+    if (
+        merged.structurally_valid
+        and baseline.structurally_valid
+        and (
+            (suite.tests_run or 0) < (baseline.tests_run or 0)
+            or (attack.tests_run or 0) < max(0, expected_extra_tests)
+        )
+    ):
+        return BaselineComparison(
+            "incomparable",
+            max(1, merged.returncode),
+            "suite did not execute every clean-base test or attack frame "
+            "every expected attack test",
+            cache_hit=cache_hit,
+            cache_key=cache_key,
+            baseline_returncode=baseline.returncode,
+        )
+    return compare_outcomes(
+        merged,
+        baseline,
+        expected_extra_tests=expected_extra_tests,
+        cache_hit=cache_hit,
+        cache_key=cache_key,
+    )
+
+
 def _lib0_frame_detected(stdout: str) -> bool:
     lines = [
         line for line in _ANSI_RE.sub("", stdout).splitlines() if line.strip()
@@ -1651,9 +1856,14 @@ __all__ = [
     "TestOutcome",
     "baseline_identity",
     "cached_baseline_outcome",
+    "compare_lib0_breach_outcomes",
     "compare_outcomes",
     "identity_key",
     "lib0_frame_modules",
+    "lib0_frame_tests",
+    "lib0_single_skipped",
+    "lib0_skipped_attack_outcome",
+    "merge_lib0_frames",
     "parse_test_outcome",
     "strict_tap_test_records",
 ]

@@ -1,0 +1,8 @@
+  TestError: Test Failed
+      at fail (file:///app/node_modules/lib0/src/testing.js:630:9)
+      at Module.assert (file:///app/node_modules/lib0/src/testing.js:534:67)
+      at testBreachMapConflict (file:///app/tests/breach.tests.js:8:5)
+      at run (file:///app/node_modules/lib0/src/testing.js:166:17)
+      at runTests (file:///app/node_modules/lib0/src/testing.js:597:27)
+      at file:///app/[eval1]:1:979
+crucible-lib0-observed-295dd266293a20937e19afd44490f652 testBreachMapConflict failed

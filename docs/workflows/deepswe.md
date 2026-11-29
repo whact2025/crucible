@@ -91,7 +91,15 @@ Architect passes to each tier; for JavaScript and TypeScript it reads the
 parser kind the clean preflight recorded. A refusal stops the task before any
 model call: status `setup_failed`, `failure_phase` `breach_admission`,
 `failure_kind` `unsafe_breach_runner_parameters`. The task is not sent to
-hidden verification and is not graded.
+hidden verification and is not graded. For a JavaScript task whose clean
+parser is lib0, the attack file is also placed from the clean base at this
+point; a clean base that gives no single place is refused as above, while a
+placement command that could not run (not started, no Docker client, or one of
+the exec supervisor's own verdicts: a signalled command, a closed execution
+window, descendants left behind, no usable containment) stops the task with
+`failure_kind` `dev_verify_unavailable` in the same phase, without a model
+call, ungraded, and is not a refusal. Each tier's prediction of the breach
+target and each breach run read the placement again from the clean base.
 
 A verifier result is a grade only when its reward artifact matches the private
 tests snapshot. When that snapshot's `tests/config.json` declares a whitelist,
