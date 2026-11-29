@@ -173,6 +173,70 @@ any other status. `tasks_rerun_by_default` counts results a plain re-run does
 not reuse; it is the lifecycle status policy, not a claim that the failure was
 transient. `tasks_by_status` lists every task status.
 
+The headline is `tasks_resolved` over `headline_denominator`: `tasks_selected`
+less `tasks_setup_refused`, the typed refusals raised before Architect started,
+which `setup_refusals` lists: status `setup_failed` with `failure_kind`
+`unsafe_breach_runner_parameters` (breach admission) or
+`gate_created_paths_unbindable` (preflight). A gate or toolchain that could not
+run or failed is not a refusal. Every other selected task stays in the
+denominator, and each one that is not resolved counts as not resolved:
+unresolved, ungraded, lease-busy, unrecorded and not-started tasks alike. The
+denominator is `tasks_graded`, plus the `verification_failed` and
+`verification_incomplete` tasks (the hidden verifier's invocation was
+recorded, even where its container never started), plus the task summaries
+`pre_oracle_failures` lists (the other tasks that ended before that; a refusal
+is listed under `setup_refusals` only), plus `tasks_lease_busy`,
+`tasks_unrecorded` and `tasks_not_started`. A task can end unrecorded after
+the hidden verifier graded it: the run halts there and counts it as not
+resolved, and a later run reuses the grade, so compare finished runs. The
+summary computes no rate. `tasks_ok`, `tasks_failed` and `tasks_total` keep
+their meaning (they count the task summaries, a refusal and a lease-busy task
+as failed) and are not the headline. A breach-admission refusal exists only
+with the adversarial phase on, so the same selection can have a smaller
+denominator with the phase on than with it off; compare such runs over the
+tasks both kept, or report both denominators.
+
+Resolved is the hidden verifier's grade alone. A resolved candidate may have
+been rejected by a tier, never judged by the adversarial phase, or cut by
+budget. `graded_by_architect_outcome` says which: it counts the graded tasks by
+the Architect detail status they recorded, one row each for `complete` (no
+tier failed and the walk was not stopped; a tier the adversarial phase skipped
+does not fail), `inconclusive_tier_failure`, `retryable_tier_failure`,
+`cancelled`, `budget_exhausted`, `budget_accounting_incomplete`,
+`partial_stopped` and `partial_failed`, and `other_or_unknown` for any other
+status or none: `checkpoint_failed`, the outcome's own `cost_incomplete`,
+`contract_error` and `process_lost`, and `unknown` for a missing status
+(`recorded_statuses` names them). The rows sum to `tasks_graded`. Each row
+gives `resolved` and `unresolved`, `tiers_executed` against `tiers_planned`
+over the tasks that recorded both (`tasks_without_tier_counts` counts the
+rest), and two breach breakdowns keyed by recorded tier status
+(`breach_reject` apart from `breach_failed` and `breach_inconclusive`), then
+by `phase_3_breach` status with its recorded reason after a slash, else
+`unknown`; a key splits at its first slash. `last_tier_breach_reasons` counts
+each task's last recorded tier and sums to the row; `tier_breach_reasons`
+counts every tier the task recorded, so an earlier tier the adversarial phase
+did not judge, such as `skipped_empty_union_diff`, stays visible. The recorded
+tiers are the entries of Architect's tier results, a tier it skipped as
+`already_landed` included, so their number need not equal `tiers_executed`. A
+Go tier whose attack file falls in an excluded package is recorded as
+`breach_inconclusive` with `not_started/go_excluded_package`, not as judged.
+A task summary whose Architect run summary was read carries these tiers as
+`architect_tiers`, beside `architect_tier_count`; other task summaries have
+neither key. A task reused from a checkpoint is recounted from its lifecycle
+record, which carries its detail status and tiers executed but neither its
+planned tiers nor its tier records. It keeps its row and counts under
+`tasks_without_tier_counts`, so its tiers executed are not in
+`tiers_executed`; its last tier counts as unknown and it adds no tier to
+`tier_breach_reasons`. Its tier records are in the `tasks` entry of the
+`summary.json` of the run that executed it (`architect_tier_count`,
+`architect_tiers`), where that run recorded the task and wrote these fields;
+`resumed` marks the reused rows in a later run's summary, and a report takes
+their breakdown from the executing run.
+`include_breach` says whether the adversarial phase was on; the table and each
+of its rows repeat it, so a run with the phase off is never pooled with one
+that had it on. With the phase off no tier records a breach, so `unknown` in
+the breach breakdowns then means that the phase did not run.
+
 A DeepSWE 1.1 task summary reports the `reward_counts` of its valid reward
 artifact: fail-to-pass and pass-to-pass passed and total, and whether the
 grader could not apply the patch. A valid artifact alone is not a grade. A

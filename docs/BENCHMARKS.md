@@ -159,6 +159,20 @@ pristine replay, actual cost/completeness, verifier result, and cleanup status.
 | SWE-bench | Published `predictions.jsonl`, candidate eligibility, pristine visible verification, and each instance's official `eval_status`. A zero aggregate exit can include unresolved predictions. |
 | DeepSWE | Each task's status, exact candidate/verifier binding, binary reward, verification completeness, and cleanup. Aggregate success requires every selected task to resolve. `--lifecycle-out` is an optional durable task report, not a predictions file. |
 
+A DeepSWE task is resolved when the hidden verifier grades its candidate 1. A
+resolved candidate may have been rejected by a tier, never judged by the
+adversarial phase, or cut by budget; `graded_by_architect_outcome` in
+`summary.json` counts graded tasks by the Architect outcome they recorded, with
+the recorded breach status of the last and of every executed tier, and so says
+which. A task reused from a checkpoint keeps its outcome row but has no tier
+records there, so its tier counts and breach breakdown are unknown. Report
+`tasks_resolved` over `headline_denominator` (selected tasks less typed setup
+refusals) together with that table and `include_breach`; `tasks_ok` over
+`tasks_total` is not that number. A breach-admission refusal exists only with
+the adversarial phase on, so compare runs with the phase on and off over the
+tasks both kept, or report both denominators. See the
+[DeepSWE reference](workflows/deepswe.md).
+
 Repeat the same command against the same Corpus to resume. Preserve dataset,
 route-source bytes, policies, recipe, image identity, and budget inputs;
 checkpoint validation rejects changed authority. Planner count, planning budget
