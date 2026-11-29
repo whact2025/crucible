@@ -296,8 +296,9 @@ def _deepswe_development_budget_policy(
     )
     planning_roles = {
         # Independent drafts make one generation call each. Explicit single-
-        # track runs retain their bounded semantic/correction loop. The source
-        # and dollar authorities remain shared across the complete task.
+        # track runs retain their bounded semantic/correction loop. The dollar
+        # authority remains shared across the complete task; with more than
+        # one planner each draft has its own source ledger.
         "architect_planner": (
             planner_calls,
             max(
@@ -554,16 +555,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--planner-tool-call-limit",
         type=positive_int_arg,
         default=DEFAULT_PLANNER_TOOL_CALL_LIMIT,
-        help="Hard per-task ceiling on planner source-tool dispatches "
+        help="Hard per-planner ceiling on planner source-tool dispatches "
              f"(default: {DEFAULT_PLANNER_TOOL_CALL_LIMIT}).",
     )
     p.add_argument(
         "--planner-tool-result-bytes",
         type=positive_int_arg,
         default=DEFAULT_PLANNER_TOOL_RESULT_BYTES,
-        help="Hard per-task cumulative UTF-8 ceiling on successful planner "
+        help="Hard per-planner cumulative UTF-8 ceiling on successful planner "
              "source-tool payload bytes; workflow control/error annotations "
-             f"are excluded (default: {DEFAULT_PLANNER_TOOL_RESULT_BYTES}).",
+             f"are excluded (default: {DEFAULT_PLANNER_TOOL_RESULT_BYTES}). "
+             "With more than one planner, each draft's ceiling is clamped "
+             "so it plus the 16 KiB tool-control allowance fits the draft's "
+             "262,144-byte context (245,760).",
     )
     p.add_argument(
         "--max-patch-bytes",

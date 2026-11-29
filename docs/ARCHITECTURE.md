@@ -95,8 +95,9 @@ lock before making a plan executable, including candidates with no citations.
 
 Read-only orchestration children receive independent backends, tools, contexts,
 source authority, budgets, and cancellation state. Parents join children before
-consuming results. Source-discovery ceilings apply across the shared planning
-operation, including children and correction attempts.
+consuming results. In the opt-in analysis fan-out, source-discovery ceilings
+apply across the shared planning operation, including its children and
+correction attempts; competing drafts each have their own ledger (see below).
 The opt-in analysis fan-out feeds one planner and remains a distinct mode from
 competing complete plans. An explicit planner count of one selects the bounded
 single-track path. Diagnostic cost pilots require that explicit choice.
@@ -106,8 +107,9 @@ reviews, comparison, and synthesis gates share at most 40% of that task budget,
 further bounded by remaining task funds and any stricter development ledger.
 The competition's stage shares divide this planning allowance. DeepSWE retains
 its implementation/verifier reserve and contingency. Source-discovery limits
-also remain task-wide rather than multiplying by the planner count. Provider
-responses retain the enforcement strength declared by their adapter.
+apply per planner: each competing draft has its own ledger, so they multiply by
+the planner count. Provider responses retain the enforcement strength declared
+by their adapter.
 
 SWE-bench's instance-worker count and DeepSWE's serial task loop control task
 scheduling. Each active task can still issue three concurrent draft requests;

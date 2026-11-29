@@ -42,7 +42,7 @@ import logging
 import math
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -141,6 +141,7 @@ from .plan import (
     _diagnostic_candidate_dag,
     _format_validation_findings,
     _has_read_only_sources,
+    _reference_repair_summary,
     _validate_blocked_event_factory,
     _with_validation_guidance,
     run_plan,
@@ -199,6 +200,55 @@ def _planner_tool_budget_terminal_guard(
         callback = callback_ref[0]
         if callback is not None:
             callback("architect_scope_exit")
+
+
+def _planner_ledger_event_fields(
+    snapshots: Sequence[Any],
+    *,
+    planner_count: int,
+    max_calls: int,
+    max_result_bytes: int,
+) -> dict[str, Any]:
+    """Describe per-planner competition ledgers and their sum.
+
+    Each entry is one draft's own ledger in creation order; the sum's limits
+    are ``planner_count`` times the per-planner limits. An empty list in a
+    terminal event means no draft ledger was created.
+    """
+
+    entries = [
+        {
+            "max_calls": item.max_calls,
+            "call_tranches": list(item.call_tranches),
+            "active_call_limit": item.active_call_limit,
+            "active_tranche_index": item.active_tranche_index,
+            "invocations_started": item.invocations_started,
+            "denied_calls": item.denied_calls,
+            "max_result_bytes": item.max_result_bytes,
+            "calls_used": item.calls_used,
+            "result_bytes_used": item.result_bytes_used,
+            "exhausted_by": item.exhausted_by,
+            "dispatch_in_flight": item.dispatch_in_flight,
+        }
+        for item in snapshots
+    ]
+    return {
+        "source_ledger_scope": "per_planner",
+        # The event's top-level counters describe the parent ledger, which a
+        # competition does not dispatch through; drafts spend their own.
+        "top_level_counters_scope": "parent_ledger",
+        "planner_count": planner_count,
+        "planner_ledgers": entries,
+        "planner_ledger_sum": {
+            "max_calls": planner_count * max_calls,
+            "max_result_bytes": planner_count * max_result_bytes,
+            "calls_used": sum(entry["calls_used"] for entry in entries),
+            "result_bytes_used": sum(
+                entry["result_bytes_used"] for entry in entries
+            ),
+            "denied_calls": sum(entry["denied_calls"] for entry in entries),
+        },
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -2421,6 +2471,7 @@ def _validation_gate(
     max_repair_attempts: int = 2,
     planning_usage: CostAccumulator | None = None,
     source_identity_only: bool = False,
+    reference_repairs: list[dict[str, Any]] | None = None,
 ):
     """Validate the planned tier_dag with `assay.validate` before
     descending into per-slice implement. Returns
@@ -2449,6 +2500,9 @@ def _validation_gate(
     Repair-loop guidance mirrors ``plan.py::main()``'s validate-replan loop.
     Both paths preserve root intent/constraints/done criteria and restore the
     original PlanPolicy before publication.
+
+    ``reference_repairs`` receives the runner reference-repair entries of
+    each repair re-plan, labelled ``validation_repair_<n>``.
 
     ``source_identity_only`` preserves the generic validation override while
     checking declared read-only evidence. It cannot authorize repairs and a
@@ -2776,6 +2830,8 @@ def _validation_gate(
             max_candidate_validation_repairs=(
                 _CANDIDATE_VALIDATION_REPAIR_LIMIT
             ),
+            reference_repairs=reference_repairs,
+            candidate_label=f"validation_repair_{attempt + 1}",
         )
         if repair_usage_before is not None and planning_usage is not None:
             _require_plan_outcome_pricing_reconciliation(
@@ -3038,7 +3094,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--planner-tool-call-limit",
         type=positive_int_arg,
         default=None,
-        help="Hard workflow-owned ceiling on planner source-tool dispatches. "
+        help="Hard workflow-owned ceiling on planner source-tool dispatches, "
+             "per planner: each competing draft has its own ledger. "
              "Must be paired with --planner-tool-result-bytes.",
     )
     p.add_argument(
@@ -3046,7 +3103,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive_int_arg,
         default=None,
         help="Hard cumulative UTF-8 ceiling on successful planner tool "
-             "payload bytes (workflow control/error annotations excluded). "
+             "payload bytes per planner (workflow control/error annotations "
+             "excluded). With more than one planner, each draft's ceiling "
+             "is clamped so it plus the 16 KiB tool-control allowance fits "
+             "the draft's 262,144-byte context (245,760). "
              "Must be paired with --planner-tool-call-limit.",
     )
     parsed = p.parse_args(argv)
@@ -3550,6 +3610,23 @@ def run_architect(
                 if args.orchestration_policy.enabled
                 else args.planner_tool_result_bytes
             )
+            planner_result_bytes_clamped_by = (
+                "orchestration_policy.max_child_context_bytes"
+            )
+            # Competition draft leases use the default read-only child
+            # context budget; leave the tool-control allowance inside it.
+            competition_result_bytes = (
+                OrchestrationPolicy().max_child_context_bytes
+                - PLANNER_TOOL_CONTROL_ALLOWANCE_BYTES
+            )
+            if (
+                args.planner_count > 1
+                and competition_result_bytes < effective_planner_result_bytes
+            ):
+                effective_planner_result_bytes = competition_result_bytes
+                planner_result_bytes_clamped_by = (
+                    "plan_competition.max_child_context_bytes"
+                )
             planner_adapter_context_bytes = (
                 effective_planner_result_bytes
                 + PLANNER_TOOL_CONTROL_ALLOWANCE_BYTES
@@ -3589,12 +3666,25 @@ def run_architect(
                     args.planner_tool_result_bytes
                 )
                 configured_budget_event["clamped_by"] = (
-                    "orchestration_policy.max_child_context_bytes"
+                    planner_result_bytes_clamped_by
+                )
+            if args.planner_count > 1:
+                # Each competition draft gets its own ledger with these
+                # limits; the configured event states that contract.
+                configured_budget_event.update(
+                    _planner_ledger_event_fields(
+                        (planner_toolset.snapshot(),) * args.planner_count,
+                        planner_count=args.planner_count,
+                        max_calls=args.planner_tool_call_limit,
+                        max_result_bytes=effective_planner_result_bytes,
+                    )
                 )
             handle.write_event(configured_budget_event)
         else:
             planner_adapter_context_bytes = None
         planner_tool_budget_terminal_written = False
+        # One fresh ledger per competition draft, in creation order.
+        competition_planner_ledgers: list[BoundedReadOnlyToolSet] = []
 
         def _sync_planner_tool_budget_metrics():
             """Refresh summary counters without emitting a terminal event."""
@@ -3605,12 +3695,22 @@ def run_architect(
             ):
                 return None
             snapshot = planner_toolset.snapshot()
+            planner_snapshots = [
+                ledger.snapshot() for ledger in competition_planner_ledgers
+            ]
             if development_budget_ledger is not None:
                 development_budget_ledger.note_source_dispatch(
-                    dispatched_calls=snapshot.calls_used,
-                    denied_calls=snapshot.denied_calls,
+                    dispatched_calls=snapshot.calls_used + sum(
+                        item.calls_used for item in planner_snapshots
+                    ),
+                    denied_calls=snapshot.denied_calls + sum(
+                        item.denied_calls for item in planner_snapshots
+                    ),
                 )
             return snapshot
+
+        # Runner reference repairs of every planning call of this run.
+        reference_repairs: list[dict[str, Any]] = []
 
         def _current_development_budget_summary_fields() -> dict[str, Any]:
             """Serialize development metrics after their source snapshot."""
@@ -3620,6 +3720,7 @@ def run_architect(
                 **_development_budget_summary_fields(development_budget_ledger),
                 **({"planning_policy": planning_policy.identity()}
                    if planning_policy is not None else {}),
+                "reference_repairs": _reference_repair_summary(reference_repairs),
             }
 
         def _finalize_planner_tool_budget(reason: str) -> None:
@@ -3627,6 +3728,19 @@ def run_architect(
             snapshot = _sync_planner_tool_budget_metrics()
             if planner_tool_budget_terminal_written or snapshot is None:
                 return
+            per_planner_fields = (
+                _planner_ledger_event_fields(
+                    [
+                        ledger.snapshot()
+                        for ledger in competition_planner_ledgers
+                    ],
+                    planner_count=args.planner_count,
+                    max_calls=snapshot.max_calls,
+                    max_result_bytes=snapshot.max_result_bytes,
+                )
+                if args.planner_count > 1
+                else {}
+            )
             handle.write_event({
                 "phase": "planner_tool_budget",
                 "status": "terminal",
@@ -3649,6 +3763,7 @@ def run_architect(
                 "exhausted_by": snapshot.exhausted_by,
                 "dispatch_in_flight": snapshot.dispatch_in_flight,
                 "enforcement": "workflow_dispatch_boundary",
+                **per_planner_fields,
             })
             planner_tool_budget_terminal_written = True
 
@@ -4197,21 +4312,36 @@ def run_architect(
             try:
                 if args.planner_count > 1:
                     assert pool is not None
-                    if isinstance(planner_backend, _PlanningUsageBackend):
-                        planner_backend.claim_initial_source_invocation()
 
                     def _competition_tools(context):
                         child_tools = build_source_tools(context)
-                        return (
-                            planner_toolset.share(child_tools)
-                            if isinstance(planner_toolset, BoundedReadOnlyToolSet)
-                            else child_tools
+                        if not isinstance(
+                            planner_toolset, BoundedReadOnlyToolSet
+                        ):
+                            return child_tools
+                        # A separate ledger per draft: its own calls, bytes,
+                        # tranche and grounding cache under the same limits.
+                        limits = planner_toolset.snapshot()
+                        ledger = BoundedReadOnlyToolSet(
+                            child_tools,
+                            max_calls=limits.max_calls,
+                            max_result_bytes=limits.max_result_bytes,
+                            call_tranches=limits.call_tranches,
                         )
+                        competition_planner_ledgers.append(ledger)
+                        return ledger
 
-                    def _competition_observer(role, backend, _toolset):
+                    def _competition_observer(role, backend, toolset):
                         nonlocal planning_backends
+                        # Drafts carry their own ledger and its contract;
+                        # reviewers lease without tools.
                         tracked = _PlanningUsageBackend(
                             backend, role=role, usage=planning_usage,
+                            tool_budget=(
+                                toolset
+                                if isinstance(toolset, BoundedReadOnlyToolSet)
+                                else None
+                            ),
                         )
                         planning_backends = (*planning_backends, tracked)
                         return tracked
@@ -4231,6 +4361,7 @@ def run_architect(
                         source_toolset_factory=_competition_tools,
                         call_ledger=planning_usage,
                         cancel_event=args.orchestration_cancel_event,
+                        reference_repairs=reference_repairs,
                     )
                 else:
                     plan_outcome = run_plan(
@@ -4252,6 +4383,7 @@ def run_architect(
                             _CANDIDATE_VALIDATION_REPAIR_LIMIT
                         ),
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        reference_repairs=reference_repairs,
                     )
                 _require_plan_outcome_pricing_reconciliation(
                     outcome=plan_outcome,
@@ -4431,6 +4563,7 @@ def run_architect(
                     max_repair_attempts=1,
                     planning_usage=planning_usage,
                     source_identity_only=source_identity_only,
+                    reference_repairs=reference_repairs,
                 )
             except _PlanningAccountingIncomplete as exc:
                 return _finish_planning_accounting_debt(
@@ -4688,6 +4821,7 @@ def run_architect(
                     corpus=corpus, cwd=args.cwd, checkpoints=checkpoints,
                 ),
                 "costs": planning_usage.to_dict(),
+                "reference_repairs": _reference_repair_summary(reference_repairs),
             })
             handle.finalize_elapsed(RunResult(
                 status="diagnostic_plan_shape_unsupported",
@@ -4729,6 +4863,7 @@ def run_architect(
                     costs, budget_usd=args.budget_usd,
                     spent_usd=authoritative_spent_usd, planning_usage=planning_usage,
                 ),
+                "reference_repairs": _reference_repair_summary(reference_repairs),
             })
             handle.finalize_elapsed(RunResult(status="validate_blocked", cost_usd=authoritative_spent_usd))
             return 2

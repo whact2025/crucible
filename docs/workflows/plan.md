@@ -21,7 +21,7 @@ draft, a proposed synthesis) are canonicalized against that resolved project
 root, never the process working directory; the scope paths of a
 `--review-candidate` file are not rewritten. Source access
 is explicit and read-only. Planner source-call and payload-byte ceilings are
-workflow-owned and apply across the shared operation.
+workflow-owned; under Architect each competing planner has its own ledger.
 
 The default is three concurrent planners. Each receives the same goal and a
 separate backend, tools, conversation, and debug directory. Source tools read
@@ -101,6 +101,27 @@ provenance together. Rejection, inconclusive coverage, validation veto, stale
 source identity, or failed final TOCTOU checks cannot leave an executable
 candidate. Review response repair is separate from semantic plan rounds.
 
+Runner reference repair is Crucible policy, not an Assay rule. Every
+candidate (a single-track Planner reply, each independent draft, a proposed
+synthesis, a `--review-candidate` file) passes through it after any caller
+transform and the language projection, before the deterministic gates. A
+requirement reference that fails the exact source check, but is one root span
+(intent, constraint or done criterion) with only whole backtick pairs or whole
+double-quote pairs inside single-backtick code spans dropped, is replaced by
+that span. The match must be unique across all root sources and must not reach
+markup the parser does not interpret; a backslash, a changed word or letter
+case, an addition, or a dropped quote outside a code span is never repaired.
+Assay's exact check then runs unchanged on the result, so a reference that is
+still not an excerpt fails as before. A candidate with nothing to repair is
+unchanged and records nothing. Within Assay's `plan` a replacement hint still
+does not make a reference valid; Assay offers the span and leaves applying it
+to the consumer, and Crucible applies it for every run. Outside the benchmarks
+this changes plain `plan` and `architect` runs: where a single-track Planner
+was sent one paid hinted correction for such a slip, the reference is now
+repaired and recorded without a correction call, and a fixed candidate or
+competition draft with such a slip now reaches review instead of ending before
+it.
+
 ## Options
 
 `uv run crucible plan --help` reports accepted values, defaults, mutual
@@ -139,7 +160,24 @@ gates, source identity, policy, and implementation digests. A draft's `raw_ref`
 and the comparison response keep the model's text as written; candidate
 artifacts, digests, reviews, the comparison packet, and the published DAG hold
 the plan that was judged, with canonical scope paths. Losing drafts never
-become canonical Spec versions. Source:
+become canonical Spec versions. Each repaired candidate leaves one
+`plan_reference_repairs` artifact: the candidate label, every substitution
+(tier, slice and reference position, original, span, source id, offsets), the
+candidate as it entered the repair (after any caller transform, the language
+projection and, in a competition, canonical scope paths; recorded under
+`raw_candidate_ref` as a `plan_candidates` artifact with its digest), and the
+digest of the repaired candidate. A draft's text as the model wrote it is its
+row's `raw_ref`. The label is for reading only (a call without one numbers its
+candidates from `candidate_1`; an Architect validation repair re-plan labels
+both its reply and its one correction `validation_repair_<n>`); the record's
+ref identifies it. Every slipped reference counts, also one whose repair
+duplicates another reference of the same slice; that duplicate is not removed
+and stays in the published plan. `summary.json` counts the substitutions
+under `reference_repairs`, also on a failure terminal;
+`plan_competition.json` counts them per candidate
+row (zero for a draft that was not reviewed, and for one whose review raised:
+its repair is then only in `reference_repair_count` and the run summary), for
+a synthesis, and in `reference_repair_count`. Source:
 [workflows/plan.py](../../workflows/plan.py).
 
 ## Exit codes

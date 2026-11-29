@@ -39,12 +39,22 @@ single-track path and is required for `--diagnostic-cost-policy`; the same task
 reserves still apply. Backend limit diagnostic mode alone does not select a
 single planner.
 
-Planner source dispatch and UTF-8 payload budgets span all planning children.
-The defaults are 32 calls and 262,144 result bytes for the entire task, shared
-by all three planners rather than granted to each. Competition uses one shared
-call tranche. Explicit single-track planning retains its 24/4/4 discovery and
-correction tranches and bounded no-tool refinement. A positive implementer read
-ceiling prevents indefinite source browsing without successful writes.
+Planner source dispatch and UTF-8 payload budgets apply per planner. The
+defaults request 32 calls and 262,144 result bytes for each of the three
+planners, each in its own ledger with its own grounding cache, so one draft
+cannot spend another's calls or bytes; each draft's prompt states its own
+budget. A draft lease has a 262,144-byte context, so its result bytes are
+clamped to 245,760 to keep the 16 KiB tool-control allowance; the configured
+budget event records the request and the clamp. Each competition ledger uses
+one call tranche. Explicit single-track planning retains its 24/4/4 discovery
+and correction tranches and bounded no-tool refinement. A positive implementer
+read ceiling prevents indefinite source browsing without successful writes.
+
+In a competition the budget events carry `source_ledger_scope: "per_planner"`,
+one entry per draft ledger in `planner_ledgers` (creation order, not keyed to
+a draft) and their sum in `planner_ledger_sum`. Their top-level counters
+describe the parent ledger, which drafts do not use
+(`top_level_counters_scope: "parent_ledger"`); read the spend from the sum.
 
 Candidate capture validates source scope, patch size, and mutation settlement.
 Pristine visible verification and hidden verification replay exact candidate

@@ -585,7 +585,7 @@ def test_competition_rejects_invalid_planner_count(tmp_path: Path, count: str) -
     assert exc.value.code == 2
 
 
-def test_competition_shares_one_task_budget_and_source_tranche(tmp_path: Path) -> None:
+def test_competition_shares_task_budget_with_per_planner_source_limits(tmp_path: Path) -> None:
     manifest = _build_corpus(tmp_path)
     args = wf._parse_args([
         "--spec", str(tmp_path / "s"), "--dataset", str(manifest),

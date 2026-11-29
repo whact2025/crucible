@@ -143,6 +143,7 @@ def _call_gate(
     allow_repair,
     max_repair_attempts=2,
     budget_usd=None,
+    **extra,
 ):
     put_records = []
     corpus = SimpleNamespace(
@@ -164,8 +165,30 @@ def _call_gate(
         allowed_tools=("Read", "Grep"),
         allow_repair=allow_repair,
         max_repair_attempts=max_repair_attempts,
+        **extra,
     )
     return result_spec, status, repair_cost, put_records
+
+
+def test_gate_repair_forwards_reference_repair_sink_and_round_label(
+    tmp_path, monkeypatch,
+):
+    replan_calls = _patch_common(
+        monkeypatch,
+        validate_seq=[[_blocker()], []],
+        replan_outcomes=[_plan_outcome(_spec("repaired"))],
+    )
+    sink: list[dict] = []
+
+    _, status, _, _ = _call_gate(
+        tmp_path, planned=_spec("planned"), spec=_spec(), allow_repair=True,
+        reference_repairs=sink,
+    )
+
+    assert status == "passed"
+    (_, kw), = replan_calls
+    assert kw["reference_repairs"] is sink
+    assert kw["candidate_label"] == "validation_repair_1"
 
 
 def test_gate_passes_clean_plan_without_replan(tmp_path, monkeypatch):

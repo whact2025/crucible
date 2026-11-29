@@ -84,7 +84,7 @@ class MutatingToolProgressSnapshot:
 
 
 class _SharedDispatchBudget:
-    """One task-wide dispatch ledger shared by parent and child ToolSets."""
+    """One dispatch ledger shared by a parent ToolSet and its share() views."""
 
     def __init__(
         self,
@@ -108,7 +108,7 @@ class _SharedDispatchBudget:
         self.grounding_cache_bytes = 0
         self.grounding_cache: list[str] = []
         # Deliberately held across dispatch so parallel parent/child requests
-        # cannot race admission against the same task-wide byte ceiling.
+        # cannot race admission against this ledger's byte ceiling.
         self.dispatch_lock = threading.Lock()
         # Never hold this state lock while an underlying handler runs. A
         # timed-out MCP bridge may abandon a still-running worker; terminal
@@ -580,7 +580,7 @@ class BoundedReadOnlyToolSet:
         self._budget.close_source_authority()
 
     def grounding_excerpt_text(self) -> str:
-        """Return the task-wide compact source cache for planner repair."""
+        """Return this ledger's compact source cache for planner repair."""
 
         return self._budget.grounding_excerpt_text()
 
