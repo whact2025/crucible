@@ -201,6 +201,8 @@ def _publish_architect_child(
     failure_kind: str | None = None,
     reason: str | None = None,
     development_budget: dict | None = None,
+    tier_count: int | None = None,
+    tier_results: list | None = None,
 ) -> int:
     """Publish a real typed Architect child for saga-bound unit tests."""
 
@@ -220,9 +222,11 @@ def _publish_architect_child(
             summary.update(
                 {
                     "tiers_executed": tiers_executed,
-                    "tier_results": [],
+                    "tier_results": tier_results or [],
                 }
             )
+        if tier_count is not None:
+            summary["tier_count"] = tier_count
         if failure_phase is not None:
             summary["failure_phase"] = failure_phase
         if failure_kind is not None:
@@ -1878,6 +1882,409 @@ def test_emit_summary_separates_ungraded_and_not_started_from_unsolved(
     )
 
 
+def _graded_row(
+    task_id: str,
+    status: str,
+    detail_status: str | None,
+    *,
+    executed: int | None = 1,
+    planned: int | None = 1,
+    tier_status: str | None = None,
+    breach: dict | None = None,
+    earlier: tuple[tuple[str, dict | None], ...] = (),
+) -> dict:
+    row = {
+        "task_id": task_id,
+        "ext_id": f"ext-{task_id}",
+        "status": status,
+        "architect_detail_status": detail_status,
+        "architect_tiers_executed": executed,
+        "architect_tier_count": planned,
+    }
+    if tier_status is not None:
+        row["architect_tiers"] = [
+            {
+                "tier_id": f"T{index}",
+                "status": recorded,
+                "phase_3_breach_status": (record or {}).get("status"),
+                "phase_3_breach_reason": (record or {}).get("reason"),
+            }
+            for index, (recorded, record) in enumerate(
+                (*earlier, (tier_status, breach))
+            )
+        ]
+    return row
+
+
+def _assert_rows_sum_to_graded(payload: dict) -> None:
+    table = payload["graded_by_architect_outcome"]
+    assert sum(
+        row["resolved"] + row["unresolved"] for row in table["rows"].values()
+    ) == payload["tasks_graded"]
+    for row in table["rows"].values():
+        assert sum(
+            count
+            for reasons in row["last_tier_breach_reasons"].values()
+            for count in reasons.values()
+        ) == row["resolved"] + row["unresolved"]
+
+
+def _no_rate_keys(value) -> bool:
+    if isinstance(value, dict):
+        return all(
+            not {"rate", "ratio", "pct", "percent"}.intersection(
+                str(key).split("_")
+            )
+            and _no_rate_keys(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return all(_no_rate_keys(item) for item in value)
+    return True
+
+
+def test_emit_summary_tables_graded_tasks_by_recorded_architect_outcome(
+    tmp_path: Path,
+):
+    """A grade is shown beside what the cascade's own stages recorded."""
+
+    rows = [
+        # An earlier accepted tier the adversarial phase never judged stays
+        # visible beside the last one, with its recorded status word.
+        _graded_row(
+            "t1", "resolved", "complete", executed=2, planned=2,
+            tier_status="complete", breach={"status": "no_attacks"},
+            earlier=((
+                "complete",
+                {
+                    "status": "skipped_empty_union_diff",
+                    "reason": "breach requires a non-empty implementation seed",
+                },
+            ),),
+        ),
+        # Tier ended without a ruling, yet the candidate passed the verifier.
+        _graded_row(
+            "t2", "resolved", "inconclusive_tier_failure",
+            executed=1, planned=3, tier_status="breach_inconclusive",
+            breach={"status": "not_started", "reason": "crate_unprovable"},
+        ),
+        _graded_row(
+            "t3", "unresolved", "inconclusive_tier_failure",
+            executed=2, planned=2, tier_status="breach_inconclusive",
+            breach={"status": "inconclusive_gate_unavailable"},
+        ),
+        _graded_row(
+            "t4", "resolved", "budget_exhausted", executed=1, planned=2,
+            tier_status="budget_exhausted",
+        ),
+        _graded_row(
+            "t5", "unresolved", "retryable_tier_failure",
+            executed=1, planned=1, tier_status="all_slices_transport_failed",
+        ),
+        # breach_reject and breach_failed stay apart within one row.
+        _graded_row(
+            "t6", "resolved", "partial_failed", executed=1, planned=2,
+            tier_status="breach_reject", breach={"status": "reject"},
+        ),
+        _graded_row(
+            "t7", "unresolved", "partial_failed", executed=1, planned=2,
+            tier_status="breach_failed",
+            breach={"status": "inconclusive_post_strip_verify"},
+        ),
+        # No typed Architect outcome was recorded.
+        _graded_row(
+            "t8", "unresolved", None, executed=None, planned=None,
+        ),
+        _graded_row("t9", "resolved", "checkpoint_failed"),
+        # Not graded: never in the table.
+        {
+            "task_id": "t10", "ext_id": "e10", "status": "setup_failed",
+            "failure_phase": "breach_admission",
+            "failure_kind": "unsafe_breach_runner_parameters",
+        },
+        {
+            "task_id": "t11", "ext_id": "e11", "status": "candidate_failed",
+            "architect_operation_id": "op", "failure_phase": "architect_planning",
+            "failure_kind": "inflation_veto",
+            "architect_detail_status": "inflation_veto",
+        },
+        {"task_id": "t12", "ext_id": "e12", "status": "verification_failed"},
+        # A gate that could not run is a failure, not a refusal of the task.
+        {
+            "task_id": "t13", "ext_id": "e13", "status": "setup_failed",
+            "failure_phase": "dev_verify_preflight",
+            "failure_kind": "dev_verify_unavailable",
+        },
+        # Held by another process: in the denominator, not a failure.
+        {"task_id": "t14", "ext_id": "e14", "status": "task_lease_busy"},
+    ]
+    payload = _emit_summary_payload(
+        tmp_path, rows, tasks_selected=15, tasks_not_started=1,
+    )
+
+    assert payload["tasks_graded"] == 9
+    assert payload["include_breach"] is True
+    table = payload["graded_by_architect_outcome"]
+    assert table["include_breach"] is True
+    # Every row is present, an empty one included.
+    assert set(table["rows"]) == {
+        "complete",
+        "inconclusive_tier_failure",
+        "retryable_tier_failure",
+        "cancelled",
+        "budget_exhausted",
+        "budget_accounting_incomplete",
+        "partial_stopped",
+        "partial_failed",
+        "other_or_unknown",
+    }
+    by = table["rows"]
+    assert all(row["include_breach"] is True for row in by.values())
+    assert (by["complete"]["resolved"], by["complete"]["unresolved"]) == (1, 0)
+    assert by["complete"]["tiers_executed"] == 2
+    assert by["complete"]["tiers_planned"] == 2
+    assert by["complete"]["last_tier_breach_reasons"] == {
+        "complete": {"no_attacks": 1},
+    }
+    # Every executed tier is counted, keyed on the recorded breach status
+    # word with its recorded reason beside it.
+    assert by["complete"]["tier_breach_reasons"] == {
+        "complete": {
+            "skipped_empty_union_diff/"
+            "breach requires a non-empty implementation seed": 1,
+            "no_attacks": 1,
+        },
+    }
+    inconclusive = by["inconclusive_tier_failure"]
+    assert (inconclusive["resolved"], inconclusive["unresolved"]) == (1, 1)
+    assert inconclusive["tiers_executed"] == 3
+    assert inconclusive["tiers_planned"] == 5
+    assert inconclusive["last_tier_breach_reasons"] == {
+        "breach_inconclusive": {
+            "not_started/crate_unprovable": 1,
+            "inconclusive_gate_unavailable": 1,
+        },
+    }
+    assert (by["budget_exhausted"]["resolved"], by["budget_exhausted"]["unresolved"]) == (1, 0)
+    assert by["budget_exhausted"]["last_tier_breach_reasons"] == {
+        "budget_exhausted": {"unknown": 1},
+    }
+    assert by["retryable_tier_failure"]["unresolved"] == 1
+    assert by["partial_failed"]["last_tier_breach_reasons"] == {
+        "breach_reject": {"reject": 1},
+        "breach_failed": {"inconclusive_post_strip_verify": 1},
+    }
+    other = by["other_or_unknown"]
+    assert (other["resolved"], other["unresolved"]) == (1, 1)
+    assert other["recorded_statuses"] == {"checkpoint_failed": 1, "unknown": 1}
+    assert other["tasks_without_tier_counts"] == 1
+    assert other["last_tier_breach_reasons"] == {"unknown": {"unknown": 2}}
+    # Tasks with no tier record add no tier to the every-tier breakdown.
+    assert other["tier_breach_reasons"] == {}
+    assert by["cancelled"]["resolved"] + by["cancelled"]["unresolved"] == 0
+    _assert_rows_sum_to_graded(payload)
+
+    # The headline's denominator: selected tasks less typed setup refusals.
+    assert payload["tasks_setup_refused"] == 1
+    assert payload["headline_denominator"] == 14
+    assert payload["setup_refusals"] == [{
+        "task_id": "t10",
+        "status": "setup_failed",
+        "failure_phase": "breach_admission",
+        "failure_kind": "unsafe_breach_runner_parameters",
+    }]
+    assert payload["pre_oracle_failures"] == [
+        {
+            "task_id": "t11",
+            "status": "candidate_failed",
+            "failure_phase": "architect_planning",
+            "failure_kind": "inflation_veto",
+            "architect_detail_status": "inflation_veto",
+        },
+        {
+            "task_id": "t13",
+            "status": "setup_failed",
+            "failure_phase": "dev_verify_preflight",
+            "failure_kind": "dev_verify_unavailable",
+            "architect_detail_status": None,
+        },
+    ]
+    assert payload["tasks_lease_busy"] == 1
+    # No rate of any kind is computed, over judged tasks or otherwise.
+    assert _no_rate_keys(
+        {key: value for key, value in payload.items() if key != "tasks"}
+    )
+
+
+def test_emit_summary_keeps_a_phase_off_run_in_its_own_rows(tmp_path: Path):
+    from crucible.common.cost import CostAccumulator
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec", str(tmp_path / "s"),
+            "--dataset", str(manifest),
+            "--implement", "--planner-count", "1",
+            "--no-include-breach",
+        ]
+    )
+    corpus = wf._open_or_create_corpus(ns.spec)
+    with wf.open_run_with_capture(corpus, "deepswe") as handle:
+        out = wf._emit_summary(
+            handle=handle,
+            args=ns,
+            task_summaries=[
+                _graded_row(
+                    "t1", "resolved", "complete", tier_status="complete",
+                ),
+                _graded_row(
+                    "t2", "unresolved", "partial_failed",
+                    tier_status="slice_failed",
+                ),
+            ],
+            cost=CostAccumulator(),
+            status="tasks_failed",
+            halt_reason=None,
+            tasks_selected=2,
+            tasks_not_started=0,
+        )
+    payload = json.loads(out.read_text())
+
+    assert payload["include_breach"] is False
+    table = payload["graded_by_architect_outcome"]
+    assert table["include_breach"] is False
+    # Every row says the adversarial phase was off, so no reader can pool an
+    # accepted tier of this run with one the phase judged.
+    assert all(row["include_breach"] is False for row in table["rows"].values())
+    assert table["rows"]["complete"]["resolved"] == 1
+    assert table["rows"]["complete"]["last_tier_breach_reasons"] == {
+        "complete": {"unknown": 1},
+    }
+    assert table["rows"]["partial_failed"]["unresolved"] == 1
+    assert payload["headline_denominator"] == 2
+    _assert_rows_sum_to_graded(payload)
+
+
+def test_resumed_checkpoint_row_is_recounted_in_the_outcome_table(
+    tmp_path: Path,
+    monkeypatch,
+):
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    ns = wf._parse_args(
+        [
+            "--spec", str(tmp_path / "s"),
+            "--dataset", str(manifest),
+            "--implement", "--planner-count", "1",
+            "--limit", "1",
+            "--lifecycle-out", str(lifecycle),
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    prior = _lifecycle_summary(inst.task_id, inst.ext_id)
+    prior.update({
+        "architect_detail_status": "inconclusive_tier_failure",
+        "architect_terminal_class": "inconclusive",
+        "architect_tiers_executed": 1,
+        # Not part of the durable record: unknown once reused.
+        "architect_tier_count": 2,
+        "architect_tiers": [{
+            "tier_id": "T1",
+            "status": "breach_inconclusive",
+            "phase_3_breach_status": "not_started",
+            "phase_3_breach_reason": "crate_unprovable",
+        }],
+    })
+    prior["checkpoint_fingerprint"] = wf._deepswe_checkpoint_fingerprint(
+        wf.dataclasses.replace(inst, docker_image=prior["image_digest"]),
+        args=ns,
+        child_budget_usd=None,
+    )
+    wf._append_lifecycle_record(out_path=lifecycle, summary=prior)
+    monkeypatch.setattr(
+        wf,
+        "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("reusable task must not execute"),
+    )
+
+    assert wf._implement_serial((inst,), args=ns) == 0
+    run_dir = next((tmp_path / "s" / "runs").iterdir())
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["tasks"][0]["resumed"] is True
+    row = summary["graded_by_architect_outcome"]["rows"][
+        "inconclusive_tier_failure"
+    ]
+    assert (row["resolved"], row["unresolved"]) == (1, 0)
+    assert row["tasks_without_tier_counts"] == 1
+    assert (row["tiers_executed"], row["tiers_planned"]) == (0, 0)
+    assert row["last_tier_breach_reasons"] == {"unknown": {"unknown": 1}}
+    assert row["tier_breach_reasons"] == {}
+    assert summary["headline_denominator"] == 1
+    _assert_rows_sum_to_graded(summary)
+
+
+def test_architect_outcome_fields_read_planned_tiers_and_every_tier_breach(
+    tmp_path: Path,
+):
+    tier_dir = tmp_path / "tier"
+    tier_dir.mkdir()
+    (tier_dir / "summary.json").write_text(json.dumps({
+        "status": "breach_inconclusive",
+        "phase_3_breach": {
+            "status": "not_started",
+            "reason": "go_excluded_package",
+            "message": "excluded",
+        },
+    }))
+    fields = wf._architect_outcome_fields({
+        "tier_count": 3,
+        "tier_results": [
+            {"tier_id": "T0", "status": "complete", "run_dir": None},
+            {
+                "tier_id": "T1",
+                "status": "breach_inconclusive",
+                "run_dir": str(tier_dir),
+            },
+        ],
+    })
+    # Every executed tier, in order, not the last one alone.
+    assert fields == {
+        "architect_tier_count": 3,
+        "architect_tiers": [
+            {
+                "tier_id": "T0",
+                "status": "complete",
+                "phase_3_breach_status": None,
+                "phase_3_breach_reason": None,
+            },
+            {
+                "tier_id": "T1",
+                "status": "breach_inconclusive",
+                "phase_3_breach_status": "not_started",
+                "phase_3_breach_reason": "go_excluded_package",
+            },
+        ],
+    }
+    # Missing or malformed evidence is unknown, never invented.
+    assert wf._architect_outcome_fields({"tier_count": True}) == {
+        "architect_tier_count": None,
+        "architect_tiers": None,
+    }
+    missing = wf._architect_outcome_fields({
+        "tier_count": 1,
+        "tier_results": [
+            {"tier_id": "T0", "status": "slice_failed",
+             "run_dir": str(tmp_path / "absent")},
+        ],
+    })
+    assert missing["architect_tiers"] == [{
+        "tier_id": "T0",
+        "status": "slice_failed",
+        "phase_3_breach_status": None,
+        "phase_3_breach_reason": None,
+    }]
+
+
 def test_emit_summary_sums_reward_counts_over_graded_tasks(tmp_path: Path):
     def _counts(f2p_passed, f2p_total, p2p_passed, p2p_total, apply_failed=False):
         return {
@@ -3425,6 +3832,90 @@ def test_verifier_toolchain_failure_never_executes_hidden_command(
     lifecycle = wf._lifecycle_record(summary)
     assert lifecycle["status_policy"] == "reusable"
     assert wf._checkpoint_is_reusable(lifecycle, args=ns) is True
+
+
+def test_cascade_task_summary_carries_every_recorded_tier_breach(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The outcome table reads what the cascade put on the task summary."""
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec", str(tmp_path / "s"),
+            "--dataset", str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    _patch_partial_tier_settlement(monkeypatch)
+    tier_records = (
+        ("T0", "complete", {
+            "status": "skipped_empty_union_diff",
+            "reason": "breach requires a non-empty implementation seed",
+        }),
+        ("T1", "breach_reject", {"status": "reject"}),
+    )
+    tier_results = []
+    for index, (tier_id, tier_status, breach) in enumerate(tier_records):
+        tier_dir = tmp_path / "tiers" / tier_id
+        tier_dir.mkdir(parents=True)
+        (tier_dir / "summary.json").write_text(json.dumps({
+            "status": tier_status,
+            "phase_3_breach": breach,
+        }))
+        tier_results.append({
+            "tier_id": tier_id,
+            "operation_id": f"tier-{index}",
+            "status": tier_status,
+            "run_dir": str(tier_dir),
+        })
+
+    def _architect(**kwargs):
+        return _publish_architect_child(
+            Path(kwargs["spec"]),
+            cost_usd=0.0,
+            status="partial_failed",
+            tiers_executed=2,
+            tier_count=3,
+            tier_results=tier_results,
+        )
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _architect)
+
+    def _verifier_unavailable(*args, **kwargs):
+        raise wf.RustToolchainUnavailable("verifier probe failed")
+
+    monkeypatch.setattr(wf, "start_verifier_container", _verifier_unavailable)
+
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "tier-records"),
+        cost=CostAccumulator(),
+    )
+
+    assert summary["architect_tier_count"] == 3
+    assert summary["architect_tiers"] == [
+        {
+            "tier_id": "T0",
+            "status": "complete",
+            "phase_3_breach_status": "skipped_empty_union_diff",
+            "phase_3_breach_reason":
+                "breach requires a non-empty implementation seed",
+        },
+        {
+            "tier_id": "T1",
+            "status": "breach_reject",
+            "phase_3_breach_status": "reject",
+            "phase_3_breach_reason": None,
+        },
+    ]
 
 
 @pytest.mark.parametrize(

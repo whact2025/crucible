@@ -1721,6 +1721,50 @@ def _architect_run_summary(run_dir: Path | None) -> dict[str, Any] | None:
     return raw
 
 
+def _architect_outcome_fields(
+    architect_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Report what the Architect run recorded about its tiers.
+
+    The planned tier count, and for every entry of the walk's tier results,
+    in order (a tier skipped as already landed included), its recorded status
+    and its ``phase_3_breach`` status and reason. Missing or malformed
+    evidence stays ``None``; nothing is derived.
+    """
+
+    tier_count = architect_summary.get("tier_count")
+    if isinstance(tier_count, bool) or not isinstance(tier_count, int):
+        tier_count = None
+    tiers: list[dict[str, Any]] | None = None
+    tier_results = architect_summary.get("tier_results")
+    if isinstance(tier_results, list):
+        tiers = []
+        for result in tier_results:
+            if not isinstance(result, dict):
+                result = {}
+            run_dir = result.get("run_dir")
+            tier_summary = (
+                _architect_run_summary(Path(run_dir))
+                if isinstance(run_dir, str) and run_dir else None
+            )
+            breach = (tier_summary or {}).get("phase_3_breach")
+            if not isinstance(breach, dict):
+                breach = {}
+            tiers.append({
+                key: value if isinstance(value, str) and value else None
+                for key, value in (
+                    ("tier_id", result.get("tier_id")),
+                    ("status", result.get("status")),
+                    ("phase_3_breach_status", breach.get("status")),
+                    ("phase_3_breach_reason", breach.get("reason")),
+                )
+            })
+    return {
+        "architect_tier_count": tier_count,
+        "architect_tiers": tiers,
+    }
+
+
 _TIER_SETTLEMENT_SCHEMA = "crucible.tier-mutation-settlement.v1"
 
 
@@ -3160,6 +3204,7 @@ def _run_task_cascade(
 
         architect_summary = _architect_run_summary(child_run_dir)
         if architect_summary is not None:
+            summary.update(_architect_outcome_fields(architect_summary))
             development_budget = architect_summary.get(
                 "development_budget"
             )
@@ -3829,6 +3874,17 @@ def _emit_summary(
         if summary["status"] in _GRADED_TASK_STATUSES
         and summary.get("reward_counts") is not None
     ]
+    include_breach = not args.no_include_breach
+    setup_refusals = [
+        {
+            "task_id": s.get("task_id"),
+            "status": s.get("status"),
+            "failure_phase": s.get("failure_phase"),
+            "failure_kind": s.get("failure_kind"),
+        }
+        for s in task_summaries
+        if _is_typed_setup_refusal(s)
+    ]
     payload = {
         "workflow": "deepswe",
         "status": status,
@@ -3873,6 +3929,32 @@ def _emit_summary(
             and _task_status_policy(s) == "retryable"
         ),
         "tasks_by_status": dict(sorted(tasks_by_status.items())),
+        "include_breach": include_breach,
+        # The headline is tasks_resolved over this denominator. Every task
+        # in it that is not resolved counts as not resolved, the pre-oracle
+        # failures listed below included. Lease-busy, unrecorded and
+        # not-started tasks are counted by their own fields, not listed. No
+        # rate is computed here.
+        "headline_denominator": tasks_selected - len(setup_refusals),
+        "tasks_setup_refused": len(setup_refusals),
+        "setup_refusals": setup_refusals,
+        "pre_oracle_failures": [
+            {
+                "task_id": s.get("task_id"),
+                "status": s.get("status"),
+                "failure_phase": s.get("failure_phase"),
+                "failure_kind": s.get("failure_kind"),
+                "architect_detail_status": s.get("architect_detail_status"),
+            }
+            for s in task_summaries
+            if s["status"] not in _GRADED_TASK_STATUSES
+            and s["status"] not in _HIDDEN_VERIFIER_FAILURE_STATUSES
+            and s["status"] != "task_lease_busy"
+            and not _is_typed_setup_refusal(s)
+        ],
+        "graded_by_architect_outcome": _graded_by_architect_outcome(
+            task_summaries, include_breach=include_breach,
+        ),
         # Per-test counts summed over graded tasks that report them. A task
         # graded from a count-less v1.0 token is graded but not counted.
         "reward_counts": {
@@ -3910,6 +3992,141 @@ def _emit_summary(
         })
     handle.write_summary(payload)
     return handle.run_dir / "summary.json"
+
+
+# Rows of the graded-task table, keyed on the Architect detail status a task
+# recorded (``complete`` is every tier accepted); any other status, or none,
+# goes to ``other_or_unknown``.
+_ARCHITECT_OUTCOME_ROWS = (
+    "complete",
+    "inconclusive_tier_failure",
+    "retryable_tier_failure",
+    "cancelled",
+    "budget_exhausted",
+    "budget_accounting_incomplete",
+    "partial_stopped",
+    "partial_failed",
+)
+_ARCHITECT_OUTCOME_OTHER_ROW = "other_or_unknown"
+# The hidden verifier's invocation was recorded; these are not failures
+# before it, even where the verifier container never started.
+_HIDDEN_VERIFIER_FAILURE_STATUSES = frozenset({
+    "verification_failed",
+    "verification_incomplete",
+})
+
+
+# Typed refusals of a task before Architect starts: the breach admission
+# refuses its runner parameters, or its preflight gate record cannot be bound.
+# A gate or toolchain that could not run or failed is not a refusal.
+_TYPED_SETUP_REFUSALS = frozenset({
+    ("breach_admission", "unsafe_breach_runner_parameters"),
+    ("dev_verify_preflight", "gate_created_paths_unbindable"),
+})
+
+
+def _is_typed_setup_refusal(summary: dict[str, Any]) -> bool:
+    """A typed refusal of the task raised before Architect started."""
+
+    return (
+        summary.get("status") == "setup_failed"
+        and summary.get("architect_operation_id") is None
+        and summary.get("architect_terminal_class") is None
+        and (summary.get("failure_phase"), summary.get("failure_kind"))
+        in _TYPED_SETUP_REFUSALS
+    )
+
+
+def _graded_by_architect_outcome(
+    task_summaries: list[dict[str, Any]],
+    *,
+    include_breach: bool,
+) -> dict[str, Any]:
+    """Count graded tasks by what the cascade's own stages recorded.
+
+    Each row holds resolved and unresolved counts, tiers executed against
+    tiers planned (over tasks that recorded both), and two breach
+    breakdowns by recorded tier status, then ``phase_3_breach`` status (and
+    reason), else ``unknown``: one of each task's last executed tier, which
+    sums to the row, and one of every executed tier recorded. Rows carry the
+    recorded words and sum to ``tasks_graded``; a row reused from a
+    checkpoint is recounted from what its record carries.
+    """
+
+    def _row() -> dict[str, Any]:
+        return {
+            "include_breach": include_breach,
+            "resolved": 0,
+            "unresolved": 0,
+            "tiers_executed": 0,
+            "tiers_planned": 0,
+            "tasks_without_tier_counts": 0,
+            "last_tier_breach_reasons": {},
+            "tier_breach_reasons": {},
+        }
+
+    rows = {name: _row() for name in _ARCHITECT_OUTCOME_ROWS}
+    other = _row()
+    other["recorded_statuses"] = {}
+    rows[_ARCHITECT_OUTCOME_OTHER_ROW] = other
+    for summary in task_summaries:
+        if summary["status"] not in _GRADED_TASK_STATUSES:
+            continue
+        detail = summary.get("architect_detail_status")
+        if detail in _ARCHITECT_OUTCOME_ROWS:
+            row = rows[detail]
+        else:
+            row = other
+            word = detail if isinstance(detail, str) and detail else "unknown"
+            other["recorded_statuses"][word] = (
+                other["recorded_statuses"].get(word, 0) + 1
+            )
+        row[summary["status"]] += 1
+        executed = summary.get("architect_tiers_executed")
+        planned = summary.get("architect_tier_count")
+        if all(
+            not isinstance(value, bool) and isinstance(value, int)
+            for value in (executed, planned)
+        ):
+            row["tiers_executed"] += executed
+            row["tiers_planned"] += planned
+        else:
+            row["tasks_without_tier_counts"] += 1
+        tiers = summary.get("architect_tiers")
+        if not isinstance(tiers, list):
+            tiers = []
+        tiers = [tier if isinstance(tier, dict) else {} for tier in tiers]
+        for tier in tiers:
+            _count_tier_breach(row["tier_breach_reasons"], tier)
+        _count_tier_breach(
+            row["last_tier_breach_reasons"], tiers[-1] if tiers else {}
+        )
+    return {"include_breach": include_breach, "rows": rows}
+
+
+def _count_tier_breach(
+    reasons: dict[str, dict[str, int]],
+    tier: dict[str, Any],
+) -> None:
+    """Count one tier under its recorded status and breach status word.
+
+    The ``phase_3_breach`` status keys the count, with the recorded reason
+    after a slash when there is one; a missing word is ``unknown``.
+    """
+
+    tier_status = tier.get("status")
+    if not isinstance(tier_status, str) or not tier_status:
+        tier_status = "unknown"
+    breach_status = tier.get("phase_3_breach_status")
+    if not isinstance(breach_status, str) or not breach_status:
+        breach_status = "unknown"
+    reason = tier.get("phase_3_breach_reason")
+    key = (
+        f"{breach_status}/{reason}"
+        if isinstance(reason, str) and reason else breach_status
+    )
+    by_status = reasons.setdefault(tier_status, {})
+    by_status[key] = by_status.get(key, 0) + 1
 
 
 def _all_task_failures_are_retryable(
