@@ -101,6 +101,18 @@ window, descendants left behind, no usable containment) stops the task with
 call, ungraded, and is not a refusal. Each tier's prediction of the breach
 target and each breach run read the placement again from the clean base.
 
+A Go gate entry is a runner-owned form, not a command string: the runner
+renders the gate from it, and the exact observation of an attack runs `go
+list` and `go test` with the form's environment and build tags. With the
+adversarial phase on, a Go gate entry that is a command string rather than the
+rendering of a form is refused by the admission as above; a Go task without an
+entry runs the language's default command. The Go attack file is placed beside
+the first non-test `.go` file of the candidate's diff (the repository root
+when there is none); when that directory is in a package the form excludes,
+the tier ends `breach_inconclusive` before any adversarial call, with
+`phase_3_breach` `{status: not_started, reason: go_excluded_package,
+message}`.
+
 A verifier result is a grade only when its reward artifact matches the private
 tests snapshot. When that snapshot's `tests/config.json` declares a whitelist,
 the grade is the DeepSWE 1.1 `reward.json`: exactly the contract fields, a

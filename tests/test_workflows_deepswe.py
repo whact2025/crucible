@@ -3026,6 +3026,44 @@ def test_breach_admission_refuses_python_gate_override_before_architect(
     assert "dev_verify_command override" in summary["error"]
 
 
+def test_breach_admission_refuses_a_free_go_gate_command_before_architect(
+    tmp_path: Path,
+    monkeypatch,
+):
+    summary, architect_calls, calls = _breach_admission_task(
+        tmp_path,
+        monkeypatch,
+        language="go",
+        parser_kind="go-json",
+        gate_override="cd /app && CONTEXT=abs go test -json ./...",
+    )
+
+    _assert_refused_before_architect(summary, architect_calls, calls)
+    assert "runner-owned Go form" in summary["error"]
+
+
+def test_breach_admission_admits_a_go_gate_rendered_from_its_form(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+
+    gate = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
+    summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path,
+        monkeypatch,
+        language="go",
+        parser_kind="go-json",
+        gate_override=gate,
+    )
+
+    assert len(architect_calls) == 1
+    metadata = architect_calls[0]["extra_parameters"]["deepswe_metadata"]
+    assert metadata["dev_verify_command"] == gate
+
+
 def test_breach_admission_admits_python_without_override(
     tmp_path: Path,
     monkeypatch,

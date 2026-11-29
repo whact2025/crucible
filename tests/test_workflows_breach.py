@@ -15342,6 +15342,127 @@ def test_breach_admission_refuses_only_a_python_gate_override(
         )
 
 
+@pytest.mark.parametrize(
+    ("command", "refused"),
+    (
+        (None, False),
+        ("cd /app && CONTEXT=abs go test -json ./...", True),
+        ("rendered", False),
+        # Blank is no entry, as the gate and the observation read it.
+        ("   ", False),
+    ),
+)
+def test_breach_admission_refuses_a_free_go_gate_command(
+    command: str | None,
+    refused: bool,
+):
+    """A Go gate entry the adversarial phase admits is a runner-owned form:
+    its exact observation carries the form's environment and tags."""
+
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+    from crucible.workflows import tier as tier_mod
+
+    metadata: dict[str, object] = {"container_id": "authoring", "language": "go"}
+    if command == "rendered":
+        command = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
+    if command is not None:
+        metadata["dev_verify_command"] = command
+    spec = _starter_spec(runners={"dev_verify": _DEEPSWE_DEV_VERIFY})
+    if not refused:
+        tier_mod.validate_breach_admission_for_parameters(
+            spec, {"deepswe_metadata": metadata}, cwd="/unused",
+        )
+        return
+    with pytest.raises(ValueError, match="runner-owned Go form"):
+        tier_mod.validate_breach_admission_for_parameters(
+            spec, {"deepswe_metadata": metadata}, cwd="/unused",
+        )
+
+
+def test_breach_go_form_refuses_an_excluded_package():
+    from crucible.products.deepswe.dev_verify_overrides import (
+        GoTestForm,
+        resolve_dev_verify_command,
+    )
+    from crucible.workflows import breach as breach_mod
+
+    form = GoTestForm(exclude_packages=("scripts",))
+    metadata = {"language": "go", "dev_verify_command": form.gate_command()}
+    with pytest.raises(ValueError, match="excluded by the Go form"):
+        breach_mod._validate_go_breach_test_file(
+            "go", metadata, "scripts/gen/breach_test.go",
+        )
+    breach_mod._validate_go_breach_test_file(
+        "go", metadata, "rule/breach_test.go",
+    )
+    # A task without a form, and other languages, are not asked.
+    breach_mod._validate_go_breach_test_file(
+        "go", {"language": "go"}, "scripts/breach_test.go",
+    )
+    abs_metadata = {
+        "language": "go",
+        "dev_verify_command": resolve_dev_verify_command(
+            task_id="x", repo="abs-lang/abs",
+        ),
+    }
+    with pytest.raises(ValueError, match="excluded by the Go form"):
+        breach_mod._validate_go_breach_test_file(
+            "go", abs_metadata, "js/breach_test.go",
+        )
+
+
+def test_breach_preflight_refuses_a_go_attack_file_in_an_excluded_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The phase's preflight places the attack beside the candidate's first
+    Go file; in a package the form leaves out of the gate it is refused."""
+
+    from types import SimpleNamespace
+
+    from crucible.products.deepswe import dev_verify_overrides
+    from crucible.products.deepswe.dev_verify_overrides import GoTestForm
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff = _setup_corpus(
+        tmp_path, runners={"dev_verify": _DEEPSWE_DEV_VERIFY},
+    )
+    form = GoTestForm(exclude_packages=("scripts",))
+    monkeypatch.setitem(
+        dev_verify_overrides._GO_TEST_FORMS, "example/project", form,
+    )
+    metadata = tmp_path / "deepswe.json"
+    metadata.write_text(json.dumps({
+        "container_id": "authoring",
+        "language": "go",
+        "dev_verify_command": form.gate_command(),
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        breach_mod,
+        "_touched_files_from_diff",
+        lambda *_args, **_kwargs: ("scripts/gen/main.go",),
+    )
+    with pytest.raises(ValueError, match="excluded by the Go form"):
+        breach_mod._prepare_breach_execution(
+            args=SimpleNamespace(
+                deepswe_metadata_file=metadata,
+                swebench_metadata_file=None,
+                breach_tests=None,
+                authority_file=None,
+                authority_digest=None,
+                issue_text=None,
+                observation_tier=None,
+            ),
+            cwd=str(tmp_path),
+            diff_artifact=diff,
+            corpus=corpus,
+            spec=corpus.latest_spec(),
+            base_treeish="HEAD",
+        )
+
+
 def test_breach_admission_applies_the_rust_runner_checks(tmp_path: Path):
     from crucible.workflows import breach as breach_mod
     from crucible.workflows import tier as tier_mod

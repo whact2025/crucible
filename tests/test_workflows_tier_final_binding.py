@@ -1252,6 +1252,114 @@ def test_deepswe_lib0_placement_failure_is_breach_inconclusive(
     }
 
 
+class _BreachChildReached(BaseException):
+    """Raised by a stub breach child; the tier does not keep it."""
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("excluded_package", "kept_package", "go_without_form", "other_language"),
+)
+def test_deepswe_go_attack_in_an_excluded_package_is_breach_inconclusive(
+    tmp_path: Path,
+    monkeypatch,
+    case: str,
+):
+    """A Go attack file the form's gate leaves out ends the tier typed.
+
+    The prediction refuses it before any adversarial call, as for an
+    unprovable crate; a kept package, a Go task without a form and another
+    language reach the breach child as before.
+    """
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_mod
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+    # rhysd/actionlint's form leaves out the package directory scripts.
+    form_gate = resolve_dev_verify_command(
+        task_id="go-task", repo="rhysd/actionlint",
+    )
+    assert "scripts" in form_gate
+    attack = (
+        "breach_test.go" if case == "kept_package"
+        else "scripts/breach_test.go"
+    )
+    metadata = {
+        "container_id": "c" * 64,
+        "language": "javascript" if case == "other_language" else "go",
+    }
+    if case != "go_without_form":
+        metadata["dev_verify_command"] = form_gate
+    monkeypatch.setattr(
+        breach_workflow,
+        "_resolve_test_file",
+        lambda *args, **kwargs: repo / attack,
+    )
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_admission", lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    breach_children: list[object] = []
+
+    def _breach_child(*args, **_kwargs):
+        breach_children.append(args)
+        raise _BreachChildReached
+
+    monkeypatch.setattr(
+        "crucible.workflows.tier.breach_workflow.main", _breach_child,
+    )
+    _install_successful_final_gate(monkeypatch)
+
+    def _run():
+        return _run_tier(
+            repo,
+            corpus,
+            tier,
+            skip_build=True,
+            breach_policy=DEEPSWE_BREACH_POLICY,
+            extra_parameters={"deepswe_metadata": metadata},
+        )
+
+    if case != "excluded_package":
+        with pytest.raises(_BreachChildReached):
+            _run()
+        assert len(breach_children) == 1
+        return
+
+    rc = _run()
+
+    assert rc == 1
+    assert breach_children == []
+    tier_run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    summary = json.loads((tier_run / "summary.json").read_text())
+    assert summary["status"] == "breach_inconclusive"
+    assert summary["phase_3_breach"] == {
+        "status": "not_started",
+        "reason": "go_excluded_package",
+        "message": (
+            "Go breach test file is in a package excluded by the Go form "
+            "of the gate: 'scripts/breach_test.go'"
+        ),
+    }
+    result = json.loads((tier_run / "result.json").read_text())
+    assert result["status"] == "breach_inconclusive"
+    # The slices' bytes stay in the checkout for hidden verification.
+    assert (repo / "a.py").read_text() == "value = 'initial implementation'\n"
+    assert "+value = 'initial implementation'" in _git(repo, "diff", "--", "a.py")
+
+
 def test_deepswe_rust_refusal_outside_the_crate_proof_propagates(
     tmp_path: Path,
     monkeypatch,

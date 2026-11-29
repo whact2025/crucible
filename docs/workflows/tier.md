@@ -223,7 +223,11 @@ continues the run, retries, or lands anything:
   call, when the attack file cannot be placed from the clean base (the clean
   base gives no single place, or a placement command could not run): then
   `phase_3_breach` is `{status: not_started, reason:
-  lib0_placement_unavailable, message}`.
+  lib0_placement_unavailable, message}`. A DeepSWE Go tier whose gate is a
+  runner-owned Go form ends the same way, before any adversarial call, when
+  the predicted attack file lies in a package the form excludes: then
+  `phase_3_breach` is `{status: not_started, reason: go_excluded_package,
+  message}`, and the slices' bytes stay in the checkout.
 - `review_inconclusive` (exit `3`): a gating reviewer returned no verdict and
   no gating reviewer ruled against the candidate under review.
   `phase_4_review_inconclusive` names the rubric and the cause (`protocol`,

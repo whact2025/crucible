@@ -2219,9 +2219,17 @@ def _go_exact_observations(
     *,
     deadline: _RunnerDeadline | None = None,
 ) -> list[dict[str, str]]:
-    """Run each canonical Go attack in its one containing package."""
+    """Run each canonical Go attack in its one containing package.
+
+    A task whose gate is a runner-owned Go form is observed with the form's
+    environment and build tags; a free Go gate command is refused.
+    """
 
     from crucible.common.runners.observations import canonical_attack_test_ids
+    from crucible.products.deepswe.dev_verify_overrides import (
+        GoTestForm,
+        resolve_go_test_form,
+    )
 
     test_file = parameters.get("breach_test_file")
     if not isinstance(test_file, str) or not test_file:
@@ -2229,10 +2237,19 @@ def _go_exact_observations(
     path = PurePosixPath(test_file)
     if path.is_absolute() or ".." in path.parts:
         raise ValueError("breach_test_file must be relative to /app")
+    metadata = parameters.get("deepswe_metadata") or {}
+    gate_command = str(metadata.get("dev_verify_command") or "").strip()
+    form = resolve_go_test_form(gate_command) if gate_command else GoTestForm()
+    if form is None:
+        raise ValueError(
+            "Go exact observation requires the gate of a runner-owned Go "
+            "form; the task's dev_verify_command is a free command string"
+        )
     parent = path.parent.as_posix()
     package = "." if parent in {"", "."} else f"./{parent}"
     list_command = (
-        "cd /app && go list -f '{{.ImportPath}}' " + shlex.quote(package)
+        f"cd /app && {form.go('list')} -f '{{{{.ImportPath}}}}' "
+        + shlex.quote(package)
     )
     list_rc, list_stdout, list_stderr = _run_started_docker_exec(
         container_id,
@@ -2255,7 +2272,7 @@ def _go_exact_observations(
     observations: list[dict[str, str]] = []
     for _attack_id, test_id in identities:
         command = (
-            "cd /app && go test -json "
+            f"cd /app && {form.go('test')} -json "
             f"{shlex.quote(package)} -run {shlex.quote('^' + test_id + '$')} "
             "-count=1"
         )

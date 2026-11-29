@@ -12228,6 +12228,32 @@ def _run_tier_locked_body(
                     "breach test path escapes tier cwd: "
                     f"{predicted_breach_test}"
                 ) from exc
+            try:
+                breach_workflow._validate_go_breach_test_file(
+                    breach_language, breach_metadata,
+                    predicted_breach_test_relative,
+                )
+            except ValueError as exc:
+                # The attack file would land in a package the Go form leaves
+                # out of its gate, where the gate cannot observe it: the
+                # phase cannot judge this candidate. No adversarial call is
+                # made, and the slices' work stays for hidden verification.
+                logger.error(
+                    "tier %s: Go breach file is in an excluded package "
+                    "(%s) — halting",
+                    args.tier_id,
+                    exc,
+                )
+                summary["phase_3_breach"] = {
+                    "status": "not_started",
+                    "reason": "go_excluded_package",
+                    "message": str(exc),
+                }
+                return _finalize_tier_failure(
+                    handle, run_dir, summary, corpus, cur_spec,
+                    STATUS_BREACH_INCONCLUSIVE,
+                    costs=costs,
+                )
             breach_test_relative = _mutation_journal.normalize_scope_path(
                 cwd, predicted_breach_test_relative,
             )
