@@ -1448,7 +1448,10 @@ def _tier_breach_language(spec, tier, extra_parameters, *, diff_files=()) -> str
     return breach_workflow._breach_language_for_run(
         metadata if isinstance(metadata, dict) else None,
         spec,
-        directives=tuple(item.directive for item in tier.slices),
+        directives=(
+            tuple(item.directive for item in tier.slices)
+            if tier is not None else ()
+        ),
         diff_files=diff_files,
     )
 
@@ -1460,6 +1463,64 @@ def _tier_rust_selection(spec, tier, extra_parameters):
             tuple(item.directive for item in tier.slices), spec,
         )
     return breach_workflow._rust_runner_selection(spec, binding[0] if binding else None)
+
+
+def _tier_breach_admission(
+    spec,
+    tier,
+    extra_parameters,
+    *,
+    language: str,
+    rust_parameters_cwd: str | None,
+) -> None:
+    """Ask breach admission with the gate, metadata and Cargo selection a tier uses.
+
+    ``rust_parameters_cwd`` is the entry site's ``cwd``: it also refuses
+    runtime Rust overrides. The locked site passes ``None`` and does not
+    repeat that check.
+    """
+    metadata = (
+        extra_parameters.get("deepswe_metadata")
+        if isinstance(extra_parameters, dict) else None
+    )
+    breach_workflow.validate_breach_admission(
+        spec,
+        language=language,
+        gate=(
+            "dev_verify"
+            if _authoring_container_id(extra_parameters) is not None
+            else "verify"
+        ),
+        deepswe_metadata=metadata if isinstance(metadata, dict) else None,
+        parameters=extra_parameters if rust_parameters_cwd is not None else None,
+        cwd=rust_parameters_cwd,
+        rust_selection=lambda: _tier_rust_selection(spec, tier, extra_parameters),
+    )
+
+
+def validate_breach_admission_for_parameters(
+    spec,
+    parameters: dict | None,
+    *,
+    cwd: str,
+) -> None:
+    """Ask before any tier exists what a tier given ``parameters`` would decide.
+
+    DeepSWE calls this before Architect with the parameters and ``cwd``
+    Architect passes to every tier. With a benchmark container id both
+    helpers ignore the tier (language from the task metadata, the Spec-wide
+    Cargo selection), so the inputs equal the tier entry site's. Without one,
+    a polyglot Spec's per-slice language and Cargo selection are unknown
+    before the plan: this checks the Spec-wide ones, and the tier's own
+    admission stays binding.
+    """
+    _tier_breach_admission(
+        spec,
+        None,
+        parameters,
+        language=_tier_breach_language(spec, None, parameters),
+        rust_parameters_cwd=cwd,
+    )
 
 
 def _authoring_container_id(extra_parameters: dict | None) -> str | None:
@@ -6033,46 +6094,15 @@ def run_tier(
             )
             return 2
         if args.breach_policy.enabled:
-            raw_deepswe_metadata = (
-                extra_parameters.get("deepswe_metadata")
-                if isinstance(extra_parameters, dict) else None
-            )
             boundary_language = _tier_breach_language(spec, tier, extra_parameters)
             try:
-                breach_gate = (
-                    "dev_verify"
-                    if _authoring_container_id(extra_parameters) is not None
-                    else "verify"
-                )
-                breach_workflow.validate_breach_observation_runner(
+                _tier_breach_admission(
                     spec,
+                    tier,
+                    extra_parameters,
                     language=boundary_language,
-                    gate=breach_gate,
+                    rust_parameters_cwd=cwd,
                 )
-                if (
-                    boundary_language == "python"
-                    and isinstance(raw_deepswe_metadata, dict)
-                    and raw_deepswe_metadata.get("dev_verify_command")
-                ):
-                    raise ValueError(
-                        "Python breach cannot prove exact attack execution "
-                        "through a DeepSWE dev_verify_command override"
-                    )
-                if boundary_language == "rust":
-                    _tier_rust_selection(spec, tier, extra_parameters)
-                    breach_workflow.validate_breach_rust_parameters(
-                        extra_parameters,
-                        cwd=cwd,
-                    )
-                    breach_workflow.validate_rust_breach_runners(
-                        spec,
-                        gate=breach_gate,
-                        deepswe_metadata=(
-                            raw_deepswe_metadata
-                            if isinstance(raw_deepswe_metadata, dict)
-                            else None
-                        ),
-                    )
             except ValueError as exc:
                 record_handled_terminal(
                     corpus,
@@ -6294,42 +6324,15 @@ def _run_tier_workspace_body(
             error_kind="invalid_authoring_finalization",
         ) from exc
     if args.breach_policy.enabled:
-        locked_metadata = (
-            extra_parameters.get("deepswe_metadata")
-            if isinstance(extra_parameters, dict) else None
-        )
         locked_language = _tier_breach_language(locked_spec, locked_tier, extra_parameters)
         try:
-            breach_gate = (
-                "dev_verify"
-                if _authoring_container_id(extra_parameters) is not None
-                else "verify"
-            )
-            breach_workflow.validate_breach_observation_runner(
+            _tier_breach_admission(
                 locked_spec,
+                locked_tier,
+                extra_parameters,
                 language=locked_language,
-                gate=breach_gate,
+                rust_parameters_cwd=None,
             )
-            if (
-                locked_language == "python"
-                and isinstance(locked_metadata, dict)
-                and locked_metadata.get("dev_verify_command")
-            ):
-                raise ValueError(
-                    "Python breach cannot prove exact attack execution "
-                    "through a DeepSWE dev_verify_command override"
-                )
-            if locked_language == "rust":
-                _tier_rust_selection(locked_spec, locked_tier, extra_parameters)
-                breach_workflow.validate_rust_breach_runners(
-                    locked_spec,
-                    gate=breach_gate,
-                    deepswe_metadata=(
-                        locked_metadata
-                        if isinstance(locked_metadata, dict)
-                        else None
-                    ),
-                )
         except ValueError as exc:
             raise _TierSetupTerminal(
                 str(exc),
@@ -12132,30 +12135,60 @@ def _run_tier_locked_body(
                 if breach_language == "rust"
                 else breach_workflow._RustRunnerSelection()
             )
-            predicted_breach_test = breach_workflow._resolve_test_file(
-                cwd,
-                args.breach_tests,
-                language=breach_language,
-                diff_files=breach_diff_files,
-                rust_crate=requested_rust_selection.crate,
+            breach_metadata = (
+                extra_parameters.get("deepswe_metadata")
+                if isinstance(extra_parameters, dict) else None
             )
-            if breach_language == "rust":
-                breach_metadata = (
-                    extra_parameters.get("deepswe_metadata")
-                    if isinstance(extra_parameters, dict) else None
-                )
-                breach_workflow._resolve_rust_breach_crate(
-                    cwd=cwd,
+            try:
+                predicted_breach_test = breach_workflow._resolve_test_file(
+                    cwd,
+                    args.breach_tests,
+                    language=breach_language,
                     diff_files=breach_diff_files,
-                    test_file=predicted_breach_test,
-                    explicit_crate=requested_rust_selection.crate,
-                    enabled_features=requested_rust_selection.features,
-                    container_id=(
-                        str(breach_metadata["container_id"])
-                        if isinstance(breach_metadata, dict)
-                        and breach_metadata.get("container_id")
-                        else None
-                    ),
+                    rust_crate=requested_rust_selection.crate,
+                )
+                if breach_language == "rust":
+                    breach_workflow._resolve_rust_breach_crate(
+                        cwd=cwd,
+                        diff_files=breach_diff_files,
+                        test_file=predicted_breach_test,
+                        explicit_crate=requested_rust_selection.crate,
+                        enabled_features=requested_rust_selection.features,
+                        container_id=(
+                            str(breach_metadata["container_id"])
+                            if isinstance(breach_metadata, dict)
+                            and breach_metadata.get("container_id")
+                            else None
+                        ),
+                    )
+            except breach_workflow.RustCrateUnprovableError as exc:
+                if (
+                    breach_language != "rust"
+                    or _authoring_container_id(extra_parameters) is None
+                ):
+                    raise
+                # The single Cargo package of the diff cannot be proven: a
+                # diff over several packages, a package that cannot be
+                # proven, or a failed contained metadata query. Other
+                # refusals (test target, operator paths) propagate, and so
+                # does this one for a tier without a benchmark authoring
+                # container. The phase
+                # cannot judge this candidate; no adversarial call is made,
+                # and the slices' work stays for hidden verification.
+                logger.error(
+                    "tier %s: Rust breach crate is unprovable (%s) — halting",
+                    args.tier_id,
+                    exc,
+                )
+                summary["phase_3_breach"] = {
+                    "status": "not_started",
+                    "reason": "crate_unprovable",
+                    "message": str(exc),
+                }
+                return _finalize_tier_failure(
+                    handle, run_dir, summary, corpus, cur_spec,
+                    STATUS_BREACH_INCONCLUSIVE,
+                    costs=costs,
                 )
             try:
                 predicted_breach_test_relative = (

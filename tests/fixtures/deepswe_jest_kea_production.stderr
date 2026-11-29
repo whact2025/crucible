@@ -1,0 +1,2305 @@
+PASS test/jest/context.js (26.73 s)
+PASS test/jest/errors.js (27.25 s)
+PASS test/jest/logic-connected.js (28.534 s)
+PASS test/jest/selectors.js (28.829 s)
+PASS test/jest/mount.js (27.651 s)
+PASS test/jest/props.js (28.42 s)
+PASS test/jest/extend.js (29.024 s)
+PASS test/jest/detach-reducer.js (29.13 s)
+PASS test/jest/listeners.js (33.02 s)
+PASS test/jest/action-types.js
+FAIL test/jest/defaults.js (33.42 s)
+  ● defaults › defaults from props for lazy
+
+    act(...) is not supported in production builds of React.
+
+      54 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      55 |
+    > 56 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+         |           ^
+      57 |
+      58 |     expect(screen.getByTestId('propsName')).toHaveTextContent('defaultName')
+      59 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Defaultname')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:56:11)
+
+  ● defaults › defaults from props for lazy
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from selectors
+
+    act(...) is not supported in production builds of React.
+
+      149 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      150 |
+    > 151 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      152 |
+      153 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Storedname')
+      154 |     expect(screen.getByTestId('connectedName')).toHaveTextContent('storedName')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:151:11)
+
+  ● defaults › defaults from selectors
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from input.defaults selector
+
+    act(...) is not supported in production builds of React.
+
+      262 |     const ConnectedComponent = dynamicLogic(SampleComponent)
+      263 |
+    > 264 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      265 |
+      266 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Storedname')
+      267 |     expect(screen.getByTestId('connectedName')).toHaveTextContent('storedName')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:264:11)
+
+  ● defaults › defaults from input.defaults selector
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from props via input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      339 |     const ConnectedComponent = lazyLogic(SampleComponent)
+      340 |
+    > 341 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      342 |
+      343 |     expect(screen.getByTestId('propsName')).toHaveTextContent('defaultName')
+      344 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Defaultname')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:341:11)
+
+  ● defaults › defaults from props via input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from selectors in input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      434 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      435 |
+    > 436 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      437 |
+      438 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Storedname')
+      439 |     expect(screen.getByTestId('connectedName')).toHaveTextContent('storedName')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:436:11)
+
+  ● defaults › defaults from selectors in input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from input.defaults as object
+
+    act(...) is not supported in production builds of React.
+
+      524 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      525 |
+    > 526 |     render(<ConnectedComponent />)
+          |           ^
+      527 |
+      528 |     expect(screen.getByTestId('propsName')).toHaveTextContent('defaultName')
+      529 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Defaultname')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:526:11)
+
+  ● defaults › defaults from input.defaults as object
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from selector that returns an object
+
+    act(...) is not supported in production builds of React.
+
+      615 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      616 |
+    > 617 |     render(<ConnectedComponent />)
+          |           ^
+      618 |
+      619 |     expect(screen.getByTestId('propsName')).toHaveTextContent('henry')
+      620 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Henry')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:617:11)
+
+  ● defaults › defaults from selector that returns an object
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+PASS test/jest/snapshot.js
+FAIL test/jest/store.js (31.44 s)
+  ● store › getStore preloaded state will be immidiatly overiden by reducer default state
+
+    act(...) is not supported in production builds of React.
+
+      84 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      85 |
+    > 86 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      87 |
+      88 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      89 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/store.js:86:11)
+
+  ● store › getStore preloaded state will be immidiatly overiden by reducer default state
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● store › can use createStore on resetContext
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● store › can create reducers with random paths
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● store › can not create reducers with random paths if restricted
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+PASS test/jest/path.js
+FAIL test/jest/nested-unmount.js (35.422 s)
+  ● nested unmount › updating state to remove logic from react unmounts neatly
+
+    act(...) is not supported in production builds of React.
+
+      76 |     // start
+      77 |
+    > 78 |     render(<ConnectedOuterComponent />)
+         |           ^
+      79 |
+      80 |     expect(screen.getByTestId('inner-shown')).toHaveTextContent('true')
+      81 |     expect(screen.getByTestId('name')).toHaveTextContent('George')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:78:11)
+
+  ● nested unmount › updating state to remove logic from react unmounts neatly
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● nested unmount › swapping out connected logic gives the right state
+
+    act(...) is not supported in production builds of React.
+
+      167 |     // start
+      168 |
+    > 169 |     render(<ConnectedOuterComponent />)
+          |           ^
+      170 |
+      171 |     expect(screen.getByTestId('edit-shown')).toHaveTextContent('false')
+      172 |     expect(screen.getByTestId('name')).toHaveTextContent('Bob')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:169:11)
+
+  ● nested unmount › swapping out connected logic gives the right state
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● nested unmount › it also works with dynamic logic (with reducers)
+
+    act(...) is not supported in production builds of React.
+
+      295 |     ]
+      296 |
+    > 297 |     render(<ElementList />)
+          |           ^
+      298 |
+      299 |     expect(screen.queryByTestId('name')).toEqual(null)
+      300 |     expect(screen.getByTestId('increment')).toHaveTextContent('0')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:297:11)
+
+  ● nested unmount › it also works with dynamic logic (with reducers)
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● nested unmount › it also works with dynamic logic (without reducers)
+
+    act(...) is not supported in production builds of React.
+
+      443 |     ]
+      444 |
+    > 445 |     render(<ElementList />)
+          |           ^
+      446 |
+      447 |     expect(screen.queryByTestId('id')).toEqual(null)
+      448 |     expect(screen.getByTestId('increment')).toHaveTextContent('0')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:445:11)
+
+  ● nested unmount › it also works with dynamic logic (without reducers)
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/hooks.js (34.546 s)
+  ● hooks › useValues and useActions hooks works
+
+    act(...) is not supported in production builds of React.
+
+      82 |     expect(countRendered).toEqual(0)
+      83 |
+    > 84 |     render(<SampleComponent id={12} />)
+         |           ^
+      85 |
+      86 |     expect(countRendered).toEqual(1)
+      87 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:84:11)
+
+  ● hooks › useValues and useActions hooks works
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › useValues and useActions hooks accept logic built with props
+
+    act(...) is not supported in production builds of React.
+
+      175 |     }
+      176 |
+    > 177 |     render(<SampleComponent id={12} />)
+          |           ^
+      178 |
+      179 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      180 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:177:11)
+
+  ● hooks › useValues and useActions hooks accept logic built with props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › can change key/path of logic once it has been accessed in a hook
+
+    act(...) is not supported in production builds of React.
+
+      265 |     }
+      266 |
+    > 267 |     render(<TogglerComponent />)
+          |           ^
+      268 |
+      269 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      270 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:267:11)
+
+  ● hooks › can change key/path of logic once it has been accessed in a hook
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › can get all props with useAllValuess
+
+    act(...) is not supported in production builds of React.
+
+      390 |     }
+      391 |
+    > 392 |     render(<TogglerComponent />)
+          |           ^
+      393 |
+      394 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      395 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:392:11)
+
+  ● hooks › can get all props with useAllValuess
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › will not crash hen running action after unmount
+
+    act(...) is not supported in production builds of React.
+
+      451 |     }
+      452 |
+    > 453 |     render(<SampleComponent />)
+          |           ^
+      454 |
+      455 |     expect(() => {}).not.toThrow()
+      456 |   })
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:453:11)
+
+  ● hooks › will not crash hen running action after unmount
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › make sure the order of subscriptions does not matter
+
+    act(...) is not supported in production builds of React.
+
+      483 |     }
+      484 |
+    > 485 |     const { unmount } = render(<RenderTest />)
+          |                               ^
+      486 |
+      487 |     expect(screen.getByTestId('other')).toHaveTextContent('done')
+      488 |     expect(screen.getByTestId('scene')).toHaveTextContent('done')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:485:31)
+
+  ● hooks › make sure the order of subscriptions does not matter
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › batchChanges works as expected
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+PASS test/jest/events.js
+FAIL test/jest/logic-component.js (36.235 s)
+  ● logic component › singletons connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      77 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      78 |
+    > 79 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      80 |
+      81 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      82 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:79:11)
+
+  ● logic component › singletons connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › dynamic connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      135 |     const ConnectedComponent = dynamicLogic(SampleComponent)
+      136 |
+    > 137 |     render(<ConnectedComponent id={12} />)
+          |           ^
+      138 |
+      139 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      140 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:137:11)
+
+  ● logic component › dynamic connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › connected props can be used as selectors
+
+    act(...) is not supported in production builds of React.
+
+      200 |     const ConnectedComponent = secondLogic(SampleComponent)
+      201 |
+    > 202 |     render(<ConnectedComponent id={12} />)
+          |           ^
+      203 |
+      204 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      205 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:202:11)
+
+  ● logic component › connected props can be used as selectors
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › doubly connected actions are merged
+
+    act(...) is not supported in production builds of React.
+
+      244 |     const ConnectedComponent = firstLogic(secondLogic(ActionComponent))
+      245 |
+    > 246 |     render(<ConnectedComponent />)
+          |           ^
+      247 |
+      248 |     expect(screen.getByTestId('props')).toHaveTextContent('actions,dispatch,name')
+      249 |     expect(screen.getByTestId('actions')).toHaveTextContent('updateName,updateNameAgain')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:246:11)
+
+  ● logic component › doubly connected actions are merged
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › no protypes needed
+
+    act(...) is not supported in production builds of React.
+
+      275 |     const ConnectedComponent = firstLogic(secondLogic(ActionComponent))
+      276 |
+    > 277 |     render(<ConnectedComponent />)
+          |           ^
+      278 |
+      279 |     expect(screen.getByTestId('props')).toHaveTextContent('actions,dispatch,name')
+      280 |     expect(screen.getByTestId('actions')).toHaveTextContent('updateName,updateNameAgain')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:277:11)
+
+  ● logic component › no protypes needed
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › can select with regular
+
+    act(...) is not supported in production builds of React.
+
+      327 |     const ConnectedComponent = connectedLogic(RegularSelectorTest)
+      328 |
+    > 329 |     render(<ConnectedComponent />)
+          |           ^
+      330 |
+      331 |     expect(screen.getByTestId('values')).toHaveTextContent('chirpy,value')
+      332 |   })
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:329:11)
+
+  ● logic component › can select with regular
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › dynamic reducer initial props
+
+    act(...) is not supported in production builds of React.
+
+      360 |     const ConnectedComponent = dynamicLogic(SampleComponent)
+      361 |
+    > 362 |     render(<ConnectedComponent id={12} defaultName="bird" />)
+          |           ^
+      363 |
+      364 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      365 |     expect(screen.getByTestId('name')).toHaveTextContent('bird')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:362:11)
+
+  ● logic component › dynamic reducer initial props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/connect.js (35.942 s)
+  ● connect › connect works as an object
+
+    act(...) is not supported in production builds of React.
+
+      74 |     expect(store.getState()).toEqual({ kea: {} })
+      75 |
+    > 76 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      77 |
+      78 |     expect(store.getState()).toEqual({ kea: { logic: { 1: { name: 'chirpy' }, 2: { description: 'default' } } } })
+      79 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/connect.js:76:11)
+
+  ● connect › connect works as an object
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › connect works as a function
+
+    act(...) is not supported in production builds of React.
+
+      163 |     expect(store.getState()).toEqual({ kea: {} })
+      164 |
+    > 165 |     render(<ConnectedComponent id={12} />)
+          |           ^
+      166 |
+      167 |     expect(store.getState()).toEqual({ kea: { logic: { 1: { name: 'chirpy' }, 2: { description: 'default' } } } })
+      168 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/connect.js:165:11)
+
+  ● connect › connect works as a function
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › props cascade when connecting
+
+    act(...) is not supported in production builds of React.
+
+      253 |     expect(store.getState()).toEqual({ kea: {} })
+      254 |
+    > 255 |     render(<ConnectedComponent id={12} defaultDescription="this is a bird" />)
+          |           ^
+      256 |
+      257 |     expect(store.getState()).toEqual({
+      258 |       kea: { logic: { 1: { name: 'chirpy-12' }, 2: { description: 'this is a bird' } } },
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/connect.js:255:11)
+
+  ● connect › props cascade when connecting
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect logic without values/actions
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect logic via array
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect logic directly
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect built logic directly
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect in a loop › built logic
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect in a loop › logic wrapper
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/multiple-dynamic.js (6.587 s)
+  ● multiple dynamic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      43 |     ]
+      44 |
+    > 45 |     render(
+         |           ^
+      46 |       <>
+      47 |         {allNames.map((name) => (
+      48 |           <ConnectedComponent key={name.id} id={name.id} defaultName={name.name} />
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/multiple-dynamic.js:45:11)
+
+  ● multiple dynamic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+PASS test/jest/plugins.js
+PASS test/jest/action-creators.js
+FAIL test/jest/selectors-props.js (6.489 s)
+  ● selectors props › selectors have access to the wrapped component's props
+
+    act(...) is not supported in production builds of React.
+
+      39 |     const ConnectedBookDetail = bookDetailLogic(BookDetail)
+      40 |
+    > 41 |     render(
+         |           ^
+      42 |       <div className="playground-scene">
+      43 |         <ConnectedBookDetail bookId={1} />
+      44 |         <ConnectedBookDetail bookId={2} />
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/selectors-props.js:41:11)
+
+  ● selectors props › selectors have access to the wrapped component's props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/dynamic-remount.js (6.697 s)
+  ● dynamic remount › can change key/path of logic once it has been wrapped
+
+    act(...) is not supported in production builds of React.
+
+      79 |     }
+      80 |
+    > 81 |     render(<TogglerComponent />)
+         |           ^
+      82 |
+      83 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      84 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/dynamic-remount.js:81:11)
+
+  ● dynamic remount › can change key/path of logic once it has been wrapped
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/bind-logic.js (6.315 s)
+  ● bind logic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      58 |     }
+      59 |
+    > 60 |     render(<App />)
+         |           ^
+      61 |
+      62 |     expect(screen.getAllByTestId('name').length).toEqual(2)
+      63 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/bind-logic.js:60:11)
+
+  ● bind logic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/double-render.js (6.605 s)
+  ● double render › does not double render with the same props
+
+    act(...) is not supported in production builds of React.
+
+      67 |     expect(countRendered).toEqual(0)
+      68 |
+    > 69 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      70 |
+      71 |     expect(countRendered).toEqual(1)
+      72 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/double-render.js:69:11)
+
+  ● double render › does not double render with the same props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+PASS test/jest/simplified-objects.js
+PASS test/jest/values.js
+PASS test/jest/logic-singleton.js
+PASS test/jest/reducers.js
+FAIL test/jest/run-heap.js
+  ● run heap › run heap works with actions - build is not autoconnected via react
+
+    act(...) is not supported in production builds of React.
+
+      49 |     }
+      50 |
+    > 51 |     render(<RootComponent />)
+         |           ^
+      52 |
+      53 |     expect(screen.getByTestId('scene')).toHaveTextContent('home')
+      54 |     expect(screen.getByTestId('homepage')).toHaveTextContent('On Home')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/run-heap.js:51:11)
+
+  ● run heap › run heap works with actions - build is not autoconnected via react
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/strict-mode.js
+  ● strict mode › document broken behaviour
+
+    act(...) is not supported in production builds of React.
+
+      36 |     }
+      37 |
+    > 38 |     const { unmount } = render(
+         |                               ^
+      39 |       <React.StrictMode>
+      40 |         <RenderTest />
+      41 |       </React.StrictMode>,
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/strict-mode.js:38:31)
+
+  ● strict mode › document broken behaviour
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+PASS test/jest/async-actions.js
+A worker process has failed to exit gracefully and has been force exited. This is likely caused by tests leaking due to improper teardown. Try running with --detectOpenHandles to find leaks. Active timers can also cause this, ensure that .unref() was called on them.
+
+Summary of all failing tests
+FAIL test/jest/defaults.js (33.42 s)
+  ● defaults › defaults from props for lazy
+
+    act(...) is not supported in production builds of React.
+
+      54 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      55 |
+    > 56 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+         |           ^
+      57 |
+      58 |     expect(screen.getByTestId('propsName')).toHaveTextContent('defaultName')
+      59 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Defaultname')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:56:11)
+
+  ● defaults › defaults from props for lazy
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from selectors
+
+    act(...) is not supported in production builds of React.
+
+      149 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      150 |
+    > 151 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      152 |
+      153 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Storedname')
+      154 |     expect(screen.getByTestId('connectedName')).toHaveTextContent('storedName')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:151:11)
+
+  ● defaults › defaults from selectors
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from input.defaults selector
+
+    act(...) is not supported in production builds of React.
+
+      262 |     const ConnectedComponent = dynamicLogic(SampleComponent)
+      263 |
+    > 264 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      265 |
+      266 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Storedname')
+      267 |     expect(screen.getByTestId('connectedName')).toHaveTextContent('storedName')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:264:11)
+
+  ● defaults › defaults from input.defaults selector
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from props via input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      339 |     const ConnectedComponent = lazyLogic(SampleComponent)
+      340 |
+    > 341 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      342 |
+      343 |     expect(screen.getByTestId('propsName')).toHaveTextContent('defaultName')
+      344 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Defaultname')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:341:11)
+
+  ● defaults › defaults from props via input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from selectors in input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      434 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      435 |
+    > 436 |     render(<ConnectedComponent id="12" defaultName="defaultName" />)
+          |           ^
+      437 |
+      438 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Storedname')
+      439 |     expect(screen.getByTestId('connectedName')).toHaveTextContent('storedName')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:436:11)
+
+  ● defaults › defaults from selectors in input.defaults without selector
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from input.defaults as object
+
+    act(...) is not supported in production builds of React.
+
+      524 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      525 |
+    > 526 |     render(<ConnectedComponent />)
+          |           ^
+      527 |
+      528 |     expect(screen.getByTestId('propsName')).toHaveTextContent('defaultName')
+      529 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Defaultname')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:526:11)
+
+  ● defaults › defaults from input.defaults as object
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● defaults › defaults from selector that returns an object
+
+    act(...) is not supported in production builds of React.
+
+      615 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      616 |
+    > 617 |     render(<ConnectedComponent />)
+          |           ^
+      618 |
+      619 |     expect(screen.getByTestId('propsName')).toHaveTextContent('henry')
+      620 |     expect(screen.getByTestId('capitalizedName')).toHaveTextContent('Henry')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/defaults.js:617:11)
+
+  ● defaults › defaults from selector that returns an object
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/store.js (31.44 s)
+  ● store › getStore preloaded state will be immidiatly overiden by reducer default state
+
+    act(...) is not supported in production builds of React.
+
+      84 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      85 |
+    > 86 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      87 |
+      88 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      89 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/store.js:86:11)
+
+  ● store › getStore preloaded state will be immidiatly overiden by reducer default state
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● store › can use createStore on resetContext
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● store › can create reducers with random paths
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● store › can not create reducers with random paths if restricted
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/nested-unmount.js (35.422 s)
+  ● nested unmount › updating state to remove logic from react unmounts neatly
+
+    act(...) is not supported in production builds of React.
+
+      76 |     // start
+      77 |
+    > 78 |     render(<ConnectedOuterComponent />)
+         |           ^
+      79 |
+      80 |     expect(screen.getByTestId('inner-shown')).toHaveTextContent('true')
+      81 |     expect(screen.getByTestId('name')).toHaveTextContent('George')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:78:11)
+
+  ● nested unmount › updating state to remove logic from react unmounts neatly
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● nested unmount › swapping out connected logic gives the right state
+
+    act(...) is not supported in production builds of React.
+
+      167 |     // start
+      168 |
+    > 169 |     render(<ConnectedOuterComponent />)
+          |           ^
+      170 |
+      171 |     expect(screen.getByTestId('edit-shown')).toHaveTextContent('false')
+      172 |     expect(screen.getByTestId('name')).toHaveTextContent('Bob')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:169:11)
+
+  ● nested unmount › swapping out connected logic gives the right state
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● nested unmount › it also works with dynamic logic (with reducers)
+
+    act(...) is not supported in production builds of React.
+
+      295 |     ]
+      296 |
+    > 297 |     render(<ElementList />)
+          |           ^
+      298 |
+      299 |     expect(screen.queryByTestId('name')).toEqual(null)
+      300 |     expect(screen.getByTestId('increment')).toHaveTextContent('0')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:297:11)
+
+  ● nested unmount › it also works with dynamic logic (with reducers)
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● nested unmount › it also works with dynamic logic (without reducers)
+
+    act(...) is not supported in production builds of React.
+
+      443 |     ]
+      444 |
+    > 445 |     render(<ElementList />)
+          |           ^
+      446 |
+      447 |     expect(screen.queryByTestId('id')).toEqual(null)
+      448 |     expect(screen.getByTestId('increment')).toHaveTextContent('0')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/nested-unmount.js:445:11)
+
+  ● nested unmount › it also works with dynamic logic (without reducers)
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/hooks.js (34.546 s)
+  ● hooks › useValues and useActions hooks works
+
+    act(...) is not supported in production builds of React.
+
+      82 |     expect(countRendered).toEqual(0)
+      83 |
+    > 84 |     render(<SampleComponent id={12} />)
+         |           ^
+      85 |
+      86 |     expect(countRendered).toEqual(1)
+      87 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:84:11)
+
+  ● hooks › useValues and useActions hooks works
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › useValues and useActions hooks accept logic built with props
+
+    act(...) is not supported in production builds of React.
+
+      175 |     }
+      176 |
+    > 177 |     render(<SampleComponent id={12} />)
+          |           ^
+      178 |
+      179 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      180 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:177:11)
+
+  ● hooks › useValues and useActions hooks accept logic built with props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › can change key/path of logic once it has been accessed in a hook
+
+    act(...) is not supported in production builds of React.
+
+      265 |     }
+      266 |
+    > 267 |     render(<TogglerComponent />)
+          |           ^
+      268 |
+      269 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      270 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:267:11)
+
+  ● hooks › can change key/path of logic once it has been accessed in a hook
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › can get all props with useAllValuess
+
+    act(...) is not supported in production builds of React.
+
+      390 |     }
+      391 |
+    > 392 |     render(<TogglerComponent />)
+          |           ^
+      393 |
+      394 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      395 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:392:11)
+
+  ● hooks › can get all props with useAllValuess
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › will not crash hen running action after unmount
+
+    act(...) is not supported in production builds of React.
+
+      451 |     }
+      452 |
+    > 453 |     render(<SampleComponent />)
+          |           ^
+      454 |
+      455 |     expect(() => {}).not.toThrow()
+      456 |   })
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:453:11)
+
+  ● hooks › will not crash hen running action after unmount
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › make sure the order of subscriptions does not matter
+
+    act(...) is not supported in production builds of React.
+
+      483 |     }
+      484 |
+    > 485 |     const { unmount } = render(<RenderTest />)
+          |                               ^
+      486 |
+      487 |     expect(screen.getByTestId('other')).toHaveTextContent('done')
+      488 |     expect(screen.getByTestId('scene')).toHaveTextContent('done')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/hooks.js:485:31)
+
+  ● hooks › make sure the order of subscriptions does not matter
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● hooks › batchChanges works as expected
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/logic-component.js (36.235 s)
+  ● logic component › singletons connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      77 |     const ConnectedComponent = singletonLogic(SampleComponent)
+      78 |
+    > 79 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      80 |
+      81 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      82 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:79:11)
+
+  ● logic component › singletons connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › dynamic connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      135 |     const ConnectedComponent = dynamicLogic(SampleComponent)
+      136 |
+    > 137 |     render(<ConnectedComponent id={12} />)
+          |           ^
+      138 |
+      139 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      140 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:137:11)
+
+  ● logic component › dynamic connect to react components
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › connected props can be used as selectors
+
+    act(...) is not supported in production builds of React.
+
+      200 |     const ConnectedComponent = secondLogic(SampleComponent)
+      201 |
+    > 202 |     render(<ConnectedComponent id={12} />)
+          |           ^
+      203 |
+      204 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      205 |     expect(screen.getByTestId('name')).toHaveTextContent('chirpy')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:202:11)
+
+  ● logic component › connected props can be used as selectors
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › doubly connected actions are merged
+
+    act(...) is not supported in production builds of React.
+
+      244 |     const ConnectedComponent = firstLogic(secondLogic(ActionComponent))
+      245 |
+    > 246 |     render(<ConnectedComponent />)
+          |           ^
+      247 |
+      248 |     expect(screen.getByTestId('props')).toHaveTextContent('actions,dispatch,name')
+      249 |     expect(screen.getByTestId('actions')).toHaveTextContent('updateName,updateNameAgain')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:246:11)
+
+  ● logic component › doubly connected actions are merged
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › no protypes needed
+
+    act(...) is not supported in production builds of React.
+
+      275 |     const ConnectedComponent = firstLogic(secondLogic(ActionComponent))
+      276 |
+    > 277 |     render(<ConnectedComponent />)
+          |           ^
+      278 |
+      279 |     expect(screen.getByTestId('props')).toHaveTextContent('actions,dispatch,name')
+      280 |     expect(screen.getByTestId('actions')).toHaveTextContent('updateName,updateNameAgain')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:277:11)
+
+  ● logic component › no protypes needed
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › can select with regular
+
+    act(...) is not supported in production builds of React.
+
+      327 |     const ConnectedComponent = connectedLogic(RegularSelectorTest)
+      328 |
+    > 329 |     render(<ConnectedComponent />)
+          |           ^
+      330 |
+      331 |     expect(screen.getByTestId('values')).toHaveTextContent('chirpy,value')
+      332 |   })
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:329:11)
+
+  ● logic component › can select with regular
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● logic component › dynamic reducer initial props
+
+    act(...) is not supported in production builds of React.
+
+      360 |     const ConnectedComponent = dynamicLogic(SampleComponent)
+      361 |
+    > 362 |     render(<ConnectedComponent id={12} defaultName="bird" />)
+          |           ^
+      363 |
+      364 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      365 |     expect(screen.getByTestId('name')).toHaveTextContent('bird')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/logic-component.js:362:11)
+
+  ● logic component › dynamic reducer initial props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/connect.js (35.942 s)
+  ● connect › connect works as an object
+
+    act(...) is not supported in production builds of React.
+
+      74 |     expect(store.getState()).toEqual({ kea: {} })
+      75 |
+    > 76 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      77 |
+      78 |     expect(store.getState()).toEqual({ kea: { logic: { 1: { name: 'chirpy' }, 2: { description: 'default' } } } })
+      79 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/connect.js:76:11)
+
+  ● connect › connect works as an object
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › connect works as a function
+
+    act(...) is not supported in production builds of React.
+
+      163 |     expect(store.getState()).toEqual({ kea: {} })
+      164 |
+    > 165 |     render(<ConnectedComponent id={12} />)
+          |           ^
+      166 |
+      167 |     expect(store.getState()).toEqual({ kea: { logic: { 1: { name: 'chirpy' }, 2: { description: 'default' } } } })
+      168 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/connect.js:165:11)
+
+  ● connect › connect works as a function
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › props cascade when connecting
+
+    act(...) is not supported in production builds of React.
+
+      253 |     expect(store.getState()).toEqual({ kea: {} })
+      254 |
+    > 255 |     render(<ConnectedComponent id={12} defaultDescription="this is a bird" />)
+          |           ^
+      256 |
+      257 |     expect(store.getState()).toEqual({
+      258 |       kea: { logic: { 1: { name: 'chirpy-12' }, 2: { description: 'this is a bird' } } },
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/connect.js:255:11)
+
+  ● connect › props cascade when connecting
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect logic without values/actions
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect logic via array
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect logic directly
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect built logic directly
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect in a loop › built logic
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+  ● connect › can connect in a loop › logic wrapper
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/multiple-dynamic.js (6.587 s)
+  ● multiple dynamic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      43 |     ]
+      44 |
+    > 45 |     render(
+         |           ^
+      46 |       <>
+      47 |         {allNames.map((name) => (
+      48 |           <ConnectedComponent key={name.id} id={name.id} defaultName={name.name} />
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/multiple-dynamic.js:45:11)
+
+  ● multiple dynamic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/selectors-props.js (6.489 s)
+  ● selectors props › selectors have access to the wrapped component's props
+
+    act(...) is not supported in production builds of React.
+
+      39 |     const ConnectedBookDetail = bookDetailLogic(BookDetail)
+      40 |
+    > 41 |     render(
+         |           ^
+      42 |       <div className="playground-scene">
+      43 |         <ConnectedBookDetail bookId={1} />
+      44 |         <ConnectedBookDetail bookId={2} />
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/selectors-props.js:41:11)
+
+  ● selectors props › selectors have access to the wrapped component's props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/dynamic-remount.js (6.697 s)
+  ● dynamic remount › can change key/path of logic once it has been wrapped
+
+    act(...) is not supported in production builds of React.
+
+      79 |     }
+      80 |
+    > 81 |     render(<TogglerComponent />)
+         |           ^
+      82 |
+      83 |     expect(screen.getByTestId('id')).toHaveTextContent('12')
+      84 |     expect(screen.getByTestId('name')).toHaveTextContent('brad')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/dynamic-remount.js:81:11)
+
+  ● dynamic remount › can change key/path of logic once it has been wrapped
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/bind-logic.js (6.315 s)
+  ● bind logic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      58 |     }
+      59 |
+    > 60 |     render(<App />)
+         |           ^
+      61 |
+      62 |     expect(screen.getAllByTestId('name').length).toEqual(2)
+      63 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/bind-logic.js:60:11)
+
+  ● bind logic › multiple dynamic logic stores
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/double-render.js (6.605 s)
+  ● double render › does not double render with the same props
+
+    act(...) is not supported in production builds of React.
+
+      67 |     expect(countRendered).toEqual(0)
+      68 |
+    > 69 |     render(<ConnectedComponent id={12} />)
+         |           ^
+      70 |
+      71 |     expect(countRendered).toEqual(1)
+      72 |
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/double-render.js:69:11)
+
+  ● double render › does not double render with the same props
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/run-heap.js
+  ● run heap › run heap works with actions - build is not autoconnected via react
+
+    act(...) is not supported in production builds of React.
+
+      49 |     }
+      50 |
+    > 51 |     render(<RootComponent />)
+         |           ^
+      52 |
+      53 |     expect(screen.getByTestId('scene')).toHaveTextContent('home')
+      54 |     expect(screen.getByTestId('homepage')).toHaveTextContent('On Home')
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/run-heap.js:51:11)
+
+  ● run heap › run heap works with actions - build is not autoconnected via react
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+FAIL test/jest/strict-mode.js
+  ● strict mode › document broken behaviour
+
+    act(...) is not supported in production builds of React.
+
+      36 |     }
+      37 |
+    > 38 |     const { unmount } = render(
+         |                               ^
+      39 |       <React.StrictMode>
+      40 |         <RenderTest />
+      41 |       </React.StrictMode>,
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at renderRoot (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:159:26)
+      at render (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:246:10)
+      at Object.<anonymous> (test/jest/strict-mode.js:38:31)
+
+  ● strict mode › document broken behaviour
+
+    act(...) is not supported in production builds of React.
+
+      at X (node_modules/.pnpm/react@18.3.1/node_modules/react/cjs/react.production.min.js:19:136)
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/act-compat.js:63:25
+      at node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:261:28
+          at Array.forEach (<anonymous>)
+      at cleanup (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/pure.js:257:22)
+      at Object.<anonymous> (node_modules/.pnpm/@testing-library+react@13.4.0_@types+react@18.3.23_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/@testing-library/react/dist/index.js:35:25)
+
+
+Test Suites: 13 failed, 20 passed, 33 total
+Tests:       45 failed, 111 passed, 156 total
+Snapshots:   1 passed, 1 total
+Time:        47.178 s
+Ran all test suites.

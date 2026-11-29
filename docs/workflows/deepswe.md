@@ -75,6 +75,14 @@ cause is deterministic for the task, so a later run of the task repeats the
 preflight and stops again. Any other path a gate run leaves outside the
 slice's scope still fails the slice.
 
+With the adversarial phase on, the tier's breach admission runs once more
+after the preflight and before Architect, with the parameters and checkout
+Architect passes to each tier; for JavaScript and TypeScript it reads the
+parser kind the clean preflight recorded. A refusal stops the task before any
+model call: status `setup_failed`, `failure_phase` `breach_admission`,
+`failure_kind` `unsafe_breach_runner_parameters`. The task is not sent to
+hidden verification and is not graded.
+
 A verifier result is a grade only when its reward artifact matches the private
 tests snapshot. When that snapshot's `tests/config.json` declares a whitelist,
 the grade is the DeepSWE 1.1 `reward.json`: exactly the contract fields, a

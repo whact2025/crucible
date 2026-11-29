@@ -48,6 +48,8 @@ def _isolate_disk_check_override(monkeypatch):
             image.split(":", 1)[0] + "@sha256:" + "a" * 64
         ),
     )
+    # Every test reads the Rust toolchain pin afresh.
+    monkeypatch.setattr(ic, "_RUST_TOOLCHAIN_PINS", {})
 
 
 def _instance(
@@ -96,6 +98,9 @@ def _fake_subprocess(rc: int = 0, stdout: str = "", stderr: str = ""):
             and rc == 0
         ):
             effective_stdout = "true\n"
+        elif args[:3] == ["docker", "start", "-a"] and rc == 0:
+            # The image's rustup, asked for its default toolchain.
+            effective_stdout = "1.92.0-x86_64-unknown-linux-gnu (default)\n"
         return subprocess.CompletedProcess(
             args=args, returncode=rc, stdout=effective_stdout, stderr=stderr,
         )
@@ -441,7 +446,7 @@ def test_rust_setup_stages_nonroot_toolchain_and_probes_exact_environment(
     )
 
     assert container_id == "abc123"
-    run_args = fake.calls[1]
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
     assert "CARGO_HOME=/tmp/crucible-cargo-home" in run_args
     assert "RUSTUP_HOME=/tmp/crucible-rust-immutable/rustup" in run_args
     assert "CARGO_TARGET_DIR=/app/target" in run_args
@@ -475,6 +480,577 @@ def test_rust_setup_stages_nonroot_toolchain_and_probes_exact_environment(
     assert probe[1:4] == ["exec", "--user", runtime_user]
     assert "CARGO_HOME=/tmp/crucible-cargo-home" in probe
     assert "CARGO_TARGET_DIR=/app/target" in probe
+
+
+def _rust_lanes(fake) -> tuple[list[str], list[str], dict[str, str]]:
+    """The docker run arguments, the probe and the hermetic exec lane."""
+
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    probe = next(call for call in fake.calls if "cargo --version" in call[-1])
+    container_env = [
+        run_args[index + 1]
+        for index, argument in enumerate(run_args)
+        if argument == "--env"
+    ]
+    return run_args, probe, hermetic_container_git_environment(container_env)
+
+
+def test_rust_environment_keeps_the_staged_download_cache(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Cargo >= 1.88 deletes downloads last used more than three months
+    ago.  The staged Cargo home carries the image's last-use dates, so the
+    first cargo command of a gate would delete most of them and the gate
+    would then try to download offline.  The automatic clean is off in the
+    container, the probe and the hermetic lane."""
+
+    fake = _fake_subprocess(rc=0, stdout="abc123\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="rust"),
+        host_logs_dir=tmp_path / "logs",
+    )
+
+    run_args, probe, hermetic = _rust_lanes(fake)
+    assert "CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never" in run_args
+    assert "CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never" in probe
+    assert hermetic["CARGO_CACHE_AUTO_CLEAN_FREQUENCY"] == "never"
+
+
+def test_rust_environment_keeps_cargo_offline(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The containers have no network; a cargo command the runner builds
+    then fails fast on a missing crate instead of retrying the network."""
+
+    fake = _fake_subprocess(rc=0, stdout="abc123\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="rust"),
+        host_logs_dir=tmp_path / "logs",
+    )
+
+    run_args, probe, hermetic = _rust_lanes(fake)
+    assert "CARGO_NET_OFFLINE=true" in run_args
+    assert "CARGO_NET_OFFLINE=true" in probe
+    assert hermetic["CARGO_NET_OFFLINE"] == "true"
+
+
+def test_rust_environment_turns_husky_rs_hooks_off(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """husky-rs's build script runs ``git config core.hooksPath``, which
+    fails on the read-only ``.git`` of the authoring container.  Its own
+    switch reaches every lane, also the commands the adversarial phase
+    builds itself, which carry no override."""
+
+    fake = _fake_subprocess(rc=0, stdout="abc123\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="rust"),
+        host_logs_dir=tmp_path / "logs",
+    )
+
+    run_args, probe, hermetic = _rust_lanes(fake)
+    assert "NO_HUSKY_HOOKS=1" in run_args
+    assert "NO_HUSKY_HOOKS=1" in probe
+    assert hermetic["NO_HUSKY_HOOKS"] == "1"
+
+
+def _rust_pin_fake(*, answer: str = "1.92.0-x86_64-unknown-linux-gnu (default)\n",
+                   answer_rc: int = 0):
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):  # noqa: ARG001
+        call = list(args)
+        calls.append(call)
+        stdout = "abc123\n"
+        if call[:2] == ["docker", "inspect"] and "{{.State.Running}}" in call:
+            stdout = "true\n"
+        elif call[:2] == ["docker", "create"]:
+            stdout = "rustprobe\n"
+        elif call[:3] == ["docker", "start", "-a"]:
+            if answer_rc:
+                return subprocess.CompletedProcess(
+                    args=args, returncode=answer_rc, stdout="",
+                    stderr="rustup: no default toolchain",
+                )
+            stdout = answer
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout=stdout, stderr="",
+        )
+
+    fake.calls = calls  # type: ignore[attr-defined]
+    return fake
+
+
+@pytest.mark.parametrize("protect_git_metadata", [True, False])
+def test_rust_setup_pins_the_image_default_toolchain_read_outside_app(
+    tmp_path: Path,
+    monkeypatch,
+    protect_git_metadata: bool,
+):
+    """A rust-toolchain file in the checkout (a ``[toolchain] path``) would
+    let a program of the model's own answer every cargo command.  Before the
+    container starts, a registered, offline, read-only throwaway of the image
+    asks its rustup for the default toolchain from ``/``; the value pins
+    every lane and is recorded beside the image digest."""
+
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    registered: list[str] = []
+    ic.setup_instance_container(
+        _instance(language="rust"),
+        host_logs_dir=tmp_path / "logs",
+        register_container=registered.append,
+        protect_git_metadata=protect_git_metadata,
+    )
+
+    create = next(call for call in fake.calls if call[:2] == ["docker", "create"])
+    assert "--network=none" in create and "--read-only" in create
+    assert create[create.index("--cap-drop") + 1] == "ALL"
+    assert create[create.index("--user") + 1] == "0:0"
+    assert "cd / " in create[-1] and "rustup default" in create[-1]
+    assert "/app" not in create[-1]
+    assert registered[0] == "rustprobe"
+    run_args, probe, hermetic = _rust_lanes(fake)
+    assert fake.calls.index(["docker", "rm", "-f", "rustprobe"]) < (
+        fake.calls.index(run_args)
+    )
+    pin = "RUSTUP_TOOLCHAIN=1.92.0-x86_64-unknown-linux-gnu"
+    assert pin in run_args
+    assert pin in probe
+    assert hermetic["RUSTUP_TOOLCHAIN"] == "1.92.0-x86_64-unknown-linux-gnu"
+    assert (
+        "io.crucible.rust-toolchain=1.92.0-x86_64-unknown-linux-gnu"
+        in run_args
+    )
+
+
+def test_rust_patch_renderer_is_pinned_too(tmp_path: Path, monkeypatch):
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    ic.start_patch_render_container(
+        _instance(language="rust"), host_workspace=workspace,
+    )
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    assert "RUSTUP_TOOLCHAIN=1.92.0-x86_64-unknown-linux-gnu" in run_args
+
+
+@pytest.mark.parametrize(
+    ("answer", "answer_rc"),
+    [
+        ("", 0),
+        ("no default toolchain configured\n", 0),
+        ("/app/forged (default)\n", 0),
+        ("", 1),
+    ],
+)
+def test_rust_setup_fails_closed_without_a_readable_default_toolchain(
+    tmp_path: Path,
+    monkeypatch,
+    answer: str,
+    answer_rc: int,
+):
+    fake = _rust_pin_fake(answer=answer, answer_rc=answer_rc)
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(ic.RustToolchainUnavailable):
+        ic.setup_instance_container(
+            _instance(language="rust"),
+            host_logs_dir=tmp_path / "logs",
+            protect_git_metadata=True,
+        )
+
+    assert ["docker", "rm", "-f", "rustprobe"] in fake.calls
+    assert not any(call[:2] == ["docker", "run"] for call in fake.calls)
+
+
+@pytest.mark.parametrize("container", ["verifier", "renderer"])
+def test_rust_pin_failure_after_authoring_is_an_ordinary_setup_error(
+    tmp_path: Path,
+    monkeypatch,
+    container: str,
+):
+    """The toolchain status means a stop before Architect started: only the
+    baseline and authoring containers raise it for an unreadable pin.  The
+    verification container and the patch renderer start after Architect, so
+    there the same failure is a setup error of that container, named."""
+
+    fake = _rust_pin_fake(answer="", answer_rc=1)
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = _workspace(tmp_path, "verifier")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    with pytest.raises(ic.InstanceContainerSetupError) as raised:
+        if container == "verifier":
+            ic.start_verifier_container(
+                _instance(language="rust"),
+                host_workspace=workspace,
+                host_logs_dir=tmp_path / "logs",
+                host_tests_dir=tests_dir,
+            )
+        else:
+            ic.start_patch_render_container(
+                _instance(language="rust"), host_workspace=workspace,
+            )
+    assert not isinstance(raised.value, ic.RustToolchainUnavailable)
+    assert "Rust toolchain pin" in str(raised.value)
+    assert ["docker", "rm", "-f", "rustprobe"] in fake.calls
+    assert not any(call[:2] == ["docker", "run"] for call in fake.calls)
+
+
+def test_rust_pin_is_read_once_per_image_digest(tmp_path: Path, monkeypatch):
+    """The pin is a function of the immutable image.  Once the baseline read
+    it, the verification container and the patch renderer of the same image
+    start no throwaway (one failure point less after the hidden verifier's
+    one-shot authority is consumed), and still carry the pin.  A failed
+    read is not kept."""
+
+    baseline = _workspace(tmp_path, "baseline")
+    failing = _rust_pin_fake(answer="", answer_rc=1)
+    monkeypatch.setattr(subprocess, "run", failing)
+    with pytest.raises(ic.RustToolchainUnavailable):
+        ic.start_authoring_container(
+            _instance(language="rust"),
+            host_workspace=baseline,
+            host_logs_dir=tmp_path / "logs",
+        )
+
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.start_authoring_container(
+        _instance(language="rust"),
+        host_workspace=baseline,
+        host_logs_dir=tmp_path / "logs",
+    )
+    assert sum(call[:2] == ["docker", "create"] for call in fake.calls) == 1
+    verifier = _workspace(tmp_path, "verifier")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    ic.start_verifier_container(
+        _instance(language="rust"),
+        host_workspace=verifier,
+        host_logs_dir=tmp_path / "verifier-logs",
+        host_tests_dir=tests_dir,
+    )
+    ic.start_patch_render_container(
+        _instance(language="rust"), host_workspace=verifier,
+    )
+    assert sum(call[:2] == ["docker", "create"] for call in fake.calls) == 1
+    runs = [call for call in fake.calls if call[:2] == ["docker", "run"]]
+    assert len(runs) == 3
+    for run_args in runs:
+        assert "RUSTUP_TOOLCHAIN=1.92.0-x86_64-unknown-linux-gnu" in run_args
+
+
+@pytest.mark.parametrize("language", ["go", "javascript"])
+def test_staging_failure_with_failed_cleanup_is_not_a_rust_status(
+    tmp_path: Path,
+    monkeypatch,
+    language: str,
+):
+    """A Go or JavaScript staging failure whose own cleanup also fails is a
+    setup error of that container; the toolchain status belongs to Rust."""
+
+    def fake(args, **kwargs):  # noqa: ARG001
+        call = list(args)
+        if call[:2] == ["docker", "inspect"] and "{{.State.Running}}" in call:
+            stdout = "true\n"
+        elif call[:2] == ["docker", "create"]:
+            stdout = "probe\n"
+        elif call[:3] == ["docker", "start", "-a"]:
+            stdout = "present\n"
+        elif call[:2] == ["docker", "exec"] or call[:4] == [
+            "docker", "rm", "-f", "abc123",
+        ]:
+            return subprocess.CompletedProcess(
+                args=args, returncode=1, stdout="", stderr="refused",
+            )
+        else:
+            stdout = "abc123\n"
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout=stdout, stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(ic.InstanceContainerSetupError) as raised:
+        ic.setup_instance_container(
+            _instance(language=language),
+            host_logs_dir=tmp_path / "logs",
+        )
+    assert "cleanup also failed" in str(raised.value)
+    assert not isinstance(raised.value, ic.RustToolchainUnavailable)
+
+
+def test_rust_bootstrap_failure_with_failed_cleanup_keeps_the_rust_status(
+    tmp_path: Path,
+    monkeypatch,
+):
+    inner = _rust_pin_fake()
+
+    def fake(args, **kwargs):
+        call = list(args)
+        if call[:2] == ["docker", "exec"] or call[:4] == [
+            "docker", "rm", "-f", "abc123",
+        ]:
+            return subprocess.CompletedProcess(
+                args=args, returncode=1, stdout="", stderr="refused",
+            )
+        return inner(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(ic.RustToolchainUnavailable, match="cleanup also failed"):
+        ic.setup_instance_container(
+            _instance(language="rust"),
+            host_logs_dir=tmp_path / "logs",
+        )
+
+
+def _workspace(tmp_path: Path, name: str = "candidate") -> Path:
+    workspace = tmp_path / "workspaces" / name
+    (workspace / ".git").mkdir(parents=True)
+    (workspace / "target").mkdir()
+    (workspace / "target" / "prebuilt").write_text("", encoding="ascii")
+    return workspace
+
+
+@pytest.mark.parametrize("name", ["baseline", "candidate"])
+def test_rust_authoring_builds_outside_the_journaled_checkout(
+    tmp_path: Path,
+    monkeypatch,
+    name: str,
+):
+    """Cargo rebuilds registry units in a fresh container; a rebuilt
+    jemalloc-sys replaces a directory under ``target/`` that holds a
+    ``.gitattributes``, which the mutation journal binds by identity.  The
+    baseline and authoring containers therefore build into an empty host
+    directory beside the checkout (on the quota-counted workspace disk),
+    bound at a fixed path outside ``/app``; the checkout's own ``target/``
+    is left as populated."""
+
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = _workspace(tmp_path, name)
+    ic.start_authoring_container(
+        _instance(language="rust"),
+        host_workspace=workspace,
+        host_logs_dir=tmp_path / "logs",
+    )
+
+    run_args, probe, hermetic = _rust_lanes(fake)
+    build_dir = workspace.parent / f"{name}.cargo-target"
+    assert build_dir.is_dir() and not any(build_dir.iterdir())
+    assert build_dir.stat().st_mode & 0o077 == 0
+    assert f"{build_dir}:/cargo-target:rw" in run_args
+    # /logs, /app, /app/.git and the build output: one mount more.
+    assert run_args.count("-v") == 4
+    targets = [a for a in run_args if a.startswith("CARGO_TARGET_DIR=")]
+    assert targets == ["CARGO_TARGET_DIR=/cargo-target"]
+    assert "CARGO_TARGET_DIR=/cargo-target" in probe
+    assert hermetic["CARGO_TARGET_DIR"] == "/cargo-target"
+    assert (workspace / "target" / "prebuilt").exists()
+
+
+def test_rust_build_output_directory_starts_empty_on_a_retry(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = _workspace(tmp_path)
+    stale = workspace.parent / "candidate.cargo-target" / "debug"
+    stale.mkdir(parents=True)
+    (stale / "old").write_text("", encoding="ascii")
+    ic.start_authoring_container(
+        _instance(language="rust"),
+        host_workspace=workspace,
+        host_logs_dir=tmp_path / "logs",
+    )
+    assert not any((workspace.parent / "candidate.cargo-target").iterdir())
+
+
+@pytest.mark.parametrize("failing", ["remove", "mkdir"])
+def test_rust_build_output_directory_failure_is_a_setup_error(
+    tmp_path: Path,
+    monkeypatch,
+    failing: str,
+):
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = _workspace(tmp_path)
+
+    def _refuse(*args, **kwargs):
+        raise PermissionError("refused")
+
+    if failing == "remove":
+        monkeypatch.setattr(ic, "remove_rust_build_output_directory", _refuse)
+    else:
+        (workspace.parent / "candidate.cargo-target").write_text(
+            "", encoding="ascii",
+        )
+        monkeypatch.setattr(ic, "remove_rust_build_output_directory",
+                            lambda *args, **kwargs: None)
+    with pytest.raises(ic.InstanceContainerSetupError):
+        ic.start_authoring_container(
+            _instance(language="rust"),
+            host_workspace=workspace,
+            host_logs_dir=tmp_path / "logs",
+        )
+    assert not any(call[:2] == ["docker", "run"] for call in fake.calls)
+
+
+def test_rust_verifier_and_renderer_keep_their_mounts(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = _workspace(tmp_path, "verifier")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    ic.start_verifier_container(
+        _instance(language="rust"),
+        host_workspace=workspace,
+        host_logs_dir=tmp_path / "logs",
+        host_tests_dir=tests_dir,
+    )
+    ic.start_patch_render_container(
+        _instance(language="rust"), host_workspace=workspace,
+    )
+    for run_args in (call for call in fake.calls if call[:2] == ["docker", "run"]):
+        assert not any("/cargo-target" in argument for argument in run_args)
+        assert "CARGO_TARGET_DIR=/app/target" in run_args
+    assert not (workspace.parent / "verifier.cargo-target").exists()
+
+
+def test_python_authoring_has_no_build_output_mount(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _fake_subprocess(rc=0, stdout="abc123\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = _workspace(tmp_path)
+    ic.start_authoring_container(
+        _instance(), host_workspace=workspace, host_logs_dir=tmp_path / "logs",
+    )
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    assert not any("/cargo-target" in argument for argument in run_args)
+    assert not (workspace.parent / "candidate.cargo-target").exists()
+
+
+def test_remove_rust_build_output_directory(tmp_path: Path):
+    workspace = _workspace(tmp_path)
+    build_dir = workspace.parent / "candidate.cargo-target"
+    (build_dir / "debug" / "deps").mkdir(parents=True)
+    (build_dir / "debug" / "deps" / "lib.rlib").write_text("", encoding="ascii")
+    os.chmod(build_dir / "debug" / "deps", 0o500)
+
+    ic.remove_rust_build_output_directory(workspace)
+    assert not build_dir.exists()
+    assert (workspace / "target" / "prebuilt").exists()
+    # Idempotent.
+    ic.remove_rust_build_output_directory(workspace)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0,
+    reason="POSIX modes; root bypasses them",
+)
+@pytest.mark.parametrize(
+    ("top_mode", "sub_mode"), [(0o000, 0o700), (0o500, 0o700), (0o700, 0o000)],
+)
+def test_remove_rust_build_output_directory_restores_owner_access(
+    tmp_path: Path,
+    top_mode: int,
+    sub_mode: int,
+):
+    """The runtime uid owns the bound directory, so anything running in the
+    container can take the owner's access away from its top as well as
+    from a directory below it; the removal gives it back first."""
+
+    workspace = _workspace(tmp_path)
+    build_dir = workspace.parent / "candidate.cargo-target"
+    (build_dir / "debug" / "deps").mkdir(parents=True)
+    (build_dir / "debug" / "deps" / "lib.rlib").write_text("", encoding="ascii")
+    os.chmod(build_dir / "debug", sub_mode)
+    os.chmod(build_dir, top_mode)
+
+    ic.remove_rust_build_output_directory(workspace)
+    assert not build_dir.exists()
+    assert (workspace / "target" / "prebuilt").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0,
+    reason="POSIX modes; root bypasses them",
+)
+def test_remove_rust_build_output_directory_removes_a_deep_tree(tmp_path: Path):
+    """Anything in the container can nest directories deeper than a
+    recursive removal reaches; the removal still gets through them (or
+    fails with an OSError, which the cleanup records)."""
+
+    workspace = _workspace(tmp_path)
+    build_dir = workspace.parent / "candidate.cargo-target"
+    build_dir.mkdir()
+    descriptor = os.open(build_dir, os.O_RDONLY)
+    try:
+        for _ in range(1100):
+            os.mkdir("a", dir_fd=descriptor)
+            deeper = os.open("a", os.O_RDONLY, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = deeper
+    finally:
+        os.close(descriptor)
+    os.chmod(build_dir, 0o000)
+
+    ic.remove_rust_build_output_directory(workspace)
+    assert not build_dir.exists()
+    assert (workspace / "target" / "prebuilt").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0,
+    reason="POSIX modes; root bypasses them",
+)
+def test_remove_rust_build_output_directory_raises_where_it_cannot(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A directory that cannot be listed or removed is an error, not a skip."""
+
+    workspace = _workspace(tmp_path)
+    build_dir = workspace.parent / "candidate.cargo-target"
+    (build_dir / "debug").mkdir(parents=True)
+    (build_dir / "debug" / "lib.rlib").write_text("", encoding="ascii")
+    os.chmod(build_dir / "debug", 0o000)
+    # As if a mode could not be given back (another owner, an attribute).
+    monkeypatch.setattr(ic.os, "chmod", lambda *args, **kwargs: None)
+    try:
+        with pytest.raises(PermissionError):
+            ic.remove_rust_build_output_directory(workspace)
+    finally:
+        monkeypatch.undo()
+        os.chmod(build_dir / "debug", 0o700)
+
+
+def test_non_rust_setup_does_not_ask_for_a_toolchain(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _rust_pin_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="python"), host_logs_dir=tmp_path / "logs",
+    )
+    assert not any(call[:2] == ["docker", "create"] for call in fake.calls)
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    assert not any("RUSTUP_TOOLCHAIN" in argument for argument in run_args)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="GNU cp and POSIX modes")
@@ -536,6 +1112,12 @@ def test_rust_toolchain_probe_failure_removes_started_container(
         ):
             return subprocess.CompletedProcess(
                 args=args, returncode=0, stdout="true\n", stderr="",
+            )
+        if call[:3] == ["docker", "start", "-a"]:
+            return subprocess.CompletedProcess(
+                args=args, returncode=0,
+                stdout="1.92.0-x86_64-unknown-linux-gnu (default)\n",
+                stderr="",
             )
         if "cargo --version" in call[-1]:
             return subprocess.CompletedProcess(
@@ -867,6 +1449,230 @@ def test_go_patch_renderer_and_other_languages_skip_module_cache_stage(
     assert not any(argument.startswith("GOMODCACHE=") for argument in render_run)
     python_run = [call for call in fake.calls if call[1:2] == ["run"]][-1]
     assert not any(argument.startswith("GOMODCACHE=") for argument in python_run)
+
+
+_PNPM_TOOLS = "/root/.local/share/pnpm/.tools"
+_COREPACK = "/root/.cache/node/corepack"
+
+
+def _pnpm_fake(*, has_tools: bool = True, has_corepack: bool = False):
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):  # noqa: ARG001
+        call = list(args)
+        calls.append(call)
+        stdout = "abc123\n"
+        if call[:2] == ["docker", "inspect"] and "{{.State.Running}}" in call:
+            stdout = "true\n"
+        elif call[:2] == ["docker", "exec"] and "if test -d" in call[-1]:
+            present = (
+                has_tools if _PNPM_TOOLS in call[-1] else has_corepack
+            )
+            stdout = "present\n" if present else "absent\n"
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout=stdout, stderr="",
+        )
+
+    fake.calls = calls  # type: ignore[attr-defined]
+    return fake
+
+
+def _timeless(call: list[str]) -> list[str]:
+    return [a for a in call if not a.startswith("io.crucible.started-ns=")]
+
+
+def _python_run_args(tmp_path: Path, monkeypatch) -> list[str]:
+    plain = _pnpm_fake()
+    monkeypatch.setattr(subprocess, "run", plain)
+    ic.setup_instance_container(
+        _instance(language="python"), host_logs_dir=tmp_path / "logs",
+    )
+    return next(call for call in plain.calls if call[:2] == ["docker", "run"])
+
+
+@pytest.mark.parametrize("language", ["javascript", "typescript"])
+@pytest.mark.parametrize(
+    ("source", "destination", "has_tools", "has_corepack"),
+    [
+        (_PNPM_TOOLS, "/tmp/home/.local/share/pnpm/.tools", True, False),
+        (_COREPACK, "/tmp/home/.cache/node/corepack", False, True),
+    ],
+)
+def test_pnpm_setup_stages_root_package_manager_for_runtime_user(
+    tmp_path: Path,
+    monkeypatch,
+    language: str,
+    source: str,
+    destination: str,
+    has_tools: bool,
+    has_corepack: bool,
+):
+    """A project that pins its package manager (``packageManager`` in
+    package.json) makes the image's pnpm, or corepack's pnpm shim, switch to
+    that version below a directory under HOME; the image filled it only
+    under root's home, so the runtime uid would try to download it offline.
+    Root makes a readable seed, the runtime uid copies it privately, the
+    seed goes."""
+
+    fake = _pnpm_fake(has_tools=has_tools, has_corepack=has_corepack)
+    monkeypatch.setattr(subprocess, "run", fake)
+    assert ic.setup_instance_container(
+        _instance(language=language),
+        host_logs_dir=tmp_path / "logs",
+    ) == "abc123"
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    # No new mount and no new environment.
+    assert _timeless(run_args) == _timeless(
+        _python_run_args(tmp_path, monkeypatch)
+    )
+
+    staging = [
+        call for call in fake.calls[fake.calls.index(run_args) + 2:]
+        if source in call[-1] or destination in call[-1]
+        or call[-1].startswith(("/bin/rm", "/bin/chmod"))
+    ]
+    runtime_user = f"{ic.os.getuid()}:{ic.os.getgid()}"
+    assert [call[1:4] for call in staging] == [
+        ["exec", "--user", "0:0"],
+        ["exec", "--user", runtime_user],
+        ["exec", "--user", "0:0"],
+    ]
+    seed, copy, cleanup = staging
+    assert "/root/.ssh" not in seed[-1]
+    assert "go-rwx" in copy[-1]
+    assert "rm -rf" in cleanup[-1]
+
+
+def test_pnpm_setup_without_root_package_manager_starts_as_before(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _pnpm_fake(has_tools=False, has_corepack=False)
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="typescript"), host_logs_dir=tmp_path / "logs",
+    )
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+
+    assert _timeless(run_args) == _timeless(
+        _python_run_args(tmp_path, monkeypatch)
+    )
+    after = fake.calls[fake.calls.index(run_args) + 2:]
+    # Only the two questions to the container; nothing is copied.
+    assert [call[1:4] for call in after] == [["exec", "--user", "0:0"]] * 2
+    assert not any("/tmp/home" in call[-1] for call in fake.calls)
+
+
+def test_pnpm_patch_renderer_and_other_languages_skip_tools_stage(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _pnpm_fake()
+    monkeypatch.setattr(subprocess, "run", fake)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    ic.start_patch_render_container(
+        _instance(language="typescript"), host_workspace=workspace,
+    )
+    ic.setup_instance_container(
+        _instance(language="python"), host_logs_dir=tmp_path / "logs",
+    )
+    assert not any(
+        "pnpm" in call[-1] or "corepack" in call[-1] for call in fake.calls
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="GNU cp and POSIX modes")
+@pytest.mark.parametrize(
+    ("source", "seed_name", "destination", "private_root"),
+    [
+        (
+            _PNPM_TOOLS, "/tmp/crucible-pnpm-tools-seed",
+            "/tmp/home/.local/share/pnpm/.tools", ".local/share/pnpm",
+        ),
+        (
+            _COREPACK, "/tmp/crucible-corepack-seed",
+            "/tmp/home/.cache/node/corepack", ".cache/node",
+        ),
+    ],
+)
+def test_pnpm_seed_copy_keeps_links_and_modes_and_stays_private(
+    tmp_path: Path,
+    monkeypatch,
+    source: str,
+    seed_name: str,
+    destination: str,
+    private_root: str,
+):
+    real_run = subprocess.run
+    fake = _pnpm_fake(has_tools=True, has_corepack=True)
+    monkeypatch.setattr(subprocess, "run", fake)
+    ic.setup_instance_container(
+        _instance(language="typescript"), host_logs_dir=tmp_path / "logs",
+    )
+    run_args = next(call for call in fake.calls if call[:2] == ["docker", "run"])
+    seed_step, copy, cleanup = [
+        call for call in fake.calls[fake.calls.index(run_args) + 2:]
+        if source in call[-1] or destination in call[-1]
+        or (call[-1].startswith(("/bin/rm", "/bin/chmod")) and seed_name in call[-1])
+    ]
+
+    root_dir = tmp_path / "root" / source.removeprefix("/root/")
+    version = root_dir / "pnpm" / "9.15.9_tmp_7"
+    (version / "bin").mkdir(parents=True)
+    executable = version / "bin" / "pnpm"
+    executable.write_text("#!/bin/sh\n", encoding="ascii")
+    os.chmod(executable, 0o755)
+    (version / "package.json").write_text("{}", encoding="ascii")
+    os.chmod(version / "package.json", 0o644)
+    (root_dir / "pnpm" / "9.15.9").symlink_to("9.15.9_tmp_7")
+    # A directory without owner write: removing the seed must not need
+    # CAP_DAC_OVERRIDE, which the container's root does not hold.
+    locked = version / "locked"
+    locked.mkdir()
+    (locked / "file").write_text("", encoding="ascii")
+    os.chmod(locked, 0o555)
+    seed = tmp_path / "seed"
+    home = tmp_path / "home"
+
+    def _render(command: str) -> str:
+        return (
+            command
+            .replace(source, str(root_dir))
+            .replace(seed_name, str(seed))
+            .replace("/tmp/home", str(home))
+        )
+
+    answer = real_run(
+        ["/bin/sh", "-c", _render(seed_step[-1])],
+        check=True, capture_output=True, text=True,
+    )
+    assert answer.stdout.strip() == "present"
+    real_run(["/bin/sh", "-c", _render(copy[-1])], check=True)
+    real_run(["/bin/sh", "-c", _render(cleanup[-1])], check=True)
+
+    staged = home / destination.removeprefix("/tmp/home/") / "pnpm"
+    assert os.readlink(staged / "9.15.9") == "9.15.9_tmp_7"
+    assert (staged / "9.15.9" / "bin" / "pnpm").stat().st_mode & 0o777 == 0o700
+    assert (staged / "9.15.9" / "package.json").stat().st_mode & 0o777 == 0o600
+    private = home / private_root
+    assert all(
+        path.lstat().st_mode & 0o077 == 0
+        for path in (private, *private.rglob("*"))
+        if not path.is_symlink()
+    )
+    assert not seed.exists()
+    assert "/bin/chmod -R u+w" in cleanup[-1]
+
+    # Without the directory the root step answers "absent" and copies nothing.
+    os.chmod(locked, 0o755)
+    real_run(["/bin/rm", "-rf", str(tmp_path / "root")], check=True)
+    answer = real_run(
+        ["/bin/sh", "-c", _render(seed_step[-1])],
+        check=True, capture_output=True, text=True,
+    )
+    assert answer.stdout.strip() == "absent"
+    assert not seed.exists()
 
 
 def test_setup_creates_missing_logs_dir(tmp_path: Path, monkeypatch):

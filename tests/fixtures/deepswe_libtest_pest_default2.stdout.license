@@ -1,0 +1,5 @@
+Output captured from running the test suite of pest (https://github.com/pest-parser/pest)
+at commit 79dd30d11aab6f0fba3cd79bd48f456209b966b3; the test names and sources are pest's.
+SPDX-FileCopyrightText: 2026 Whact Inc.
+SPDX-FileCopyrightText: 2018 Dragoș Tiselice
+SPDX-License-Identifier: MIT

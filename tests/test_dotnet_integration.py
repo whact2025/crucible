@@ -224,6 +224,24 @@ def test_tier_without_exact_assurance_admits_normal_build_inputs(candidate, tier
         )
 
 
+def test_tier_breach_admission_routes_the_selected_tier_not_the_spec(candidate, monkeypatch):
+    repo, corpus_dir, _ = candidate
+
+    class ReachedOrdinaryAuthoring(Exception):
+        pass
+
+    def ordinary_boundary(*args, **kwargs):
+        raise ReachedOrdinaryAuthoring()
+
+    monkeypatch.setattr(tier, "host_route_write_root_refusal", ordinary_boundary)
+    # The Python tier of a Spec that also declares .NET is admitted.
+    with pytest.raises(ReachedOrdinaryAuthoring):
+        tier.run_tier(
+            cwd=str(repo), spec=corpus_dir, tier_id="py",
+            breach_policy=BreachPolicy(enabled=True),
+        )
+
+
 def test_direct_dotnet_runner_without_language_constraint():
     spec = _spec()
     spec = replace(spec, project_context=replace(

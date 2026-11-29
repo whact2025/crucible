@@ -113,6 +113,15 @@ def test_hermetic_container_path_keeps_the_staged_go_bin_only():
     assert env["GOMODCACHE"] == "/tmp/crucible-go-mod"
 
 
+def test_hermetic_container_path_drops_the_rust_build_output_mount():
+    env = git_safety.hermetic_container_git_environment((
+        "PATH=/cargo-target/debug:/cargo-target:/usr/bin:/bin",
+        "CARGO_TARGET_DIR=/cargo-target",
+    ))
+
+    assert env["PATH"] == "/usr/bin:/bin"
+
+
 def test_inspect_container_environment_uses_option_terminator(monkeypatch):
     observed: dict[str, object] = {}
 

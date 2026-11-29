@@ -1,0 +1,183 @@
+   Compiling pest_meta v2.8.6 (/app/meta)
+   Compiling serde_core v1.0.228
+   Compiling serde v1.0.228
+   Compiling serde_derive v1.0.228
+   Compiling pest_generator v2.8.6 (/app/generator)
+   Compiling serde_json v1.0.150
+   Compiling pest_derive v2.8.6 (/app/derive)
+   Compiling crossbeam-utils v0.8.21
+   Compiling zerocopy v0.8.52
+   Compiling zerocopy-derive v0.8.52
+   Compiling autocfg v1.5.1
+   Compiling num-traits v0.2.19
+   Compiling crossbeam-epoch v0.9.18
+   Compiling either v1.16.0
+   Compiling rayon-core v1.13.0
+   Compiling crossbeam-deque v0.8.6
+   Compiling plotters-backend v0.3.7
+   Compiling clap_lex v1.1.0
+   Compiling ciborium-io v0.2.2
+   Compiling regex-syntax v0.8.11
+   Compiling anstyle v1.0.14
+   Compiling clap_builder v4.6.0
+   Compiling half v2.7.1
+   Compiling ciborium-ll v0.2.2
+   Compiling regex-automata v0.4.14
+   Compiling plotters-svg v0.3.7
+   Compiling itertools v0.10.5
+   Compiling cast v0.3.0
+   Compiling same-file v1.0.6
+   Compiling walkdir v2.5.0
+   Compiling rayon v1.12.0
+   Compiling criterion-plot v0.5.0
+   Compiling plotters v0.3.7
+   Compiling regex v1.12.4
+   Compiling clap v4.6.1
+   Compiling ciborium v0.2.2
+   Compiling tinytemplate v1.2.1
+   Compiling is-terminal v0.4.17
+   Compiling oorandom v11.1.5
+   Compiling anes v0.1.6
+   Compiling criterion v0.5.1
+   Compiling icu_provider v2.2.0
+   Compiling object v0.37.3
+   Compiling pest_vm v2.8.6 (/app/vm)
+   Compiling adler2 v2.0.1
+   Compiling rustix v1.1.4
+   Compiling gimli v0.32.3
+   Compiling addr2line v0.25.1
+   Compiling miniz_oxide v0.8.9
+   Compiling icu_normalizer v2.2.0
+   Compiling icu_properties v2.2.0
+   Compiling owo-colors v4.3.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling rustc-demangle v0.1.27
+   Compiling idna_adapter v1.2.2
+   Compiling unicode-width v0.2.2
+   Compiling diff v0.1.13
+   Compiling unicode-linebreak v0.1.5
+   Compiling is_ci v1.2.0
+   Compiling yansi v1.0.1
+   Compiling pretty_assertions v1.4.1
+   Compiling supports-color v3.0.2
+   Compiling textwrap v0.16.2
+   Compiling backtrace v0.3.76
+   Compiling idna v1.1.0
+   Compiling backtrace-ext v0.2.1
+   Compiling terminal_size v0.4.4
+   Compiling miette-derive v7.6.0
+   Compiling supports-unicode v3.0.0
+   Compiling lazy_static v1.5.0
+   Compiling supports-hyperlinks v3.2.0
+   Compiling serde_urlencoded v0.7.1
+   Compiling url v2.5.8
+   Compiling miette v7.6.0
+   Compiling pest_grammars v2.8.6 (/app/grammars)
+   Compiling reqwest v0.11.13
+   Compiling pest_debugger v2.8.6 (/app/debugger)
+   Compiling pest_bootstrap v0.0.0 (/app/bootstrap)
+   Compiling pest v2.8.6 (/app/pest)
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> pest/tests/json.rs:43:33
+   |
+43 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<Rule>, Error<Rule>> {
+   |                                 ^^^^            ^^^^^^^^^^^ the same lifetime is hidden here
+   |                                 |
+   |                                 the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+43 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<'_, Rule>, Error<Rule>> {
+   |                                                       +++
+
+warning: `pest` (test "json") generated 1 warning (run `cargo fix --test "json" -p pest` to apply 1 suggestion)
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> pest/examples/parens.rs:20:33
+   |
+20 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<Rule>, Error<Rule>> {
+   |                                 ^^^^            ^^^^^^^^^^^ the same lifetime is hidden here
+   |                                 |
+   |                                 the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+20 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<'_, Rule>, Error<Rule>> {
+   |                                                       +++
+
+warning: `pest` (example "parens") generated 1 warning (run `cargo fix --example "parens" -p pest` to apply 1 suggestion)
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> pest/tests/calculator.rs:37:33
+   |
+37 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<Rule>, Error<Rule>> {
+   |                                 ^^^^            ^^^^^^^^^^^ the same lifetime is hidden here
+   |                                 |
+   |                                 the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+37 |     fn parse(rule: Rule, input: &str) -> Result<Pairs<'_, Rule>, Error<Rule>> {
+   |                                                       +++
+
+warning: `pest` (test "calculator") generated 1 warning (run `cargo fix --test "calculator" -p pest` to apply 1 suggestion)
+warning: unused `#[macro_use]` import
+  --> derive/tests/surround.rs:14:1
+   |
+14 | #[macro_use]
+   | ^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `pest_derive` (test "surround") generated 1 warning
+warning: struct `TestImplicitParser` is never constructed
+  --> derive/tests/implicit.rs:18:8
+   |
+18 | struct TestImplicitParser;
+   |        ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `pest_derive` (test "implicit") generated 1 warning
+warning: struct `TestOptParser` is never constructed
+  --> derive/tests/opt.rs:18:8
+   |
+18 | struct TestOptParser;
+   |        ^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `pest_derive` (test "opt") generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 49.19s
+     Running unittests src/lib.rs (target/debug/deps/pest-870f75f9647c9776)
+     Running tests/calculator.rs (target/debug/deps/calculator-6eea4a5a33d1d875)
+     Running tests/json.rs (target/debug/deps/json-e3e022c868c5846d)
+     Running unittests src/main.rs (target/debug/deps/pest_bootstrap-b72607fa70beb380)
+     Running unittests src/lib.rs (target/debug/deps/pest_debugger-dd047c4308cd71e6)
+     Running unittests src/main.rs (target/debug/deps/pest_debugger-4835d9fd6779bd15)
+     Running unittests src/lib.rs (target/debug/deps/pest_derive-9417ccd5d3991616)
+     Running tests/grammar.rs (target/debug/deps/grammar-b2c2e363ca5a848f)
+     Running tests/grammar_inline.rs (target/debug/deps/grammar_inline-7fddc5ae04fdd2f7)
+     Running tests/implicit.rs (target/debug/deps/implicit-aaa4cf8d757c2838)
+     Running tests/lists.rs (target/debug/deps/lists-77a7c8bed6aa0382)
+     Running tests/oneormore.rs (target/debug/deps/oneormore-332556165aaf80b2)
+     Running tests/opt.rs (target/debug/deps/opt-f4e5b8c68c525628)
+     Running tests/reporting.rs (target/debug/deps/reporting-f6dffc4a18ed190c)
+     Running tests/surround.rs (target/debug/deps/surround-1fe488518339acdf)
+     Running unittests src/lib.rs (target/debug/deps/pest_generator-f2ccfe23b6a5c062)
+     Running unittests src/lib.rs (target/debug/deps/pest_grammars-ab1e9a9e0b1705f0)
+     Running tests/http.rs (target/debug/deps/http-9794d2964310b9f3)
+     Running tests/json.rs (target/debug/deps/json-34815c30acc17e6c)
+     Running tests/sql.rs (target/debug/deps/sql-2f4d4f5883fe1986)
+     Running tests/toml.rs (target/debug/deps/toml-e4c89d428de57e96)
+     Running unittests src/lib.rs (target/debug/deps/pest_meta-587ec40a46e8d9a3)
+     Running unittests src/lib.rs (target/debug/deps/pest_vm-1747b28b2fc023dd)
+     Running tests/grammar.rs (target/debug/deps/grammar-3375944c03893154)
+     Running tests/lists.rs (target/debug/deps/lists-1bdd97f934943985)
+     Running tests/reporting.rs (target/debug/deps/reporting-373c0f36a094a3ef)
+     Running tests/surround.rs (target/debug/deps/surround-36dd18e70c1c70dd)
+error: test failed, to rerun pass `-p pest_vm --test surround`

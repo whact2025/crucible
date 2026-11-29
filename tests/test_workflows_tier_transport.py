@@ -620,6 +620,389 @@ def test_tier_admits_python_deepswe_task_without_override_to_backend(
         )
 
 
+def _tier_setup_terminal(corpus_dir: Path) -> dict:
+    run_dir = max(
+        (path for path in (corpus_dir / "runs").iterdir() if "tier" in path.name),
+        key=lambda path: path.stat().st_mtime_ns,
+    )
+    return json.loads((run_dir / "summary.json").read_text())
+
+
+def _deepswe_tier_spec(tmp_path: Path, language: str, **context) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = _init_repo(repo)
+    spec = _spec_with_two_slice_tier(base)
+    spec = replace(
+        spec,
+        constraints=(LanguagesConstraint(languages=(language,)),),
+        project_context=replace(
+            spec.project_context,
+            runners={
+                "dev_verify": (
+                    "crucible.products.deepswe.runners.deepswe_dev_verify"
+                ),
+            },
+            **context,
+        ),
+    )
+    corpus_dir = tmp_path / "corpus" / "spec1"
+    corpus_dir.mkdir(parents=True)
+    Corpus(corpus_dir).put_spec(spec)
+    return corpus_dir
+
+
+def _run_breach_tier(tmp_path: Path, corpus_dir: Path, metadata: dict) -> int:
+    from crucible.workflows.tier import run_tier
+
+    return run_tier(
+        spec=corpus_dir,
+        tier_id="t0",
+        cwd=str(tmp_path / "repo"),
+        breach_policy=BreachPolicy(enabled=True),
+        extra_parameters={"deepswe_metadata": metadata},
+        skip_build_verify=True,
+        skip_smoke_check=True,
+        skip_mutation_scope=True,
+        skip_smoke_bench=True,
+        skip_review=True,
+    )
+
+
+@pytest.mark.parametrize("language", ("javascript", "typescript"))
+def test_tier_rejects_recorded_non_strict_javascript_parser_before_backend(
+    tmp_path: Path,
+    monkeypatch,
+    language: str,
+):
+    """The tier refuses the parser the clean preflight recorded, as early."""
+
+    from crucible.workflows.breach import DEEPSWE_CLEAN_PARSER_KIND_KEY
+
+    corpus_dir = _deepswe_tier_spec(tmp_path, language)
+
+    def forbidden(*args, **kwargs):  # noqa: ARG001
+        raise AssertionError("backend acquired before parser admission")
+
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        forbidden,
+    )
+
+    assert _run_breach_tier(tmp_path, corpus_dir, {
+        "language": language,
+        "container_id": "authoring-container",
+        DEEPSWE_CLEAN_PARSER_KIND_KEY: "lib0",
+    }) == 2
+    terminal = _tier_setup_terminal(corpus_dir)
+    assert terminal["status"] == "setup_error"
+    assert terminal["error_kind"] == "unsafe_breach_runner_parameters"
+    assert "parser='lib0'" in terminal["message"]
+
+
+def test_tier_rejects_unsafe_rust_selection_with_the_early_verdict(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The tier's Rust verdict is the shared admission function's verdict."""
+
+    from crucible.workflows import tier as tier_workflow
+
+    corpus_dir = _deepswe_tier_spec(
+        tmp_path,
+        "rust",
+        runner_parameters={
+            "per_language": {
+                "rust": {"cargo_test_args": ["--", "--nocapture"]},
+            },
+        },
+    )
+    metadata = {"language": "rust", "container_id": "authoring-container"}
+    with pytest.raises(ValueError) as early:
+        tier_workflow.validate_breach_admission_for_parameters(
+            Corpus(corpus_dir).latest_spec(),
+            {"deepswe_metadata": metadata},
+            cwd=str(tmp_path / "repo"),
+        )
+
+    def forbidden(*args, **kwargs):  # noqa: ARG001
+        raise AssertionError("backend acquired before Rust admission")
+
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        forbidden,
+    )
+
+    assert _run_breach_tier(tmp_path, corpus_dir, metadata) == 2
+    terminal = _tier_setup_terminal(corpus_dir)
+    assert terminal["error_kind"] == "unsafe_breach_runner_parameters"
+    assert terminal["message"] == str(early.value)
+
+
+def test_tier_admission_calls_the_shared_function_at_both_sites(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Both tier sites ask the one admission function with the tier inputs.
+
+    DeepSWE asks the same function with the same inputs before Architect, so
+    the early verdict and the tier's verdict cannot differ for one task. The
+    runtime parameters and ``cwd`` reach it at the entry site only.
+    """
+
+    from crucible.workflows import breach as breach_workflow
+
+    corpus_dir = _deepswe_tier_spec(tmp_path, "python")
+    real = breach_workflow.validate_breach_admission
+    calls: list[tuple[object, object, str | None]] = []
+
+    def spy(spec, **kwargs):
+        calls.append((
+            spec.project_context.runners,
+            kwargs["parameters"],
+            kwargs["cwd"],
+        ))
+        real(spec, **kwargs)
+        if len(calls) == 2:
+            raise ValueError("second admission site refused")
+
+    monkeypatch.setattr(
+        breach_workflow,
+        "validate_breach_admission",
+        spy,
+    )
+
+    def forbidden(*args, **kwargs):  # noqa: ARG001
+        raise AssertionError("backend acquired before the locked admission")
+
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        forbidden,
+    )
+    metadata = {"language": "python", "container_id": "authoring-container"}
+
+    assert _run_breach_tier(tmp_path, corpus_dir, metadata) == 2
+    assert len(calls) == 2
+    for runners, _parameters, _cwd in calls:
+        assert runners == Corpus(corpus_dir).latest_spec().project_context.runners
+    assert calls[0][1:] == ({"deepswe_metadata": metadata}, str(tmp_path / "repo"))
+    assert calls[1][1:] == (None, None)
+    terminal = _tier_setup_terminal(corpus_dir)
+    assert terminal["error_kind"] == "unsafe_breach_runner_parameters"
+    assert terminal["message"] == "second admission site refused"
+
+
+def test_tier_admission_takes_the_rust_selection_of_its_slice(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A one-slice tier is admitted on its slice's Cargo selection.
+
+    The Spec-wide selection would be refused; the tier's own is not.
+    """
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = _init_repo(repo)
+    spec = _spec_with_two_slice_tier(base)
+    only = spec.tier_dag.tiers[0].slices[0]
+    spec = replace(
+        spec,
+        tier_dag=TierDAG(tiers=(Tier(tier_id="t0", slices=(only,), depends_on=()),)),
+        constraints=(LanguagesConstraint(languages=("rust",)),),
+        project_context=replace(
+            spec.project_context,
+            runners={
+                "build": "crucible.common.runners.polyglot",
+                "verify": "crucible.common.runners.polyglot",
+            },
+            runner_parameters={
+                "per_language": {
+                    "rust": {"cargo_test_args": ["--", "--nocapture"]},
+                },
+                "per_slice": {
+                    only.id: {
+                        "per_language": {
+                            "rust": {
+                                "cargo_test_args": ["--", "--test-threads=1"],
+                            },
+                        },
+                    },
+                },
+            },
+        ),
+    )
+    corpus_dir = tmp_path / "corpus" / "spec1"
+    corpus_dir.mkdir(parents=True)
+    Corpus(corpus_dir).put_spec(spec)
+
+    from crucible.workflows import tier as tier_workflow
+
+    class _AdmissionPassed(Exception):
+        pass
+
+    def passed(*args, **kwargs):  # noqa: ARG001
+        raise _AdmissionPassed
+
+    monkeypatch.setattr(tier_workflow, "host_route_write_root_refusal", passed)
+
+    with pytest.raises(_AdmissionPassed):
+        tier_workflow.run_tier(
+            spec=corpus_dir,
+            tier_id="t0",
+            cwd=str(repo),
+            breach_policy=BreachPolicy(enabled=True),
+            skip_build_verify=True,
+            skip_smoke_check=True,
+            skip_mutation_scope=True,
+            skip_smoke_bench=True,
+            skip_review=True,
+        )
+
+
+def test_both_tier_admission_sites_take_the_rust_selection_of_the_slice(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The entry and the locked site of a native tier ask with its slice's selection."""
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = _init_repo(repo)
+    spec = _spec_with_two_slice_tier(base)
+    only = spec.tier_dag.tiers[0].slices[0]
+    spec = replace(
+        spec,
+        tier_dag=TierDAG(tiers=(Tier(tier_id="t0", slices=(only,), depends_on=()),)),
+        constraints=(LanguagesConstraint(languages=("rust",)),),
+        project_context=replace(
+            spec.project_context,
+            runners={
+                "build": "crucible.common.runners.polyglot",
+                "verify": "crucible.common.runners.polyglot",
+            },
+            runner_parameters={
+                "per_language": {
+                    "rust": {"cargo_test_args": ["--", "--nocapture"]},
+                },
+                "per_slice": {
+                    only.id: {
+                        "per_language": {
+                            "rust": {
+                                "cargo_test_args": ["--", "--test-threads=1"],
+                            },
+                        },
+                    },
+                },
+            },
+        ),
+    )
+    corpus_dir = tmp_path / "corpus" / "spec1"
+    corpus_dir.mkdir(parents=True)
+    Corpus(corpus_dir).put_spec(spec)
+
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_workflow
+
+    real = breach_workflow.validate_breach_admission
+    selections: list[tuple[str, ...]] = []
+
+    def spy(spec, **kwargs):
+        selections.append(tuple(kwargs["rust_selection"]().test_args))
+        real(spec, **kwargs)
+        if len(selections) == 2:
+            raise ValueError("locked admission site refused")
+
+    monkeypatch.setattr(breach_workflow, "validate_breach_admission", spy)
+
+    def forbidden(*args, **kwargs):  # noqa: ARG001
+        raise AssertionError("backend acquired before the locked admission")
+
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        forbidden,
+    )
+
+    assert tier_workflow.run_tier(
+        spec=corpus_dir,
+        tier_id="t0",
+        cwd=str(repo),
+        breach_policy=BreachPolicy(enabled=True),
+        skip_build_verify=True,
+        skip_smoke_check=True,
+        skip_mutation_scope=True,
+        skip_smoke_bench=True,
+        skip_review=True,
+    ) == 2
+    assert len(selections) == 2
+    assert selections[0] == selections[1]
+    assert "--test-threads=1" in selections[0]
+    assert "--nocapture" not in selections[0]
+    assert _tier_setup_terminal(corpus_dir)["message"] == (
+        "locked admission site refused"
+    )
+
+
+def test_deepswe_early_admission_and_tier_admission_share_one_function(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """DeepSWE's early call and both tier sites end in one function.
+
+    For one Rust DeepSWE task the inputs are equal: language, gate, metadata
+    and the Cargo selection come from the tier's own helpers. The locked
+    site, as before, does not repeat the runtime Rust override check.
+    """
+
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_workflow
+
+    corpus_dir = _deepswe_tier_spec(tmp_path, "rust")
+    metadata = {"language": "rust", "container_id": "authoring-container"}
+    parameters = {"deepswe_metadata": metadata}
+    cwd = str(tmp_path / "repo")
+    real = breach_workflow.validate_breach_admission
+    calls: list[dict] = []
+
+    def spy(spec, **kwargs):
+        selection = kwargs.pop("rust_selection")
+        calls.append({
+            "spec": spec.project_context,
+            **kwargs,
+            "rust_selection": selection(),
+        })
+        real(spec, rust_selection=selection, **kwargs)
+        if len(calls) == 3:
+            raise ValueError("locked admission site refused")
+
+    monkeypatch.setattr(breach_workflow, "validate_breach_admission", spy)
+
+    tier_workflow.validate_breach_admission_for_parameters(
+        Corpus(corpus_dir).latest_spec(), parameters, cwd=cwd,
+    )
+
+    def forbidden(*args, **kwargs):  # noqa: ARG001
+        raise AssertionError("backend acquired before the locked admission")
+
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        forbidden,
+    )
+
+    assert _run_breach_tier(tmp_path, corpus_dir, metadata) == 2
+    assert len(calls) == 3
+    early, entry, locked = calls
+    assert early == entry
+    assert early["language"] == "rust"
+    assert early["gate"] == "dev_verify"
+    assert early["parameters"] == parameters
+    assert early["cwd"] == cwd
+    assert locked == {**early, "parameters": None, "cwd": None}
+    assert _tier_setup_terminal(corpus_dir)["message"] == (
+        "locked admission site refused"
+    )
+
+
 def test_tier_rejects_spec_runner_controls_before_backend(
     tmp_path: Path,
     monkeypatch,

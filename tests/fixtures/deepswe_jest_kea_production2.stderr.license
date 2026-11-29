@@ -1,0 +1,5 @@
+Output captured from running the jest suite of kea (https://github.com/keajs/kea)
+at commit 6c7ebba57821989733a11d6f3888816658584d97; the test names and sources are kea's.
+SPDX-FileCopyrightText: 2026 Whact Inc.
+SPDX-FileCopyrightText: 2016 Marius Andra
+SPDX-License-Identifier: MIT

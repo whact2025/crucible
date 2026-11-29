@@ -2878,6 +2878,288 @@ def test_dev_verify_preflight_exception_publishes_classifiable_failure_rc(
     assert wf._validate_lifecycle_record(lifecycle, line_number=1)["rc"] == 3
 
 
+class _ArchitectReached(RuntimeError):
+    """Raised by a stand-in Architect: the task got past breach admission."""
+
+
+def _breach_admission_task(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    language: str = "python",
+    parser_kind: str = "pytest",
+    gate_override: str | None = None,
+    rust_runner_parameters: dict | None = None,
+    breach: bool = True,
+):
+    """Play one fixture task to Architect with a recorded clean preflight."""
+
+    from crucible.products.deepswe import spec_synthesis
+    from crucible.workflows import _deepswe_baseline_preflight
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+            *(() if breach else ("--no-include-breach",)),
+        ]
+    )
+    fixture_language = "rust" if language == "rust" else "python"
+    inst = next(
+        item for item in wf._load_and_filter(ns)
+        if item.language == fixture_language
+    )
+    if language != fixture_language:
+        inst = wf.dataclasses.replace(inst, language=language)
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    runner_stdout = json.dumps({
+        "values": {"returncode": 0.0},
+        "wall_seconds": 0.0,
+        # A project may print the runner's own marker; the runner's trailer
+        # comes last and is the one read.
+        "raw_output": (
+            "[crucible dev-verify outcome]\nparser=jest\n"
+            "project output\n"
+            "[crucible dev-verify outcome]\n"
+            f"parser={parser_kind}\n"
+            "structurally_valid=true\n"
+            "structural_error=\n"
+            "[crucible clean-base comparison]\n"
+            "mode=baseline_match\n"
+        ),
+    }).encode()
+    monkeypatch.setattr(
+        wf,
+        "_run_dev_verify_preflight",
+        lambda **_kwargs: BuildVerifyOutcome(
+            "success",
+            build=None,
+            verify=None,
+            dev_verify=RunnerResult(
+                role="dev_verify",
+                runner=("crucible.products.deepswe.runners.deepswe_dev_verify"),
+                returncode=0,
+                values={"returncode": 0.0},
+                raw_output=runner_stdout,
+                stderr=b"",
+                duration_s=0.0,
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        _deepswe_baseline_preflight,
+        "resolve_dev_verify_command",
+        lambda **_kwargs: gate_override,
+    )
+    if rust_runner_parameters is not None:
+        starter = spec_synthesis.synthesize_starter_spec
+
+        def _with_rust_parameters(*args, **kwargs):
+            spec = starter(*args, **kwargs)
+            return wf.dataclasses.replace(
+                spec,
+                project_context=wf.dataclasses.replace(
+                    spec.project_context,
+                    runner_parameters=rust_runner_parameters,
+                ),
+            )
+
+        monkeypatch.setattr(wf, "synthesize_starter_spec", _with_rust_parameters)
+
+    def _forbidden_backend(*_args, **_kwargs):
+        raise AssertionError("a backend was resolved before Architect")
+
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        _forbidden_backend,
+    )
+    architect_calls: list[dict] = []
+
+    def _architect(**kwargs):
+        architect_calls.append(kwargs)
+        raise _ArchitectReached("stand-in Architect")
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _architect)
+
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "admission"),
+        cost=CostAccumulator(),
+    )
+    return summary, architect_calls, calls
+
+
+def _assert_refused_before_architect(summary, architect_calls, calls) -> None:
+    assert architect_calls == []
+    assert summary["status"] == "setup_failed"
+    assert summary["rc"] == 2
+    assert summary["failure_phase"] == "breach_admission"
+    assert summary["failure_kind"] == "unsafe_breach_runner_parameters"
+    assert summary["cost_usd"] == 0.0
+    assert summary["cleanup_status"] == "complete"
+    assert "verifier" not in calls
+    assert "architect_operation_id" not in summary
+    assert summary["hidden_invocation_measurement_ref"] is None
+    # A refused task is an unjudged setup stop, not a scored attempt.
+    assert wf._all_task_failures_are_unjudged([summary]) is True
+
+
+def test_breach_admission_refuses_python_gate_override_before_architect(
+    tmp_path: Path,
+    monkeypatch,
+):
+    summary, architect_calls, calls = _breach_admission_task(
+        tmp_path,
+        monkeypatch,
+        gate_override="cd /app && python -m pytest -q tests",
+    )
+
+    _assert_refused_before_architect(summary, architect_calls, calls)
+    assert "dev_verify_command override" in summary["error"]
+
+
+def test_breach_admission_admits_python_without_override(
+    tmp_path: Path,
+    monkeypatch,
+):
+    summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path, monkeypatch,
+    )
+
+    assert len(architect_calls) == 1
+    assert summary["architect_operation_id"]
+    assert "_ArchitectReached" in summary["error"]
+
+
+@pytest.mark.parametrize(
+    ("language", "parser_kind", "refused"),
+    (
+        ("javascript", "lib0", True),
+        ("typescript", "unsupported", True),
+        ("javascript", "mocha", False),
+        ("typescript", "vitest", False),
+    ),
+)
+def test_breach_admission_reads_the_parser_the_clean_preflight_recorded(
+    tmp_path: Path,
+    monkeypatch,
+    language: str,
+    parser_kind: str,
+    refused: bool,
+):
+    from crucible.workflows.breach import DEEPSWE_CLEAN_PARSER_KIND_KEY
+
+    summary, architect_calls, calls = _breach_admission_task(
+        tmp_path,
+        monkeypatch,
+        language=language,
+        parser_kind=parser_kind,
+    )
+
+    if refused:
+        _assert_refused_before_architect(summary, architect_calls, calls)
+        assert f"parser={parser_kind!r}" in summary["error"]
+        return
+    assert len(architect_calls) == 1
+    metadata = architect_calls[0]["extra_parameters"]["deepswe_metadata"]
+    assert metadata[DEEPSWE_CLEAN_PARSER_KIND_KEY] == parser_kind
+
+
+def test_breach_admission_refuses_unsafe_rust_selection_before_architect(
+    tmp_path: Path,
+    monkeypatch,
+):
+    summary, architect_calls, calls = _breach_admission_task(
+        tmp_path,
+        monkeypatch,
+        language="rust",
+        parser_kind="rust-libtest",
+        rust_runner_parameters={
+            "per_language": {
+                "rust": {"cargo_test_args": ["--", "--nocapture"]},
+            },
+        },
+    )
+
+    _assert_refused_before_architect(summary, architect_calls, calls)
+    assert "--test-threads=1" in summary["error"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("python_override", "javascript_lib0", "rust_selection"),
+)
+def test_breach_admission_off_refuses_nothing_before_architect(
+    tmp_path: Path,
+    monkeypatch,
+    case: str,
+):
+    options = {
+        "python_override": {"gate_override": "cd /app && pytest -q tests"},
+        "javascript_lib0": {"language": "javascript", "parser_kind": "lib0"},
+        "rust_selection": {
+            "language": "rust",
+            "rust_runner_parameters": {
+                "per_language": {
+                    "rust": {"cargo_test_args": ["--", "--nocapture"]},
+                },
+            },
+        },
+    }[case]
+    summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path, monkeypatch, breach=False, **options,
+    )
+
+    assert len(architect_calls) == 1
+    assert summary["architect_operation_id"]
+    assert summary.get("failure_phase") != "breach_admission"
+
+
+def test_breach_admission_asks_with_the_inputs_architect_passes_to_tier(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The early call is the tier's function, with the tier's inputs.
+
+    Architect passes ``extra_parameters`` and ``cwd`` unchanged to each tier,
+    and the tier calls the same function with them, so the early verdict and
+    the tier's verdict cannot differ for one task.
+    """
+
+    from crucible.workflows import tier as tier_workflow
+
+    real = tier_workflow.validate_breach_admission_for_parameters
+    early: list[tuple[object, object, str]] = []
+
+    def spy(spec, parameters, *, cwd):
+        early.append((spec, parameters, cwd))
+        return real(spec, parameters, cwd=cwd)
+
+    monkeypatch.setattr(
+        tier_workflow, "validate_breach_admission_for_parameters", spy,
+    )
+
+    summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path, monkeypatch,
+    )
+
+    assert len(early) == 1
+    assert len(architect_calls) == 1
+    spec, parameters, cwd = early[0]
+    assert parameters == architect_calls[0]["extra_parameters"]
+    assert cwd == architect_calls[0]["cwd"]
+    assert spec == Corpus(architect_calls[0]["spec"]).latest_spec()
+    assert summary["architect_operation_id"]
+
+
 def test_rust_toolchain_unavailable_is_retryable_before_hidden_verifier(
     tmp_path: Path,
     monkeypatch,
@@ -3017,6 +3299,106 @@ def test_verifier_toolchain_failure_never_executes_hidden_command(
     lifecycle = wf._lifecycle_record(summary)
     assert lifecycle["status_policy"] == "reusable"
     assert wf._checkpoint_is_reusable(lifecycle, args=ns) is True
+
+
+@pytest.mark.parametrize(
+    ("container", "architect_failed", "status", "failure_phase"),
+    [
+        ("render", True, "candidate_failed", "tier"),
+        ("render", False, "setup_failed", "container_setup"),
+        ("verifier", False, "verification_incomplete", "hidden_verifier"),
+    ],
+)
+def test_rust_pin_failure_after_architect_is_that_container_setup_error(
+    tmp_path: Path,
+    monkeypatch,
+    container: str,
+    architect_failed: bool,
+    status: str,
+    failure_phase: str,
+):
+    """The pin's throwaway of the patch renderer or the verification
+    container can fail on a loaded host after Architect ran.  That ends as
+    any other setup error of that container, not as the toolchain status of
+    a stop before Architect started."""
+
+    from crucible.products.deepswe import instance_container as ic
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = next(i for i in wf._load_and_filter(ns) if i.language == "rust")
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    _patch_partial_tier_settlement(monkeypatch)
+    monkeypatch.setattr(ic, "pull_image", lambda image: image)
+
+    def _pin_timeout(*args, **kwargs):
+        raise ic.InstanceContainerSetupError(
+            "deepswe_container[rust_toolchain_pin_create]: timed out after 60s"
+        )
+
+    monkeypatch.setattr(ic, "_image_rust_default_toolchain", _pin_timeout)
+    if container == "render":
+        monkeypatch.setattr(
+            wf, "start_patch_render_container", ic.start_patch_render_container,
+        )
+    else:
+        monkeypatch.setattr(
+            wf, "start_verifier_container", ic.start_verifier_container,
+        )
+
+    def _architect(**kwargs):
+        if not architect_failed:
+            return _publish_architect_child(
+                Path(kwargs["spec"]), cost_usd=0.0, tiers_executed=1,
+            )
+        _publish_architect_child(
+            Path(kwargs["spec"]),
+            cost_usd=0.0,
+            status="partial_failed",
+            tiers_executed=1,
+            failure_phase="tier",
+            failure_kind="dev_verify_failed",
+        )
+        return 1
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _architect)
+    monkeypatch.setattr(
+        wf,
+        "_run_dataset_verify",
+        lambda *args, **kwargs: pytest.fail("no hidden command without a container"),
+    )
+
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "pin-after-architect"),
+        cost=CostAccumulator(),
+    )
+
+    assert summary["status"] == status
+    assert summary["failure_phase"] == failure_phase
+    assert summary["status"] != "toolchain_unavailable"
+    if architect_failed:
+        # Architect's primary result is kept; the render is secondary.
+        assert summary["failure_kind"] == "dev_verify_failed"
+        assert [entry["phase"] for entry in summary["secondary_failures"]] == [
+            "container_setup",
+        ]
+        assert "Rust toolchain pin" in summary["secondary_failures"][0]["error"]
+    else:
+        assert summary["failure_kind"] == "InstanceContainerSetupError"
+        assert "Rust toolchain pin" in summary["error"]
 
 
 def test_run_task_cascade_uses_fresh_hidden_grading_checkout(
@@ -8701,6 +9083,230 @@ def test_cleanup_failure_is_recorded_without_escaping_task(
     assert summary["status"] == "resolved"
     assert summary["cleanup_status"] == "failed"
     assert summary["cleanup_errors"]
+
+
+def test_cleanup_removes_rust_build_output_directories(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The baseline and authoring containers of a Rust task build into a
+    host directory beside their checkouts; the task's cleanup removes both,
+    after every container is down."""
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    started = wf.start_authoring_container
+    build_dirs: list[Path] = []
+
+    def _authoring_with_build_dir(inst, *, host_workspace, **kwargs):
+        build_dir = host_workspace.parent / f"{host_workspace.name}.cargo-target"
+        (build_dir / "debug").mkdir(parents=True)
+        build_dirs.append(build_dir)
+        return started(inst, host_workspace=host_workspace, **kwargs)
+
+    monkeypatch.setattr(wf, "start_authoring_container", _authoring_with_build_dir)
+
+    def _architect(**kwargs):
+        run = Path(kwargs["spec"]) / "runs" / "now_architect_attempt"
+        run.mkdir(parents=True)
+        (run / "summary.json").write_text(
+            json.dumps(
+                {
+                    "costs": {"total_usd": 0.0, "rollup_incomplete": False},
+                }
+            )
+        )
+        return 0
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _architect)
+    monkeypatch.setattr(
+        wf,
+        "_run_dataset_verify",
+        lambda *args, **kwargs: {
+            "rc": 0,
+            "reward": 1.0,
+            "resolved": 1.0,
+            "verify_returncode": 0.0,
+            "reward_valid": True,
+        },
+    )
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "outer")
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=run_dir,
+        cost=CostAccumulator(),
+    )
+
+    assert summary["cleanup_status"] == "complete"
+    assert sorted(path.name for path in build_dirs) == [
+        "baseline.cargo-target", "candidate.cargo-target",
+    ]
+    assert not any(path.exists() for path in build_dirs)
+
+
+@pytest.mark.parametrize("removal_fails", [False, True])
+def test_final_cleanup_removes_build_output_of_a_task_that_raised_early(
+    tmp_path: Path,
+    monkeypatch,
+    removal_fails: bool,
+):
+    """A task that raises before the strict stops (here the authoring
+    container's setup, after the baseline built its directory) never reaches
+    the early removal: the final cleanup removes the build directories, and
+    a removal that fails there is a cleanup error."""
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    started = wf.start_authoring_container
+    build_dirs: list[Path] = []
+
+    def _authoring_fails_after_baseline(inst, *, host_workspace, **kwargs):
+        build_dir = host_workspace.parent / f"{host_workspace.name}.cargo-target"
+        (build_dir / "debug").mkdir(parents=True)
+        build_dirs.append(build_dir)
+        if host_workspace.name == "candidate":
+            raise wf.InstanceContainerSetupError("authoring docker run failed")
+        return started(inst, host_workspace=host_workspace, **kwargs)
+
+    monkeypatch.setattr(
+        wf, "start_authoring_container", _authoring_fails_after_baseline,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows.architect.run_architect",
+        lambda **kwargs: pytest.fail("Architect must not start"),
+    )
+    if removal_fails:
+        def _refuse(host_workspace):
+            raise PermissionError(f"refused: {host_workspace.name}.cargo-target")
+
+        monkeypatch.setattr(wf, "remove_rust_build_output_directory", _refuse)
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "early-raise"),
+        cost=CostAccumulator(),
+    )
+
+    assert summary["status"] == "setup_failed"
+    assert sorted(path.name for path in build_dirs) == [
+        "baseline.cargo-target", "candidate.cargo-target",
+    ]
+    if removal_fails:
+        assert summary["cleanup_status"] == "failed"
+        assert summary["cleanup_errors"] == [
+            "baseline build output: refused: baseline.cargo-target",
+            "candidate build output: refused: candidate.cargo-target",
+        ]
+    else:
+        assert summary["cleanup_status"] == "complete"
+        assert not any(path.exists() for path in build_dirs)
+
+
+def test_rust_build_output_directories_are_removed_before_rendering(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Once the baseline and authoring containers are stopped nothing uses
+    their build directories; they leave the task's storage quota before the
+    patch render and the hidden verification, not at the final cleanup."""
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    started = wf.start_authoring_container
+    build_dirs: list[Path] = []
+
+    def _authoring_with_build_dir(inst, *, host_workspace, **kwargs):
+        build_dir = host_workspace.parent / f"{host_workspace.name}.cargo-target"
+        (build_dir / "debug").mkdir(parents=True)
+        build_dirs.append(build_dir)
+        return started(inst, host_workspace=host_workspace, **kwargs)
+
+    monkeypatch.setattr(wf, "start_authoring_container", _authoring_with_build_dir)
+    present_at_render: list[bool] = []
+    render = wf.start_patch_render_container
+
+    def _render(*args, **kwargs):
+        present_at_render.append(any(path.exists() for path in build_dirs))
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(wf, "start_patch_render_container", _render)
+
+    def _architect(**kwargs):
+        run = Path(kwargs["spec"]) / "runs" / "now_architect_attempt"
+        run.mkdir(parents=True)
+        (run / "summary.json").write_text(
+            json.dumps(
+                {
+                    "costs": {"total_usd": 0.0, "rollup_incomplete": False},
+                }
+            )
+        )
+        return 0
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _architect)
+    monkeypatch.setattr(
+        wf,
+        "_run_dataset_verify",
+        lambda *args, **kwargs: {
+            "rc": 0,
+            "reward": 1.0,
+            "resolved": 1.0,
+            "verify_returncode": 0.0,
+            "reward_valid": True,
+        },
+    )
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "outer")
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=run_dir,
+        cost=CostAccumulator(),
+    )
+
+    assert summary["cleanup_status"] == "complete"
+    assert len(build_dirs) == 2
+    assert present_at_render and not any(present_at_render)
+    assert all(path.with_suffix("").exists() for path in build_dirs)
 
 
 def test_cleanup_failure_is_outer_failure_without_rewriting_domain_status(

@@ -97,8 +97,10 @@ from crucible.products.deepswe.rust_toolchain import (
     GO_BIN,
     GO_IMMUTABLE_ROOT,
     GO_MODCACHE,
+    RUST_BUILD_TARGET_DIR,
     RUST_CARGO_BIN,
     RUST_CARGO_HOME,
+    RUST_CARGO_TARGET_DIR,
     RUST_IMMUTABLE_ROOT,
     RUSTUP_HOME,
     environment_args as rust_environment_args,
@@ -250,13 +252,15 @@ def _probe_rust_toolchain(
     container_id: str,
     *,
     runtime_user: str,
+    toolchain: str,
+    target_dir: str,
 ) -> None:
     """Prove Cargo and rustc execute under the exact non-root runner env."""
 
     environment = {
         "HOME": "/tmp/home",
         "LANG": "C.UTF-8",
-        **rust_runtime_environment(),
+        **rust_runtime_environment(toolchain=toolchain, target_dir=target_dir),
     }
     prefix = [
         "/usr/bin/env", "-i", "--",
@@ -276,6 +280,87 @@ def _probe_rust_toolchain(
         step_name="rust_toolchain_probe",
         timeout=120,
     )
+
+
+_RUST_TOOLCHAIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+# Pins read by this process, by immutable (digest) image reference: the
+# value is a function of the image's content.  Only a successful read is
+# kept, so the verification and rendering containers of a task whose
+# baseline read the pin start no throwaway of their own.
+_RUST_TOOLCHAIN_PINS: dict[str, str] = {}
+
+
+def _image_rust_default_toolchain(
+    immutable_image: str,
+    *,
+    labels: Mapping[str, str],
+    register_container: ContainerRegistrationCallback | None,
+) -> str:
+    """Ask the image's rustup, before the task container starts and from
+    ``/``, which toolchain it resolves by default.
+
+    The value pins every cargo command of the task (``RUSTUP_TOOLCHAIN``
+    outranks a rust-toolchain file in the checkout), so a toolchain file a
+    model writes into ``/app`` cannot name a program of its own.  The
+    throwaway is offline, read-only, holds no capabilities, is registered
+    like every created container and is removed again.  A value that is not
+    a plain toolchain name fails setup.
+    """
+
+    create_result = _run_docker(
+        [
+            "create", *label_args(labels),
+            "--network=none",
+            "--read-only",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--user", "0:0",
+            "--workdir", "/",
+            "--entrypoint", "/bin/sh",
+            immutable_image,
+            "-c",
+            "cd / && /root/.cargo/bin/rustup default",
+        ],
+        step_name="rust_toolchain_pin_create",
+        timeout=60,
+    )
+    probe_id = (create_result.stdout or "").strip()
+    if not probe_id:
+        raise InstanceContainerSetupError(
+            "deepswe_container: docker create returned empty id for the Rust "
+            f"toolchain pin of {immutable_image}"
+        )
+    _register_created_container(
+        probe_id,
+        register_container=register_container,
+        step_name="rust_toolchain_pin_create",
+    )
+    try:
+        started = _run_docker(
+            ["start", "-a", probe_id],
+            step_name="rust_toolchain_pin",
+            timeout=60,
+        )
+    finally:
+        try:
+            _run_docker(
+                ["rm", "-f", probe_id],
+                step_name="rust_toolchain_pin_rm",
+                timeout=30,
+            )
+        except InstanceContainerSetupError as e:
+            logger.info(
+                "deepswe_container: Rust toolchain pin %s rm failed: %s",
+                probe_id[:12], e,
+            )
+    answer = (started.stdout or "").strip()
+    toolchain = answer.split(" ", 1)[0] if answer.endswith(" (default)") else ""
+    if _RUST_TOOLCHAIN_NAME_RE.fullmatch(toolchain) is None:
+        raise InstanceContainerSetupError(
+            "deepswe_container: the image's rustup gave no default toolchain "
+            f"({answer[-200:]!r}) for {immutable_image}"
+        )
+    return toolchain
 
 
 def _image_has_go_module_cache(
@@ -459,6 +544,147 @@ def _probe_go_module_cache(
     )
 
 
+# (image directory, seed, runtime-uid directory, private root to chmod)
+_PACKAGE_MANAGER_STAGES = (
+    (
+        "/root/.local/share/pnpm/.tools",
+        "/tmp/crucible-pnpm-tools-seed",
+        "/tmp/home/.local/share/pnpm/.tools",
+        "/tmp/home/.local/share/pnpm",
+    ),
+    (
+        "/root/.cache/node/corepack",
+        "/tmp/crucible-corepack-seed",
+        "/tmp/home/.cache/node/corepack",
+        "/tmp/home/.cache/node",
+    ),
+)
+
+
+def _bootstrap_pnpm_tools(
+    container_id: str,
+    *,
+    runtime_user: str,
+) -> None:
+    """Stage root's pinned package managers for the non-root uid, if any.
+
+    A project that pins its package manager in package.json makes the
+    image's pnpm switch to that version below ``$PNPM_HOME/.tools``
+    (``~/.local/share/pnpm``), and corepack's pnpm shim below
+    ``~/.cache/node/corepack``, both under the runtime ``HOME``.  The images
+    filled them as root only, so the runtime uid would try to download the
+    package manager offline.  As for Go: root copies each into a readable
+    seed, the runtime uid copies the seed into its own private directory,
+    the seed is removed.  A directory the image lacks is left out.
+    """
+
+    for source, seed, destination, private_root in _PACKAGE_MANAGER_STAGES:
+        seed_script = "\n".join((
+            "set -eu",
+            f"/bin/rm -rf {seed}",
+            f"if test -d {source}; then",
+            f"  /bin/cp -a {source} {seed}",
+            f"  /bin/chmod -R a+rX,go-w {seed}",
+            "  echo present",
+            "else",
+            "  echo absent",
+            "fi",
+        ))
+        answer = _run_docker(
+            [
+                "exec", "--user", "0:0", container_id,
+                "/bin/sh", "-c", seed_script,
+            ],
+            step_name="package_manager_stage_seed",
+        )
+        present = (answer.stdout or "").strip()
+        if present == "absent":
+            continue
+        if present != "present":
+            raise InstanceContainerSetupError(
+                "deepswe_container: package manager staging of "
+                f"{source} gave no answer ({present[-200:]!r})"
+            )
+        copy_script = "\n".join((
+            "set -eu",
+            f"/bin/mkdir -p {destination}",
+            # Keep mode bits and the version symlinks; the chmod below keeps
+            # the copy private to this uid.
+            f"/bin/cp -R --no-preserve=ownership {seed}/. {destination}/",
+            f"/bin/chmod -R u+rwX,go-rwx {private_root}",
+        ))
+        _run_docker(
+            [
+                "exec", "--user", runtime_user, container_id,
+                "/bin/sh", "-c", copy_script,
+            ],
+            step_name="package_manager_stage_copy",
+        )
+        _run_docker(
+            [
+                "exec", "--user", "0:0", container_id,
+                # Root holds no CAP_DAC_OVERRIDE: give directories owner
+                # write back first, as the Go staging does.
+                "/bin/sh", "-c",
+                f"/bin/chmod -R u+w {seed} && /bin/rm -rf {seed}",
+            ],
+            step_name="package_manager_stage_cleanup",
+        )
+
+
+def _rust_build_output_directory(host_workspace: Path) -> Path:
+    """The host directory a Rust checkout's baseline or authoring container
+    builds into: beside the checkout, so the storage quota of the task's
+    workspace root counts it and the checkout's mutation journal does not
+    see it."""
+
+    return host_workspace.parent / f"{host_workspace.name}.cargo-target"
+
+
+def remove_rust_build_output_directory(host_workspace: Path) -> None:
+    """Remove the build output directory of ``host_workspace``, if any.
+
+    Called once every container that bound it is down.  Cargo leaves some
+    directories without owner write permission, and the runtime uid owns the
+    directory itself; the directory and every directory below it get owner
+    access back first.  One that cannot be listed or removed raises.
+    """
+
+    directory = _rust_build_output_directory(host_workspace)
+    if not directory.exists() and not directory.is_symlink():
+        return
+    if directory.is_symlink() or not directory.is_dir():
+        directory.unlink()
+        return
+    os.chmod(directory, stat.S_IMODE(os.lstat(directory).st_mode) | 0o700)
+
+    def _raise(error: OSError) -> None:
+        raise error
+
+    for current, subdirectories, _files in os.walk(directory, onerror=_raise):
+        for name in subdirectories:
+            path = os.path.join(current, name)
+            if not os.path.islink(path):
+                os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | 0o700)
+    try:
+        shutil.rmtree(directory)
+    except RecursionError:
+        # Deeper than rmtree's recursion reaches: remove bottom-up without
+        # recursion, so every failure stays an OSError.
+        for current, subdirectories, files in os.walk(
+            directory, topdown=False, onerror=_raise,
+        ):
+            for name in files:
+                os.unlink(os.path.join(current, name))
+            for name in subdirectories:
+                path = os.path.join(current, name)
+                if os.path.islink(path):
+                    os.unlink(path)
+                else:
+                    os.rmdir(path)
+        os.rmdir(directory)
+
+
 def _remove_failed_setup_container(
     container_id: str,
     *,
@@ -473,7 +699,7 @@ def _remove_failed_setup_container(
             timeout=30,
         )
     except InstanceContainerSetupError as cleanup_error:
-        raise RustToolchainUnavailable(
+        raise InstanceContainerSetupError(
             f"{cause}; cleanup also failed: {cleanup_error}"
         ) from cause
 
@@ -1108,6 +1334,27 @@ def setup_instance_container(
         )
     container_labels = dict(labels)
     container_labels["io.crucible.image-digest"] = immutable_image
+    rust_toolchain: str | None = None
+    if inst.language.strip().lower() == "rust":
+        # Read before any command could see the checkout's toolchain file.
+        try:
+            rust_toolchain = _RUST_TOOLCHAIN_PINS.get(immutable_image)
+            if rust_toolchain is None:
+                rust_toolchain = _image_rust_default_toolchain(
+                    immutable_image,
+                    labels=container_labels,
+                    register_container=register_container,
+                )
+                if "@sha256:" in immutable_image:
+                    _RUST_TOOLCHAIN_PINS[immutable_image] = rust_toolchain
+        except InstanceContainerSetupError as exc:
+            if protect_git_metadata:
+                # Baseline and authoring: a stop before Architect starts.
+                raise RustToolchainUnavailable(str(exc)) from exc
+            raise InstanceContainerSetupError(
+                f"deepswe_container: Rust toolchain pin not read: {exc}"
+            ) from exc
+        container_labels["io.crucible.rust-toolchain"] = rust_toolchain
 
     # 2. Run detached.
     run_args: list[str] = [
@@ -1138,8 +1385,32 @@ def setup_instance_container(
             f"{min(max(inst.storage_mb // 4, 256), _MAX_TMPFS_MB)}m"
         ),
     ]
-    if inst.language.strip().lower() == "rust":
-        run_args.extend(rust_environment_args())
+    # A Rust task's baseline and authoring containers build outside the
+    # journaled checkout: a rebuild replaces directories below target/ that
+    # the mutation journal binds by identity.  The verification, grading and
+    # rendering containers keep /app/target and their mounts.
+    rust_target_dir = RUST_CARGO_TARGET_DIR
+    rust_build_output: Path | None = None
+    if (
+        rust_toolchain is not None
+        and protect_git_metadata
+        and host_logs_dir is not None
+        and host_workspace is not None
+    ):
+        rust_build_output = _rust_build_output_directory(host_workspace)
+        try:
+            remove_rust_build_output_directory(host_workspace)
+            rust_build_output.mkdir(mode=0o700)
+        except OSError as exc:
+            raise InstanceContainerSetupError(
+                "deepswe_container: Rust build output directory "
+                f"{rust_build_output.name} could not be made empty: {exc}"
+            ) from exc
+        rust_target_dir = RUST_BUILD_TARGET_DIR
+    if rust_toolchain is not None:
+        run_args.extend(rust_environment_args(
+            toolchain=rust_toolchain, target_dir=rust_target_dir,
+        ))
     # As for Rust, patch rendering needs Git only.  The Go environment is
     # fixed at docker run, so the image is asked first whether it has the
     # module cache to stage; an image without it starts as before.
@@ -1172,6 +1443,10 @@ def setup_instance_container(
                     "have a standalone .git directory"
                 )
             run_args.extend(["-v", f"{git_dir}:/app/.git:ro"])
+    if rust_build_output is not None:
+        run_args.extend([
+            "-v", f"{rust_build_output}:{RUST_BUILD_TARGET_DIR}:rw",
+        ])
     if host_tests_dir is not None:
         run_args.extend(["-v", f"{host_tests_dir}:/tests:ro"])
     if host_solution_dir is not None:
@@ -1214,7 +1489,7 @@ def setup_instance_container(
             f"after docker run (state={running!r}, task {inst.task_id!r})"
         )
     if (
-        inst.language.strip().lower() == "rust"
+        rust_toolchain is not None
         # Patch rendering needs Git only. Avoid duplicating a large Rust
         # toolchain into tmpfs for that short, read-only container.
         and host_logs_dir is not None
@@ -1228,9 +1503,14 @@ def setup_instance_container(
             _probe_rust_toolchain(
                 container_id,
                 runtime_user=runtime_user,
+                toolchain=rust_toolchain,
+                target_dir=rust_target_dir,
             )
         except InstanceContainerSetupError as exc:
-            _remove_failed_setup_container(container_id, cause=exc)
+            try:
+                _remove_failed_setup_container(container_id, cause=exc)
+            except InstanceContainerSetupError as both:
+                raise RustToolchainUnavailable(str(both)) from exc
             raise RustToolchainUnavailable(str(exc)) from exc
     if stage_go_module_cache:
         runtime_user = f"{os.getuid()}:{os.getgid()}"
@@ -1242,6 +1522,18 @@ def setup_instance_container(
             _probe_go_module_cache(
                 container_id,
                 runtime_user=runtime_user,
+            )
+        except InstanceContainerSetupError as exc:
+            _remove_failed_setup_container(container_id, cause=exc)
+            raise
+    if (
+        inst.language.strip().lower() in ("javascript", "typescript")
+        and host_logs_dir is not None
+    ):
+        try:
+            _bootstrap_pnpm_tools(
+                container_id,
+                runtime_user=f"{os.getuid()}:{os.getgid()}",
             )
         except InstanceContainerSetupError as exc:
             _remove_failed_setup_container(container_id, cause=exc)
@@ -1635,6 +1927,7 @@ __all__ = [
     "populate_workspace_from_image",
     "pull_image",
     "reconcile_orphans",
+    "remove_rust_build_output_directory",
     "setup_instance_container",
     "capture_model_patch_from_container",
     "start_authoring_container",

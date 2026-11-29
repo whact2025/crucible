@@ -376,6 +376,29 @@ def test_command_shape_per_language(language, fragment, monkeypatch):
     assert fragment in cmd[5]
 
 
+def test_rust_gate_commands_run_every_test_binary():
+    """Without --no-fail-fast cargo stops at the first failing test binary,
+    and the tests of the later binaries are never seen, at the base and in
+    the candidate alike."""
+    assert dv._LANG_TO_COMMAND["rust"] == (
+        "cd /app && cargo build --quiet && cargo test --quiet --no-fail-fast"
+    )
+    assert dv._rust_breach_command({}) == (
+        "cd /app && cargo build --quiet && cargo test --no-fail-fast"
+    )
+    assert dv._rust_breach_command(
+        {
+            "crate": "fabric-render-ovrtx",
+            "cargo_features": ["ovrtx"],
+            "cargo_test_args": ["--", "--test-threads=1"],
+        }
+    ) == (
+        "cd /app && cargo build --quiet -p fabric-render-ovrtx --features ovrtx"
+        " && cargo test -p fabric-render-ovrtx --features ovrtx --no-fail-fast"
+        " -- --test-threads=1"
+    )
+
+
 def test_direct_deepswe_rust_runner_honors_nested_spec_parameters(monkeypatch):
     fake = _fake_exec(rc=0, stdout="test result: ok. 1 passed; 0 failed; 0 ignored")
     monkeypatch.setattr(subprocess, "run", fake)
@@ -1725,6 +1748,91 @@ def test_calibrated_typescript_overrides_present():
     assert optique is not None and "/packages/core" in optique
     ink = resolve_dev_verify_command(task_id="x", repo="vadimdemedes/ink")
     assert ink is not None and "ava --tap" in ink
+
+
+def test_obsidian_linter_gate_runs_jest_without_the_esbuild_bundle():
+    """The image's pnpm layout leaves two phantom imports unresolvable for
+    esbuild, and the failed build leaves esbuild's service process behind;
+    the project's own jest needs no build.  One repository entry covers the
+    repository's tasks."""
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+
+    for task_id in (
+        "obsidian-linter-scoped-ignore-markers",
+        "obsidian-linter-link-format-conversion",
+        "obsidian-linter-auto-table-of-contents",
+    ):
+        command = resolve_dev_verify_command(
+            task_id=task_id, repo="platers/obsidian-linter",
+        )
+        assert command == (
+            "cd /app && npx --no-install jest --silent --reporters=summary"
+        )
+        assert "build" not in command
+
+
+def test_kea_gate_and_probe_run_jest_outside_the_image_production_env():
+    """kea's image sets NODE_ENV=production, so React refuses act(); the
+    package script's BABEL_ENV=test is needed for jest's transform.  The
+    gate keeps every step of the project's `npm test`, and the exact probe
+    runs jest with the same two variables."""
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+        resolve_javascript_probe_profile,
+    )
+
+    command = resolve_dev_verify_command(
+        task_id="kea-atomic-signal-selectors", repo="keajs/kea",
+    )
+    assert command == (
+        "cd /app && npm run build --if-present && "
+        "NODE_ENV=test BABEL_ENV=test pnpm exec jest --silent && "
+        "pnpm run test:tsd && pnpm run test:types"
+    )
+    assert "--testNamePattern" not in command
+    profile = resolve_javascript_probe_profile(
+        task_id="kea-atomic-signal-selectors"
+    )
+    assert profile is not None
+    assert profile.parser_kind == "jest"
+    assert profile.workdir == "/app"
+    assert profile.executable == (
+        "env", "NODE_ENV=test", "BABEL_ENV=test", "pnpm", "exec", "jest",
+    )
+    assert profile.setup_command == ""
+
+
+def test_rust_gates_of_pest_and_boa_follow_their_calibration():
+    """pest's default features fail one pest_vm test at base; the project's
+    CI tests with features.  boa's whole workspace outgrows the storage
+    quota, so its gate is scoped to the task's crate.  fd's default gate is
+    green and has no entry."""
+    from crucible.products.deepswe.dev_verify_overrides import (
+        resolve_dev_verify_command,
+    )
+
+    pest = resolve_dev_verify_command(
+        task_id="pest-character-class-coalescing", repo="pest-parser/pest",
+    )
+    assert pest == (
+        "cd /app && cargo build --quiet && FORCE_COLOR=1 cargo test "
+        "--workspace --no-fail-fast --features "
+        "pretty-print,const_prec_climber,memchr,grammar-extras,miette-error"
+    )
+    boa = resolve_dev_verify_command(
+        task_id="boa-hierarchical-evaluation-cancellation", repo="boa-dev/boa",
+    )
+    assert boa == (
+        "cd /app && cargo build --quiet -p boa_engine && "
+        "cargo test -p boa_engine --no-fail-fast"
+    )
+    assert "NO_HUSKY_HOOKS" not in boa
+    assert resolve_dev_verify_command(task_id="x", repo="boa-dev/boa") is None
+    assert resolve_dev_verify_command(
+        task_id="fd-deterministic-multi-key-sorting", repo="sharkdp/fd",
+    ) is None
 
 
 def test_calibrated_javascript_exact_probe_profiles_are_sealed():

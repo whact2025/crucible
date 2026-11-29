@@ -207,7 +207,18 @@ continues the run, retries, or lands anything:
   the transaction scope ends with one of these two statuses whether or not
   it could run. Any other failed breach child keeps `breach_failed` as well
   (`breach_reject` for `reject`); `outcome.json` classifies both as
-  `permanent_failure`.
+  `permanent_failure`. A benchmark Rust tier, one with an authoring
+  container, also ends `breach_inconclusive`, before
+  any adversarial call and without a breach child, when the tier cannot
+  prove the single Cargo package of the diff: the diff spans several
+  packages, no package can be proven, the package is not a member of the
+  locked workspace, or the `cargo metadata` query fails or times out. Then
+  `phase_3_breach` is `{status: not_started, reason: crate_unprovable,
+  message}`, the message carries the exact refusal, and the slices' bytes
+  stay in the checkout. A refusal of the package's test target, of the
+  Spec's `crate` or of an operator's `--breach-tests` path is not that proof
+  and still raises out of the tier; so does the crate proof's own refusal in
+  a tier without an authoring container.
 - `review_inconclusive` (exit `3`): a gating reviewer returned no verdict and
   no gating reviewer ruled against the candidate under review.
   `phase_4_review_inconclusive` names the rubric and the cause (`protocol`,

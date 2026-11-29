@@ -67,6 +67,19 @@ _TASK_OVERRIDES: dict[str, str] = {
         "tests/mocha_adapter_tests.js "
         "$(test -f tests/breach_tests.js && echo tests/breach_tests.js)"
     ),
+    # boa-dev/boa (rust): the whole workspace grows target/ by ~20 GB per
+    # checkout and takes ~16 min; the task's storage quota is 20 GiB over
+    # all checkouts. Scope to boa_engine, the task's crate. Left out: the
+    # other 19 workspace members (green at base_commit) and CI's
+    # annex-b,intl_bundled,experimental,embedded_lz4 features (+7 tests).
+    # The reason is the storage quota and time, not the network or the
+    # image, which is the reason the other entries leave tests out; it is
+    # accepted for this task only. Green at base_commit offline: 1247
+    # passed, 3 ignored (calibrated 2026-11-28).
+    "boa-hierarchical-evaluation-cancellation": (
+        "cd /app && cargo build --quiet -p boa_engine && "
+        "cargo test -p boa_engine --no-fail-fast"
+    ),
 }
 
 
@@ -90,6 +103,16 @@ _JAVASCRIPT_PROBE_PROFILES: dict[str, JavaScriptProbeProfile] = {
         parser_kind="ava-tap",
         workdir="/app",
         executable=("npx", "--no-install", "ava"),
+    ),
+    # keajs/kea: the image sets NODE_ENV=production and jest's transform
+    # needs BABEL_ENV=test (see the repository entry); without them the
+    # default probe fails with a SyntaxError and runs no test.
+    "kea-atomic-signal-selectors": JavaScriptProbeProfile(
+        parser_kind="jest",
+        workdir="/app",
+        executable=(
+            "env", "NODE_ENV=test", "BABEL_ENV=test", "pnpm", "exec", "jest",
+        ),
     ),
 }
 
@@ -161,6 +184,30 @@ _REPO_OVERRIDES: dict[str, str] = {
     # vadimdemedes/ink: npm test includes a base-red typecheck/lint phase.
     # AVA's TAP reporter is deterministic and covers the project's real tests.
     "vadimdemedes/ink": "cd /app && npx ava --tap",
+    # platers/obsidian-linter (ts): `npm run build` (esbuild) cannot pass in
+    # the image, as root too: the image installs with pnpm, whose isolated
+    # node_modules does not hoist the phantom imports
+    # micromark-extension-frontmatter (src/utils/mdast.ts) and expect
+    # (__integration__), and esbuild ignores NODE_PATH. A failed build also
+    # leaves esbuild's service process behind. `npm test` is jest, which
+    # needs no build. Run jest on its whole configured set (59 suites).
+    # --silent drops the "● Console" blocks; --reporters=summary prints each
+    # failure once. Left out: the esbuild bundle only (not buildable from
+    # the image). Green at base_commit (1177 passed; calibrated 2026-11-28).
+    "platers/obsidian-linter": (
+        "cd /app && npx --no-install jest --silent --reporters=summary"
+    ),
+    # keajs/kea (ts): the image sets NODE_ENV=production (mars-base), so
+    # React's act() refuses to run and 45 of 156 jest tests fail at base;
+    # the package script's BABEL_ENV=test is needed for jest's transform.
+    # Same steps as `npm test` (jest, tsd, tsc); --silent drops the
+    # "● Console" blocks. No test is left out. Green at base_commit offline
+    # as the runtime uid: 156 passed (calibrated 2026-11-28).
+    "keajs/kea": (
+        "cd /app && npm run build --if-present && "
+        "NODE_ENV=test BABEL_ENV=test pnpm exec jest --silent && "
+        "pnpm run test:tsd && pnpm run test:types"
+    ),
     # --- Per-project default mis-fires found in the 6-default
     #     verification (calibrated 2026-06-16; defaults fail/no-op at
     #     baseline even in "validated" languages — dev_verify is
@@ -175,6 +222,20 @@ _REPO_OVERRIDES: dict[str, str] = {
     # noahbald/oxvg (rust): a cargo WORKSPACE — root `cargo test` collects
     # 0 tests (no-op gate). --workspace runs the member crates' tests.
     "noahbald/oxvg": "cd /app && cargo test --workspace",
+    # pest-parser/pest (rust): default features fail at base:
+    # vm/tests/surround.rs `quote` needs grammar-extras ("PUSH_LITERAL
+    # requires feature grammar-extras"), and pest's miette_error asserts
+    # colored output. The project's CI test command (ci.yml) sets both;
+    # `--release` is dropped (the image warmed debug). --all-features cannot
+    # build (not-bootstrap-in-src pulls cargo-util, which needs a newer rustc
+    # than the image's 1.92). Of the 28 ignored tests, 1 is #[ignore] and 27
+    # are ```ignore doc blocks, all marked by the authors. Green at
+    # base_commit offline: 608 passed, 28 ignored (calibrated 2026-11-28).
+    "pest-parser/pest": (
+        "cd /app && cargo build --quiet && FORCE_COLOR=1 cargo test "
+        "--workspace --no-fail-fast --features "
+        "pretty-print,const_prec_climber,memchr,grammar-extras,miette-error"
+    ),
     # KaTeX/KaTeX (js): `npm test` = `yarn test:lint && test:ts &&
     # test:jest`; lint/ts + a yarn-version pin (yarn@4 vs global yarn 1)
     # break it. jest alone is the unit suite → 1254 passed.
