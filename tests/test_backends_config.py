@@ -1043,11 +1043,18 @@ def test_inference_hub_profile_routes_every_role_to_glm_5_3(product):
         expected_roles.add("api_contract_fidelity")
     assert set(routing.roles) == expected_roles
     # The one difference from the default: the plan reviewers (the comparison
-    # runs as the Judge) may write 32768 output tokens on this route.
-    reviewers = {"architect_critic", "architect_judge"}
-    for role in expected_roles - reviewers:
+    # runs as the Judge) and the writers (the implementer, and breach_defender,
+    # which also runs the breach Test Author) may write 32768 output tokens on
+    # this route.
+    limited = {
+        "architect_critic",
+        "architect_judge",
+        "implementer",
+        "breach_defender",
+    }
+    for role in expected_roles - limited:
         assert routing.for_role(role) == routing.default
-    for role in reviewers:
+    for role in limited:
         assert routing.roles[role].extra == {"max_tokens": 32_768}
         assert routing.for_role(role) == replace(
             routing.default, extra={**routing.default.extra, "max_tokens": 32_768}
@@ -1123,6 +1130,80 @@ def test_inference_hub_reviewer_requests_carry_their_own_output_limit(
         ],
         tools=True,
     ) == [16_384, 16_384, 16_384]
+
+
+@pytest.mark.parametrize("product", ["swebench", "deepswe"])
+@pytest.mark.parametrize("role", ["implementer", "breach_defender"])
+def test_inference_hub_writer_requests_carry_their_own_output_limit(
+    product, role, monkeypatch, tmp_path,
+):
+    from assay import Invocation
+    from crucible.backends.openai_compat import OpenAIBackend
+    from tests.test_backends_openai_compat import (
+        _policy,
+        _StubToolSet,
+        _stub_response,
+        _tool_call,
+    )
+
+    class _WriteToolSet(_StubToolSet):
+        write_names = {"apply_patch"}
+
+        def to_openai_tools(self):
+            return [{
+                "type": "function",
+                "function": {"name": "apply_patch", "parameters": {}},
+            }]
+
+    model = "nvidia/zai-org/glm-5.3"
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    monkeypatch.setenv("INFER_AUTH_TOKEN", "hub-test-token")
+    monkeypatch.setenv("INFER_BASE_URL", "https://hub.example.invalid")
+    pricing = tmp_path / "pricing.yaml"
+    pricing.write_text(f"{model}:\n  input_per_mtok: 0\n  output_per_mtok: 0\n")
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    path = Path(__file__).parents[1] / f"products/{product}/backends_inference_hub.yaml"
+    routing = load_routing(config_path=path)
+    adapter = resolve_for_role(
+        role,
+        routing=routing,
+        capability="workspace_write",
+        native_shell=False,
+    )
+    assert isinstance(adapter, OpenAIBackend)
+    toolset = _WriteToolSet(results={"apply_patch": "ok"})
+    adapter.attach_toolset(toolset)
+    sent = []
+
+    def create(**kwargs):
+        sent.append(("tools" in kwargs, kwargs.get("max_tokens")))
+        if len(sent) == 1:
+            return _stub_response(
+                "",
+                tool_calls=[_tool_call("write-1", "apply_patch", "{}")],
+                model=model,
+            )
+        return _stub_response("done", model=model)
+
+    adapter._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    result = adapter.invoke(
+        Invocation(
+            system="s",
+            user="u",
+            tools=None,
+            max_turns=2,
+            budget_usd=None,
+            policy=_policy(2, timeout_seconds=600.0),
+        )
+    )
+
+    assert result.error is None
+    assert result.final_message == "done"
+    assert toolset.dispatched == [("apply_patch", {})]
+    # The write turn and the closing turn both send the route's limit.
+    assert sent == [(True, 32_768), (True, 32_768)]
 
 
 def test_deepswe_inference_profile_uses_clean_shell_auth_token(monkeypatch):
