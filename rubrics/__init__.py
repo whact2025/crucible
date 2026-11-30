@@ -1714,7 +1714,30 @@ def _response_contract_prompt(meta: RubricContract) -> str:
         + ". A proposal is never evidence. Generated replacements and attack "
         "specifications are never evidence."
     )
-    if meta.output.proposal == "exactly_one":
+    # A rubric whose single proposal always carries a replacement gets the
+    # wire type spelled out: Assay accepts only a string or null there, and
+    # the general null rule below would otherwise be the only literal shown.
+    replacement_string_required = (
+        meta.output.proposal == "exactly_one"
+        and meta.output.replacement_default == "required"
+    )
+    replacement_presence_rule = (
+        "Never omit ``replacement``: for this\n"
+        "rubric it is a non-empty JSON string holding the payload the rubric\n"
+        "describes, as text; it is never null and never a nested object."
+        if replacement_string_required
+        else (
+            "Never omit ``replacement``: when it is forbidden, emit\n"
+            'the key as ``"replacement": null`` (JSON null).'
+        )
+    )
+    if replacement_string_required:
+        proposal_example = (
+            '{"action": "<non-empty action>", '
+            '"replacement": "<non-empty string: the payload the rubric '
+            'describes, as text; never null>"}'
+        )
+    elif meta.output.proposal == "exactly_one":
         proposal_example = (
             '{"action": "<non-empty action>", '
             '"replacement": "<complete machine-applicable payload>"}'
@@ -1912,8 +1935,7 @@ Allowed evidence source_id forms: {", ".join(rendered_sources)}.
 {attack_rule}
 {replacement_rule}
 Every non-null ``proposal`` object must contain exactly the keys ``action``
-and ``replacement``. Never omit ``replacement``: when it is forbidden, emit
-the key as ``"replacement": null`` (JSON null).
+and ``replacement``. {replacement_presence_rule}
 
 Every finding must contain every field shown below. Evidence is mandatory and
 must quote an available source exactly. When the excerpt occurs more than once

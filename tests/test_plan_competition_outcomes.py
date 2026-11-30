@@ -37,12 +37,14 @@ from assay import (
     IncompleteEvidence,
     Invocation,
     InvocationResult,
+    LifecycleEvent,
     MaxTurnsExceeded,
     Message,
     TransportError,
     Usage,
     UsagePricingEvidence,
     UsagePricingSegment,
+    Verdict,
 )
 from assay.primitives.plan import _serialize_tier_dag
 
@@ -827,6 +829,68 @@ def test_a_selector_answer_without_complete_accounting_is_named_as_such(
     assert run.report["comparison"]["mode"] == "none"
     assert run.outcome.accepted is False
     assert run.corpus.latest_spec() == run.spec
+
+
+def _null_replacement(result):
+    """The comparison answer with its proposal replacement set to JSON null."""
+    payload = json.loads(result.final_message)
+    payload["findings"][0]["proposal"]["replacement"] = None
+    return replace(result, final_message=json.dumps(payload))
+
+
+def test_a_selector_that_never_meets_its_contract_promotes_no_accepted_candidate(
+    tmp_path, monkeypatch,
+):
+    # plan_2 is accepted and plan_3 rejected; every comparison answer fails the
+    # selector contract, so the run ends without a plan and plan_2 stays as
+    # its own reviewers left it.
+    run = _compete(
+        tmp_path,
+        monkeypatch,
+        faults={"plan_1": _lost(), "comparison": _null_replacement},
+        rulings={"plan_3_judge": "reject"},
+    )
+
+    comparison_calls = [label for label in run.calls if label == "comparison"]
+    assert len(comparison_calls) > 1
+    _is_named(
+        run,
+        "judge_protocol_failure",
+        "inconclusive",
+        f"the comparison gave no answer (judge_protocol_failure); {SELECTOR_LOST}",
+        [
+            *DRAFT_CALLS,
+            "plan_2_critic",
+            "plan_2_judge",
+            "plan_3_critic",
+            "plan_3_judge",
+            *comparison_calls,
+        ],
+    )
+    events = [
+        run.corpus.get_record(ref, as_type=LifecycleEvent)
+        for ref in run.outcome.spec.lifecycle_event_refs
+    ]
+    assert events[-1].kind == "plan_inconclusive"
+    assert events[-1].reason == run.reason
+    assert run.report["comparison"]["mode"] == "none"
+    assert run.report["comparison"]["error"] == SELECTOR_LOST
+    assert run.report["comparison"]["selected_id"] is None
+    assert run.report["selected_id"] is None
+    selector = run.corpus.get_record(
+        run.report["comparison"]["verdict_ref"], as_type=Verdict
+    )
+    manifest = json.loads(
+        run.corpus.get_artifact(selector.artifacts["review_retry_manifest"])
+    )
+    assert manifest["terminal_reason"] == "retries_exhausted"
+    assert len(manifest["attempts"]) == len(comparison_calls)
+    assert all(
+        "requires proposal.replacement" in attempt["validation_error"]
+        for attempt in manifest["attempts"]
+    )
+    assert run.rows["plan_2"] == "accepted"
+    assert run.rows["plan_3"] != "accepted"
 
 
 # --- a cancel request in a window without a typed stop ------------------------------

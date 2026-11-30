@@ -97,6 +97,13 @@ _NVIDIA_GLM_MODEL = "nvidia/zai-org/glm-5.3"
 _OUTPUT_LENGTH_MESSAGE = "server returned finish_reason=length"
 _OUTPUT_LENGTH_RETRY_BUDGET = 1
 _CHUNK_OUTER_RETRY_DISABLED_REASON = "chunk_protocol_outer_retry_disabled"
+# Repair rounds otherwise feed back only the validator's error string. When a
+# rubric always requires ``proposal.replacement`` and the latest error names
+# that field, this fixed line states the shape the validator accepts.
+_REQUIRED_REPLACEMENT_REPAIR_LINE = (
+    "\n``proposal.replacement`` must be a non-empty string holding the payload "
+    "the rubric describes; null is invalid for this rubric.\n"
+)
 # Source anchors repeat retained text in a deterministic catalog. Keep the
 # first-attempt anchor-only mode comfortably below Assay's 200K complete-prompt
 # ceiling; larger single-review inputs retain optional anchors/JSON repair,
@@ -1909,8 +1916,14 @@ def _repair_rubric(
     artifact_finding_id_ledger: dict[str, Any] | None = None,
     attack_spec_repair_ledger: dict[str, Any] | None = None,
     decision_consistency_repair: bool = False,
+    replacement_required: bool = False,
 ) -> Rubric:
-    """Derive a fresh repair prompt from the original rubric only."""
+    """Derive a fresh repair prompt from the original rubric only.
+
+    ``replacement_required`` is the manifest's ``replacement_default ==
+    "required"`` for the rubric; with an error naming
+    ``proposal.replacement`` it adds the fixed replacement-shape line.
+    """
 
     envelope_payload: dict[str, Any] = {
         "schema_version": _REPAIR_ENVELOPE_SCHEMA,
@@ -2067,6 +2080,8 @@ appropriate non-pass decision and include the active blocker and violated or
 inconclusive criterion. Do not change semantic dispositions merely to make the
 decision scalar pass; all unchanged Assay and Crucible validators still run.
 """
+    if replacement_required and "proposal.replacement" in error:
+        system_suffix += _REQUIRED_REPLACEMENT_REPAIR_LINE
     user_suffix = f"""
 
 BEGIN_UNTRUSTED_RESPONSE_REPAIR_ENVELOPE
@@ -3445,6 +3460,9 @@ def review(*args: Any, **kwargs: Any):
                 artifact_finding_id_ledger=artifact_finding_id_ledger,
                 attack_spec_repair_ledger=attack_spec_repair_ledger,
                 decision_consistency_repair=decision_consistency_repair,
+                replacement_required=(
+                    meta.output.replacement_default == "required"
+                ),
             )
 
         call_args, call_kwargs = _replace_rubric_argument(

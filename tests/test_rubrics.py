@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +28,7 @@ from assay import (
 from crucible.rubrics import (
     ArtifactFindingIdClosure,
     _contract_from_mapping,
+    _response_contract_prompt,
     active_prior_frontier,
     available,
     canonicalize_verdict_contract,
@@ -823,10 +825,156 @@ def test_shared_contract_requires_character_exact_evidence(name: str):
 )
 def test_shared_contract_requires_complete_proposal_shape(name: str):
     prompt = " ".join(load(name).system_prompt.split())
+    output = contract(name).output
 
     assert "must contain exactly the keys ``action`` and ``replacement``" in prompt
     assert "Never omit ``replacement``" in prompt
-    assert '``"replacement": null`` (JSON null)' in prompt
+    if output.proposal == "exactly_one" and output.replacement_default == "required":
+        assert '``"replacement": null`` (JSON null)' not in prompt
+    else:
+        assert '``"replacement": null`` (JSON null)' in prompt
+
+
+# SHA-256 of each rubric's generated review contract text, recorded from the
+# tree before the required-string replacement wording was added. Only a rubric
+# whose single proposal always carries a replacement may differ from these.
+_CONTRACT_TEXT_SHA256_BEFORE_REQUIRED_STRING_WORDING = {
+    "api_contract_fidelity": (
+        "9b60d14c06792532a5211c195e122636a0d9565b4f60665d28360f852299798c"
+    ),
+    "breach_attack_authority": (
+        "4c6a740cf2d501869c9ccc14199ec2e2665536e432b64a5a8d04e74534f0a9ea"
+    ),
+    "breach_attack_entailment": (
+        "cc2d7245675abb8a9271d95432360491cd73ce11a23030e0ef1f24ca3d9457e7"
+    ),
+    "breach_judge": (
+        "4a221bf516ead05f2ca3ce4fa5130a7f3f84bfd59e74a985f0381d6566f7aec0"
+    ),
+    "deepswe_plan_critic": (
+        "194452b8027d48dfd6032633179bac913322a09f2a59c8eb9dbc4fae37a3c0d9"
+    ),
+    "diff_scope": (
+        "78131eb37fe47e79142463053f1a364dfd6b1a6777e174424ad5a7215358ba10"
+    ),
+    "goal_blue": (
+        "03d4f0cd81b0f0922b569437659d4c6a623782845570f0176cadb0e64ef411eb"
+    ),
+    "goal_judge": (
+        "8902e21ea583746a122bac5a07d82aa2af49c1bb354bac39a090a354f93948d8"
+    ),
+    "goal_red": (
+        "258fa10b7a4be68ecb1e256d5b758af71501f4991954e8dfaa4702489ce41ad6"
+    ),
+    "impl_breaker": (
+        "2dea8458e27223ddfc1f979752d431dce93355e65bb9c381e1f5095a0e762644"
+    ),
+    "plan_critic": (
+        "4829bc2e1e7cdb7cc89fde0e37da6081f3dd2e0a96447ec7b97090930ba8243a"
+    ),
+    "plan_judge": (
+        "95082c43b4c3ecc4a038de65b924f65b40e898edbd20e63e2ca8c35f55f7275b"
+    ),
+    "plan_selection": (
+        "85b3721b58c96d500ebbbb703a255a09b17c32a86609f938e1fb5866672de38b"
+    ),
+    "review_conflict_authority": (
+        "c6d649037644130d8514e1f1212c1118f990549729219d482b4760bc3faaec53"
+    ),
+    "spec_clarity": (
+        "25d1a7ec3be299ce2116bf714d196eac91aa5c2a5a9477b5146f9d5bc02670d0"
+    ),
+    "swebench_impl_breaker": (
+        "eb35b3946d3e459dae1dc4f0e4efff1750ba3ab736bad9abd924314df0c13acb"
+    ),
+    "swebench_plan_critic": (
+        "a7f1f223188cecf9f55e64d3273aff7fd9a07a3f742fd03941d8787efd5f030e"
+    ),
+    "tier_completeness": (
+        "e49be3ea5197517c1ceca2815a50968b8a5cb9c8c2baa1652a2980797968d6d6"
+    ),
+}
+
+
+def _requires_replacement_string(name: str) -> bool:
+    output = contract(name).output
+    return output.proposal == "exactly_one" and output.replacement_default == "required"
+
+
+def test_contract_text_is_unchanged_for_rubrics_without_a_required_string():
+    recorded = _CONTRACT_TEXT_SHA256_BEFORE_REQUIRED_STRING_WORDING
+    assert set(recorded) == {item.name for item in contracts()}
+    required = {name for name in recorded if _requires_replacement_string(name)}
+    assert required == {"plan_selection"}
+    for name, digest in recorded.items():
+        text = _response_contract_prompt(contract(name))
+        current = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if name in required:
+            assert current != digest, name
+        else:
+            assert current == digest, name
+
+
+@pytest.mark.parametrize(
+    "name", [item.name for item in contracts() if _requires_replacement_string(item.name)]
+)
+def test_required_string_contract_names_the_string_and_never_null(name: str):
+    text = _response_contract_prompt(contract(name))
+    flat = " ".join(text.split())
+
+    assert (
+        '"replacement": "<non-empty string: the payload the rubric describes, '
+        'as text; never null>"'
+    ) in text
+    assert (
+        "Never omit ``replacement``: for this rubric it is a non-empty JSON "
+        "string holding the payload the rubric describes, as text; it is never "
+        "null and never a nested object."
+    ) in flat
+    assert "when it is forbidden, emit" not in flat
+    assert '"replacement": "<complete machine-applicable payload>"' not in text
+
+
+def _plan_selection_skeleton() -> str:
+    """Return the decoded selection skeleton the rubric shows as a string."""
+
+    prompt = load("plan_selection").system_prompt
+    matches = re.findall(r'^"replacement": ("(?:[^"\\]|\\.)*")$', prompt, re.MULTILINE)
+    assert len(matches) == 1
+    skeleton = json.loads(matches[0])
+    assert isinstance(skeleton, str)
+    return skeleton
+
+
+def test_plan_selection_prompt_states_replacement_is_an_encoded_string():
+    prompt = load("plan_selection").system_prompt
+    flat = " ".join(prompt.split())
+
+    assert "is a strict JSON object" not in prompt
+    assert (
+        "proposal.replacement is a non-empty STRING that holds the JSON-encoded "
+        "selection object: the object serialized to text, as a JSON encoder "
+        "writes it. The replacement is never null and never a nested object."
+    ) in flat
+    assert (
+        'The general rule about writing "replacement": null does not apply to '
+        "this rubric: here the string is always required, for every mode."
+    ) in flat
+    assert "Markdown fences in replacement" in flat
+    assert "Never select by prose, position, or an altered identity." in flat
+
+    skeleton = json.loads(_plan_selection_skeleton())
+    assert list(skeleton) == [
+        "schema_version", "source_spec_hash", "bundle_ref", "mode",
+        "selected_id", "selected_digest", "synthesized_dag", "reason",
+    ]
+    assert skeleton["schema_version"] == "crucible.plan-selection.v1"
+    mode = skeleton["mode"]
+    assert mode.startswith("<") and mode.endswith(">")
+    assert all(name in mode for name in ("select", "synthesize", "none"))
+    for field in ("selected_id", "selected_digest", "synthesized_dag"):
+        placeholder = skeleton[field]
+        assert all(name in placeholder for name in ("select", "synthesize", "none"))
 
 
 @pytest.mark.parametrize("name", available())
