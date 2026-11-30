@@ -143,6 +143,31 @@ def test_unrelated_next_version_blocks_publication(release):
     assert corpus.latest_spec().version == original.terminal.version + 1
 
 
+@pytest.mark.parametrize("check_only", [True, False])
+def test_superseded_successor_cannot_report_eligible_or_accepted(release, tmp_path, monkeypatch, check_only):
+    args = release()
+    corpus, original, receipt, raw, auth_ref, handle, judge, validation, fingerprint = args
+    path = tmp_path / "authorization.json"
+    path.write_bytes(raw)
+    monkeypatch.setattr(recover_plan, "original_plan", lambda *a: original)
+    monkeypatch.setattr(recover_plan, "_evaluate", lambda *a: (judge, validation, fingerprint))
+    kwargs = dict(cwd=tmp_path, authorization=path, expected_sha256=auth_ref[7:])
+    accepted = recover_plan.recover(corpus, **kwargs, check_only=False)
+    assert accepted["decision"] == "accepted"
+    financial_record = (handle.run_dir / "result.json").read_bytes()
+    predecessor = corpus.latest_spec()
+    refusal = LifecycleEvent(kind="plan_rejected", reason="a later plan was declined",
+                             affected_versions=(predecessor.version + 1,), execution=exec_ctx_now("plan"))
+    ref = corpus.put_record(refusal, kind="lifecycle_events")
+    superseded = predecessor.with_appended_refs(tier_dag=None, lifecycle_event_refs=(ref,))
+    corpus.put_spec(superseded)
+    with pytest.raises(ValueError, match="superseded"):
+        recover_plan.recover(corpus, **kwargs, check_only=check_only)
+    assert corpus.latest_spec() == superseded
+    assert corpus.latest_spec().tier_dag is None
+    assert (handle.run_dir / "result.json").read_bytes() == financial_record
+
+
 def test_publication_guard_failure_has_no_successor(release):
     args = release()
     def reject_source():
