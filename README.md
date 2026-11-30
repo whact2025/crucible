@@ -157,7 +157,7 @@ Backend profiles and convergence inventories live under
 [products/deepswe](products/deepswe/). A checked-in profile describes an exact
 route; diagnostic profiles do not confer promotion or launch authority.
 
-The [workflow reference](docs/workflows/README.md) covers all 14 commands.
+The [workflow reference](docs/workflows/README.md) covers all 15 commands.
 The [architecture](docs/ARCHITECTURE.md) explains authority and isolation;
 the [public API](docs/PUBLIC_API.md) covers programmatic composition and
 read-only or isolated-writer fan-out.

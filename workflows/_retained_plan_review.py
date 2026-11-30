@@ -382,6 +382,15 @@ def _parse_pass(response, rubric, policy, sources, required, context):
         reviewed_chars=len(artifact),
         source_elisions={},
     )
+    if rubrics.contract(rubric.name).tools == "none":
+        # The paid reviewer replaces the advisory source inventory of a
+        # tool-less reply before its contract check; judge the stored reply
+        # the same way. This module must not depend on new code in the paid
+        # reviewer, so recovery still runs on an older recorded revision.
+        parsed = replace(
+            parsed,
+            coverage=replace(parsed.coverage, sources_reviewed=tuple(required)),
+        )
     errors = rubrics.validate_verdict_contract(
         rubric.name,
         parsed,

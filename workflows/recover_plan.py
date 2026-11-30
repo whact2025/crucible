@@ -249,19 +249,55 @@ def recover(corpus: Corpus, *, cwd: Path, authorization: Path, expected_sha256: 
                 require(current == child, "recovered plan was superseded before settlement")
                 return _complete(handle, original, receipt, child, auth_ref)
         except (ValueError, RuntimeError, KeyError, OSError, subprocess.SubprocessError) as exc:
-            with corpus.locked_spec_authority() as current:
-                if not handle.finalized and not _current_release(
-                    corpus, current, original, _reason(receipt, auth_ref, handle.run_dir.name),
-                ):
-                    _refuse(handle, receipt=receipt, auth_ref=auth_ref,
-                            version=current.version if current else None, reason=str(exc))
+            # A transient failure settles nothing: the same receipt resumes the run.
+            if not isinstance(exc, (OSError, subprocess.SubprocessError)):
+                with corpus.locked_spec_authority() as current:
+                    _settle_failure(corpus, handle, original, receipt, auth_ref, current, exc,
+                                    judge, validation, fingerprint)
             raise
     finally:
         os.close(fd)
 
 
+def _own_past_release(corpus, original, reason, judge, validation, fingerprint, run_id):
+    """Return the version after the original terminal if this run released it."""
+    child, _ = corpus.get_spec_with_digest(original.terminal.version + 1)
+    if not _current_release(corpus, child, original, reason):
+        return None
+    try:
+        _verified_child(corpus, original, child, reason, judge, validation, fingerprint, run_id)
+    except ValueError:
+        return None
+    return child
+
+
+def _settle_failure(corpus, handle, original, receipt, auth_ref, current, exc, judge, validation, fingerprint):
+    """Record an outcome only once the run's result can no longer change."""
+    run_id = handle.run_dir.name
+    reason = _reason(receipt, auth_ref, run_id)
+    # result.json alone does not settle a run: the outcome and the terminal
+    # manifest are written after it, so finish them when they are missing.
+    if ((handle.run_dir / "outcome.json").exists()
+            and exact_json(handle.run_dir / "run_manifest.json")[1].get("state") == "terminal"):
+        return
+    if _current_release(corpus, current, original, reason):
+        return
+    if current is None or current.version <= original.terminal.version:
+        # The original terminal version is still current, so a retry can
+        # publish. Assay also raises ConcurrentSpecError for failed Spec reads,
+        # so no error type alone may spend the receipt.
+        return
+    # The Spec has moved on. If the next version is this run's own verified
+    # release, the run was accepted for that version; otherwise it lost.
+    child = _own_past_release(corpus, original, reason, judge, validation, fingerprint, run_id)
+    if child is not None:
+        _complete(handle, original, receipt, child, auth_ref)
+        return
+    _refuse(handle, receipt=receipt, auth_ref=auth_ref, version=current.version, reason=str(exc))
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="crucible recover_plan", description=__doc__)
     parser.add_argument("--spec", type=Path, required=True)
     parser.add_argument("--cwd", type=Path, required=True, help="Clean, exact reviewed product workspace")
     parser.add_argument("--authorization", type=Path, required=True, help="Sponsor-bound single-run receipt")

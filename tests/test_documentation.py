@@ -252,6 +252,24 @@ def test_workflow_index_links_every_reference_page() -> None:
         assert f"({workflow}.md)" in index, f"workflow index omits {workflow!r}"
 
 
+def test_package_and_readme_command_inventories_match_dispatcher() -> None:
+    import crucible
+
+    workflows = _discover_workflows()
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"covers all {len(workflows)} commands" in readme
+    words = (
+        "zero one two three four five six seven eight nine ten eleven twelve "
+        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty"
+    ).split()
+    docstring = " ".join((crucible.__doc__ or "").split())
+    inventory = re.search(r"The (\w+) public commands are ([^.]+)\.", docstring)
+    assert inventory is not None, "package docstring must list its commands"
+    assert inventory.group(1) == words[len(workflows)]
+    listed = re.split(r",\s*(?:and\s+)?", inventory.group(2))
+    assert sorted(listed) == sorted(workflows)
+
+
 def test_workflow_references_cover_every_public_long_option() -> None:
     failures: list[str] = []
     environment = {**os.environ, "COLUMNS": "240"}
