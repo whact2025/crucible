@@ -14,7 +14,7 @@ from crucible.workflows.__main__ import _discover_workflows
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = {
     "architect", "backend_config_bind_deepseek", "breach", "deepswe", "goal",
-    "handoff", "implement", "journal_recover", "plan", "reconcile", "review",
+    "handoff", "implement", "journal_recover", "plan", "reconcile", "recover_plan", "review",
     "swebench", "tier", "validate",
 }
 RUNTIME_TREES = (
