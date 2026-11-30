@@ -18,7 +18,9 @@ failure rather than silently producing a different routing.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -1040,8 +1042,87 @@ def test_inference_hub_profile_routes_every_role_to_glm_5_3(product):
     if product == "deepswe":
         expected_roles.add("api_contract_fidelity")
     assert set(routing.roles) == expected_roles
-    for role in expected_roles:
+    # The one difference from the default: the plan reviewers (the comparison
+    # runs as the Judge) may write 32768 output tokens on this route.
+    reviewers = {"architect_critic", "architect_judge"}
+    for role in expected_roles - reviewers:
         assert routing.for_role(role) == routing.default
+    for role in reviewers:
+        assert routing.roles[role].extra == {"max_tokens": 32_768}
+        assert routing.for_role(role) == replace(
+            routing.default, extra={**routing.default.extra, "max_tokens": 32_768}
+        )
+
+
+@pytest.mark.parametrize("product", ["swebench", "deepswe"])
+def test_inference_hub_reviewer_requests_carry_their_own_output_limit(
+    product, monkeypatch, tmp_path,
+):
+    from assay import Invocation
+    from crucible.backends.openai_compat import OpenAIBackend
+    from tests.test_backends_openai_compat import (
+        _ANSWER_SCHEMA,
+        _policy,
+        _StubToolSet,
+        _stub_response,
+        _tool_round,
+    )
+
+    model = "nvidia/zai-org/glm-5.3"
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    monkeypatch.setenv("INFER_AUTH_TOKEN", "hub-test-token")
+    monkeypatch.setenv("INFER_BASE_URL", "https://hub.example.invalid")
+    pricing = tmp_path / "pricing.yaml"
+    pricing.write_text(f"{model}:\n  input_per_mtok: 0\n  output_per_mtok: 0\n")
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    path = Path(__file__).parents[1] / f"products/{product}/backends_inference_hub.yaml"
+    routing = load_routing(config_path=path)
+
+    def limits(role, script, *, tools):
+        adapter = resolve_for_role(
+            role, routing=routing, capability="read_only" if tools else "text"
+        )
+        assert isinstance(adapter, OpenAIBackend)
+        if tools:
+            adapter.attach_toolset(_StubToolSet())
+        steps, sent = iter(script), []
+
+        def create(**kwargs):
+            sent.append(kwargs.get("max_tokens"))
+            return next(steps)
+
+        adapter._client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        result = adapter.invoke(
+            Invocation(
+                system="s",
+                user="u",
+                tools=None,
+                max_turns=5,
+                budget_usd=None,
+                response_schema=_ANSWER_SCHEMA,
+                policy=_policy(2, timeout_seconds=600.0),
+            )
+        )
+        assert result.error is None
+        return sent
+
+    answer = '{"answer":"final"}'
+    for role in ("architect_critic", "architect_judge"):
+        assert limits(role, [_stub_response(answer, model=model)], tools=False) == [
+            32_768
+        ]
+    # The planner's tool loop and its forced no-tools finalization keep 16384.
+    assert limits(
+        "architect_planner",
+        [
+            _tool_round(model=model),
+            _stub_response("draft", model=model),
+            _stub_response(answer, model=model),
+        ],
+        tools=True,
+    ) == [16_384, 16_384, 16_384]
 
 
 def test_deepswe_inference_profile_uses_clean_shell_auth_token(monkeypatch):
