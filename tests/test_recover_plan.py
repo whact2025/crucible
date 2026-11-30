@@ -177,6 +177,42 @@ def test_publication_guard_failure_has_no_successor(release):
     assert args[0].latest_spec() == args[1].terminal
 
 
+def test_race_after_open_records_transferable_refusal(release, tmp_path, monkeypatch):
+    args = release()
+    corpus, original, _, raw, auth_ref, handle, judge, validation, fingerprint = args
+    path = tmp_path / "authorization.json"
+    path.write_bytes(raw)
+    monkeypatch.setattr(recover_plan, "original_plan", lambda *a: original)
+    monkeypatch.setattr(recover_plan, "_evaluate", lambda *a: (judge, validation, fingerprint))
+    real_begin = recover_plan.begin_run
+    def open_then_advance(*a, **kw):
+        real_begin(*a, **kw)
+        corpus.commit_lifecycle_event(lambda version: LifecycleEvent(
+            kind="unrelated", reason="other writer", affected_versions=(version,), execution=exec_ctx_now("test")))
+    monkeypatch.setattr(recover_plan, "begin_run", open_then_advance)
+    kwargs = dict(cwd=tmp_path, authorization=path, expected_sha256=auth_ref[7:], check_only=False)
+    with pytest.raises(ValueError, match="consumed"):
+        recover_plan.recover(corpus, **kwargs)
+    assert corpus.latest_spec().tier_dag is None
+    result_path = handle.run_dir / "result.json"
+    result = json.loads(result_path.read_bytes())
+    assert result["status"] == "rejected" and result["cost_usd"] == 0
+    assert json.loads((handle.run_dir / "outcome.json").read_bytes())["terminal_class"] == "permanent_failure"
+    assert json.loads((handle.run_dir / "run_manifest.json").read_bytes())["state"] == "terminal"
+    # Restart even during refusal settlement, after the summary but before
+    # the immutable result. Use an isolated restored copy of that boundary.
+    import shutil
+    restored = tmp_path / "restored"
+    shutil.copytree(corpus.spec_dir, restored)
+    restored_run = restored / "runs" / handle.run_dir.name
+    for filename in ("result.json", "outcome.json"):
+        (restored_run / filename).unlink()
+    with pytest.raises(ValueError, match="already ended in refusal"):
+        recover_plan.recover(Corpus(restored), **kwargs)
+    assert json.loads((restored_run / "result.json").read_bytes())["status"] == "rejected"
+    assert json.loads((restored_run / "outcome.json").read_bytes())["cost_usd"] == 0
+
+
 def test_competing_authorizations_release_one_successor(release):
     a = release()
     b = release(replace(a[2], recovery_work_item="competing-work"))
