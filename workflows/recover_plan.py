@@ -112,8 +112,8 @@ def _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation
     else:
         child, _ = corpus.get_spec_with_digest(base.version + 1)
         guard()
-    require(corpus.get_artifact_bounded(auth_ref, max_bytes=16384) == raw, "persisted authorization differs")
     _verified_child(corpus, original, child, reason, judge, validation, fingerprint, run_id)
+    require(corpus.get_artifact_bounded(auth_ref, max_bytes=16384) == raw, "persisted authorization differs")
     return child
 
 

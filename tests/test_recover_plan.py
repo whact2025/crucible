@@ -87,8 +87,9 @@ def release(tmp_path):
                                   affected_versions=(1,), execution=exec_ctx_now("plan"))
     stop = corpus.put_record(original_stop, kind="lifecycle_events")
     validation = validate(source, ruleset=ValidationRuleset(name="fixture", rule_ids=()))
-    prior = corpus.put_record(validation, kind="verdicts")
-    held = source.with_appended_refs(verdict_refs=(prior, prior), lifecycle_event_refs=(stop,))
+    critic = corpus.put_record(replace(validation, kind="critic", rubric="plan_critic"), kind="verdicts")
+    judge = corpus.put_record(replace(validation, kind="judge", decision="inconclusive"), kind="verdicts")
+    held = source.with_appended_refs(verdict_refs=(critic, judge), lifecycle_event_refs=(stop,))
     corpus.put_spec(held)
     original = OriginalPlan(source, held, _dag(), tmp_path, tmp_path, tmp_path, "unused")
     receipt = replace(_receipt(), terminal_spec_sha256=hash_record(held)[7:])
@@ -135,7 +136,7 @@ def test_unrelated_next_version_blocks_publication(release):
     args = release()
     corpus, original = args[:2]
     corpus.commit_lifecycle_event(lambda version: LifecycleEvent(
-        kind="test_other_writer", reason="concurrent change", affected_versions=(version,), execution=None))
+        kind="test_other_writer", reason="concurrent change", affected_versions=(version,), execution=exec_ctx_now("test")))
     with pytest.raises(ValueError, match="consumed"):
         recover_plan._publish(*args, guard=lambda: None)
     assert corpus.latest_spec().tier_dag is None
