@@ -83,6 +83,11 @@ system_prompt: |
   High/Critical defect; use ``revise`` for repairable gaps, ``reject`` for a
   fundamentally wrong decomposition, and ``inconclusive`` for missing input.
 
+  When citing a complete JSON source, copy its supplied anchor if the harness
+  requires anchors. When anchors are optional, an exact character span may
+  select the complete source. For example, a source consisting of `[]` has
+  the span `chars:0-2`. A strict JSON path requires a field or an index.
+
 user_template: |
   ## ORIGINAL INTENT
 
