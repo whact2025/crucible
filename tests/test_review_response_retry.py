@@ -36,6 +36,7 @@ from assay.primitives.review import _MAX_ARTIFACT_CHARS
 from crucible.rubrics import load
 from crucible.tools._dispatch_budget import ProgressBoundedMutatingToolSet
 from crucible.workflows._review import (
+    _REQUIRED_REPLACEMENT_REPAIR_LINE,
     _compact_planning_history_context,
     _context_prior_findings,
     _deterministic_terminal_reason,
@@ -5639,3 +5640,123 @@ def test_breaker_partial_recovery_fails_closed_without_actionable_evidence(
     assert verdict.decision == "inconclusive"
     assert [finding.id for finding in verdict.findings] == ["schema_failure"]
     assert "review_partial_salvage" not in verdict.artifacts
+
+
+def _plan_selection_null_replacement_response() -> str:
+    """A selection-shaped review whose single proposal carries no replacement."""
+
+    evidence = [{
+        "source_id": "artifact",
+        "kind": "source_quote",
+        "location": "artifact",
+        "excerpt": "ORIGINAL REVIEW INPUT",
+    }]
+    return json.dumps({
+        "schema_version": "assay.review.v2",
+        "decision": "pass",
+        "reasoning": "Compared the complete input.",
+        "coverage": {
+            "complete": True,
+            "sources_reviewed": ["artifact"],
+            "omissions": [],
+        },
+        "findings": [{
+            "id": "plan_selection",
+            "criterion_id": "plan_choice",
+            "severity": "Low",
+            "confidence": 1.0,
+            "disposition": "addressed",
+            "category": "selected",
+            "targets": [],
+            "evidence": evidence,
+            "proposal": {
+                "action": "Choose the complete plan.",
+                "replacement": None,
+            },
+            "attack_spec": None,
+        }],
+        "criterion_results": [{
+            "criterion_id": "plan_choice",
+            "outcome": "satisfied",
+            "reasoning": "Compared the complete input.",
+            "evidence": evidence,
+            "headline": True,
+        }],
+    })
+
+
+def _forbidden_replacement_response() -> str:
+    """A spec_clarity review that carries a replacement the rubric forbids."""
+
+    payload = json.loads(_crucible_contract_failure_response())
+    payload["findings"][0]["proposal"]["replacement"] = "PRIVATE_REPLACEMENT"
+    return json.dumps(payload)
+
+
+def _first_repair_call(
+    tmp_path, rubric_name: str, response: str, backend_name: str = "claude",
+) -> tuple[Invocation, str]:
+    """Run one failing response and its repair; return the repair call and error."""
+
+    backend = _SequenceBackend(_Reply(response, 0.0), _Reply(response, 0.0))
+    backend.name = backend_name
+    corpus = Corpus(tmp_path / backend_name / "corpus")
+
+    verdict = review(
+        _ARTIFACT,
+        load(rubric_name),
+        backend=backend,
+        corpus=corpus,
+        response_retry_budget=1,
+    )
+
+    assert verdict.decision != "pass"
+    assert len(backend.invocations) == 2
+    first_error = _retry_manifest(corpus, verdict)["attempts"][0]["validation_error"]
+    assert isinstance(first_error, str)
+    return backend.invocations[1], first_error
+
+
+def test_required_replacement_repair_names_the_string_shape(tmp_path):
+    line = _REQUIRED_REPLACEMENT_REPAIR_LINE.strip()
+
+    repair, error = _first_repair_call(
+        tmp_path, "plan_selection", _plan_selection_null_replacement_response(),
+    )
+
+    assert "requires proposal.replacement" in error
+    assert line in repair.system
+    assert repair.system.count(line) == 1
+
+
+def test_required_replacement_repair_prompt_is_the_same_for_every_backend(tmp_path):
+    prompts = {
+        name: _first_repair_call(
+            tmp_path, "plan_selection", _plan_selection_null_replacement_response(),
+            backend_name=name,
+        )[0]
+        for name in ("openai_compat", "claude", "codex")
+    }
+
+    rendered = {(call.system, call.user) for call in prompts.values()}
+    assert len(rendered) == 1
+    assert _REQUIRED_REPLACEMENT_REPAIR_LINE.strip() in prompts["codex"].system
+
+
+def test_forbidden_replacement_repair_has_no_string_shape_line(tmp_path):
+    repair, error = _first_repair_call(
+        tmp_path, "spec_clarity", _forbidden_replacement_response(),
+    )
+
+    assert "forbids proposal.replacement" in error
+    assert _REQUIRED_REPLACEMENT_REPAIR_LINE.strip() not in repair.system
+
+
+def test_required_replacement_rubric_with_an_unrelated_error_has_no_line(tmp_path):
+    repair, error = _first_repair_call(
+        tmp_path, "plan_selection",
+        _schema_failure_response("unexpected_key", "PRIVATE_VALUE"),
+    )
+
+    assert "proposal.replacement" not in error
+    assert _REQUIRED_REPLACEMENT_REPAIR_LINE.strip() not in repair.system

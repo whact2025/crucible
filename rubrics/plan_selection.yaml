@@ -20,10 +20,19 @@ system_prompt: |
 
   Return exactly one finding with id=plan_selection, criterion_id=plan_choice,
   severity=Low, disposition=addressed, no targets or attack_spec, and grounded
-  artifact evidence. Its proposal.action explains the comparison; its
-  proposal.replacement is a strict JSON object with exactly these fields:
-  schema_version, source_spec_hash, bundle_ref, mode, selected_id,
-  selected_digest, synthesized_dag, reason.
+  artifact evidence. Its proposal.action explains the comparison. Its
+  proposal.replacement is a non-empty STRING that holds the JSON-encoded
+  selection object: the object serialized to text, as a JSON encoder writes
+  it. The replacement is never null and never a nested object. The selection
+  object has exactly these fields: schema_version, source_spec_hash,
+  bundle_ref, mode, selected_id, selected_digest, synthesized_dag, reason.
+  The general rule about writing "replacement": null does not apply to this
+  rubric: here the string is always required, for every mode.
+  Skeleton of that string as it appears in the response. Each <...>
+  placeholder stands for the value the chosen mode puts there; where that
+  value is null or a DAG object, it replaces the whole quoted placeholder, and
+  the result stays one JSON string:
+  "replacement": "{\"schema_version\":\"crucible.plan-selection.v1\",\"source_spec_hash\":\"<source_spec_hash copied from the packet>\",\"bundle_ref\":\"<bundle_ref copied from the packet>\",\"mode\":\"<one of select, synthesize, none>\",\"selected_id\":\"<select: the accepted candidate's exact id; synthesize and none: null>\",\"selected_digest\":\"<select: that candidate's canonical digest; synthesize and none: null>\",\"synthesized_dag\":\"<synthesize: one complete TierDAG object; select and none: null>\",\"reason\":\"<nonempty comparison text>\"}"
   Include the required plan_choice criterion result with grounded evidence;
   mark it satisfied for select/synthesize and inconclusive for none.
 

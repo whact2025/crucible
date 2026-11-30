@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -19,9 +21,12 @@ from assay.canonical import hash_record, serialize
 from assay.corpus.store import Corpus
 from assay.primitives.plan import _serialize_tier_dag
 
+from crucible.rubrics import load
+from crucible.workflows import _plan_selection
 from crucible.workflows._plan_selection import (
     PlanSelectionCandidate, select_plan_candidate,
 )
+from crucible.workflows._review import _REQUIRED_REPLACEMENT_REPAIR_LINE
 from crucible.workflows.plan import _decode_review_candidate
 
 
@@ -90,10 +95,16 @@ class _Backend:
     def __init__(
         self, *changes: dict[str, Any], raw_replacement: str | None = None,
         omit_evidence_prefix: str | None = None,
+        replacement_for: Callable[[dict[str, Any]], str] | None = None,
+        null_replacement: bool = False,
     ) -> None:
         self.changes = changes
         self.raw_replacement = raw_replacement
         self.omit_evidence_prefix = omit_evidence_prefix
+        # ``replacement_for`` builds the replacement text from the decoded
+        # packet; ``null_replacement`` answers with a JSON null replacement.
+        self.replacement_for = replacement_for
+        self.null_replacement = null_replacement
         self.invocations: list[Invocation] = []
 
     def invoke(self, invocation: Invocation) -> InvocationResult:
@@ -144,6 +155,13 @@ class _Backend:
                 item for item in evidence
                 if not item["location"].startswith(self.omit_evidence_prefix)
             ]
+        replacement: str | None
+        if self.null_replacement:
+            replacement = None
+        elif self.replacement_for is not None:
+            replacement = self.replacement_for(packet)
+        else:
+            replacement = self.raw_replacement or json.dumps(selection)
         payload = {
             "schema_version": "assay.review.v2",
             "decision": "inconclusive" if mode == "none" else "pass",
@@ -165,7 +183,7 @@ class _Backend:
                 "evidence": evidence,
                 "proposal": {
                     "action": "Choose the complete source-grounded plan.",
-                    "replacement": self.raw_replacement or json.dumps(selection),
+                    "replacement": replacement,
                 },
             }],
         }
@@ -383,3 +401,115 @@ def test_missing_or_mismatched_current_review_evidence_blocks_paid_selection(tmp
     assert result.candidate_dag is None and not backend.invocations
     assert result.cost_usd == 0
     assert corpus.get_artifact(result.selection_ref)
+
+
+def _rubric_skeleton() -> str:
+    """Return the selection skeleton the rubric shows, decoded from its string."""
+
+    prompt = load("plan_selection").system_prompt
+    matches = re.findall(r'^"replacement": ("(?:[^"\\]|\\.)*")$', prompt, re.MULTILINE)
+    assert len(matches) == 1
+    skeleton = json.loads(matches[0])
+    assert isinstance(skeleton, str)
+    return skeleton
+
+
+def _retry_manifest(corpus: Corpus, verdict: Verdict) -> dict[str, Any]:
+    return json.loads(corpus.get_artifact(verdict.artifacts["review_retry_manifest"]))
+
+
+def test_rubric_skeleton_filled_for_select_passes_the_selection_parser(tmp_path) -> None:
+    corpus = Corpus(tmp_path)
+    spec = _spec()
+    candidates = (_candidate(corpus, "a"), _candidate(corpus, "b", accepted=False))
+    skeleton = _rubric_skeleton()
+    placeholders = json.loads(skeleton)
+
+    def filled(packet: dict[str, Any]) -> str:
+        accepted = packet["bundle"]["candidates"][0]
+        values = {
+            "source_spec_hash": packet["bundle"]["source_spec_hash"],
+            "bundle_ref": packet["bundle_ref"],
+            "mode": "select",
+            "selected_id": accepted["id"],
+            "selected_digest": accepted["digest"],
+            "synthesized_dag": None,
+            "reason": "Candidate a covers the root goal.",
+        }
+        text = skeleton
+        for field, value in values.items():
+            placeholder = json.dumps(placeholders[field])
+            assert text.count(placeholder) == 1, field
+            text = text.replace(placeholder, json.dumps(value))
+        return text
+
+    backend = _Backend(replacement_for=filled)
+
+    result = select_plan_candidate(spec, candidates, backend=backend, corpus=corpus)
+
+    assert result.error is None
+    assert result.mode == "select" and result.selected_id == "a"
+    assert result.candidate_dag == candidates[0].dag
+    assert len(backend.invocations) == 1
+
+
+def test_rubric_skeleton_with_its_placeholders_is_refused_as_unbound(tmp_path) -> None:
+    corpus = Corpus(tmp_path)
+    skeleton = _rubric_skeleton()
+    backend = _Backend(replacement_for=lambda _packet: skeleton)
+
+    result = select_plan_candidate(
+        _spec(), (_candidate(corpus, "a"),), backend=backend, corpus=corpus,
+    )
+
+    assert result.mode == "none" and result.candidate_dag is None
+    assert result.error is not None
+    # The Spec and bundle binding check is the one that refuses the
+    # placeholders: the skeleton itself decodes with exactly the eight fields.
+    errors = [
+        attempt["validation_error"]
+        for attempt in _retry_manifest(corpus, result.verdict)["attempts"]
+    ]
+    assert errors and all(
+        "selection is not bound to this Spec and candidate bundle" in error
+        for error in errors
+    )
+
+
+def test_null_replacement_fails_closed_and_repair_names_the_string_shape(
+    tmp_path, monkeypatch,
+) -> None:
+    corpus = Corpus(tmp_path)
+    review_kwargs: dict[str, Any] = {}
+    real_review = _plan_selection.review
+
+    def recording_review(*args: Any, **kwargs: Any) -> Verdict:
+        review_kwargs.update(kwargs)
+        return real_review(*args, **kwargs)
+
+    monkeypatch.setattr(_plan_selection, "review", recording_review)
+    backend = _Backend(null_replacement=True)
+
+    result = select_plan_candidate(
+        _spec(), (_candidate(corpus, "a"), _candidate(corpus, "b", accepted=False)),
+        backend=backend, corpus=corpus,
+    )
+
+    # No length stop occurs, so the selector's own retry budget bounds the
+    # calls: the first attempt plus one per retry.
+    attempts = 1 + review_kwargs["response_retry_budget"]
+    assert attempts >= 2
+    assert result.mode == "none" and result.candidate_dag is None
+    assert result.selected_id is None
+    assert result.error == "selector review failed"
+    assert len(backend.invocations) == attempts
+    manifest = _retry_manifest(corpus, result.verdict)
+    assert manifest["terminal_reason"] == "retries_exhausted"
+    assert len(manifest["attempts"]) == attempts
+    assert all(
+        "requires proposal.replacement" in attempt["validation_error"]
+        for attempt in manifest["attempts"]
+    )
+    line = _REQUIRED_REPLACEMENT_REPAIR_LINE.strip()
+    assert line not in backend.invocations[0].system
+    assert all(line in item.system for item in backend.invocations[1:])
