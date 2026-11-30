@@ -35,6 +35,30 @@ snapshot bytes and are independently checked against the original project.
 Each draft receives one fixed-candidate adjudication. A malformed draft,
 including one with a scope path that is empty after canonicalization, or a
 deterministically invalid draft stays diagnostic; valid siblings can continue.
+
+On the OpenAI-compatible adapter, a schema-bound call whose tool loop ends
+naturally makes one more no-tools call that returns the schema-bound answer,
+because some gateways drop tool calls when tools and a strict response format
+are sent together. A competition draft, and no other call, opts out of that
+call when the text the planner ended with already decodes with the
+competition's own draft decoder (a fenced text does not, there as here); the
+draft is then that text. Otherwise the forced call runs unchanged, and its
+record keeps the slice ids of the text the planner ended with and of the
+forced reply, the reference ids the ended-with text declared, and the slice
+ids the reply lost. The record covers every adapter attempt of the draft, a
+retried one included; a lost id that the reviewed plan still holds is not
+noted. A text holding more than one plan object records `null` ids. Such a
+draft is also checked, as a record only, for an intent word that is not a
+slice of the plan and is either a slice id of the text the planner ended with
+or only shaped like the plan's slice ids (a shape match may be an ordinary
+word), and for a reference id its own slice does not declare (declared on
+another slice, or by the text the planner ended with). A lost slice id and
+each such intent word are Medium notes: they never block or correct a draft,
+and they reach that draft's Critic and Judge in the `planner_draft_notes`
+review-context field, which is present only when there is a note. A draft on
+any other route is neither recorded nor noted, so its reviewer prompts are
+unchanged, unless it was corrected (see below).
+
 The separate comparison reviewer can choose an accepted candidate by exact
 id/digest, abstain, or propose a full synthesis. A synthesis must pass fresh
 Critic, Judge, and deterministic gates. The source Spec is unchanged; only the
@@ -43,12 +67,131 @@ under the Corpus lock. A source or concurrent Spec change blocks publication.
 
 Parallel planning requires a positive finite total budget. It reserves 30%
 for all concurrent drafts, 30% for all candidate reviews, 10% for comparison,
-and 30% for fresh synthesis review. Unused shares are not additional spending
+and 30% for fresh synthesis review. With draft corrections allowed (the
+default, see below), 2.5% per draft is reserved for that draft's one
+correction and taken from the synthesis-review share, which keeps the rest
+(22.5% with three planners); the shares still sum to the whole budget and are
+fixed before drafting. `budget_shares` in `plan_competition.json` then records
+`draft_correction_each` and the total `draft_corrections`. Unused shares are not additional spending
 authority. Failed and discarded attempts count toward the same total. Provider
 limits can be post-hoc: these are disjoint workflow allowances, not a provider
 hard-stop guarantee. An overrun, missing pricing, or incomplete execution
-evidence stops later calls and approval. Cancellation closes and joins leases
+evidence stops later calls and approval, except an overrun of a draft
+correction, which ends that draft only. Cancellation closes and joins leases
 before a terminal is published. The configured route/model/effort is preserved.
+
+A draft whose every blocking finding comes from the candidate validator or
+Assay's pre-review gates gets one guarded correction. A draft is eligible by
+the status of Assay's fixed-candidate review of it,
+`candidate_validation_rejected`; its row may still show `validate_blocked`,
+because the competition's full rule-set check runs after that review.
+`--max-validate-replan-attempts 0` turns this off, and the competition, its
+shares and `plan_competition.json` are then exactly as they are without
+corrections; the stated rule text and, on the OpenAI-compatible route, the
+draft record (`finalization`, `draft_notes`) and its reviewer notes still
+apply. A draft that did not decode, a
+missing draft and a Judge synthesis are never corrected, and nothing here
+changes `--review-candidate` or single-track planning. The correction is one
+call without tools on a fresh exclusive text lease of the planner route,
+opened in the project root as the reviewers' leases are, not the draft's lease
+on its source snapshot. It is sent
+the planner system prompt, the draft's own canonical plan and its own findings
+with their suggested actions, and nothing of any other draft or of the draft
+notes. Assay's renderer merges findings that repeat one key (criterion,
+category, evidence source, kind and location, suggested action, normalised as
+Assay's renderer does: letter case and runs of whitespace are ignored and
+character spans in a location are not compared), so each finding's suggested
+action names what it is about: a located read-only reference finding names its
+reference id, slice and path, a candidate-wide one its error, a scope finding
+its path, and a write path that escapes the project root or a `creates_paths`
+entry that names a directory its path. Findings that still share a key (those
+that differ only in what the renderer ignores, or two findings of a rule that
+gives one location and a fixed action, such as two shared paths of one tier or
+one path created twice) are merged; the row then lists each finding the prompt
+left out under
+`findings_left_out`. Its system prompt is the planner system prompt rendered for a call
+without tools, so where the draft's prompt listed its source tools this one says
+that no tools are attached; it is otherwise the same. The planner guidance of
+that call frames the plan and the findings as
+data, not instructions, and states what Assay's correction guard admits: no
+tier or slice is added, removed, moved or renamed; only the slices the
+findings are located on change, and only the fields they name; a write scope
+gains only a path a finding names; removing a mention is preferred to
+widening the scope; and a dropped reference's id leaves the intent too. It
+also says that the request's later wording (revise the plan in place; the
+findings listed as Critic findings) widens none of this and that those
+findings are deterministic data. The
+guard decides from each finding's category, evidence kind and exact location,
+so a finding it cannot place on one slice grants nothing; when the findings
+grant nothing at all, no call is made and the row records `no_grant`. A reply
+the guard admits is reviewed again as a new fixed candidate,
+`<draft>_corrected`: first the runner reference repair, the snapshot check,
+the candidate validator and the gates; if those pass, the Critic and the
+Judge; then the full rule set on the resulting candidate. The recheck's Critic
+and Judge are paid like any candidate review, from a fresh per-draft cap of
+the candidate-review share (that share divided by the number of planners,
+limited by what is left of the budget), not from the correction share, so a
+corrected draft draws a second candidate-review cap. If no review budget is
+left, or the recheck overruns, lacks complete accounting or is cancelled, the
+whole competition stops, as it does for any candidate review. When the recheck
+yields a candidate, the rule-set verdict of
+that recheck names the first validation verdict under its
+`pre_correction_validation` artifact. A recheck refused before it yields a
+candidate writes no such verdict; the row keeps the references of both runs in
+every case (`pre_correction_verdict_refs` and the row's `verdict_refs`). An admitted
+reply that changes no field is recorded `unchanged` and is not counted as
+admitted; its recheck fails as the draft did.
+A guard rejection, an unreadable or missing reply, an overrun of the draft's
+correction share or a second failure ends that draft only, and there is never
+a second correction; incomplete accounting of the call stops the competition
+as any incomplete call does. The row's `correction.status` is one of
+`no_grant`; `budget_exhausted` (no share was left, with cost zero and no call,
+or a paid call overran the draft's share and its reply was discarded, with a
+cost above zero); `no_reply` (the call returned a result that reports a
+backend failure, not a reply); `invalid_reply` (the reply did not decode; a
+`reason` is recorded); `guard_rejected`;
+`corrected`; `unchanged`; `accounting_incomplete` (the call raised, its
+execution evidence or receipts were incomplete, or its lease failed cleanup
+after the call); `cancelled` (the competition was cancelled as the correction
+lease opened, after it opened and before the call was sent, during the call,
+or while its reply was handled); and `error` (anything else raised: opening
+the lease, rendering the prompt, or handling the reply). A `budget_exhausted`
+correction ends that
+draft only. For `accounting_incomplete` and `cancelled` the whole competition
+stops with its own status (`budget_accounting_incomplete`, `cancelled` or
+`cleanup_failed`); when both apply the row reads `cancelled` while the
+competition's status names the incomplete accounting or the cleanup failure.
+For `error` the exception is raised to the caller. The progress file is
+still written, with the status `plan_competition_inconclusive` (or
+`cleanup_failed` when the correction lease also failed cleanup); in this case
+that status is not a ruling. A row whose call returned records that call's
+cost, also when its lease then failed cleanup. A reply that came back under
+cancellation is handled as any reply up to its end: one within its share,
+with complete accounting and no backend failure, is decoded and guarded, its
+delta and reply are kept and an admitted change is counted in
+`corrections_admitted`; the row reads `cancelled` in every case and no
+recheck runs. The draft's row in `plan_competition.json` records the findings
+sent (exactly the findings the rendered prompt carries; empty when the
+correction call was not entered), any
+`findings_left_out`, the pre-correction candidate and verdicts, the
+reply, the guard's findings, the changed fields, the cost and the notes the
+corrected draft's reviewers received (`correction_count` counts the correction
+calls entered: a cancellation seen as the lease opens or just before the call
+is not counted, while a call that the transport then withholds is, and
+`corrections_admitted` the admitted replies that changed a field and whose
+handling completed, including one that came back under cancellation; a reply
+whose handling raised reads `error` and is not counted); the row's own
+`draft_notes`
+belong to the pre-correction draft. The corrected
+draft's Critic and Judge receive, as recorded notes, the first validation
+verdict's ref, the pre-correction candidate's ref, the cost, the findings sent
+and every changed field before and after, and an intent of the corrected draft
+that names a reference id its own slice no longer declares, but that the draft
+declared before its correction, is noted on every route; on a route without
+the draft opt-in that is its only intent note. Plain `plan` and `architect`
+runs and SWE-bench and DeepSWE competitions with more than one planner can
+make up to one paid call more per draft unless the allowance is 0 (SWE-bench
+and DeepSWE have no switch for it).
 
 A competition that ends without a plan reports why.
 `plan_competition_inconclusive` is kept when a ruling ended the run: the
@@ -122,6 +265,54 @@ repaired and recorded without a correction call, and a fixed candidate or
 competition draft with such a slip now reaches review instead of ending before
 it.
 
+Every Planner request (a single-track reply or correction, each independent
+draft) states, before any product guidance, the Crucible rules whose
+Critical or High findings reject a plan before review and that a Planner can
+break: a slice intent names no file outside that slice's write scope in any
+form, other slices only by slice id and evidence only by `reference_id`, and
+for that rule a file inside a directory of the write scope counts as outside
+unless it is listed itself, while no file of the write scope, listed or inside
+a listed directory, may be a read-only reference of that slice; write-scope
+existence (a file, or a directory for a recursive scope) and creation; for a
+slice that has read-only references, each write path in this exact
+project-relative form, which the check accepts (relative, with no backslash, no
+empty, `.` or `..` part, no repeated or trailing separator, `src` and not
+`src/`, and neither equal to the name of the project's own root directory nor
+starting with that name followed by a separator); unique creations; disjoint
+siblings; an acyclic DAG; the verify mode; the allowed edit area; and the
+read-only reference limits (never a link of any kind, symbolic or hard, nor a
+file inside a version-control or credential directory, an agent instruction
+file or an environment file, and never a path that contains `*`, `?`, `[`,
+`]`, a backslash or a control character). It then states, separately and as
+flagged for review
+rather than rejected, that a slice's `max_files` covers its write paths. The
+rules are stated as what a slice may say and declare, not as the shape of each
+check, and the checks are unchanged. The root Spec and its plan policy are not
+changed by this text.
+
+A `scope_omits_referenced_path` finding names the offending path in its
+`targets` when the intent spells it canonically, so a correction of that slice
+may add exactly that path to its write scope; a non-canonical spelling (such as
+`src//x.py` or `src/./x.py`) names no target and can only be removed from the
+intent.
+
+The read-only reference check reports every invalid declaration as its own
+High finding, `read_only_source_invalid__<slice>__<reference_id>` at
+`<tier>.<slice>.read_only_references` with the path in the excerpt and the
+reference id, slice and path in its suggested action, so a correction knows
+where each declaration is wrong; declarations are told apart
+by location, and an id repeats when a slice id repeats across tiers. Each
+candidate-wide error (too many references, no workspace, an unresolvable
+workspace, one `reference_id` naming different evidence, or the aggregate
+limit; and any error the fail-closed capture still raises when the collector
+finds nothing) is one unlocated `read_only_source_invalid` finding, so two such errors give two findings with
+that id. The aggregate limit applies to the record captured for review: every
+excerpt JSON-escaped, with its path, digest, ids and line range, at most 128
+KiB in all, which is how the Planner is told it. A declaration whose path the
+source policy refuses is never opened; other declarations are still checked.
+Review context capture is unchanged: it stops at the first error and no
+reviewer sees partial evidence.
+
 ## Options
 
 `uv run crucible plan --help` reports accepted values, defaults, mutual
@@ -137,8 +328,8 @@ exclusions, and the precise invocation scope.
 | `--enable-source-tools` | Attach build_source_tools(ctx) — read_source / grep_symbol / find_callers — as an in-memory MCP server so the planner can ground its tier_dag against verified repo paths through a confined read-only MCP surface. Off by default to preserve the minimal no-tools planning shape. |
 | `--judge-rubric` | Required independent judge rubric name (default: plan_judge). |
 | `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
-| `--max-validate-replan-attempts` | Allow 0 or 1 Planner-only deterministic correction in single-track mode (default: 1). Parallel drafts and fixed candidates use 0. Correction does not repeat the full Critic/Judge cycle. |
-| `--no-validate-gate` | Skip generic deterministic candidate validation and TOCTOU rules, never read-only source identity checks. Default: validate each candidate before paid Critic/Judge review, then recheck once before publication. |
+| `--max-validate-replan-attempts` | Allow 0 or 1 Planner-only deterministic correction (default: 1; fixed candidates use 0). With more than one planner it is the one guarded correction each failing draft may get. In single-track mode the correction does not repeat the full Critic/Judge cycle; a corrected competition draft is reviewed again in full. |
+| `--no-validate-gate` | Skip generic deterministic candidate validation and TOCTOU rules, never read-only source identity checks; the Planner is still told every blocking rule, although of those only the read-only reference rule then runs. Default: validate each candidate before paid Critic/Judge review, then recheck once before publication. |
 | `--planner-count` | Independent complete proposals, 1–8; default 3. Parallel generation requires a finite shared total budget. Fixed-candidate review defaults to 1 and rejects larger values. |
 | `--planner-recovery-actor` | Auditable operator identity attached to a not-started recovery resolution. |
 | `--planner-recovery-evidence` | SHA-256 digest of external evidence proving the exact pending operation was not accepted by the provider. |
@@ -177,8 +368,12 @@ under `reference_repairs`, also on a failure terminal;
 `plan_competition.json` counts them per candidate
 row (zero for a draft that was not reviewed, and for one whose review raised:
 its repair is then only in `reference_repair_count` and the run summary), for
-a synthesis, and in `reference_repair_count`. Source:
-[workflows/plan.py](../../workflows/plan.py).
+a synthesis, and in `reference_repair_count`. A draft row holds `finalization`
+when its adapter consulted the opt-in above (`natural_end_kept`, and per forced
+call `natural_slice_ids`, `natural_reference_ids`, `forced_slice_ids` and
+`lost_slice_ids`; an unreadable text records `null` ids and no lost ids), and
+`draft_notes` (id, category, location) when a decoded draft has notes.
+Source: [workflows/plan.py](../../workflows/plan.py).
 
 ## Exit codes
 

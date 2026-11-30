@@ -57,6 +57,7 @@ _RECIPE_PATHS = (
     "workflows/_mutation_journal.py",
     "workflows/_outcome.py",
     "workflows/_plan_competition.py",
+    "workflows/_plan_draft_notes.py",
     "workflows/_plan_provenance.py",
     "workflows/_plan_selection.py",
     "workflows/_plan_source_snapshot.py",

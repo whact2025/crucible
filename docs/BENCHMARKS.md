@@ -126,10 +126,23 @@ written a summary first); a competition's `plan_competition.json` also counts
 them per draft. Anything else that is not an exact excerpt still ends that
 draft before review.
 
+Each planner is told the deterministic rules that reject a draft before review
+(see the [plan reference](workflows/plan.md)); the rules themselves are
+unchanged. DeepSWE's capture guidance asks for each cited `.gitignore` to be
+named in the slice intent by its `reference_id` only. Every invalid read-only
+reference is reported with its slice, reference id and path, so finding ids
+and counts in validation verdicts differ from earlier runs, and a scope finding
+now names the offending path in its targets.
+
 Competition receives at most 40% of the task budget for drafts, reviews,
-comparison, and synthesis gates combined. For a $20 task, that is at most $8
-across planning roles, further bounded by remaining funds and the development
-ledger. The total task allowance stays $20. DeepSWE also retains its 50%
+comparison, draft corrections and synthesis gates combined. For a $20 task,
+that is at most $8 across planning roles, further bounded by remaining funds
+and the development ledger. The total task allowance stays $20. A draft that
+fails only deterministic checks gets one guarded correction call (see
+[Plan](workflows/plan.md)), paid from a per-draft share of 2.5% of the
+planning budget (1 USD per draft at a 100 USD task) taken from the
+synthesis-review share; DeepSWE allows its planner role two calls per draft.
+DeepSWE also retains its 50%
 implementation/verifier reserve and 10% contingency. Adapter-specific spending
 and settlement limits still apply; the split is not a guarantee that an
 indivisible provider response cannot overshoot.

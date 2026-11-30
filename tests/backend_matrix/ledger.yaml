@@ -5408,18 +5408,21 @@ declared_differences:
     date: "2026-11-19"
     alternative: >-
       After a tool loop that ends naturally the adapter sends exactly one
-      further request, which advertises no tools and carries the schema in the
-      schema field of the provider; no tool-bearing request carries it. The
-      answer to that request is the final message (the script answers it with
-      another valid text than the draft of the last tool round, and the cell
-      requires that one) and must validate against the schema. Its usage is
-      counted and the accounting flags stay complete (C6 applies unchanged,
-      as does every other clause). On the listed cells this restates where
-      the schema field travels and nothing else: what the declared
-      structured_output value says about the prompt is still asserted, so a
-      route that declares prompt_only owes the schema text once in the system
-      prompt (the subject of registry record M04; no gateway route declares
-      prompt_only today, so no listed cell owes it).
+      further request (since 2026-11-29, except for a competition planner
+      draft that opts in and whose natural-end text already decodes with the
+      competition decoder, see docs/workflows/plan.md; no matrix scenario
+      opts in), which advertises no
+      tools and carries the schema in the schema field of the provider; no
+      tool-bearing request carries it. The answer to that request is the final
+      message (the script answers it with another valid text than the draft of
+      the last tool round, and the cell requires that one) and must validate
+      against the schema. Its usage is counted and the accounting flags stay
+      complete (C6 applies unchanged, as does every other clause). On the
+      listed cells this restates where the schema field travels and nothing
+      else: what the declared structured_output value says about the prompt is
+      still asserted, so a route that declares prompt_only owes the schema
+      text once in the system prompt (the subject of registry record M04; no
+      gateway route declares prompt_only today, so no listed cell owes it).
     cells:
       - openai_compat:hosted/S04/primary/raw
       - openai_compat:hosted/S04/primary/guarded

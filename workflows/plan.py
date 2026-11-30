@@ -79,7 +79,13 @@ from crucible.backends.config import (
 )
 from crucible.common.cost import CostAccumulator
 from ._diagnostic_cost import diagnostic_call_covered
-from crucible.common.read_only_sources import source_context_provider
+from crucible.common.read_only_sources import (
+    MAX_CONTEXT_BYTES,
+    MAX_EXCERPT_BYTES,
+    MAX_FILE_BYTES,
+    MAX_REFERENCES,
+    source_context_provider,
+)
 from crucible.tools._context import ToolContext
 from crucible.tools.source import build_source_tools
 
@@ -98,7 +104,11 @@ from ._conversation import (
 from ._outcome import workspace_state_digest
 from ._finding_counts import blocking_findings, finding_counts
 from ._plan_provenance import bind_plan_contract, plan_contract_fingerprint
-from ._plan_validation import build_pre_review_candidate_validator
+from ._plan_validation import (
+    build_pre_review_candidate_validator,
+    planner_draft_notes_rubric,
+    with_planner_draft_notes,
+)
 from ._plan_competition import (
     DEFAULT_PLANNER_COUNT, planner_count_arg, run_plan_competition,
     validate_competition_admission,
@@ -1413,8 +1423,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Allow 0 or 1 Planner-only deterministic candidate correction "
              "(default: 1 in Planner mode, 0 with --review-candidate). "
-             "Set 0 for fail-fast validation; correction does not repeat "
-             "the full Critic/Judge cycle.",
+             "With --planner-count > 1 it is the one guarded correction "
+             "each failing draft may get. Set 0 for fail-fast validation. "
+             "In single-track mode the correction does not repeat the full "
+             "Critic/Judge cycle; a corrected competition draft is reviewed "
+             "again in full.",
     )
     p.add_argument(
         "--planner-session-id",
@@ -1484,9 +1497,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error("planner sessions/control require --planner-count 1")
         if parsed.no_validate_gate:
             p.error("parallel planning requires deterministic validation")
-        if parsed.max_validate_replan_attempts not in (None, 0):
-            p.error("independent draft review does not permit validation repair; use --planner-count 1")
-        parsed.max_validate_replan_attempts = 0
     if parsed.replace_plan_digest is not None:
         if parsed.review_candidate is None:
             p.error("--replace-plan-digest requires --review-candidate")
@@ -1629,6 +1639,114 @@ def _with_validation_guidance(spec, critique: str):
         spec,
         tier_dag=None,
         plan_policy=replace(policy, planner_guidance=guidance),
+    )
+
+
+# Each blocking Crucible rule a planner can break, stated as what a slice may
+# say and declare (never as the shape of a rule's check), keyed by rule id.
+_PLANNER_VALIDATION_RULES: tuple[tuple[str, str], ...] = (
+    (
+        "scope_covers_intent",
+        "A slice intent mentions no file outside that slice's `files_in_scope` "
+        "and `creates_paths` in any form: not by path, module name or file "
+        "name, and not as context, ownership, contrast or negation (such as "
+        "which slice owns a file, or that the slice leaves a file alone). Name "
+        "another slice by its slice id only, and read-only evidence by its "
+        "`reference_id` only. For this rule a file inside a directory of the "
+        "write scope still counts as outside unless the file is listed itself; "
+        "yet no file of the write scope, listed or inside a listed directory, "
+        "may be a read-only reference of that slice. When a slice must edit a "
+        "file, put that file in its write scope.",
+    ),
+    (
+        "cited_path_exists",
+        "Every `files_in_scope` entry is an existing project path (a file, or "
+        "a directory for a recursive scope), or a file that a slice in a tier "
+        "this slice depends on creates. Every "
+        "`creates_paths` entry is a new file that does not exist yet, never a "
+        "directory. A slice that has read-only references writes each "
+        "`files_in_scope` and `creates_paths` entry in exact project-relative "
+        "form: relative, with no `\\`, no empty, `.` or `..` part, no "
+        "repeated or trailing separator (`src`, not `src/`), and neither equal "
+        "to the name of the project's own root directory nor starting with "
+        "that name followed by a separator. Write paths stay inside the "
+        "project, and `Slice.id` equals `directive.slice_id`.",
+    ),
+    (
+        "creates_paths",
+        "No two slices create the same file; a later slice that changes a file "
+        "an earlier slice creates lists it in `files_in_scope`.",
+    ),
+    (
+        "parallel_tier_conflicts",
+        "Sibling slices of one tier share no write path.",
+    ),
+    (
+        "cycle",
+        "`depends_on` names only tiers of the plan and forms no cycle.",
+    ),
+    (
+        "implementer_verify",
+        "`verify_mode` is one of `skip`, `build_only`, `tests` or `bench`.",
+    ),
+    (
+        "blast_radius",
+        "When the root Spec limits where edits may happen, every write path "
+        "lies inside that area.",
+    ),
+    (
+        "deletion_violates_goal",
+        "When the root Spec limits where edits may happen, a slice intent "
+        "never asks to delete a file outside that area.",
+    ),
+    (
+        "read_only_references",
+        f"Read-only references: at most {MAX_REFERENCES} in the whole plan. "
+        "Each names an existing regular UTF-8 text file of at most "
+        f"{MAX_FILE_BYTES // (1024 * 1024)} MiB by its exact project-relative "
+        "path, never a link of any kind (symbolic or hard), a file inside a "
+        "version-control directory such as `.git` or a credential directory "
+        "such as `.ssh`, an agent instruction file or an environment file. "
+        "Its path contains no `*`, `?`, `[`, `]`, `\\` or control character. "
+        "Its `sha256` is the file's current whole-file digest, and its line range "
+        f"lies inside the file with at most {MAX_EXCERPT_BYTES // 1024} KiB "
+        "of excerpt. All references together, as Crucible records them for "
+        "review (each excerpt JSON-escaped, with its path, digest, ids and "
+        f"line range), stay within {MAX_CONTEXT_BYTES // 1024} KiB, so keep "
+        "the excerpts well below that. One `reference_id` always denotes the "
+        "same evidence.",
+    ),
+)
+
+# Checks a planner is asked to meet whose findings do not reject a plan, as
+# (rule id, finding id prefix, sentence).
+_PLANNER_REVIEW_HABITS: tuple[tuple[str, str, str], ...] = (
+    (
+        "blast_radius",
+        "max_files_exceeded",
+        "A slice's `blast_radius.max_files` is at least the number of its "
+        "distinct write paths.",
+    ),
+)
+
+
+def planner_rule_guidance() -> str:
+    """Return the blocking Crucible rules every planner is told."""
+    return "\n".join((
+        "Crucible checks every plan against these rules before review; a plan "
+        "that breaks any of them is rejected:",
+        *(f"- {sentence}" for _rule_id, sentence in _PLANNER_VALIDATION_RULES),
+        "Crucible also flags for review, without rejecting the plan:",
+        *(f"- {sentence}" for _rule_id, _prefix, sentence in _PLANNER_REVIEW_HABITS),
+    ))
+
+
+def compose_planner_guidance(product_guidance: str | None) -> str:
+    """Put the Crucible rules before any product or repair guidance."""
+    return "\n\n".join(
+        value.strip()
+        for value in (planner_rule_guidance(), product_guidance)
+        if value is not None and value.strip()
     )
 
 
@@ -2142,6 +2260,9 @@ def run_plan(
     diagnostic_cost_policy: str | None = None,
     reference_repairs: list[dict[str, Any]] | None = None,
     candidate_label: str | None = None,
+    candidate_review_notes: (
+        Callable[[TierDAG], tuple[Any, ...]] | None
+    ) = None,
 ):
     """Programmatic entry to ``assay.primitives.plan``.
 
@@ -2199,6 +2320,12 @@ def run_plan(
     Critic or Judge transport. Read-only source identity is also revalidated
     after review even without this optional gate, before any caller receives
     an accepted outcome. Publication owners still perform their final recheck.
+
+    ``candidate_review_notes`` returns recorded-only Medium notes for the
+    candidate under review (a competition draft passes its lost slice ids and
+    intent id checks). They reach Critic and Judge in the declared
+    ``planner_draft_notes`` review-context field, only when there are any, and
+    never block or enter the candidate validator.
     """
     if (
         type(max_candidate_validation_repairs) is not int
@@ -2251,6 +2378,15 @@ def run_plan(
     )
     completed_reviews: list[tuple[str, Any]] = []
     source_context_refs = []
+    candidate_context = source_context_provider(
+        corpus=corpus,
+        workspace_root=Path(cwd) if cwd is not None else None,
+        retained_refs=source_context_refs,
+    )
+    if candidate_review_notes is not None:
+        candidate_context = with_planner_draft_notes(
+            candidate_context, candidate_review_notes
+        )
     try:
         outcome = plan(
             spec,
@@ -2261,6 +2397,17 @@ def run_plan(
             corpus=corpus,
             critic_rubric=critic_rubric,
             judge_rubric=judge_rubric,
+            # The planner is told the blocking rules; the Spec stays unchanged.
+            policy=(
+                replace(
+                    spec.plan_policy or PlanPolicy(),
+                    planner_guidance=compose_planner_guidance(
+                        getattr(spec.plan_policy, "planner_guidance", None)
+                    ),
+                )
+                if planner_backend is not None
+                else None
+            ),
             max_turns=max_turns,
             budget_usd=budget_usd,
             allowed_tools=allowed_tools,
@@ -2273,11 +2420,7 @@ def run_plan(
             ),
             candidate_transform=effective_candidate_transform,
             candidate_validator=candidate_validator,
-            candidate_context_provider=source_context_provider(
-                corpus=corpus,
-                workspace_root=Path(cwd) if cwd is not None else None,
-                retained_refs=source_context_refs,
-            ),
+            candidate_context_provider=candidate_context,
             max_candidate_validation_repairs=(
                 max_candidate_validation_repairs
             ),
@@ -2285,7 +2428,9 @@ def run_plan(
             review_fn=lambda artifact, rubric, *args, **kwargs: _plan_review(
                 completed_reviews,
                 artifact,
-                _source_evidence_rubric(rubric),
+                planner_draft_notes_rubric(
+                    _source_evidence_rubric(rubric), kwargs.get("context")
+                ),
                 *args,
                 completed_calls=completed_usage_calls,
                 source_context_ref=(source_context_refs[-1] if source_context_refs else None),
@@ -2832,6 +2977,7 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                         call_ledger=completed_call_costs,
                         reference_repairs=reference_repairs,
+                        max_draft_corrections=args.max_validate_replan_attempts,
                     )
                 else:
                     outcome = run_plan(

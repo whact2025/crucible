@@ -258,7 +258,10 @@ def _scope_path_escape_finding(
                 excerpt=f"path {path!r} is not project-root-confined: {reason}",
             ),
         ),
+        # The action names its path, so two escaping paths of one field stay
+        # two findings wherever repeated feedback is merged.
         suggested_action=(
+            f"Write path '{path}' of slice '{slice_id}' ({field_name}): "
             "Use the exact repository-root-relative path without an absolute "
             "prefix, parent traversal, or a symlinked ancestor that resolves "
             "outside the project root."
@@ -376,7 +379,10 @@ def _directory_creates_path_finding(
                 ),
             ),
         ),
+        # The action names its path, so two directory entries of one slice
+        # stay two findings wherever repeated feedback is merged.
         suggested_action=(
+            f"creates_paths entry '{path}' of slice '{slice_id}': "
             "Declare the directory in files_in_scope when recursive write "
             "scope is intended, and list each new file explicitly in "
             "creates_paths."

@@ -46,9 +46,11 @@
 # `reasoning_content`. `OpenAIBackend` sends the schema as it is and never
 # reads `reasoning_content` as an answer. Tool-enabled roles explore first
 # and use a separate no-tools constrained finalization so schema enforcement
-# cannot suppress tool calls. No structured-output qualification is recorded
-# for this route: it carries the generic OpenAI-compatible feature profile,
-# and `feature_admission: diagnostic` retains its planner and reviewer roles.
+# cannot suppress tool calls (a competition planner draft whose natural-end
+# text already decodes skips it; see docs/workflows/plan.md). No
+# structured-output qualification is recorded for this route: it carries the
+# generic OpenAI-compatible feature profile, and `feature_admission:
+# diagnostic` retains its planner and reviewer roles.
 
 schema_version: crucible.backend-routing.v1
 

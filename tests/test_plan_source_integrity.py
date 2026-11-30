@@ -128,7 +128,10 @@ def test_programmatic_source_recheck_preserves_usage_and_prior_authority(
     )
     if not outcome.accepted:
         assert outcome.status == "validate_blocked"
-        assert verdicts[-1].findings[0].id == "read_only_source_invalid"
+        finding = verdicts[-1].findings[0]
+        assert finding.id == "read_only_source_invalid__s0__existing"
+        assert finding.evidence[0].location == "t0.s0.read_only_references"
+        assert finding.evidence[0].excerpt.startswith("evidence.py: ")
 
 
 @pytest.mark.parametrize("stage", ["review", "after_return", "stable", "no_references"])
@@ -191,7 +194,9 @@ def test_cli_skip_gate_still_rechecks_sources_at_publication(
     if rejected:
         assert summary["status"] == "validate_blocked"
     if stage == "after_return":
-        assert summary["validate_attempts"][0]["findings"][0]["id"] == "read_only_source_invalid"
+        finding = summary["validate_attempts"][0]["findings"][0]
+        assert finding["id"] == "read_only_source_invalid__s0__existing"
+        assert finding["category"] == "read_only_source_invalid"
     elif stage == "no_references":
         assert summary["validate_attempts"] == []
 

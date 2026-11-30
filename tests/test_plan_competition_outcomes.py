@@ -236,9 +236,14 @@ def _compete(
     comparison=None,
     rule_set_refuses=None,
     pool=None,
+    corrections=0,
     **pool_kwargs,
 ):
-    """Run one three-planner competition on a fresh fixture project."""
+    """Run one three-planner competition on a fresh fixture project.
+
+    Most scenarios run without the correction round (``corrections=0``): their
+    spend pins fill the shares a run without it has.
+    """
     _workspace, root, corpus, spec = harness._repo(tmp_path)
     pool = pool or harness.Pool(**pool_kwargs)
     run_dir = corpus.spec_dir / "runs/competition"
@@ -257,6 +262,7 @@ def _compete(
             judge_rubric=load("plan_judge"),
             budget_usd=10,
             cancel_event=pool.cancel_event,
+            max_draft_corrections=corrections,
         )
     report = json.loads((run_dir / "plan_competition.json").read_text())
     return SimpleNamespace(
@@ -562,12 +568,15 @@ def test_drafts_that_all_lost_their_critic_name_the_run(
     ],
     ids=["one_lost", "all_lost", "budget_stop", "outside_the_protocol"],
 )
+@pytest.mark.parametrize("corrections", [0, 1], ids=["no_corrections", "default_allowance"])
 def test_a_lost_judge_beside_open_candidates_names_the_run(
-    tmp_path, monkeypatch, faults, status, terminal_class, named, judge_calls
+    tmp_path, monkeypatch, faults, status, terminal_class, named, judge_calls,
+    corrections,
 ):
     """The run still ends there; the comparison is not asked."""
-    run = _compete(tmp_path, monkeypatch, faults=faults)
+    run = _compete(tmp_path, monkeypatch, faults=faults, corrections=corrections)
 
+    assert ("correction_count" in run.report) is bool(corrections)
     calls = [
         label
         for label in REVIEW_CALLS
@@ -799,9 +808,10 @@ def test_every_candidate_ruled_against_stays_judged_without_a_comparison_answer(
 # --- a cancel request in a window without a typed stop ------------------------------
 
 
+@pytest.mark.parametrize("corrections", [0, 1], ids=["no_corrections", "default_allowance"])
 @pytest.mark.parametrize("window", ["before_comparison", "before_synthesis_review"])
 def test_cancel_in_a_window_without_a_typed_stop_is_cancelled(
-    tmp_path, monkeypatch, window
+    tmp_path, monkeypatch, window, corrections
 ):
     cancel = threading.Event()
     if window == "before_comparison":
@@ -838,8 +848,10 @@ def test_cancel_in_a_window_without_a_typed_stop_is_cancelled(
         monkeypatch,
         cancel_event=cancel,
         synthesis=window == "before_synthesis_review",
+        corrections=corrections,
     )
 
+    assert ("correction_count" in run.report) is bool(corrections)
     _is_named(
         run,
         "cancelled",

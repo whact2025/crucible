@@ -125,14 +125,15 @@ Implemented defaults:
 - `--max-turns 5` per planner/Critic/Judge invocation;
 - three independent proposals sharing one explicit positive total budget;
 - validation enabled with all bundled rules, including context-aware rules;
-- fixed-candidate review with no repair during competition; and
+- one guarded correction for a competing draft that fails only deterministic
+  checks (`--max-validate-replan-attempts 0` turns it off); and
 - source ToolSet disabled unless `--enable-source-tools` is present.
 
 Use `--planner-count 1` only when the user requests a single planning track.
 That track allows zero or one Planner-only deterministic correction through
 `--max-validate-replan-attempts`; fixed-candidate review makes no Planner calls
 and does not fan out. Parallel planning requires deterministic validation and
-does not admit `--no-validate-gate` or candidate repair. A single-track
+does not admit `--no-validate-gate`. A single-track
 diagnostic override must report its skipped validation gate.
 
 When `project_context.submodule_path` is nonempty, `PLAN_CONTEXT_ROOT` must be

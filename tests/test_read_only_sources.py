@@ -157,6 +157,175 @@ def test_missing_workspace_fails_only_when_source_evidence_is_declared():
         sources.capture_read_only_sources(_dag(_reference()), workspace_root=None)
 
 
+def _slice(slice_id, *references, writes=()):
+    return Slice(id=slice_id, directive=ImplementationDirective(
+        slice_id=slice_id, intent="Use evidence for the existing behavior",
+        files_in_scope=writes, creates_paths=(), verify_mode="tests", blast_radius={},
+        read_only_references=references,
+    ))
+
+
+def _several_errors_dag():
+    good = _reference()
+    return TierDAG(tiers=(
+        Tier(tier_id="t0", depends_on=(), slices=(
+            _slice("s0", replace(good, reference_id="edited"), writes=("src/evidence.py",)),
+            _slice(
+                "s1",
+                replace(good, reference_id="stale", sha256="sha256:" + "0" * 64),
+                replace(good, reference_id="secret", path=".env.local"),
+                good,
+            ),
+        )),
+        Tier(tier_id="t1", depends_on=("t0",), slices=(
+            _slice("s2", replace(good, reference_id="too-long", end_line=9)),
+        )),
+    ))
+
+
+def test_every_declaration_error_is_located_while_capture_still_fails_closed(tmp_path):
+    _write(tmp_path)
+    dag = _several_errors_dag()
+    with pytest.raises(sources.SourceReferenceError, match="overlaps"):
+        sources.capture_read_only_sources(dag, workspace_root=tmp_path)
+    findings = read_only_references(SimpleNamespace(tier_dag=dag), RuleContext(workspace_root=tmp_path))
+    located = {
+        finding.id: (finding.evidence[0].location, finding.evidence[0].excerpt)
+        for finding in findings
+    }
+    assert set(located) == {
+        "read_only_source_invalid__s0__edited",
+        "read_only_source_invalid__s1__stale",
+        "read_only_source_invalid__s1__secret",
+        "read_only_source_invalid__s2__too-long",
+    }
+    assert located["read_only_source_invalid__s0__edited"][0] == "t0.s0.read_only_references"
+    assert located["read_only_source_invalid__s1__stale"][0] == "t0.s1.read_only_references"
+    assert located["read_only_source_invalid__s2__too-long"][0] == "t1.s2.read_only_references"
+    assert located["read_only_source_invalid__s0__edited"][1].startswith("src/evidence.py: ")
+    assert "overlaps" in located["read_only_source_invalid__s0__edited"][1]
+    assert "digest" in located["read_only_source_invalid__s1__stale"][1]
+    assert located["read_only_source_invalid__s1__secret"][1].startswith(".env.local: ")
+    assert "line range" in located["read_only_source_invalid__s2__too-long"][1]
+    assert {finding.severity for finding in findings} == {"High"}
+    assert {finding.category for finding in findings} == {"read_only_source_invalid"}
+
+
+def test_collecting_check_never_reads_a_declaration_that_fails_path_policy(tmp_path, monkeypatch):
+    _write(tmp_path)
+    (tmp_path / ".env.local").write_text("first\r\nsecond\nlast")
+    opened = []
+    original = os.open
+
+    def recording(path, *args, **kwargs):
+        opened.append(os.fspath(path))
+        return original(path, *args, **kwargs)
+
+    # Every file the check opens goes through os.open; record what reaches it.
+    monkeypatch.setattr(sources.os, "open", recording)
+    problems = sources.collect_read_only_source_errors(_several_errors_dag(), workspace_root=tmp_path)
+    assert "evidence.py" in opened
+    assert ".env.local" not in opened
+    assert ("s1", "secret", ".env.local") in {
+        (problem.slice_id, problem.reference_id, problem.path) for problem in problems
+    }
+
+
+def test_the_same_slice_and_reference_ids_in_two_tiers_are_both_located(tmp_path):
+    _write(tmp_path)
+    stale = replace(_reference(), reference_id="r", sha256="sha256:" + "0" * 64)
+    dag = TierDAG(tiers=(
+        Tier(tier_id="t0", depends_on=(), slices=(_slice("s", stale),)),
+        Tier(tier_id="t1", depends_on=("t0",), slices=(_slice("s", stale),)),
+    ))
+    problems = sources.collect_read_only_source_errors(dag, workspace_root=tmp_path)
+    assert [(problem.tier_id, problem.slice_id, problem.reference_id) for problem in problems] == [
+        ("t0", "s", "r"), ("t1", "s", "r"),
+    ]
+    # The rule repeats the id; the two declarations differ by location.
+    findings = read_only_references(SimpleNamespace(tier_dag=dag), RuleContext(workspace_root=tmp_path))
+    assert [(finding.id, finding.evidence[0].location) for finding in findings] == [
+        ("read_only_source_invalid__s__r", "t0.s.read_only_references"),
+        ("read_only_source_invalid__s__r", "t1.s.read_only_references"),
+    ]
+
+
+@pytest.mark.parametrize("case", ["count", "conflict", "workspace"])
+def test_dag_level_reference_errors_stay_single_and_unlocated(tmp_path, monkeypatch, case):
+    _write(tmp_path)
+    dag = _several_errors_dag()
+    root = tmp_path
+    if case == "count":
+        monkeypatch.setattr(sources, "MAX_REFERENCES", 1)
+    elif case == "conflict":
+        dag = TierDAG(tiers=(Tier(tier_id="t0", depends_on=(), slices=(
+            _slice("s0", _reference()),
+            _slice("s1", replace(_reference(), end_line=2)),
+        )),))
+    else:
+        root = None
+    findings = read_only_references(SimpleNamespace(tier_dag=dag), RuleContext(workspace_root=root))
+    single = [finding for finding in findings if finding.id == "read_only_source_invalid"]
+    assert len(single) == 1
+    assert single[0].evidence[0].location == "tier_dag.read_only_references"
+    if case != "conflict":
+        assert findings == tuple(single)
+
+
+def _planner_feedback(findings):
+    # The findings the correction prompt keeps after Assay merges repeats.
+    from assay.primitives.plan import _active_planner_feedback
+
+    return _active_planner_feedback(tuple(findings), ())[0]
+
+
+def test_two_reference_errors_of_one_slice_stay_two_findings_for_a_correction(tmp_path):
+    from assay.primitives.plan import CandidateCorrectionGrant, candidate_correction_grants
+
+    _write(tmp_path)
+    # The slice edits the file and cites it under two ids.
+    dag = _dag(
+        replace(_reference(), reference_id="first"),
+        replace(_reference(), reference_id="second"),
+        writes=("src/evidence.py",),
+    )
+    findings = read_only_references(SimpleNamespace(tier_dag=dag), RuleContext(workspace_root=tmp_path))
+    assert [(finding.id, finding.evidence[0].location) for finding in findings] == [
+        ("read_only_source_invalid__s0__first", "t0.s0.read_only_references"),
+        ("read_only_source_invalid__s0__second", "t0.s0.read_only_references"),
+    ]
+    for finding, reference_id in zip(findings, ("first", "second"), strict=True):
+        assert f"'{reference_id}'" in finding.suggested_action
+        assert "'src/evidence.py'" in finding.suggested_action
+    # Both reach the correction prompt; neither repeats the other.
+    assert _planner_feedback(findings) == findings
+    # The located form and the grant are those of one such finding.
+    assert candidate_correction_grants(dag, findings) == candidate_correction_grants(
+        dag, findings[:1]
+    ) == (
+        CandidateCorrectionGrant(
+            tier_id="t0", slice_id="s0",
+            fields=frozenset({"read_only_references", "intent"}), scope_paths=frozenset(),
+        ),
+    )
+
+
+def test_two_candidate_wide_reference_errors_both_reach_a_correction(tmp_path, monkeypatch):
+    _write(tmp_path)
+    # One reference id names two pieces of evidence, and the record is too big.
+    monkeypatch.setattr(sources, "MAX_CONTEXT_BYTES", 16)
+    dag = TierDAG(tiers=(Tier(tier_id="t0", depends_on=(), slices=(
+        _slice("s0", _reference()),
+        _slice("s1", replace(_reference(), end_line=2)),
+    )),))
+    findings = read_only_references(SimpleNamespace(tier_dag=dag), RuleContext(workspace_root=tmp_path))
+    assert [(finding.id, finding.evidence[0].location) for finding in findings] == [
+        ("read_only_source_invalid", "tier_dag.read_only_references"),
+    ] * 2
+    assert findings[0].suggested_action != findings[1].suggested_action
+    assert _planner_feedback(findings) == findings
+
+
 def test_fixed_candidate_closed_import_preserves_reference_and_legacy_hash():
     from assay.canonical import hash_record
     from assay.primitives.plan import _serialize_tier_dag

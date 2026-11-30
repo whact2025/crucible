@@ -30,11 +30,13 @@ from assay.canonical import hash_record
 from assay.corpus.store import Corpus
 from assay.primitives.plan import _serialize_tier_dag
 
+from crucible.backends import openai_compat
 from crucible.common.cost import CostAccumulator
 from crucible.rubrics import load
 from crucible.workflows import architect, plan
 from crucible.workflows import _plan_competition as competition
 from crucible.workflows import _plan_provenance as provenance
+from crucible.workflows._plan_validation import PLANNER_DRAFT_NOTES_FIELD
 from tests.test_plan_selection import _Backend as ComparisonBackend, _dag, _spec
 
 
@@ -160,7 +162,15 @@ class Pool:
         reference=None,
         cancel_event=None,
         cancel_at=None,
+        finalize=None,
+        draft_edit=None,
+        correct=None,
     ):
+        self.correct = correct or {}
+        self.drafts = {}
+        self.finalize = finalize or {}
+        self.draft_edit = draft_edit or {}
+        self.opt_ins = {}
         self.synthesis, self.exhaust, self.defect, self.mutate = (
             synthesis,
             exhaust,
@@ -201,6 +211,9 @@ class Backend:
     def invoke(self, invocation):
         self.invocations.append(invocation)
         draft = self.label in self.pool.finished
+        opt_in = openai_compat._PLANNER_DRAFT_FINALIZATION.get()
+        with self.pool.lock:
+            self.pool.opt_ins[self.label] = opt_in
         if draft:
             assert self.cwd.name == "plan_source_snapshot"
             assert (self.cwd / "src/thing.py").read_text() == "value = 1\n"
@@ -234,6 +247,12 @@ class Backend:
                     }
                 ]
                 text = json.dumps(payload)
+            if self.label in self.pool.draft_edit:
+                payload = json.loads(text)
+                self.pool.draft_edit[self.label](payload)
+                text = json.dumps(payload)
+            _finalize(self.pool.finalize.get(self.label), opt_in, text)
+            self.pool.drafts[self.label] = text
             if self.pool.defect == "unknown_usage" and self.label == "plan_2":
                 complete = replace(COMPLETE, cost_complete=False)
             else:
@@ -257,6 +276,13 @@ class Backend:
             cost = 1.0 if self.pool.exhaust else 0.01
             if self.pool.mutate:
                 self.pool.mutate()
+        elif self.label.endswith("_correction"):
+            # The scripted reply of one draft's correction call; unscripted,
+            # the planner sends its draft again.
+            owner = self.label.removesuffix("_correction")
+            text, cost, complete = self.pool.correct.get(
+                owner, lambda _invocation: (self.pool.drafts[owner], 0.01, COMPLETE)
+            )(invocation)
         else:
             text = _pass_review(invocation, critic="critic" in self.role)
             complete = COMPLETE
@@ -325,8 +351,55 @@ class Backend:
             raise RuntimeError("retained provider cleanup")
 
 
-def _run(tmp_path, *, intent=None, **kwargs):
+def _finalize(mode, opt_in, text):
+    """Play what the OpenAI-compatible adapter does with a draft's opt-in."""
+
+    if mode is None:
+        return
+    if mode == "keep":
+        assert opt_in.accepts(text)
+        return
+    if mode == "deep":
+        # A degenerate natural end nested too deep for any JSON reader.
+        natural = "[" * 30000 + "]" * 30000
+        assert not opt_in.accepts(natural)
+        opt_in.record_forced(natural, text)
+        return
+    payload = json.loads(text)
+    if mode == "dropped_reference":
+        # The natural-end draft declared the reference its intent names; the
+        # forced reply kept the intent and dropped the declaration.
+        payload["tiers"][0]["slices"][0]["directive"]["read_only_references"] = [
+            {
+                "reference_id": "ref-a",
+                "path": "src/thing.py",
+                "sha256": "sha256:" + "0" * 64,
+                "start_line": 1,
+                "end_line": 1,
+            }
+        ]
+    if mode == "lost":
+        # The natural-end draft held a second tier the forced reply dropped.
+        extra = json.loads(json.dumps(payload["tiers"][0]["slices"][0]))
+        extra["id"] = extra["directive"]["slice_id"] = "lost_one"
+        payload["tiers"].append(
+            {"tier_id": "t1", "depends_on": ["t0"], "slices": [extra]}
+        )
+    natural = "```json\n" + json.dumps(payload) + "\n```"
+    # The competition decoder handles a fence as it does in the final reply.
+    assert not opt_in.accepts(natural)
+    opt_in.record_forced(natural, text)
+
+
+def _uncorrected(order):
+    # The calls apart from each draft's one guarded correction.
+    return [label for label, _result in order if not label.endswith("_correction")]
+
+
+def _run(tmp_path, *, intent=None, files=None, options=None, **kwargs):
     workspace, root, corpus, spec = _repo(tmp_path, intent=intent)
+    for path, text in (files or {}).items():
+        (root / path).write_text(text)
     pool = Pool(**kwargs)
     ledger = CostAccumulator()
     outcome = competition.run_plan_competition(
@@ -347,6 +420,7 @@ def _run(tmp_path, *, intent=None, **kwargs):
         ),
         call_ledger=ledger,
         cancel_event=pool.cancel_event,
+        **(options or {}),
     )
     report = json.loads(
         (corpus.spec_dir / "runs/competition/plan_competition.json").read_text()
@@ -390,6 +464,334 @@ def test_synthesized_plan_gets_fresh_critic_judge_and_deterministic_gates(tmp_pa
     ]
     assert report["synthesis"]["accepted"] is True
     assert len(report["synthesis"]["verdict_refs"]) >= 3
+
+
+def test_only_planner_drafts_opt_in_to_keeping_their_natural_end(tmp_path):
+    pool, _, _, _, outcome, report = _run(tmp_path, synthesis=True)
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    drafts = {"plan_1", "plan_2", "plan_3"}
+    assert {label for label, opt_in in pool.opt_ins.items() if opt_in} == drafts
+    reviewers = set(pool.opt_ins) - drafts
+    assert {"plan_1_critic", "plan_1_judge", "comparison", "synthesis_critic"} <= (
+        reviewers
+    )
+    # A route that never consults the opt-in leaves nothing to record.
+    assert all(
+        "finalization" not in row and "draft_notes" not in row
+        for row in report["candidates"]
+    )
+    assert all(
+        PLANNER_DRAFT_NOTES_FIELD not in invocation.user
+        for backend in pool.backends
+        for invocation in backend.invocations
+    )
+
+
+def test_forced_finalization_slice_ids_are_recorded_and_a_loss_reaches_review(
+    tmp_path,
+):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, finalize={"plan_1": "lost", "plan_2": "fenced", "plan_3": "keep"}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_1"]["finalization"] == {
+        "natural_end_kept": False,
+        "forced_calls": [
+            {
+                "natural_slice_ids": ["plan_1", "lost_one"],
+                "natural_reference_ids": [],
+                "forced_slice_ids": ["plan_1"],
+                "lost_slice_ids": ["lost_one"],
+            }
+        ],
+    }
+    assert rows["plan_1"]["draft_notes"] == [
+        {
+            "id": "planner_draft_lost_slice__lost_one",
+            "category": "planner_draft_lost_slice",
+            "location": "tier_dag",
+        }
+    ]
+    assert rows["plan_2"]["finalization"] == {
+        "natural_end_kept": False,
+        "forced_calls": [
+            {
+                "natural_slice_ids": ["plan_2"],
+                "natural_reference_ids": [],
+                "forced_slice_ids": ["plan_2"],
+                "lost_slice_ids": [],
+            }
+        ],
+    }
+    assert rows["plan_3"]["finalization"] == {
+        "natural_end_kept": True,
+        "forced_calls": [],
+    }
+    assert "draft_notes" not in rows["plan_2"] and "draft_notes" not in rows["plan_3"]
+    field = "context:" + PLANNER_DRAFT_NOTES_FIELD
+    for backend in pool.backends:
+        for invocation in backend.invocations:
+            frames = _frames(invocation.user)
+            if backend.label in {"plan_1_critic", "plan_1_judge"}:
+                assert field in frames
+                assert "lost_one" in json.dumps(frames[field])
+            else:
+                assert field not in frames
+
+
+def test_a_reference_the_forced_reply_dropped_but_its_intent_names_is_noted(
+    tmp_path,
+):
+    def name_the_reference(payload):
+        payload["tiers"][0]["slices"][0]["directive"]["intent"] = (
+            "implement the thing as ref-a shows"
+        )
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        finalize={"plan_1": "dropped_reference"},
+        draft_edit={"plan_1": name_the_reference},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    (call,) = rows["plan_1"]["finalization"]["forced_calls"]
+    assert call["natural_reference_ids"] == ["ref-a"]
+    assert call["lost_slice_ids"] == []
+    assert rows["plan_1"]["draft_notes"] == [
+        {
+            "id": "intent_names_undeclared_reference__plan_1__ref-a",
+            "category": "intent_names_undeclared_reference",
+            "location": "t0.plan_1.intent",
+        }
+    ]
+
+
+def test_a_lost_slice_the_reviewed_plan_still_holds_is_not_noted():
+    # Two adapter attempts: the first forced reply lost "plan_1", the second
+    # kept it, so the reviewed plan holds it and only "gone" is lost.
+    record = {
+        "natural_end_kept": False,
+        "forced_calls": [
+            {
+                "natural_slice_ids": ["plan_1", "gone"],
+                "natural_reference_ids": [],
+                "forced_slice_ids": [],
+                "lost_slice_ids": ["plan_1", "gone"],
+            },
+            {
+                "natural_slice_ids": ["plan_1", "gone"],
+                "natural_reference_ids": [],
+                "forced_slice_ids": ["plan_1"],
+                "lost_slice_ids": ["gone"],
+            },
+        ],
+    }
+    kept = json.loads(json.dumps(record))
+
+    found = competition._draft_note_checks(record)(_dag("plan_1"))
+
+    assert [note.id for note in found] == ["planner_draft_lost_slice__gone"]
+    assert record == kept
+
+
+def test_a_draft_record_that_cannot_be_read_never_stops_the_competition(tmp_path):
+    pool, _, _, _, outcome, report = _run(tmp_path, finalize={"plan_1": "deep"})
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert len(rows) == 3
+    assert rows["plan_1"]["finalization"]["forced_calls"] == [
+        {
+            "natural_slice_ids": None,
+            "natural_reference_ids": None,
+            "forced_slice_ids": ["plan_1"],
+            "lost_slice_ids": [],
+        }
+    ]
+    assert all("verdict_refs" in row for row in rows.values())
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_a_draft_opt_in_reaches_the_openai_compatible_tool_loop(
+    tmp_path, monkeypatch, fenced,
+):
+    from assay import Invocation
+    from tests.test_backends_openai_compat import (
+        _policy,
+        _StubToolSet,
+        _stub_response,
+        _tool_round,
+    )
+
+    monkeypatch.delenv("INFER_BASE_URL", raising=False)
+    monkeypatch.delenv("INFER_AUTH_TOKEN", raising=False)
+    pricing = tmp_path / "pricing.yaml"
+    pricing.write_text("x:\n  input_per_mtok: 0\n  output_per_mtok: 0\n")
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    _, root, _, spec = _repo(tmp_path)
+    text = _serialize_tier_dag(_dag("plan_1")).decode()
+    natural = "```json\n" + text + "\n```" if fenced else text
+    script = iter([_tool_round(), _stub_response(natural), _stub_response(text)])
+    sent = []
+
+    def create(**kwargs):
+        sent.append(kwargs)
+        return next(script)
+
+    adapter = openai_compat.OpenAIBackend(model="x", capability="read_only")
+    toolset = _StubToolSet()
+    adapter.attach_toolset(toolset)
+    adapter._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    record = {}
+    draft = competition._DraftBackend(
+        adapter, spec, toolset, competition._draft_finalization(spec, root, record)
+    )
+
+    result = draft.invoke(
+        Invocation(
+            system="s",
+            user="u",
+            tools=None,
+            max_turns=5,
+            budget_usd=None,
+            policy=_policy(2, timeout_seconds=600.0),
+        )
+    )
+
+    assert result.error is None
+    assert result.final_message == text
+    assert len(sent) == (3 if fenced else 2)
+    assert record["natural_end_kept"] is not fenced
+    assert record["forced_calls"] == (
+        [
+            {
+                "natural_slice_ids": ["plan_1"],
+                "natural_reference_ids": [],
+                "forced_slice_ids": ["plan_1"],
+                "lost_slice_ids": [],
+            }
+        ]
+        if fenced
+        else []
+    )
+    assert openai_compat._PLANNER_DRAFT_FINALIZATION.get() is None
+
+
+def test_a_kept_natural_end_draft_was_asked_under_the_stated_rules(
+    tmp_path, monkeypatch,
+):
+    # Both changes at once: the OpenAI-compatible draft keeps its natural end
+    # (no forced call), and every request of that draft states the rules
+    # before the product guidance.
+    from assay import Invocation
+    from assay.types.policy import PlanPolicy
+    from tests.test_backends_openai_compat import (
+        _policy,
+        _StubToolSet,
+        _stub_response,
+        _tool_round,
+    )
+
+    monkeypatch.delenv("INFER_BASE_URL", raising=False)
+    monkeypatch.delenv("INFER_AUTH_TOKEN", raising=False)
+    pricing = tmp_path / "pricing.yaml"
+    pricing.write_text("x:\n  input_per_mtok: 0\n  output_per_mtok: 0\n")
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    _, root, _, spec = _repo(tmp_path)
+    product = "Keep each contract in one slice."
+    spec = replace(spec, plan_policy=PlanPolicy(planner_guidance=product))
+    text = _serialize_tier_dag(_dag("plan_1")).decode()
+    script = iter([_tool_round(), _stub_response(text)])
+    sent = []
+
+    def create(**kwargs):
+        sent.append(kwargs)
+        return next(script)
+
+    adapter = openai_compat.OpenAIBackend(model="x", capability="read_only")
+    toolset = _StubToolSet()
+    adapter.attach_toolset(toolset)
+    adapter._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    record = {}
+    draft = competition._DraftBackend(
+        adapter, spec, toolset, competition._draft_finalization(spec, root, record)
+    )
+
+    result = draft.invoke(
+        Invocation(
+            system="s",
+            user="u",
+            tools=None,
+            max_turns=5,
+            budget_usd=None,
+            policy=_policy(2, timeout_seconds=600.0),
+        )
+    )
+
+    assert result.error is None
+    assert result.final_message == text
+    assert record == {"natural_end_kept": True, "forced_calls": []}
+    assert len(sent) == 2
+    rules = plan.planner_rule_guidance()
+    for request in sent:
+        (user,) = [
+            message["content"]
+            for message in request["messages"]
+            if message["role"] == "user"
+        ]
+        assert plan.compose_planner_guidance(product) in user
+        assert user.index(rules) < user.index(product)
+
+
+@pytest.mark.parametrize("consulted", [False, True])
+def test_intent_notes_are_only_for_drafts_whose_adapter_consulted_the_opt_in(
+    tmp_path, consulted,
+):
+    # The slice id has the short shape and its intent holds an id-shaped word.
+    def short_id(payload):
+        slice_ = payload["tiers"][0]["slices"][0]
+        slice_["id"] = slice_["directive"]["slice_id"] = "s1"
+        slice_["directive"]["intent"] = "implement the thing, upload to s3"
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_1": short_id},
+        finalize={"plan_1": "fenced"} if consulted else None,
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    field = "context:" + PLANNER_DRAFT_NOTES_FIELD
+    reviewers = [
+        invocation
+        for backend in pool.backends
+        if backend.label in {"plan_1_critic", "plan_1_judge"}
+        for invocation in backend.invocations
+    ]
+    assert len(reviewers) == 2
+    if consulted:
+        assert [note["id"] for note in rows["plan_1"]["draft_notes"]] == [
+            "intent_names_absent_slice__s1__s3"
+        ]
+        assert all(field in _frames(invocation.user) for invocation in reviewers)
+    else:
+        # A route that never consults the opt-in (any adapter but the
+        # OpenAI-compatible tool loop) keeps its reviewer prompts as before.
+        assert "draft_notes" not in rows["plan_1"]
+        assert "finalization" not in rows["plan_1"]
+        assert all(
+            field not in _frames(invocation.user)
+            and PLANNER_DRAFT_NOTES_FIELD not in invocation.user
+            for invocation in reviewers
+        )
 
 
 # Every fixture draft cites "implement the thing"; this intent holds that
@@ -630,7 +1032,7 @@ def test_plan_cli_failure_summary_counts_runner_reference_repairs(
     ] == ["plan_1"]
 
 
-def test_default_architect_accepts_fresh_synthesis_with_one_total_budget_before_tier_dispatch(
+def test_architect_without_draft_corrections_accepts_fresh_synthesis_with_one_total_budget(
     tmp_path, monkeypatch
 ):
     workspace, root, corpus, spec = _repo(tmp_path, submodule=True)
@@ -650,6 +1052,8 @@ def test_default_architect_accepts_fresh_synthesis_with_one_total_budget_before_
             cwd=str(root),
             budget_usd=10,
             enable_source_tools=True,
+            # Without draft corrections, whose shares this budget leaves unspent.
+            max_draft_corrections=0,
         )
         == 1
     )
@@ -732,7 +1136,8 @@ def test_private_state_citations_cannot_reenter_drafts_through_live_source_gates
     )
     assert not outcome.accepted
     assert outcome.spec.tier_dag is None and corpus.latest_spec() == spec
-    assert len(pool.order) == 3  # Failed before paid Critic/Judge/comparison.
+    # Failed before paid Critic/Judge/comparison.
+    assert len(_uncorrected(pool.order)) == 3
 
 
 @pytest.mark.parametrize(
@@ -905,3 +1310,1246 @@ def test_prompt_wrappers_cannot_hide_a_reused_provider_session(tmp_path):
     )
     assert len(pool.order) <= 1
     assert pool.shared.closed.is_set() and corpus.latest_spec() == spec
+
+
+# One guarded correction per competition draft that fails only deterministic
+# checks: the draft's own findings, its own route, no tools, one round.
+
+_THING_SHA = "sha256:" + hashlib.sha256(b"value = 1\n").hexdigest()
+
+
+def _cite_own_file(payload, intent=None):
+    # The slice cites the file it edits: one located High reference finding.
+    directive = payload["tiers"][0]["slices"][0]["directive"]
+    directive["read_only_references"] = [
+        {
+            "reference_id": "ref-a",
+            "path": "src/thing.py",
+            "sha256": _THING_SHA,
+            "start_line": 1,
+            "end_line": 1,
+        }
+    ]
+    if intent is not None:
+        directive["intent"] = intent
+
+
+def _name_other_file(payload):
+    # The intent names an existing file outside the slice's write scope.
+    payload["tiers"][0]["slices"][0]["directive"]["intent"] = (
+        "implement the thing; src/other.py stays as it is"
+    )
+
+
+def _widen(payload):
+    directive = payload["tiers"][0]["slices"][0]["directive"]
+    directive["files_in_scope"].append("src/other.py")
+    directive["blast_radius"]["max_files"] = 2
+
+
+def _add_later_slice(payload):
+    extra = json.loads(json.dumps(payload["tiers"][0]["slices"][0]))
+    extra["id"] = extra["directive"]["slice_id"] = extra["id"] + "_more"
+    payload["tiers"].append({"tier_id": "t1", "depends_on": ["t0"], "slices": [extra]})
+
+
+def _payload(label, *edits):
+    payload = json.loads(_serialize_tier_dag(_dag(label)))
+    for edit in edits:
+        edit(payload)
+    return payload
+
+
+def _reply(payload, *, cost=0.02, complete=COMPLETE):
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    return lambda _invocation: (text, cost, complete)
+
+
+def _labels(pool, suffix):
+    return [backend for backend in pool.backends if backend.label.endswith(suffix)]
+
+
+def _context_text(backend, field):
+    # The whole text of one review-context field, joined from its anchors.
+    parts = {}
+    for invocation in backend.invocations:
+        frame = _frames(invocation.user).get(field)
+        for anchor in frame["anchors"] if frame else ():
+            parts[anchor["char_start"]] = anchor["text"]
+    return "".join(parts[start] for start in sorted(parts))
+
+
+def _linked_verdicts(corpus, refs):
+    # The first validation verdicts that the given verdicts name.
+    return [
+        verdict.artifacts["pre_correction_validation"]
+        for verdict in (
+            corpus.get_record(ref, as_type=competition.Verdict) for ref in refs
+        )
+        if "pre_correction_validation" in verdict.artifacts
+    ]
+
+
+def _reviewed(pool, label):
+    return {
+        backend.label
+        for backend in pool.backends
+        if backend.invocations
+        and backend.label in {label + "_critic", label + "_judge"}
+    }
+
+
+_OTHER_FILE = {"src/other.py": "other = 2\n"}
+
+
+@pytest.mark.parametrize(
+    "corrected,changed",
+    [
+        # Remove the mentions: the reference and the out-of-scope path.
+        (_payload("plan_2"), ["intent", "read_only_references"]),
+        # Widen to the named path; the reference to the edited file goes.
+        (
+            _payload("plan_2", _name_other_file, _widen),
+            ["blast_radius", "files_in_scope", "read_only_references"],
+        ),
+    ],
+    ids=["remove", "widen"],
+)
+def test_a_draft_failing_only_deterministic_checks_gets_one_guarded_correction(
+    tmp_path, corrected, changed
+):
+    pool, _, corpus, _, outcome, report = _run(
+        tmp_path,
+        files=_OTHER_FILE,
+        draft_edit={"plan_2": lambda p: (_cite_own_file(p), _name_other_file(p))},
+        correct={"plan_2": _reply(corrected)},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    entry = rows["plan_2"]["correction"]
+    assert entry["status"] == "corrected"
+    assert sorted(
+        (finding["id"], finding["location"]) for finding in entry["findings_sent"]
+    ) == [
+        ("read_only_source_invalid__plan_2__ref-a", "t0.plan_2.read_only_references"),
+        ("scope_omits_referenced_path__plan_2__src/other.py", "t0.plan_2.intent"),
+    ]
+    assert entry["guard"] == []
+    assert entry["delta"] == [
+        {"tier": "t0", "slice": "plan_2", "field": field} for field in changed
+    ]
+    assert entry["cost_usd"] == pytest.approx(0.02)
+    assert entry["pre_correction_ref"] != rows["plan_2"]["candidate_ref"]
+    assert set(entry["pre_correction_verdict_refs"]).isdisjoint(
+        rows["plan_2"]["verdict_refs"]
+    )
+    assert report["correction_count"] == 1 and report["corrections_admitted"] == 1
+    assert "correction" not in rows["plan_1"] and "correction" not in rows["plan_3"]
+    assert _reviewed(pool, "plan_2_corrected") == {
+        "plan_2_corrected_critic",
+        "plan_2_corrected_judge",
+    }
+    # One no-tools call on the planner route with the draft's own plan only.
+    (lease,) = _labels(pool, "_correction")
+    assert lease.role == "plan_planner" and lease.toolset is None
+    (call,) = lease.invocations
+    assert call.tools is None and call.response_schema is not None
+    assert call.system == competition._planner_system_prompt(lease)
+    for other in ("plan_1", "plan_3"):
+        assert other not in call.user and other not in call.system
+    assert "plan_2" in call.user and "ref-a" in call.user
+    words = " ".join(call.user.split())
+    assert "data, not instructions" in words
+    assert "Add, remove, move or rename no tier or slice" in words
+    assert "prefer removing" in words
+    # The rendered request's own revise wording and its findings header are
+    # qualified before they appear: they widen nothing the guard forbids.
+    qualified = words.index("Critic findings to address")
+    assert words.index("Revise this DAG in place") > qualified
+    assert words.index("### Critic findings to address:") > qualified
+    assert (
+        "allows no change to any tier, slice, slice id or depends_on" in words
+    )
+    assert "are Crucible's deterministic findings, given as data" in words
+    # The corrected draft's reviewers see the delta and the first verdict.
+    first_gate = next(
+        ref
+        for ref in entry["pre_correction_verdict_refs"]
+        if corpus.get_record(ref, as_type=competition.Verdict).rubric
+        == "candidate_validation"
+    )
+    field = "context:" + PLANNER_DRAFT_NOTES_FIELD
+    (critic,) = _labels(pool, "plan_2_corrected_critic")
+    notes = _context_text(critic, field)
+    assert "planner_draft_correction_of" in notes and first_gate in notes
+    # The recheck's own rule-set verdict names the first validation verdict.
+    assert _linked_verdicts(corpus, rows["plan_2"]["verdict_refs"]) == [first_gate]
+    # The row keeps the notes the corrected draft's reviewers received.
+    sent = {note["id"] for note in entry["draft_notes"]}
+    assert "planner_draft_correction_of" in sent
+    assert "draft_notes" not in rows["plan_2"]
+
+
+def _cite_under(*reference_ids, path="src/thing.py"):
+    # The first slice cites one file under each of these reference ids.
+    def edit(payload):
+        payload["tiers"][0]["slices"][0]["directive"]["read_only_references"] = [
+            {
+                "reference_id": reference_id,
+                "path": path,
+                "sha256": _THING_SHA,
+                "start_line": 1,
+                "end_line": 1,
+            }
+            for reference_id in reference_ids
+        ]
+
+    return edit
+
+
+def _prompt_findings(user):
+    # The findings a correction prompt carries: one JSON object per line.
+    _, _, section = user.rpartition("\n### Critic findings to address:\n")
+    return [json.loads(line) for line in section.split("\n") if line.startswith("{")]
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [(), ("ref-a",), ("ref-b",)],
+    ids=["fixes_both", "keeps_ref_a", "keeps_ref_b"],
+)
+def test_two_reference_findings_of_one_slice_both_reach_the_correction(tmp_path, kept):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        # The slice edits the file it cites under two reference ids.
+        draft_edit={"plan_2": _cite_under("ref-a", "ref-b")},
+        correct={"plan_2": _reply(_payload("plan_2", _cite_under(*kept)))},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    row = {row["id"]: row for row in report["candidates"]}["plan_2"]
+    entry = row["correction"]
+    (lease,) = _labels(pool, "_correction")
+    shown = _prompt_findings(lease.invocations[0].user)
+    assert [finding["id"] for finding in shown] == [
+        "read_only_source_invalid__plan_2__ref-a",
+        "read_only_source_invalid__plan_2__ref-b",
+    ]
+    for finding, reference_id in zip(shown, ("ref-a", "ref-b"), strict=True):
+        assert f"'{reference_id}'" in finding["suggested_action"]
+        assert "'src/thing.py'" in finding["suggested_action"]
+    # The row records exactly what the prompt carried.
+    assert [finding["id"] for finding in entry["findings_sent"]] == [
+        finding["id"] for finding in shown
+    ]
+    assert "findings_left_out" not in entry
+    # The guard admits either reply; only the one that fixes both passes.
+    assert (entry["status"], entry["guard"]) == ("corrected", [])
+    assert report["corrections_admitted"] == 1
+    if kept:
+        assert row["status"] == "validate_blocked"
+        assert not _reviewed(pool, "plan_2_corrected")
+    else:
+        assert row["status"] != "validate_blocked"
+        assert len(_reviewed(pool, "plan_2_corrected")) == 2
+
+
+def _name_two_files_differing_in_case(payload):
+    payload["tiers"][0]["slices"][0]["directive"]["intent"] = (
+        "implement the thing; src/other.py and src/Other.py stay as they are"
+    )
+
+
+@pytest.mark.parametrize(
+    "draft_edit,files",
+    [
+        (_cite_under("ref-a", "Ref-A"), None),
+        (
+            _name_two_files_differing_in_case,
+            {"src/other.py": "other = 2\n", "src/Other.py": "other = 3\n"},
+        ),
+    ],
+    ids=["reference_ids", "intent_paths"],
+)
+def test_a_finding_the_prompt_merges_into_another_is_recorded_as_left_out(
+    tmp_path, draft_edit, files
+):
+    # Two findings that differ only in letter case are one to the renderer.
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        files=files,
+        draft_edit={"plan_2": draft_edit},
+        correct={"plan_2": _reply(_payload("plan_2"))},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    (lease,) = _labels(pool, "_correction")
+    shown = [finding["id"] for finding in _prompt_findings(lease.invocations[0].user)]
+    assert len(shown) == 1
+    assert [finding["id"] for finding in entry["findings_sent"]] == shown
+    (left_out,) = entry["findings_left_out"]
+    assert left_out["id"] not in shown
+    # The corrected draft's reviewers are told only of the finding sent.
+    notes = [note["id"] for note in entry["draft_notes"]]
+    assert notes.count("planner_draft_correction_finding__0") == 1
+    assert "planner_draft_correction_finding__1" not in notes
+
+
+def _write_paths(field, *paths):
+    # The first slice adds these paths to one of its write fields.
+    def edit(payload):
+        directive = payload["tiers"][0]["slices"][0]["directive"]
+        directive[field] = [*directive[field], *paths]
+
+    return edit
+
+
+@pytest.mark.parametrize("kept", [0, 1, 2], ids=["fixes_both", "keeps_first", "keeps_second"])
+@pytest.mark.parametrize(
+    "field,paths,prefix",
+    [
+        ("files_in_scope", ("../a.py", "../b.py"), "scope_path_escape__plan_2__files_in_scope__"),
+        ("files_in_scope", ("/abs/a.py", "/abs/b.py"), "scope_path_escape__plan_2__files_in_scope__"),
+        ("creates_paths", ("src/n1/", "src/n2/"), "directory_creates_path__plan_2__"),
+    ],
+    ids=["parent_traversal", "absolute", "directory_creates"],
+)
+def test_two_write_path_findings_of_one_field_both_reach_the_correction(
+    tmp_path, field, paths, prefix, kept
+):
+    # Two findings of one slice and one field differ only in their path.
+    still = paths[kept - 1 : kept] if kept else ()
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": _write_paths(field, *paths)},
+        correct={"plan_2": _reply(_payload("plan_2", _write_paths(field, *still)))},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    row = {row["id"]: row for row in report["candidates"]}["plan_2"]
+    entry = row["correction"]
+    (lease,) = _labels(pool, "_correction")
+    shown = _prompt_findings(lease.invocations[0].user)
+    ours = [finding for finding in shown if finding["id"].startswith(prefix)]
+    assert [finding["id"] for finding in ours] == [prefix + path for path in paths]
+    for finding, path in zip(ours, paths, strict=True):
+        assert f"'{path}'" in finding["suggested_action"]
+    # The row records exactly what the prompt carried.
+    assert [finding["id"] for finding in entry["findings_sent"]] == [
+        finding["id"] for finding in shown
+    ]
+    assert "findings_left_out" not in entry
+    # The guard admits either reply; only the one that fixes both passes.
+    assert (entry["status"], entry["guard"]) == ("corrected", [])
+    if kept:
+        assert row["status"] == "validate_blocked"
+        assert not _reviewed(pool, "plan_2_corrected")
+    else:
+        assert row["status"] != "validate_blocked"
+        assert len(_reviewed(pool, "plan_2_corrected")) == 2
+
+
+def test_write_path_findings_keep_their_location_and_grant():
+    from assay.primitives.plan import candidate_correction_grants
+
+    from crucible.rules.cited_path_exists import (
+        _directory_creates_path_finding,
+        _scope_path_escape_finding,
+    )
+
+    dag = _dag("s0")
+    escapes = tuple(
+        _scope_path_escape_finding(
+            slice_id="s0", tier_id="t0", field_name="files_in_scope", path=path,
+            reason="parent traversal segments are forbidden",
+        )
+        for path in ("../a.py", "../b.py")
+    )
+    directories = tuple(
+        _directory_creates_path_finding(slice_id="s0", tier_id="t0", path=path)
+        for path in ("src/n1/", "src/n2/")
+    )
+    for pair in (escapes, directories):
+        assert len({finding.evidence[0].location for finding in pair}) == 1
+        assert len({finding.suggested_action for finding in pair}) == 2
+        assert candidate_correction_grants(dag, pair) == candidate_correction_grants(
+            dag, pair[:1]
+        )
+    assert escapes[0].evidence[0].location == "t0.s0.files_in_scope"
+    assert directories[0].evidence[0].location == "t0.s0.creates_paths"
+    (grant,) = candidate_correction_grants(dag, escapes)
+    assert grant.fields == frozenset({"files_in_scope", "creates_paths"})
+    (grant,) = candidate_correction_grants(dag, directories)
+    assert grant.fields == frozenset({"creates_paths"})
+
+
+def _share_two_files_with_a_sibling(payload):
+    first = payload["tiers"][0]["slices"][0]
+    first["directive"]["files_in_scope"] = ["src/thing.py", "src/other.py"]
+    sibling = json.loads(json.dumps(first))
+    sibling["id"] = sibling["directive"]["slice_id"] = first["id"] + "_twin"
+    payload["tiers"][0]["slices"].append(sibling)
+
+
+def _create_two_files_twice(payload):
+    _add_later_slice(payload)
+    for tier in payload["tiers"]:
+        tier["slices"][0]["directive"]["creates_paths"] = ["src/n1.py", "src/n2.py"]
+
+
+@pytest.mark.parametrize(
+    "draft_edit,prefix",
+    [
+        (_share_two_files_with_a_sibling, "parallel_conflict_t0_"),
+        (_create_two_files_twice, "duplicate_create_"),
+    ],
+    ids=["parallel_tier_conflicts", "duplicate_create"],
+)
+def test_tier_level_findings_with_one_action_are_recorded_as_left_out(
+    tmp_path, draft_edit, prefix
+):
+    # Two findings of these rules in one draft share the renderer's key: one
+    # location for the whole tier DAG and one fixed action. The prompt shows
+    # one; the row says so.
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        files=_OTHER_FILE,
+        draft_edit={"plan_2": lambda p: (draft_edit(p), _cite_own_file(p))},
+        correct={"plan_2": _reply(_payload("plan_2"))},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    (lease,) = _labels(pool, "_correction")
+    shown = [finding["id"] for finding in _prompt_findings(lease.invocations[0].user)]
+    assert len([i for i in shown if i.startswith(prefix)]) == 1
+    assert [finding["id"] for finding in entry["findings_sent"]] == shown
+    (left_out,) = entry["findings_left_out"]
+    assert left_out["id"].startswith(prefix) and left_out["id"] not in shown
+
+
+def test_gate_findings_that_differ_only_in_letter_case_are_split_as_rendered(tmp_path):
+    from assay import Evidence, Finding
+    from assay.primitives.plan import (
+        _empty_scope_findings,
+        render_candidate_correction_prompt,
+    )
+
+    _, _, _, spec = _repo(tmp_path)
+    dag = _dag("plan_2")
+    tier = dag.tiers[0]
+    first = tier.slices[0]
+
+    def twin(slice_id, **fields):
+        return replace(
+            first, id=slice_id, directive=replace(first.directive, slice_id=slice_id, **fields)
+        )
+
+    backend = Backend(Pool(), "plan_planner", "plan_2_correction", Path("unused"), None)
+
+    def split(candidate, findings):
+        prompt = render_candidate_correction_prompt(
+            spec, candidate, findings, backend=backend
+        )
+        return competition._findings_in_prompt(prompt.user, findings)
+
+    # Two empty-scope slices whose ids differ only in case.
+    empty = replace(dag, tiers=(replace(tier, slices=(
+        twin("e", files_in_scope=(), creates_paths=()),
+        twin("E", files_in_scope=(), creates_paths=()),
+    )),))
+    findings = _empty_scope_findings(empty, allowed_verification_only=0, round_index=0)
+    assert [finding.evidence[0].location for finding in findings] == ["t0:e", "t0:E"]
+    sent, left_out = split(empty, findings)
+    assert (len(sent), len(left_out)) == (1, 1)
+    # Two sibling pairs whose ids differ only in case. Assay builds these
+    # findings inline in its planning loop, so they are copied here with its
+    # id, kind, location form, excerpt and fixed action. This is a unit check
+    # of the split helper on a rendered prompt; the end-to-end row is pinned
+    # by the tests above.
+    shared = replace(dag, tiers=(replace(tier, slices=(twin("a"), twin("A"), twin("b"))),))
+    conflicts = tuple(
+        Finding(
+            id=f"parallel_conflict_{tier_id}_{a}_{b}",
+            severity="Critical",
+            category="other",
+            evidence=(Evidence(
+                kind="parallel_conflict",
+                location=f"{tier_id}:{a}|{b}",
+                excerpt=(
+                    f"slices {a!r} and {b!r} in tier {tier_id!r} both "
+                    f"write {list(overlap)} — same-tier slices run in "
+                    f"parallel and MUST have disjoint files_in_scope ∪ "
+                    f"creates_paths"
+                ),
+            ),),
+            suggested_action=(
+                "split the conflicting slices into separate tiers (add a "
+                "depends_on edge) or repartition so each shared file is "
+                "written by exactly one slice per tier"
+            ),
+            source="deterministic",
+        )
+        for tier_id, a, b, overlap in shared.parallel_conflicts()
+        if b == "b"
+    )
+    assert [finding.evidence[0].location for finding in conflicts] == ["t0:a|b", "t0:A|b"]
+    sent, left_out = split(shared, conflicts)
+    assert (len(sent), len(left_out)) == (1, 1)
+    # Findings that differ in more than letter case are all carried.
+    assert split(shared, conflicts[:1]) == (conflicts[:1], ())
+
+
+def test_a_correction_that_touches_another_slice_is_rejected_and_ends_that_draft(
+    tmp_path,
+):
+    def touch_later(payload):
+        payload["tiers"][1]["slices"][0]["directive"]["intent"] = (
+            "implement the thing again"
+        )
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": lambda p: (_add_later_slice(p), _cite_own_file(p))},
+        correct={"plan_2": _reply(_payload("plan_2", _add_later_slice, touch_later))},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    entry = rows["plan_2"]["correction"]
+    assert entry["status"] == "guard_rejected"
+    assert entry["guard"] == ["candidate_correction_unrelated_delta__plan_2_more"]
+    assert rows["plan_2"]["status"] == "validate_blocked"
+    assert not _labels(pool, "plan_2_corrected_critic")
+    assert report["correction_count"] == 1 and report["corrections_admitted"] == 0
+    for label in ("plan_1", "plan_3"):
+        assert len(_reviewed(pool, label)) == 2
+
+
+def test_a_finding_without_an_exact_slice_location_grants_nothing(tmp_path):
+    from assay import Evidence, Finding
+
+    def validator(dag):
+        if "loosely" not in dag.tiers[0].slices[0].directive.intent:
+            return ()
+        return (
+            Finding(
+                id="read_only_source_invalid",
+                severity="High",
+                category="read_only_source_invalid",
+                evidence=(
+                    Evidence(
+                        kind="source_reference_validation",
+                        location="tier_dag.read_only_references",
+                        excerpt="a plan-wide reference error",
+                    ),
+                ),
+                suggested_action="Remove the reference.",
+                source="deterministic",
+            ),
+        )
+
+    def loosely(payload):
+        payload["tiers"][0]["slices"][0]["directive"]["intent"] = (
+            "implement the thing loosely"
+        )
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": loosely},
+        correct={"plan_2": lambda _invocation: pytest.fail("nothing can be granted")},
+        options={"candidate_validator": validator},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    row = {row["id"]: row for row in report["candidates"]}["plan_2"]
+    # No finding places a grant on a slice, so no call is paid for.
+    assert row["correction"]["status"] == "no_grant"
+    assert row["correction"]["cost_usd"] == 0
+    assert row["status"] == "candidate_validation_rejected"
+    assert not _labels(pool, "_correction")
+    assert report["correction_count"] == 0 and report["corrections_admitted"] == 0
+
+
+def test_an_admitted_reply_that_changes_nothing_is_not_counted_as_a_correction(
+    tmp_path,
+):
+    # Unscripted, the planner sends its draft again.
+    pool, _, corpus, _, outcome, report = _run(
+        tmp_path, draft_edit={"plan_2": _cite_own_file}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    row = {row["id"]: row for row in report["candidates"]}["plan_2"]
+    entry = row["correction"]
+    assert entry["status"] == "unchanged"
+    assert entry["guard"] == [] and entry["delta"] == []
+    assert report["correction_count"] == 1 and report["corrections_admitted"] == 0
+    # The recheck fails again; its rule-set verdict names the first verdict.
+    assert row["status"] == "validate_blocked"
+    first_gate = next(
+        ref
+        for ref in entry["pre_correction_verdict_refs"]
+        if corpus.get_record(ref, as_type=competition.Verdict).rubric
+        == "candidate_validation"
+    )
+    assert _linked_verdicts(corpus, row["verdict_refs"]) == [first_gate]
+    assert not _linked_verdicts(corpus, entry["pre_correction_verdict_refs"])
+
+
+def test_one_drafts_correction_overrun_leaves_the_other_drafts_reviewed(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_1": _cite_own_file},
+        # Each draft's correction share of a 10 USD competition is 0.25 USD.
+        correct={"plan_1": _reply(_payload("plan_1"), cost=0.5)},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_1"]["correction"]["status"] == "budget_exhausted"
+    assert rows["plan_1"]["correction"]["cost_usd"] == pytest.approx(0.5)
+    assert not _labels(pool, "plan_1_corrected_critic")
+    for label in ("plan_2", "plan_3"):
+        assert len(_reviewed(pool, label)) == 2
+    assert report["status"] == "accepted"
+
+
+def test_incomplete_correction_accounting_stops_the_whole_competition(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_1": _cite_own_file},
+        correct={
+            "plan_1": _reply(
+                _payload("plan_1"), complete=replace(COMPLETE, cost_complete=False)
+            )
+        },
+    )
+
+    assert not outcome.accepted
+    assert outcome.status == "budget_accounting_incomplete", report
+    assert not _reviewed(pool, "plan_2") and not _reviewed(pool, "plan_3")
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_1"]["correction"]["status"] == "accounting_incomplete"
+    assert report["correction_count"] == 1
+
+
+def test_a_correction_call_that_raises_is_recorded_as_accounting_incomplete(tmp_path):
+    def lost(_invocation):
+        raise RuntimeError("the connection dropped")
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": _cite_own_file},
+        correct={"plan_2": lost},
+    )
+
+    assert not outcome.accepted
+    assert report["status"] == "budget_accounting_incomplete", report
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "accounting_incomplete"
+    assert entry["cost_usd"] == 0.0
+    assert entry["findings_sent"]
+    assert report["correction_count"] == 1
+
+
+def test_cancellation_as_the_correction_lease_opens_counts_no_call(
+    tmp_path, monkeypatch
+):
+    event = threading.Event()
+    granted = competition.candidate_correction_grants
+
+    def grants(*args, **kwargs):
+        found = granted(*args, **kwargs)
+        if found:
+            event.set()
+        return found
+
+    monkeypatch.setattr(competition, "candidate_correction_grants", grants)
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": _cite_own_file},
+        correct={"plan_2": lambda _invocation: pytest.fail("no call after cancel")},
+        cancel_event=event,
+    )
+
+    assert not outcome.accepted
+    assert report["status"] == "cancelled", report
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "cancelled"
+    assert entry["findings_sent"] == [] and entry["cost_usd"] == 0.0
+    assert report["correction_count"] == 0
+    assert not _labels(pool, "_correction")
+
+
+def test_cancellation_during_the_correction_call_is_recorded_as_cancelled(tmp_path):
+    event = threading.Event()
+
+    def cancel_then_reply(invocation):
+        event.set()
+        return _reply(_payload("plan_2"))(invocation)
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": _cite_own_file},
+        correct={"plan_2": cancel_then_reply},
+        cancel_event=event,
+    )
+
+    assert not outcome.accepted
+    assert report["status"] == "cancelled", report
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "cancelled"
+    assert report["correction_count"] == 1
+    assert not _labels(pool, "plan_2_corrected_critic")
+
+
+def test_cancellation_while_a_correction_reply_is_handled_is_recorded_as_cancelled(
+    tmp_path, monkeypatch
+):
+    event = threading.Event()
+    guard = competition.candidate_correction_guard
+
+    def cancel_then_guard(**kwargs):
+        event.set()
+        return guard(**kwargs)
+
+    monkeypatch.setattr(competition, "candidate_correction_guard", cancel_then_guard)
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": _cite_own_file},
+        correct={"plan_2": _reply(_payload("plan_2"))},
+        cancel_event=event,
+    )
+
+    # The reply was admitted, but no recheck ran: the row says why.
+    assert not outcome.accepted
+    assert report["status"] == "cancelled", report
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "cancelled"
+    assert entry["delta"] and entry["reply_ref"]
+    assert report["correction_count"] == 1 and report["corrections_admitted"] == 1
+    assert not _labels(pool, "plan_2_corrected_critic")
+
+
+def _saved_report(tmp_path):
+    return json.loads(next(tmp_path.rglob("plan_competition.json")).read_text())
+
+
+def test_a_correction_lease_that_fails_cleanup_after_its_call_is_accounting_incomplete(
+    tmp_path, monkeypatch
+):
+    from crucible.workflows._backends import BackendCleanupError
+
+    real_close = Backend.close
+
+    def close(self):
+        if self.label == "plan_2_correction":
+            self.pool.close_attempts[self.label] = 1
+            raise RuntimeError("retained provider cleanup")
+        return real_close(self)
+
+    monkeypatch.setattr(Backend, "close", close)
+    with pytest.raises(BackendCleanupError):
+        _run(
+            tmp_path,
+            draft_edit={"plan_2": _cite_own_file},
+            correct={"plan_2": _reply(_payload("plan_2"))},
+        )
+
+    report = _saved_report(tmp_path)
+    assert report["status"] == "cleanup_failed", report
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "accounting_incomplete"
+    assert entry["findings_sent"] and report["correction_count"] == 1
+    # The call returned before the lease failed: the row keeps its cost.
+    assert entry["cost_usd"] == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize("where", ["guard", "notes", "cancelled_then_guard"])
+def test_an_error_after_a_paid_correction_call_is_recorded_as_error(
+    tmp_path, monkeypatch, where
+):
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(
+        competition,
+        "_correction_notes" if where == "notes" else "candidate_correction_guard",
+        unavailable,
+    )
+    event = threading.Event()
+    # Within the draft's 0.25 USD share: not an overrun.
+    reply = _reply(_payload("plan_2"), cost=0.1)
+
+    def answer(invocation):
+        if where == "cancelled_then_guard":
+            event.set()
+        return reply(invocation)
+
+    with pytest.raises(RuntimeError):
+        _run(
+            tmp_path,
+            draft_edit={"plan_2": _cite_own_file},
+            correct={"plan_2": answer},
+            cancel_event=event,
+        )
+
+    report = _saved_report(tmp_path)
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "error"
+    assert entry["cost_usd"] == pytest.approx(0.1) and entry["reply_ref"]
+    # The call was made; a reply whose handling raised is not counted as admitted.
+    assert report["correction_count"] == 1
+    assert report["corrections_admitted"] == 0
+
+
+def test_cancellation_after_the_correction_lease_opened_sends_no_call(
+    tmp_path, monkeypatch
+):
+    event = threading.Event()
+    render = competition.render_candidate_correction_prompt
+
+    def rendered(*args, **kwargs):
+        event.set()
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(competition, "render_candidate_correction_prompt", rendered)
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": _cite_own_file},
+        correct={"plan_2": lambda _invocation: pytest.fail("no call after cancel")},
+        cancel_event=event,
+    )
+
+    assert not outcome.accepted
+    assert report["status"] == "cancelled", report
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "cancelled"
+    # No call was made, so nothing is listed as sent.
+    assert entry["findings_sent"] == [] and entry["cost_usd"] == 0.0
+    assert report["correction_count"] == 0
+
+
+def test_a_cancelled_correction_lease_that_fails_cleanup_still_reads_cancelled(
+    tmp_path, monkeypatch
+):
+    from crucible.workflows._backends import BackendCleanupError
+
+    event = threading.Event()
+    render = competition.render_candidate_correction_prompt
+    real_close = Backend.close
+
+    def rendered(*args, **kwargs):
+        event.set()
+        return render(*args, **kwargs)
+
+    def close(self):
+        if self.label == "plan_2_correction":
+            self.pool.close_attempts[self.label] = 1
+            raise RuntimeError("retained provider cleanup")
+        return real_close(self)
+
+    monkeypatch.setattr(competition, "render_candidate_correction_prompt", rendered)
+    monkeypatch.setattr(Backend, "close", close)
+    with pytest.raises(BackendCleanupError):
+        _run(
+            tmp_path,
+            draft_edit={"plan_2": _cite_own_file},
+            correct={"plan_2": lambda _invocation: pytest.fail("no call after cancel")},
+            cancel_event=event,
+        )
+
+    report = _saved_report(tmp_path)
+    assert report["status"] == "cleanup_failed", report
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "cancelled"
+    assert entry["findings_sent"] == [] and report["correction_count"] == 0
+
+
+def test_cancellation_during_the_last_drafts_refused_correction_ends_cancelled(
+    tmp_path,
+):
+    event = threading.Event()
+
+    def touch_later(payload):
+        payload["tiers"][1]["slices"][0]["directive"]["intent"] = (
+            "implement the thing again"
+        )
+
+    def both(payload):
+        _add_later_slice(payload)
+        _cite_own_file(payload)
+
+    def refused(label):
+        return _reply(_payload(label, _add_later_slice, touch_later))
+
+    def cancel_then_refused(invocation):
+        event.set()
+        return refused("plan_3")(invocation)
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_1": both, "plan_2": both, "plan_3": both},
+        correct={
+            "plan_1": refused("plan_1"),
+            "plan_2": refused("plan_2"),
+            "plan_3": cancel_then_refused,
+        },
+        cancel_event=event,
+    )
+
+    # No draft waits for comparison and the last reply is not admitted: the
+    # competition still ends cancelled, not as a ruling.
+    assert not outcome.accepted
+    assert report["status"] == "cancelled", report
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_1"]["correction"]["status"] == "guard_rejected"
+    assert rows["plan_2"]["correction"]["status"] == "guard_rejected"
+    assert rows["plan_3"]["correction"]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("where", ["lease", "prompt"])
+def test_an_error_before_the_correction_call_is_recorded_as_error(
+    tmp_path, monkeypatch, where
+):
+    if where == "lease":
+        real_new = Pool.new_exclusive
+
+        def new_exclusive(self, role, *, log_dir, cwd, toolset=None, **kwargs):
+            if str(log_dir).endswith("plan_2_correction"):
+                raise RuntimeError("route unavailable")
+            return real_new(
+                self, role, log_dir=log_dir, cwd=cwd, toolset=toolset, **kwargs
+            )
+
+        monkeypatch.setattr(Pool, "new_exclusive", new_exclusive)
+    else:
+
+        def refused(*_args, **_kwargs):
+            raise ValueError("renderer refused")
+
+        monkeypatch.setattr(competition, "render_candidate_correction_prompt", refused)
+    with pytest.raises((RuntimeError, ValueError)):
+        _run(
+            tmp_path,
+            draft_edit={"plan_2": _cite_own_file},
+            correct={"plan_2": lambda _invocation: pytest.fail("no call was sent")},
+        )
+
+    report = _saved_report(tmp_path)
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "error"
+    assert entry["cost_usd"] == 0.0 and entry["findings_sent"] == []
+    assert report["correction_count"] == 0
+
+
+def test_allowance_zero_keeps_todays_competition_exactly(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": _cite_own_file},
+        correct={"plan_2": lambda _invocation: pytest.fail("no correction allowed")},
+        options={"max_draft_corrections": 0},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert not _labels(pool, "_correction")
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_2"]["status"] == "validate_blocked"
+    assert "correction" not in rows["plan_2"]
+    assert report["budget_shares"] == {
+        "drafts": 0.30,
+        "candidate_reviews": 0.30,
+        "comparison": 0.10,
+        "synthesis_review": 0.30,
+    }
+    assert not {"correction_count", "corrections_admitted"} & set(report)
+
+
+@pytest.mark.parametrize("allowance", [-1, 2, True, 1.0])
+def test_the_draft_correction_allowance_is_zero_or_one(tmp_path, allowance):
+    with pytest.raises(ValueError, match="max_draft_corrections"):
+        _run(tmp_path, options={"max_draft_corrections": allowance})
+
+
+def test_a_judge_synthesis_is_never_corrected(tmp_path):
+    from assay import Evidence, Finding
+
+    def validator(dag):
+        if dag.tiers[0].slices[0].id != "combined":
+            return ()
+        return (
+            Finding(
+                id="read_only_source_invalid__combined__ref-a",
+                severity="High",
+                category="read_only_source_invalid",
+                evidence=(
+                    Evidence(
+                        kind="source_reference_validation",
+                        location="t0.combined.read_only_references",
+                        excerpt="src/thing.py: overlaps",
+                    ),
+                ),
+                suggested_action="Remove the reference.",
+                source="deterministic",
+            ),
+        )
+
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, synthesis=True, options={"candidate_validator": validator}
+    )
+
+    assert not outcome.accepted
+    assert not _labels(pool, "_correction")
+    assert report["correction_count"] == 0
+    assert "correction" not in report["synthesis"]
+
+
+def test_a_corrected_draft_notes_an_intent_naming_a_dropped_reference_on_any_route(
+    tmp_path,
+):
+    named = "implement the thing as ref-a shows"
+    corrected = _payload("plan_2")
+    corrected["tiers"][0]["slices"][0]["directive"]["intent"] = named
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": lambda p: _cite_own_file(p, intent=named)},
+        correct={"plan_2": _reply(corrected)},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    # This route never consulted the draft opt-in.
+    assert "finalization" not in rows["plan_2"]
+    field = "context:" + PLANNER_DRAFT_NOTES_FIELD
+    (critic,) = _labels(pool, "plan_2_corrected_critic")
+    notes = _context_text(critic, field)
+    assert "intent_names_undeclared_reference__plan_2__ref-a" in notes
+    # Draft notes never reach the correction prompt.
+    (lease,) = _labels(pool, "_correction")
+    assert "intent_names_undeclared_reference" not in lease.invocations[0].user
+
+
+def test_a_corrected_draft_without_the_opt_in_gets_no_slice_shape_notes(tmp_path):
+    def later_s1(payload):
+        extra = json.loads(json.dumps(payload["tiers"][0]["slices"][0]))
+        extra["id"] = extra["directive"]["slice_id"] = "s1"
+        payload["tiers"].append(
+            {"tier_id": "t1", "depends_on": ["t0"], "slices": [extra]}
+        )
+
+    # "s9" has the shape of the plan's slice id "s1"; an uncorrected draft on
+    # this route is never noted for it, so its corrected version is not either.
+    named = "implement the thing as ref-a shows, before s9"
+    corrected = _payload("plan_2", later_s1)
+    corrected["tiers"][0]["slices"][0]["directive"]["intent"] = named
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        draft_edit={"plan_2": lambda p: (later_s1(p), _cite_own_file(p, intent=named))},
+        correct={"plan_2": _reply(corrected)},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    entry = {row["id"]: row for row in report["candidates"]}["plan_2"]["correction"]
+    assert entry["status"] == "corrected"
+    (critic,) = _labels(pool, "plan_2_corrected_critic")
+    notes = _context_text(critic, "context:" + PLANNER_DRAFT_NOTES_FIELD)
+    assert "intent_names_undeclared_reference__plan_2__ref-a" in notes
+    assert "intent_names_absent_slice__" not in notes
+    assert not any(
+        note["category"] == "intent_names_absent_slice"
+        for note in entry["draft_notes"]
+    )
+
+
+def test_the_synthesis_review_runs_within_the_share_left_after_draft_corrections(
+    tmp_path,
+):
+    # The synthesis review costs 3 USD of a 10 USD budget: more than the 22.5%
+    # left with three draft corrections allowed, within the 30% without them.
+    _, _, _, _, outcome, report = _run(tmp_path, synthesis=True, exhaust=True)
+    assert report["budget_shares"]["synthesis_review"] == pytest.approx(0.225)
+    assert report["correction_count"] == 0
+    assert not outcome.accepted
+    assert outcome.status == "budget_exhausted", (outcome.reason, report)
+
+    _, _, _, _, outcome, report = _run(
+        tmp_path / "without",
+        synthesis=True,
+        exhaust=True,
+        options={"max_draft_corrections": 0},
+    )
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+
+
+def test_architect_refuses_an_allowance_other_than_zero_or_one(tmp_path):
+    with pytest.raises(ValueError, match="max_draft_corrections"):
+        architect.run_architect(
+            spec=tmp_path / "spec", cwd=str(tmp_path), budget_usd=10,
+            max_draft_corrections=7,
+        )
+
+
+@pytest.mark.parametrize("count", [2, 3, 8])
+def test_each_draft_correction_share_funds_a_call_and_the_shares_sum_to_the_whole(
+    count,
+):
+    from crucible.workflows._benchmark_planning import BENCHMARK_PLANNING_BUDGET_SHARE
+
+    shares = competition._competition_shares(count, 1)
+    each = shares["draft_correction_each"]
+    # At a 100 USD task budget, each draft's correction gets at least 0.94 USD.
+    assert each >= 0.024
+    assert each * 100 * BENCHMARK_PLANNING_BUDGET_SHARE >= 0.94
+    total = (
+        shares["drafts"]
+        + shares["candidate_reviews"]
+        + shares["comparison"]
+        + shares["synthesis_review"]
+        + count * each
+    )
+    assert total == pytest.approx(1.0)
+    # The recorded total of the corrections makes the record itself sum to 1.
+    assert shares["draft_corrections"] == pytest.approx(count * each)
+    recorded = {
+        name: value for name, value in shares.items() if name != "draft_correction_each"
+    }
+    assert sum(recorded.values()) == pytest.approx(1.0)
+    assert shares["synthesis_review"] == pytest.approx(0.30 - count * each)
+    assert shares["synthesis_review"] > 0
+    assert competition._competition_shares(count, 0) == {
+        "drafts": 0.30,
+        "candidate_reviews": 0.30,
+        "comparison": 0.10,
+        "synthesis_review": 0.30,
+    }
+
+
+@pytest.mark.parametrize(
+    "argv,allowance",
+    [
+        ([], 1),
+        (["--max-validate-replan-attempts", "0"], 0),
+        (["--max-validate-replan-attempts", "1"], 1),
+    ],
+)
+def test_plan_cli_takes_the_draft_correction_allowance_for_a_competition(
+    tmp_path, argv, allowance
+):
+    args = plan._parse_args(
+        ["--spec", str(tmp_path / "spec"), "--budget-usd", "10", *argv]
+    )
+    assert args.planner_count == 3
+    assert args.max_validate_replan_attempts == allowance
+
+
+def test_the_allowance_help_limits_the_no_full_review_clause_to_single_track(
+    capsys,
+):
+    with pytest.raises(SystemExit):
+        plan._parse_args(["--help"])
+    # Rejoin words the help formatter wrapped, also at a hyphen.
+    help_text = " ".join(capsys.readouterr().out.split()).replace("- ", "-")
+    row = next(
+        line
+        for line in (
+            Path(plan.__file__).resolve().parents[1] / "docs/workflows/plan.md"
+        )
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.startswith("| `--max-validate-replan-attempts` |")
+    )
+    for text in (help_text, row):
+        assert "does not repeat the full Critic/Judge cycle" in text
+        assert "In single-track mode the correction does not repeat" in text
+        assert "a corrected competition draft is reviewed again in full" in text
+
+
+def test_the_workflow_page_states_how_a_correction_is_rechecked_and_paid():
+    page = " ".join(
+        (Path(plan.__file__).resolve().parents[1] / "docs/workflows/plan.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    for words in (
+        # The order of the recheck.
+        "first the runner reference repair, the snapshot check, the candidate "
+        "validator and the gates; if those pass, the Critic and the Judge; then "
+        "the full rule set on the resulting candidate",
+        # What pays for it, and what stops the whole competition.
+        "from a fresh per-draft cap of the candidate-review share",
+        "not from the correction share",
+        "If no review budget is left, or the recheck overruns, lacks complete "
+        "accounting or is cancelled, the whole competition stops",
+        # Eligibility is Assay's status, not the row's.
+        "eligible by the status of Assay's fixed-candidate review of it, "
+        "`candidate_validation_rejected`; its row may still show `validate_blocked`",
+        # Allowance zero keeps the stated rules and the draft record.
+        "exactly as they are without corrections; the stated rule text",
+        # Every candidate-wide reference error.
+        "an unresolvable workspace",
+        "any error the fail-closed capture still raises",
+        # Every correction status is named.
+        "The row's `correction.status` is one of `no_grant`; `budget_exhausted`",
+        "`no_reply`",
+        "`invalid_reply`",
+        "`guard_rejected`",
+        "`corrected`",
+        "`unchanged`",
+        "`accounting_incomplete`",
+        "`cancelled` (the competition was cancelled",
+        "and `error` (anything else raised",
+    ):
+        assert words in page, words
+    assert "exactly as without corrections" not in page
+
+
+def test_plan_cli_forwards_the_allowance_to_the_competition(tmp_path, monkeypatch):
+    _, root, corpus, _ = _repo(tmp_path)
+    pool = Pool(draft_edit={"plan_2": _cite_own_file})
+
+    @contextmanager
+    def backend_pool(*args, **kwargs):
+        yield pool
+
+    monkeypatch.setattr(plan, "backend_pool", backend_pool)
+    assert plan.main([
+        "--spec", str(corpus.spec_dir), "--cwd", str(root),
+        "--budget-usd", "10", "--enable-source-tools",
+        "--max-validate-replan-attempts", "0",
+    ]) == 0
+    assert not _labels(pool, "_correction")
+    assert _labels(pool, "plan_1_critic")
+
+
+@pytest.mark.parametrize("allowance", [0, 1])
+def test_architect_forwards_the_allowance_to_the_competition(
+    tmp_path, monkeypatch, allowance
+):
+    _, root, corpus, _ = _repo(tmp_path)
+    pool = Pool(draft_edit={"plan_2": _cite_own_file})
+    pool.correct["plan_2"] = _reply(_payload("plan_2"))
+
+    @contextmanager
+    def backend_pool(*args, **kwargs):
+        yield pool
+
+    class Stop(BaseException):
+        pass
+
+    def stop(**_kwargs):
+        raise Stop
+
+    monkeypatch.setattr(architect, "backend_pool", backend_pool)
+    monkeypatch.setattr(architect, "run_tier", stop)
+    kwargs = {} if allowance == 1 else {"max_draft_corrections": 0}
+    try:
+        architect.run_architect(
+            spec=corpus.spec_dir, cwd=str(root), budget_usd=10,
+            enable_source_tools=True, **kwargs,
+        )
+    except Stop:
+        pass
+    assert len(_labels(pool, "_correction")) == allowance

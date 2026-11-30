@@ -24,7 +24,10 @@ Fresh general solution planning defaults to three independent concurrent
 proposals, adversarial evaluation, and a hash-bound comparison. The comparison
 may select an accepted whole plan or propose a full synthesis; a synthesis
 requires fresh review and deterministic validation. See [Plan](plan.md) for
-snapshot isolation, evidence, limits, and reserved budget shares. All discarded
+snapshot isolation, evidence, limits, reserved budget shares and the one
+guarded correction a draft that fails only deterministic checks may get
+(`--max-draft-corrections`, 0 or 1, default 1; single-track planning keeps its
+own correction). All discarded
 attempts and comparison calls consume the same Architect budget as subsequent
 implementation. A positive finite budget is required when multiple planners
 actually run; retained-plan reuse and ordinary solution exact reacceptance do
@@ -101,6 +104,7 @@ exclusions, and the precise invocation scope.
 | `--judge-rubric` | Judge rubric. See parser help for accepted values and defaults. |
 | `--max-breach-rounds` | Override max Breaker/Defender/Judge cycles per tier. |
 | `--max-concurrent-slices` | Requested model concurrency. Mutations sharing one checkout are always staged serially under exclusive transactions; parallelism is only safe across distinct checkout roots. |
+| `--max-draft-corrections` | With more than one planner: one guarded correction (1, the default) or none (0) for each draft that fails only deterministic checks. Single-track planning keeps its own one correction. |
 | `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
 | `--no-reap` | Skill-internal postmortem opt-out: skip exact mutation-journal recovery and lifecycle-ordered retained-state reconciliation at each tier's startup. Default behavior restores dead journals first, then atomically reconciles eligible retained failed state. Forward only when an operator must preserve the crashed intermediate state. |
 | `--persistence-veto-threshold` | Override how many surviving rounds halt the tier. |

@@ -351,10 +351,13 @@ def test_plan_policy_guidance_keeps_new_files_at_captured_paths():
         ) in guidance
         assert "`read_only_references`" in guidance
         assert "each from line 1 to its last line" in guidance
+        # Whole-file coverage is stated by reference_id, never by a path,
+        # so the intent names no file outside the slice's write scope.
         assert (
-            "state in the slice intent that each of these references is the "
-            "whole file"
+            "name each of these references in the slice intent by its "
+            "`reference_id` only and state that it covers the whole file"
         ) in guidance
+        assert "each of these references is the whole file" not in guidance
         assert "governing `.gitignore` lines" not in guidance
         assert (
             "An edit to an already tracked file is captured wherever it lives"
