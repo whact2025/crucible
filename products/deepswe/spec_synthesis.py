@@ -134,10 +134,10 @@ captured and is missing at verification. Check those rules before declaring a
 build-output location. When a new file has to live in such a location, cite
 the complete root `.gitignore` and any `.gitignore` in a parent directory of
 the path as read-only references (`read_only_references`), each from line 1 to
-its last line, and state in the slice intent that each of these references is
-the whole file, so the review can see that no pattern matches the path; a
-partial excerpt cannot show that. An edit to an already tracked file is
-captured wherever it lives.
+its last line, and name each of these references in the slice intent by its
+`reference_id` only and state that it covers the whole file, so the review can
+see that no pattern matches the path; a partial excerpt cannot show that. An
+edit to an already tracked file is captured wherever it lives.
 """.strip()
 
 

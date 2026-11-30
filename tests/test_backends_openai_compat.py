@@ -14,6 +14,7 @@ classification logic, the multi-turn tool-use loop, and ``close``.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sys
 import threading
@@ -27,6 +28,7 @@ from assay import (
     Invocation,
     MaxTurnsExceeded,
 )
+from crucible.backends import openai_compat
 from crucible.backends.openai_compat import OpenAIBackend
 from crucible.backends.pricing import PricingConfigurationError, compute_cost
 from crucible.tools import ToolContext, ToolMutationIndeterminate
@@ -3638,4 +3640,226 @@ def test_tool_loop_transport_retry_preserves_conversation():
     assert result.execution_trace is not None
     assert "retry" in {
         event.kind for event in result.execution_trace.events
+    }
+
+
+# ----------------------------------------------------------------------
+# Planner-draft natural end: a per-invocation opt-in
+# ----------------------------------------------------------------------
+
+
+def _recorded_requests(script, *, toolset=True, max_turns=5, opt_in=None):
+    """Play ``script`` and return the result and every request body sent.
+
+    The request timeout is the remaining wall of the call and is left out;
+    every other request field is kept as sent.
+    """
+
+    backend = OpenAIBackend(model="x", capability="read_only")
+    if toolset:
+        backend.attach_toolset(_StubToolSet())
+    steps = iter(script)
+    requests = []
+
+    def _create(**kwargs):
+        requests.append(json.dumps(
+            {key: value for key, value in kwargs.items() if key != "timeout"},
+            sort_keys=True,
+            default=repr,
+        ))
+        return next(steps)
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    invocation = Invocation(
+        system="s",
+        user="u",
+        tools=None,
+        max_turns=max_turns,
+        budget_usd=None,
+        response_schema=_ANSWER_SCHEMA,
+        policy=_policy(2, timeout_seconds=600.0),
+    )
+    if opt_in is None:
+        result = backend.invoke(invocation)
+    else:
+        with openai_compat.planner_draft_finalization(opt_in):
+            result = backend.invoke(invocation)
+    assert next(steps, None) is None
+    return result, requests
+
+
+def _digest(requests):
+    return hashlib.sha256("\n".join(requests).encode("utf-8")).hexdigest()
+
+
+def _draft_opt_in(accepted, records):
+    return openai_compat.PlannerDraftFinalization(
+        accepts=lambda text: text in accepted,
+        record_forced=lambda natural, forced: records.append((natural, forced)),
+    )
+
+
+# Request bodies of a schema-bound call without the opt-in, as this adapter
+# sent them before the opt-in existed. Every reviewer, comparison and other
+# schema-bound role is such a call.
+_SCHEMA_BOUND_REQUEST_DIGESTS = {
+    "text_reviewer": (
+        "e0d4cf7ed24a089e9d6e4ab4a0b517e7fae075ea5c193060292474501c7d6344"
+    ),
+    "tool_loop_with_forced_finalization": (
+        "0b3e7f1101b0e3bde41f0e77d3921e1c14b6a481dbfe594030b4c74251f357cb"
+    ),
+}
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_schema_bound_requests_without_tools_are_unchanged_byte_for_byte(opted_in):
+    records = []
+    result, requests = _recorded_requests(
+        [_stub_response('{"answer":"final"}')],
+        toolset=False,
+        opt_in=_draft_opt_in({'{"answer":"final"}'}, records) if opted_in else None,
+    )
+
+    assert result.final_message == '{"answer":"final"}'
+    assert _digest(requests) == _SCHEMA_BOUND_REQUEST_DIGESTS["text_reviewer"]
+    # A call without tools has no forced finalization, so nothing is recorded.
+    assert records == []
+
+
+def test_schema_bound_tool_loop_without_opt_in_is_unchanged_byte_for_byte():
+    result, requests = _recorded_requests([
+        _tool_round(),
+        _stub_response('{"answer":"natural"}'),
+        _stub_response('{"answer":"final"}'),
+    ])
+
+    assert result.final_message == '{"answer":"final"}'
+    assert len(requests) == 3
+    assert _digest(requests) == _SCHEMA_BOUND_REQUEST_DIGESTS[
+        "tool_loop_with_forced_finalization"
+    ]
+    assert openai_compat._PLANNER_DRAFT_FINALIZATION.get() is None
+
+
+def test_planner_draft_opt_in_keeps_a_natural_end_draft_that_decodes():
+    records = []
+    result, requests = _recorded_requests(
+        [_tool_round(), _stub_response('{"answer":"natural"}')],
+        opt_in=_draft_opt_in({'{"answer":"natural"}'}, records),
+    )
+
+    assert len(requests) == 2
+    assert all("tools" in json.loads(request) for request in requests)
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == '{"answer":"natural"}'
+    assert [message.content for message in result.transcript][-1] == (
+        '{"answer":"natural"}'
+    )
+    assert result.usage.input_tokens == 20
+    assert result.completeness.token_usage_complete is True
+    assert records == []
+    assert openai_compat._PLANNER_DRAFT_FINALIZATION.get() is None
+
+
+def test_planner_draft_opt_in_forces_as_today_when_the_draft_does_not_decode():
+    fenced = '```json\n{"answer":"natural"}\n```'
+    script = [
+        _tool_round(),
+        _stub_response(fenced),
+        _stub_response('{"answer":"final"}'),
+    ]
+    records = []
+    _plain, today = _recorded_requests(copy.deepcopy(script))
+    result, requests = _recorded_requests(
+        script, opt_in=_draft_opt_in({'{"answer":"natural"}'}, records),
+    )
+
+    # The forced request is the one sent without the opt-in, byte for byte.
+    assert requests == today
+    assert len(requests) == 3
+    assert result.final_message == '{"answer":"final"}'
+    assert records == [(fenced, '{"answer":"final"}')]
+
+
+def test_planner_draft_opt_in_never_keeps_a_reply_cut_at_its_length_limit():
+    records = []
+    result, requests = _recorded_requests(
+        [
+            _tool_round(),
+            _stub_response('{"answer":"natural"}', finish_reason="length"),
+            _stub_response('{"answer":"final"}'),
+        ],
+        opt_in=_draft_opt_in({'{"answer":"natural"}'}, records),
+    )
+
+    assert len(requests) == 3
+    assert result.final_message == '{"answer":"final"}'
+    assert records == [('{"answer":"natural"}', '{"answer":"final"}')]
+
+
+def test_planner_draft_opt_in_records_the_turn_limit_finalization():
+    records = []
+    result, requests = _recorded_requests(
+        [_tool_round(), _stub_response('{"answer":"forced"}')],
+        max_turns=1,
+        opt_in=_draft_opt_in(set(), records),
+    )
+
+    assert len(requests) == 2
+    assert result.stop_reason == "max_turns"
+    assert result.final_message == '{"answer":"forced"}'
+    assert records == [("", '{"answer":"forced"}')]
+
+
+@pytest.mark.parametrize("max_turns", [5, 1])
+def test_a_planner_draft_recorder_that_fails_never_fails_the_call(max_turns):
+    def broken(_text, *_rest):
+        raise RecursionError("recorder failed")
+
+    script = (
+        [_tool_round(), _stub_response("not a plan"), _stub_response('{"answer":"final"}')]
+        if max_turns == 5
+        else [_tool_round(), _stub_response('{"answer":"final"}')]
+    )
+    _plain, today = _recorded_requests(copy.deepcopy(script), max_turns=max_turns)
+    result, requests = _recorded_requests(
+        script,
+        max_turns=max_turns,
+        opt_in=openai_compat.PlannerDraftFinalization(
+            accepts=broken, record_forced=broken,
+        ),
+    )
+
+    assert requests == today
+    assert result.final_message == '{"answer":"final"}'
+
+
+def test_a_draft_nested_too_deep_to_read_is_forced_and_recorded_without_ids(tmp_path):
+    from crucible.workflows import _plan_competition as competition
+    from tests.test_plan_selection import _spec
+
+    record = {}
+    deep = "[" * 30000 + "]" * 30000
+    result, requests = _recorded_requests(
+        [_tool_round(), _stub_response(deep), _stub_response('{"answer":"final"}')],
+        opt_in=competition._draft_finalization(_spec(), tmp_path, record),
+    )
+
+    assert len(requests) == 3
+    assert result.error is None
+    assert result.final_message == '{"answer":"final"}'
+    assert record == {
+        "natural_end_kept": False,
+        "forced_calls": [
+            {
+                "natural_slice_ids": None,
+                "natural_reference_ids": None,
+                "forced_slice_ids": None,
+                "lost_slice_ids": [],
+            }
+        ],
     }

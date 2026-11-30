@@ -133,7 +133,8 @@ def test_checkpoint_recipe_preserves_hash_callback_and_covers_planning_authority
     assert modules["workflows/_benchmark_planning.py"] == {"digest": "_benchmark_planning.py"}
     assert {
         "workflows/architect.py", "workflows/plan.py", "workflows/_development_budget.py",
-        "workflows/_plan_competition.py", "workflows/_plan_selection.py",
+        "workflows/_plan_competition.py", "workflows/_plan_draft_notes.py",
+        "workflows/_plan_selection.py",
         "workflows/_plan_source_snapshot.py", "workflows/_plan_provenance.py",
         "workflows/_plan_validation.py", "workflows/_readonly_scheduler.py",
         "workflows/_atomic_persistence.py", "common/read_only_sources.py", "common/cost.py",

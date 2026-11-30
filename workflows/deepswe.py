@@ -282,7 +282,7 @@ def _deepswe_development_budget_policy(
 
     validate_competition_admission(planner_count, task_budget_usd)
     planner_calls = (
-        _PLANNER_PHYSICAL_CALL_LIMIT if planner_count == 1 else planner_count
+        _PLANNER_PHYSICAL_CALL_LIMIT if planner_count == 1 else 2 * planner_count
     )
     critic_calls = (
         _REVIEW_PHYSICAL_CALL_LIMIT
@@ -295,8 +295,9 @@ def _deepswe_development_budget_policy(
         else max(_REVIEW_PHYSICAL_CALL_LIMIT, (planner_count + 1) * 6 + 4)
     )
     planning_roles = {
-        # Independent drafts make one generation call each. Explicit single-
-        # track runs retain their bounded semantic/correction loop. The dollar
+        # Independent drafts make one generation call each, and each may get
+        # one guarded correction call. Explicit single-track runs retain their
+        # bounded semantic/correction loop. The dollar
         # authority remains shared across the complete task; with more than
         # one planner each draft has its own source ledger.
         "architect_planner": (

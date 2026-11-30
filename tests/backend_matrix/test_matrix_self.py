@@ -4279,6 +4279,18 @@ def test_h03_declared_difference_rules() -> None:
         ledger.parse(malformed)
 
 
+def test_a_clause_added_to_a_dated_difference_carries_its_own_date() -> None:
+    # The entry's own date stays that of the difference it declared; the
+    # planner-draft exception added later is dated in the text itself.
+    difference = next(item for item in LEDGER.differences if item.id == D_OAI_SCHEMA_FINAL)
+    assert difference.date == "2026-11-19"
+    clause = " ".join(difference.alternative.split())
+    assert (
+        "(since 2026-11-29, except for a competition planner draft that opts in"
+        in clause
+    )
+
+
 def test_an_alternative_is_asserted_positively_and_replaces_no_clause(tmp_path: Path) -> None:
     column = next(
         item

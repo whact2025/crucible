@@ -2309,6 +2309,8 @@ def test_real_competition_repairs_reach_source_changed_summary(
         planner_count=3,
         planner_tool_call_limit=2,
         planner_tool_result_bytes=100_000,
+        # The fixture's synthesis review fills the share without corrections.
+        max_draft_corrections=0,
     )
 
     assert guarded == [True]

@@ -103,7 +103,7 @@ competing complete plans. An explicit planner count of one selects the bounded
 single-track path. Diagnostic cost pilots require that explicit choice.
 
 Each benchmark task keeps one total budget. Its competing drafts, candidate
-reviews, comparison, and synthesis gates share at most 40% of that task budget,
+reviews, comparison, draft corrections and synthesis gates share at most 40% of that task budget,
 further bounded by remaining task funds and any stricter development ledger.
 The competition's stage shares divide this planning allowance. DeepSWE retains
 its implementation/verifier reserve and contingency. Source-discovery limits

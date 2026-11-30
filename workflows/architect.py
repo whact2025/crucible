@@ -2951,6 +2951,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "drafts, adversarial reviews, comparison, and synthesis review. "
              "Use 1 for the single-track refinement loop.",
     )
+    p.add_argument(
+        "--max-draft-corrections", type=int, choices=(0, 1), default=1,
+        help="With --planner-count > 1: one guarded correction (1, the "
+             "default) or none (0) for each draft that fails only "
+             "deterministic checks. Single-track planning keeps its own "
+             "one correction.",
+    )
     p.add_argument("--critic-rubric", default="plan_critic")
     p.add_argument("--judge-rubric", default="plan_judge")
     p.add_argument("--stop-after-tier", type=int, default=None,
@@ -3127,6 +3134,7 @@ def run_architect(
     budget_usd: float | None = None,
     max_turns: int = 50,
     planner_count: int = DEFAULT_PLANNER_COUNT,
+    max_draft_corrections: int = 1,
     planning_policy: BenchmarkPlanningPolicy | None = None,
     backend_limit_mode: str | None = None,
     backend_limit_deadline_seconds: float | None = None,
@@ -3188,8 +3196,13 @@ def run_architect(
     calls while ``budget_usd`` remains the whole task's authority. A changed
     recipe requires fresh planning. Matching stamped plans reuse their
     original acceptance; benchmark policies do not support digest reacceptance.
-    Competition repairs require a fresh
-    competition via ``replan=True`` rather than serial validation repair.
+    Re-planning an accepted competition plan requires a fresh
+    competition via ``replan=True`` rather than serial validation repair;
+    this is apart from the per-draft correction below.
+
+    ``max_draft_corrections`` (0 or 1, default 1) is the one guarded
+    correction each competition draft that fails only deterministic checks
+    may get; single-track planning keeps its own correction and ignores it.
 
     ``orchestration_policy`` plus ``read_only_tasks`` enables the bounded
     ORC-01 planning pilot. It is programmatic and off by default. Every child
@@ -3208,6 +3221,8 @@ def run_architect(
     )
     if type(planner_count) is not int or not 1 <= planner_count <= 8:
         raise ValueError("planner_count must be an integer in 1..8")
+    if type(max_draft_corrections) is not int or max_draft_corrections not in (0, 1):
+        raise ValueError("max_draft_corrections must be 0 or 1")
     if planning_policy is not None:
         if not isinstance(planning_policy, BenchmarkPlanningPolicy):
             raise TypeError("planning_policy must be BenchmarkPlanningPolicy or None")
@@ -3379,6 +3394,7 @@ def run_architect(
         budget_usd=budget_usd,
         max_turns=max_turns,
         planner_count=planner_count,
+        max_draft_corrections=max_draft_corrections,
         backend_limit_mode=backend_limit_mode,
         backend_limit_deadline_seconds=backend_limit_deadline_seconds,
         diagnostic_cost_policy=diagnostic_cost_policy,
@@ -4362,6 +4378,7 @@ def run_architect(
                         call_ledger=planning_usage,
                         cancel_event=args.orchestration_cancel_event,
                         reference_repairs=reference_repairs,
+                        max_draft_corrections=args.max_draft_corrections,
                     )
                 else:
                     plan_outcome = run_plan(
@@ -5823,6 +5840,7 @@ def main(argv: list[str] | None = None) -> int:
         budget_usd=parsed.budget_usd,
         max_turns=parsed.max_turns,
         planner_count=parsed.planner_count,
+        max_draft_corrections=parsed.max_draft_corrections,
         backend_limit_mode=parsed.backend_limit_mode,
         backend_limit_deadline_seconds=(
             parsed.backend_limit_deadline_seconds

@@ -48,7 +48,9 @@ import math
 import os
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace as _replace
 from pathlib import Path
@@ -133,6 +135,62 @@ class _ForcedFinalOutcome:
     # earlier attempt of this finalization was discarded before it arrived.
     usage_complete: bool
     retried: bool
+
+
+@dataclass(frozen=True)
+class PlannerDraftFinalization:
+    """A planner draft's opt-in around the forced no-tools finalization.
+
+    Set for one call with :func:`planner_draft_finalization`; every other
+    call, and so every reviewer and other schema-bound role, is unchanged.
+    When the tool loop ends naturally (not at the length limit) with text that
+    ``accepts`` (the caller's own decoder) takes, that text is the answer and
+    no forced call is made. Otherwise the forced call runs as without the
+    opt-in, and ``record_forced`` receives the text the model ended with and
+    the forced reply's text (``None`` when no reply came back). The turn-limit
+    finalization is recorded the same way.
+    """
+
+    accepts: Callable[[str], bool]
+    record_forced: Callable[[str, str | None], None]
+
+
+_PLANNER_DRAFT_FINALIZATION: ContextVar[PlannerDraftFinalization | None] = (
+    ContextVar("planner_draft_finalization", default=None)
+)
+
+
+@contextmanager
+def planner_draft_finalization(
+    opt_in: PlannerDraftFinalization,
+) -> Iterator[None]:
+    """Opt the calls made inside this block, on this thread, in."""
+
+    token = _PLANNER_DRAFT_FINALIZATION.set(opt_in)
+    try:
+        yield
+    finally:
+        _PLANNER_DRAFT_FINALIZATION.reset(token)
+
+
+def _draft_accepts(opt_in: PlannerDraftFinalization, text: str) -> bool:
+    """Whether an opted-in draft keeps ``text``; a failing check forces as today."""
+
+    try:
+        return bool(opt_in.accepts(text))
+    except Exception:  # noqa: BLE001 - the opt-in never fails the call
+        return False
+
+
+def _record_forced_draft(
+    opt_in: PlannerDraftFinalization, natural: str, forced: str | None,
+) -> None:
+    """Hand a forced finalization to the opt-in; recording never fails the call."""
+
+    try:
+        opt_in.record_forced(natural, forced)
+    except Exception:  # noqa: BLE001 - the record is recorded only
+        pass
 
 
 class _InvocationControl:
@@ -1599,8 +1657,19 @@ class OpenAIBackend:
                 # ``response_format`` are sent together.  Tool-enabled turns
                 # therefore run without the response schema.  Once exploration
                 # ends naturally, make one no-tools completion that turns the
-                # draft into the schema-constrained final response.
+                # draft into the schema-constrained final response (an
+                # opted-in planner draft whose text already decodes skips it).
                 if invocation.response_schema is not None:
+                    draft_opt_in = _PLANNER_DRAFT_FINALIZATION.get()
+                    if (
+                        draft_opt_in is not None
+                        and stop_reason == "end_turn"
+                        and text
+                        and _draft_accepts(draft_opt_in, text)
+                    ):
+                        # An opted-in planner draft ended with text its own
+                        # decoder accepts; ``final_text`` already holds it.
+                        break
                     final_messages = messages + [
                         _assistant_text_message(msg, text),
                     ]
@@ -1621,6 +1690,12 @@ class OpenAIBackend:
                         control=control,
                     )
                     retain_forced_evidence(forced, final_error)
+                    if draft_opt_in is not None:
+                        _record_forced_draft(
+                            draft_opt_in,
+                            text,
+                            forced.text if forced is not None else None,
+                        )
                     if final_error is not None:
                         stopped = control.stopped()
                         if stopped is not None:
@@ -1923,6 +1998,13 @@ class OpenAIBackend:
                 control=control,
             )
             retain_forced_evidence(forced, final_error)
+            draft_opt_in = _PLANNER_DRAFT_FINALIZATION.get()
+            if draft_opt_in is not None:
+                _record_forced_draft(
+                    draft_opt_in,
+                    final_text,
+                    forced.text if forced is not None else None,
+                )
             if final_error is not None:
                 stopped = control.stopped()
                 if stopped is not None:

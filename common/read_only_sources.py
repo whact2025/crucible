@@ -11,7 +11,7 @@ deterministic gate captures again to detect changes before plan publication.
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
@@ -114,6 +114,47 @@ def _canonical_write_scope(path: str, *, project_name: str) -> str:
     return path
 
 
+def _declaration_excerpt(
+    root: Path, slice_: Any, reference: Any, *, submodule_path: str | None, cache: dict[str, bytes],
+) -> str:
+    """Check one declaration in capture order; raise at its first error."""
+    # A read-only field must never mask authority to modify that same
+    # source, including an enclosing directory in the write scope.
+    for write in (*slice_.directive.files_in_scope, *slice_.directive.creates_paths):
+        write = _canonical_write_scope(
+            write, project_name=Path(submodule_path).name if submodule_path else root.name,
+        )
+        if reference.path == write or reference.path.startswith(write.rstrip("/") + "/"):
+            raise SourceReferenceError("read-only reference overlaps the slice write scope")
+    if reference.path not in cache:
+        # Path policy first: a disallowed or governed path is never opened.
+        _parts(reference.path)
+        try:
+            cache[reference.path] = _read_file(root, reference.path, submodule_path)
+        except OSError as exc:
+            raise SourceReferenceError("source cannot be opened as a confined regular file") from exc
+    blob = cache[reference.path]
+    if "sha256:" + hashlib.sha256(blob).hexdigest() != reference.sha256:
+        raise SourceReferenceError("source whole-file digest does not match")
+    try:
+        decoded = blob.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SourceReferenceError("source is not UTF-8 text") from exc
+    if "\x00" in decoded:
+        raise SourceReferenceError("source contains binary NUL bytes")
+    # LF is the line delimiter; preserve CRLF and exact terminal bytes.
+    parts = decoded.split("\n")
+    lines = [line + "\n" for line in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    if reference.end_line > len(lines):
+        raise SourceReferenceError("source line range exceeds the file")
+    excerpt = "".join(lines[reference.start_line - 1:reference.end_line])
+    if len(excerpt.encode("utf-8")) > MAX_EXCERPT_BYTES:
+        raise SourceReferenceError("source excerpt exceeds the byte limit")
+    return excerpt
+
+
 def capture_read_only_sources(
     dag: TierDAG,
     *,
@@ -149,38 +190,9 @@ def capture_read_only_sources(
             previous = identities.setdefault(reference.reference_id, declaration)
             if previous != declaration:
                 raise SourceReferenceError("reference ID names conflicting source evidence")
-            # A read-only field must never mask authority to modify that same
-            # source, including an enclosing directory in the write scope.
-            for write in (*slice_.directive.files_in_scope, *slice_.directive.creates_paths):
-                write = _canonical_write_scope(
-                    write, project_name=Path(submodule_path).name if submodule_path else root.name,
-                )
-                if reference.path == write or reference.path.startswith(write.rstrip("/") + "/"):
-                    raise SourceReferenceError("read-only reference overlaps the slice write scope")
-            if reference.path not in cache:
-                try:
-                    cache[reference.path] = _read_file(root, reference.path, submodule_path)
-                except OSError as exc:
-                    raise SourceReferenceError("source cannot be opened as a confined regular file") from exc
-            blob = cache[reference.path]
-            if "sha256:" + hashlib.sha256(blob).hexdigest() != reference.sha256:
-                raise SourceReferenceError("source whole-file digest does not match")
-            try:
-                decoded = blob.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise SourceReferenceError("source is not UTF-8 text") from exc
-            if "\x00" in decoded:
-                raise SourceReferenceError("source contains binary NUL bytes")
-            # LF is the line delimiter; preserve CRLF and exact terminal bytes.
-            parts = decoded.split("\n")
-            lines = [line + "\n" for line in parts[:-1]]
-            if parts[-1]:
-                lines.append(parts[-1])
-            if reference.end_line > len(lines):
-                raise SourceReferenceError("source line range exceeds the file")
-            excerpt = "".join(lines[reference.start_line - 1:reference.end_line])
-            if len(excerpt.encode("utf-8")) > MAX_EXCERPT_BYTES:
-                raise SourceReferenceError("source excerpt exceeds the byte limit")
+            excerpt = _declaration_excerpt(
+                root, slice_, reference, submodule_path=submodule_path, cache=cache,
+            )
             entries.append({
                 "tier_id": tier_id,
                 "slice_id": slice_.id,
@@ -194,6 +206,82 @@ def capture_read_only_sources(
     if len(captured) > MAX_CONTEXT_BYTES:
         raise SourceReferenceError("source context exceeds the aggregate byte limit")
     return captured
+
+
+@dataclass(frozen=True)
+class SourceReferenceProblem:
+    """One reference error; slice fields are ``None`` for a candidate-wide error."""
+
+    message: str
+    tier_id: str | None = None
+    slice_id: str | None = None
+    reference_id: str | None = None
+    path: str | None = None
+
+
+def collect_read_only_source_errors(
+    dag: TierDAG,
+    *,
+    workspace_root: Path | None,
+    submodule_path: str | None = None,
+) -> tuple[SourceReferenceProblem, ...]:
+    """Locate every invalid declaration for planner feedback.
+
+    This only tells a planner where each declaration is wrong. Review context
+    comes from ``capture_read_only_sources`` alone, which stays fail-closed.
+    Candidate-wide errors (count, workspace, conflicting reference ID,
+    aggregate bytes) are reported once. A declaration is reported at its first
+    error. A declaration that fails path policy is never opened; other
+    declarations are still checked.
+    """
+    declarations = [
+        (tier.tier_id, slice_, reference)
+        for tier in dag.tiers
+        for slice_ in tier.slices
+        for reference in slice_.directive.read_only_references
+    ]
+    if len(declarations) > MAX_REFERENCES:
+        return (SourceReferenceProblem("candidate exceeds the source-reference count limit"),)
+    if not declarations:
+        return ()
+    if workspace_root is None:
+        return (SourceReferenceProblem("source references require an explicit workspace"),)
+    try:
+        root = workspace_root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return (SourceReferenceProblem("source workspace cannot be resolved"),)
+    problems: list[SourceReferenceProblem] = []
+    located: set[tuple[str, str, str]] = set()
+    identities: dict[str, dict[str, Any]] = {}
+    conflict = False
+    cache: dict[str, bytes] = {}
+    entries: list[dict[str, Any]] = []
+    for tier_id, slice_, reference in declarations:
+        declaration = asdict(reference)
+        if identities.setdefault(reference.reference_id, declaration) != declaration:
+            conflict = True
+        try:
+            excerpt = _declaration_excerpt(
+                root, slice_, reference, submodule_path=submodule_path, cache=cache,
+            )
+        except SourceReferenceError as exc:
+            key = (tier_id, slice_.id, reference.reference_id)
+            if key not in located:
+                located.add(key)
+                problems.append(SourceReferenceProblem(
+                    str(exc), tier_id, slice_.id, reference.reference_id, reference.path,
+                ))
+            continue
+        entries.append({"tier_id": tier_id, "slice_id": slice_.id, **declaration, "excerpt": excerpt})
+    if conflict:
+        problems.insert(0, SourceReferenceProblem("reference ID names conflicting source evidence"))
+    captured = json.dumps(
+        {"schema": "crucible.read-only-sources.v1", "references": entries},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    if len(captured) > MAX_CONTEXT_BYTES:
+        problems.append(SourceReferenceProblem("source context exceeds the aggregate byte limit"))
+    return tuple(problems)
 
 
 def source_context_provider(

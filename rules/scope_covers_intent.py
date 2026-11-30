@@ -47,7 +47,7 @@ failed slice remains a finding.
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from assay import Evidence, Finding, RuleContext, Spec
 
@@ -117,7 +117,15 @@ def _scope_omits_referenced_path_finding(
             "working tree inconsistent across slice boundaries."
         ),
         source="deterministic",
+        # The one path a correction of this slice may add to its write scope;
+        # a non-canonical spelling grants none and can only be removed.
+        targets=(referenced,) if _is_canonical(referenced) else (),
     )
+
+
+def _is_canonical(path: str) -> bool:
+    pure = PurePosixPath(path)
+    return pure.as_posix() == path and not {".", ".."} & set(pure.parts)
 
 
 def _verified_plan_created_paths(

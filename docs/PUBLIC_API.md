@@ -25,7 +25,10 @@ invocation an isolated Git checkout.
 `plan` CLI generation and `run_architect(planner_count=3, ...)` use
 three concurrent independent complete proposals by default. Supply an explicit
 positive finite total `budget_usd` when planning is needed. The budget covers
-all draft calls, adversarial evaluations, comparison, and any synthesis review.
+all draft calls, adversarial evaluations, comparison, draft corrections and any
+synthesis review.
+`max_draft_corrections` (0 or 1, default 1) is the one guarded correction a
+competing draft that fails only deterministic checks may get.
 `planner_count=1` selects the single-track refinement loop. SWE-bench and
 DeepSWE also default to three planners, with an explicit count of one available
 for diagnostics. Reusing a current accepted DAG does not launch a competition.

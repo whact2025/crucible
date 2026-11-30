@@ -185,6 +185,66 @@ def test_out_of_scope_real_path_fires_critical(tmp_path):
     assert f.source == "deterministic"
 
 
+def test_finding_targets_the_offending_path_so_a_correction_may_add_it(tmp_path):
+    """The typed correction guard lets a scope grow only by finding targets."""
+    from assay.primitives import candidate_correction_guard
+
+    (tmp_path / "src").mkdir()
+    for name in ("foo.cpp", "bar.h", "other.h"):
+        (tmp_path / "src" / name).write_text("")
+    spec = _spec(
+        intent="In src/foo.cpp, declare X; in src/bar.h, add Y.",
+        files_in_scope=["src/foo.cpp"],
+    )
+    findings = scope_covers_intent(spec, RuleContext(workspace_root=tmp_path))
+    assert [finding.targets for finding in findings] == [("src/bar.h",)]
+
+    def widened(*paths):
+        directive = spec.tier_dag.tiers[0].slices[0].directive
+        tier = replace(spec.tier_dag.tiers[0], slices=(Slice(
+            id="s",
+            directive=replace(
+                directive, files_in_scope=directive.files_in_scope + paths,
+            ),
+        ),))
+        return TierDAG(tiers=(tier,))
+
+    before = spec.tier_dag
+    assert candidate_correction_guard(
+        before=before, after=widened("src/bar.h"), findings=findings,
+    ) == ()
+    assert scope_covers_intent(
+        replace(spec, tier_dag=widened("src/bar.h")),
+        RuleContext(workspace_root=tmp_path),
+    ) == ()
+    # A path no finding names still cannot enter the scope.
+    assert [
+        violation.id
+        for violation in candidate_correction_guard(
+            before=before, after=widened("src/bar.h", "src/other.h"),
+            findings=findings,
+        )
+    ] == ["candidate_correction_scope_gain__s"]
+
+
+@pytest.mark.parametrize("token", ["src//bar.h", "src/./bar.h"])
+def test_a_non_canonical_path_token_names_no_target(tmp_path, token):
+    """Only a canonical spelling may become write scope; others are removed."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "foo.cpp").write_text("")
+    (tmp_path / "src" / "bar.h").write_text("")
+    spec = _spec(
+        intent=f"In src/foo.cpp, declare X; see {token} for Y.",
+        files_in_scope=["src/foo.cpp"],
+    )
+    findings = scope_covers_intent(spec, RuleContext(workspace_root=tmp_path))
+    assert [finding.category for finding in findings] == [
+        "scope_omits_referenced_path"
+    ]
+    assert token in findings[0].id
+    assert findings[0].targets == ()
+
+
 def test_context_only_label_requires_removing_explicit_path_token(tmp_path):
     """Read-only prose cannot suppress an explicit out-of-scope path."""
     context_path = "src/adaptix/_internal/name_style.py"

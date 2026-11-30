@@ -403,7 +403,8 @@ def test_repeated_name_under_a_real_same_named_directory_is_left_for_the_gate(
 
     assert not outcome.accepted
     assert outcome.status == "plan_competition_inconclusive"
-    assert len(pool.order) == 3  # Blocked before any paid review.
+    # Blocked before any paid review.
+    assert len(harness._uncorrected(pool.order)) == 3
     for row in report["candidates"]:
         assert row["status"] == "validate_blocked"
         found = _finding_ids(corpus, row)
@@ -420,7 +421,7 @@ def test_absolute_draft_scope_is_kept_for_the_gate(tmp_path, monkeypatch):
 
     assert not outcome.accepted
     assert outcome.status == "plan_competition_inconclusive"
-    assert len(pool.order) == 3
+    assert len(harness._uncorrected(pool.order)) == 3
     for row in report["candidates"]:
         assert row["status"] == "validate_blocked"
         prefix = f"scope_path_escape__{row['id']}__files_in_scope__"
@@ -455,7 +456,7 @@ def test_gates_judge_the_canonical_form_of_a_created_path(tmp_path, monkeypatch)
 
     assert not outcome.accepted
     assert outcome.status == "plan_competition_inconclusive"
-    assert len(pool.order) == 3
+    assert len(harness._uncorrected(pool.order)) == 3
     for row in report["candidates"]:
         assert row["status"] == "validate_blocked"
         assert (
@@ -513,11 +514,14 @@ def test_read_only_reference_gate_sees_canonical_write_scope(tmp_path, monkeypat
     assert outcome.accepted, (outcome.status, outcome.reason)
     assert _scope(outcome.spec.tier_dag) == (("src/thing.py",), ())
     for row in report["candidates"]:
-        assert "read_only_source_invalid" not in {
-            finding.category
+        findings = [
+            finding
             for ref in row["verdict_refs"]
             for finding in corpus.get_record(ref, as_type=Verdict).findings
-        }
+        ]
+        assert "read_only_source_invalid" not in {finding.category for finding in findings}
+        # Per-declaration ids carry the slice and reference id after this prefix.
+        assert not any(finding.id.startswith("read_only_source_invalid") for finding in findings)
 
 
 @pytest.mark.parametrize(
@@ -661,7 +665,7 @@ def test_all_drafts_with_empty_canonical_scope_end_inconclusive(
     assert [row["status"] for row in report["candidates"]] == [
         "invalid_candidate"
     ] * 3
-    assert len(pool.order) == 3
+    assert len(harness._uncorrected(pool.order)) == 3
 
 
 def test_empty_canonical_synthesis_scope_exhausts_the_bounded_response_repair(
@@ -781,6 +785,8 @@ def test_default_architect_publishes_canonical_synthesis(tmp_path, monkeypatch):
     assert architect.run_architect(
         spec=corpus.spec_dir, cwd=str(root), budget_usd=10,
         enable_source_tools=True,
+        # Without draft corrections, whose shares this budget leaves unspent.
+        max_draft_corrections=0,
     ) == 1
     published = corpus.latest_spec().tier_dag
     assert published is not None

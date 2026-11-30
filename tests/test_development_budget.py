@@ -859,7 +859,8 @@ def test_deepswe_competition_accounts_for_all_reviews_within_shared_authority(
 
     policy = _deepswe_development_budget_policy(12.0, planner_count=count)
     allocations = {item.role: item for item in policy.roles}
-    assert allocations["architect_planner"].max_calls == count
+    # Each draft makes one generation call and may get one guarded correction.
+    assert allocations["architect_planner"].max_calls == 2 * count
     assert allocations["architect_critic"].max_calls == critic_calls
     assert allocations["architect_judge"].max_calls == judge_calls
     assert allocations["architect_planner"].max_output_tokens >= 147_456
