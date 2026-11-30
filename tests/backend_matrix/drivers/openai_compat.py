@@ -624,7 +624,7 @@ class _GatewayDriver:
             if importlib.util.find_spec(module) is None:
                 raise MatrixSetupError(
                     f"kind {self.kind} needs the root environment's {module!r}; "
-                    "run `uv sync --frozen --group dev`"
+                    "run `uv sync --frozen --group dev --extra codex-app-server`"
                 )
 
     def overlay(self, column: Column, env: Mapping[str, str]) -> Mapping[str, str]:

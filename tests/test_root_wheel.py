@@ -193,3 +193,39 @@ def test_root_wheel_reproducibility_rejects_different_bytes(
 
     with pytest.raises(RootWheelError, match="bytes differ"):
         verify_reproducible_root_wheels(first, second, source_root=source)
+
+
+def test_app_server_sdk_is_pinned_in_its_named_extra_only() -> None:
+    configuration = tomllib.loads((_ROOT / "pyproject.toml").read_text())
+    project = configuration["project"]
+
+    assert project["optional-dependencies"]["codex-app-server"] == [
+        "codex-app-server-sdk==0.3.2"
+    ]
+    assert not [
+        requirement
+        for requirement in project["dependencies"]
+        if requirement.startswith("codex-app-server-sdk")
+    ]
+
+    lock = tomllib.loads((_ROOT / "uv.lock").read_text())
+    (root,) = [
+        package for package in lock["package"] if package["name"] == "crucible"
+    ]
+    assert "codex-app-server-sdk" not in {
+        dependency["name"] for dependency in root.get("dependencies", ())
+    }
+    assert root["optional-dependencies"]["codex-app-server"] == [
+        {"name": "codex-app-server-sdk"}
+    ]
+    assert [
+        requirement
+        for requirement in root["metadata"]["requires-dist"]
+        if requirement["name"] == "codex-app-server-sdk"
+    ] == [
+        {
+            "name": "codex-app-server-sdk",
+            "marker": "extra == 'codex-app-server'",
+            "specifier": "==0.3.2",
+        }
+    ]

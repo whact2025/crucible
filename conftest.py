@@ -38,7 +38,8 @@ def _require_tested_checkout_is_imported(
         "Crucible editable-install mismatch: pytest is collecting "
         f"{expected_root}, but `import crucible` resolves to {imported_display}. "
         "Create development worktrees as <unique-parent>/crucible (with Assay "
-        "at <unique-parent>/assay), run `uv sync` in that checkout, and retry."
+        "at <unique-parent>/assay), run `uv sync --extra codex-app-server` in "
+        "that checkout, and retry."
     )
 
 

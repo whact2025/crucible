@@ -13,7 +13,7 @@ selected task and inspect its evidence before increasing the cohort.
 
 | Requirement | What must be ready |
 |---|---|
-| Linux development environment | A non-root account with nonzero uid/gid, Python 3.12+, uv, Git, the current Crucible checkout, and its sibling Assay dependency. Run `uv sync` from Crucible. |
+| Linux development environment | A non-root account with nonzero uid/gid, Python 3.12+, uv, Git, the current Crucible checkout, and its sibling Assay dependency. Run `uv sync --extra codex-app-server` from Crucible; the extra installs `codex-app-server-sdk`, which the legacy app-server Codex route (the built-in route) needs and which is not installed by default. |
 | Container runtime | A reachable Linux Docker daemon, registry access to the suite images, and permission to create, inspect, execute, and remove managed containers. |
 | Runtime tools | The selected backend's authenticated CLI/session or environment credentials; independently locked workers when the selected route requires them. Contained test execution also needs `cc` and static-linking support to build its supervisor. |
 | Dataset | A local SWE-bench Verified JSON/JSONL file, or the complete DeepSWE tree with `tasks/manifest.json` and its task files. The workflow does not fetch the dataset. |

@@ -20,5 +20,14 @@ in its `.license` sidecars; the captured kea and pest test output in
 keeps kea's and pest's in the same way. The Whact notices do not replace
 those upstream notices or license third-party dependencies.
 
+The third-party library `codex-app-server-sdk` (pinned at 0.3.2) is not a base
+dependency. It is installed only with the optional extra `codex-app-server`,
+which is not installed by default. Among the shipped modules, only the legacy
+app-server Codex route (`backends/codex.py`) imports it; that route's tests also
+import it. The built-in route and the Codex routes that use that transport need
+the extra; the official SDK Codex transport does not. The library's package
+metadata states the license classifier `License :: OSI Approved :: GNU Affero
+General Public License v3`.
+
 The root distribution and each isolated worker distribution include the MIT
 license text. Assay is maintained at [Whact's repository](https://github.com/whact2025/assay).

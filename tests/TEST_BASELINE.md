@@ -59,7 +59,10 @@ test returns.
 
 The root pytest bootstrap verifies that `import crucible` resolves to the
 checkout being tested. Use worktrees shaped `<unique-parent>/crucible` with
-Assay as its sibling, and install that checkout's development environment.
+Assay as its sibling, and install that checkout's development environment
+with the legacy Codex route's extra, as CI does:
+`uv sync --frozen --group dev --extra codex-app-server`. The tests of that
+route import its SDK, which the extra installs.
 Testing another editable checkout is invalid evidence.
 
 ## Backend conformance matrix

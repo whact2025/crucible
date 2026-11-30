@@ -32,13 +32,21 @@ and Assay as siblings because the development dependency is an editable path:
 git clone https://github.com/whact2025/assay.git assay
 git clone https://github.com/whact2025/crucible.git crucible
 cd crucible
-uv sync
+uv sync --extra codex-app-server
 bash .claude/skills/_shared/bin/install.sh
 ```
 
 The built-in route uses the `codex` backend, model `gpt-6-astra`, and `max`
-reasoning. Install the system Codex CLI and authenticate its session before
-running a model-backed workflow. Claude routes use a system `claude` CLI.
+reasoning, over the legacy app-server transport. That transport's library,
+`codex-app-server-sdk`, is in the optional extra `codex-app-server`, which a
+plain `uv sync` does not install; the command above installs it. `uv sync` is
+exact: a later `uv sync` without the extra removes the library again, and
+`uv run` does not add it. Without the library, binding that route fails with a
+configuration error that names the extra.
+The library's package metadata states the GNU Affero General Public License
+v3 (see [LICENSING.md](LICENSING.md)). Install the system Codex CLI and
+authenticate its session before running a model-backed workflow. Claude
+routes use a system `claude` CLI.
 The installer makes the same four operator skills available in Codex and
 Claude Code across your projects. It links to this checkout, so keep the
 checkout available. Start a new agent session if the skills do not appear.

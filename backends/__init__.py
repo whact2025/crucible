@@ -9,7 +9,9 @@ their transport integration, and workflow-level routing.
 
 Public surface:
 - ``claude.ClaudeBackend`` — wraps the claude-agent-sdk
-- ``codex.CodexBackend`` — wraps the codex-app-server-sdk
+- ``codex.CodexBackend`` — wraps the codex-app-server-sdk, installed by the
+  optional extra ``codex-app-server`` (not installed by default); binding it
+  without that extra raises ``codex.CodexAppServerExtraMissingError``
 - ``codex_official.OfficialCodexBackend`` — optional exact-locked official
   OpenAI SDK transport behind the Codex route rollback switch
 - ``deepseek.DeepSeekBackend`` — exact project-locked native DeepSeek
