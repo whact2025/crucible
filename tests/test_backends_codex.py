@@ -8407,3 +8407,103 @@ def test_workflow_external_transport_retry_never_falls_back_fresh(
     assert result.conversation is not None
     assert result.conversation.state == "active"
     assert result.conversation.opaque_id == "thread-existing"
+
+
+def test_legacy_route_without_app_server_extra_is_refused_at_bind(
+    monkeypatch,
+    tmp_path,
+):
+    """Binding the legacy route without its SDK fails closed, naming the extra.
+
+    The refusal comes from the constructor, before a vendor tool is probed or
+    started, and the factory never substitutes the official transport.
+    """
+    from crucible import backends
+    from crucible.backends.codex import CodexAppServerExtraMissingError
+
+    monkeypatch.setitem(sys.modules, "codex_app_server_sdk", None)
+
+    def _no_process(*_args, **_kwargs):
+        raise AssertionError("a process was started while binding the route")
+
+    def _no_fallback(**_kwargs):
+        raise AssertionError("the official transport was bound instead")
+
+    def _no_cli_probe(*_args, **_kwargs):
+        raise AssertionError("the vendor CLI was probed while binding the route")
+
+    monkeypatch.setattr(subprocess, "Popen", _no_process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_process)
+    monkeypatch.setattr(backends, "OfficialCodexBackend", _no_fallback)
+    monkeypatch.setattr(
+        codex_mod, "_resolve_native_codex_executable", _no_cli_probe
+    )
+
+    with pytest.raises(CodexAppServerExtraMissingError) as caught:
+        backends.resolve("codex", cwd=str(tmp_path))
+    assert isinstance(caught.value, ValueError)
+    assert "codex-app-server" in str(caught.value)
+    assert "codex-app-server-sdk" in str(caught.value)
+
+    with pytest.raises(CodexAppServerExtraMissingError):
+        backends.resolve(
+            "codex",
+            cwd=str(tmp_path),
+            transport="legacy_app_server",
+            model=sorted(codex_mod._CODEX_CHATGPT_SESSION_MODELS)[0],
+            credential_source=CODEX_CHATGPT_CREDENTIAL_SOURCE,
+            cli_path=str(tmp_path / "codex"),
+        )
+
+
+def test_app_server_sdk_check_refuses_a_module_that_is_not_installed(monkeypatch):
+    """With no ``sys.modules`` entry the check asks for the spec and refuses."""
+    from crucible.backends.codex import CodexAppServerExtraMissingError
+
+    monkeypatch.delitem(sys.modules, "codex_app_server_sdk", raising=False)
+    real_find_spec = codex_mod.importlib.util.find_spec
+    asked: list[str] = []
+
+    def _not_installed(name, *args, **kwargs):
+        if name == "codex_app_server_sdk":
+            asked.append(name)
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(codex_mod.importlib.util, "find_spec", _not_installed)
+
+    with pytest.raises(CodexAppServerExtraMissingError) as caught:
+        codex_mod._require_app_server_sdk()
+    assert asked == ["codex_app_server_sdk"]
+    assert "codex-app-server" in str(caught.value)
+
+
+def test_crucible_imports_without_app_server_extra_and_refuses_legacy_route():
+    """A fresh interpreter without the SDK imports crucible and is refused."""
+    script = "\n".join(
+        (
+            "import sys",
+            "sys.modules['codex_app_server_sdk'] = None",
+            "import crucible",
+            "import crucible.backends",
+            "import crucible.workflows.__main__",
+            "from crucible.backends.codex import CodexAppServerExtraMissingError",
+            "try:",
+            "    crucible.backends.resolve('codex')",
+            "except CodexAppServerExtraMissingError as exc:",
+            "    print('refused:', exc)",
+            "else:",
+            "    raise SystemExit('the legacy route was bound')",
+        )
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.startswith("refused:")
+    assert "codex-app-server" in completed.stdout

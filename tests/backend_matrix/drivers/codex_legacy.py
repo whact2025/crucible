@@ -845,7 +845,7 @@ class CodexLegacyDriver:
         if importlib.util.find_spec(_SDK_MODULE) is None:
             raise MatrixSetupError(
                 f"kind {self.kind} needs the root environment's {_SDK_MODULE!r}; "
-                "run `uv sync --frozen --group dev`"
+                "run `uv sync --frozen --group dev --extra codex-app-server`"
             )
         if len(sys.executable) > _MAX_INTERPRETER_LINE:
             raise MatrixSetupError(

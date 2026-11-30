@@ -691,7 +691,6 @@ dependencies = [
     { name = "anyio" },
     { name = "assay" },
     { name = "claude-agent-sdk" },
-    { name = "codex-app-server-sdk" },
     { name = "datasets" },
     { name = "gitpython" },
     { name = "h2" },
@@ -706,6 +705,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+codex-app-server = [
+    { name = "codex-app-server-sdk" },
+]
 dev = [
     { name = "cyclonedx-bom" },
     { name = "mypy" },
@@ -739,7 +741,7 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "assay", editable = "../assay" },
     { name = "claude-agent-sdk", specifier = "==0.2.121" },
-    { name = "codex-app-server-sdk", specifier = "==0.3.2" },
+    { name = "codex-app-server-sdk", marker = "extra == 'codex-app-server'", specifier = "==0.3.2" },
     { name = "cyclonedx-bom", marker = "extra == 'dev'", specifier = ">=7.3.1" },
     { name = "datasets", specifier = ">=5.0.1" },
     { name = "gitpython", specifier = ">=3.1.62" },
@@ -761,7 +763,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.52.4" },
     { name = "websockets", specifier = ">=16.0,<17.0" },
 ]
-provides-extras = ["local", "dev"]
+provides-extras = ["codex-app-server", "local", "dev"]
 
 [package.metadata.requires-dev]
 dev = [

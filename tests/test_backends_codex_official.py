@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import signal
+import sys
 import time
 from dataclasses import replace
 
@@ -112,6 +113,38 @@ def test_resolve_keeps_legacy_default_and_requires_explicit_official_switch(
 
     with pytest.raises(ValueError, match="codex transport"):
         resolve("codex", transport="automatic_fallback")
+
+
+def test_official_transport_binds_without_app_server_extra(
+    tmp_path,
+    monkeypatch,
+):
+    """Only the legacy transport needs codex-app-server-sdk at bind time."""
+    from crucible.backends.codex import CodexAppServerExtraMissingError
+
+    monkeypatch.setitem(sys.modules, "codex_app_server_sdk", None)
+
+    official = resolve(
+        "codex",
+        cwd=str(tmp_path),
+        capability="text",
+        native_shell=False,
+        transport="official_sdk",
+        worker_python=tmp_path / "worker-python",
+    )
+    try:
+        assert isinstance(official, OfficialCodexBackend)
+        assert official.transport == "official_sdk"
+    finally:
+        official.close()
+
+    with pytest.raises(CodexAppServerExtraMissingError):
+        resolve(
+            "codex",
+            cwd=str(tmp_path),
+            capability="text",
+            native_shell=False,
+        )
 
 
 def test_routing_schema_rejects_unknown_codex_transport(

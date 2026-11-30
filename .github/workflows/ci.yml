@@ -65,7 +65,7 @@ jobs:
             crucible/uv.lock
             crucible/backends/*_worker/uv.lock
       - name: Install locked dependencies
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --extra codex-app-server
       - name: Ruff baseline and source correctness checks
         run: |
           uv run --frozen ruff check .
@@ -96,7 +96,7 @@ jobs:
           uv run --frozen crucible deepswe --help
       - name: Audit root dependencies
         run: |
-          uv export --frozen --group dev --no-emit-project --no-emit-package assay --no-hashes --output-file "${RUNNER_TEMP}/requirements.txt"
+          uv export --frozen --group dev --extra codex-app-server --no-emit-project --no-emit-package assay --no-hashes --output-file "${RUNNER_TEMP}/requirements.txt"
           uv run --frozen pip-audit --strict --requirement "${RUNNER_TEMP}/requirements.txt"
       - name: Audit isolated Codex and DeepSeek workers
         run: |
@@ -173,7 +173,7 @@ jobs:
             crucible/uv.lock
             crucible/backends/*_worker/uv.lock
       - name: Install locked dependencies
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --extra codex-app-server
       - name: Install the locked DeepSeek worker environment
         run: uv sync --frozen --reinstall --link-mode copy --project backends/deepseek_worker
       - name: Install the locked Kimi worker environment
@@ -235,7 +235,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: crucible/uv.lock
       - name: Install locked coverage tooling
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --extra codex-app-server
       - name: Download every shard's evidence
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -305,7 +305,7 @@ jobs:
           version: "0.11.11"
       - name: Install locked dependencies
         working-directory: crucible
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --extra codex-app-server
       - name: Exercise real container boundaries
         working-directory: crucible
         run: uv run --frozen python -m pytest -q -m live_docker --maxfail=1 tests/test_swebench_instance_container_live.py tests/test_workflows_deepswe.py

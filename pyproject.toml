@@ -44,15 +44,18 @@ dependencies = [
     "mcp==1.30.0",
     "uvicorn>=0.52.4",
     "websockets>=16.0,<17.0",
-    # Codex is Crucible's built-in backend, so its transport SDK is part of
-    # the base runtime. A system ``codex`` CLI and ``codex login`` state are
-    # still operational prerequisites.
-    # Exact-bound to the reviewed app-server transport. A lock refresh must
-    # not silently substitute an unqualified implementation.
-    "codex-app-server-sdk==0.3.2",
 ]
 
 [project.optional-dependencies]
+# Transport SDK of the legacy app-server Codex route (backends/codex.py), the
+# only shipped module that imports it; that route's tests also import it.
+# Not installed by default: install this extra to use that route, which the
+# built-in routing selects. A system ``codex`` CLI and ``codex login`` state
+# are still operational prerequisites.
+# Exact-bound to the reviewed app-server transport. A lock refresh must
+# not silently substitute an unqualified implementation.
+codex-app-server = ["codex-app-server-sdk==0.3.2"]
+
 # Named install extra for the OpenAI-compatible adapter used with vLLM,
 # llama.cpp, Ollama, TGI, lm-studio, and hosted gateways. ``openai`` is also a
 # base dependency because that adapter is part of the supported core surface.

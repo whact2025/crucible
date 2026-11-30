@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
+import importlib.util
 import json
 import logging
 import math
@@ -106,6 +107,36 @@ _CODEX_CLI_VERSION_RE = re.compile(r"codex-cli ([0-9]+\.[0-9]+\.[0-9]+)\n")
 
 class CodexSessionIdentityError(RuntimeError):
     """The local CLI does not match the reviewed ChatGPT-session route."""
+
+
+_APP_SERVER_SDK_MODULE = "codex_app_server_sdk"
+_APP_SERVER_EXTRA = "codex-app-server"
+
+
+class CodexAppServerExtraMissingError(ValueError):
+    """The legacy app-server route is bound without its optional extra."""
+
+
+def _require_app_server_sdk() -> None:
+    """Refuse to bind the legacy route when its transport SDK is absent.
+
+    The SDK is an optional extra, imported lazily by this module only. The
+    check finds the module without importing it, so it starts no process and
+    contacts no provider; a stand-in already in ``sys.modules`` counts.
+    """
+
+    if _APP_SERVER_SDK_MODULE in sys.modules:
+        present = sys.modules[_APP_SERVER_SDK_MODULE] is not None
+    else:
+        present = importlib.util.find_spec(_APP_SERVER_SDK_MODULE) is not None
+    if not present:
+        raise CodexAppServerExtraMissingError(
+            "the legacy app-server Codex route (transport 'legacy_app_server') "
+            "needs codex-app-server-sdk, which is not installed by default; "
+            f"install the optional extra {_APP_SERVER_EXTRA!r} "
+            f"(`uv sync --extra {_APP_SERVER_EXTRA}`). The route is not "
+            "replaced by another transport."
+        )
 
 
 @dataclass(frozen=True)
@@ -4143,6 +4174,8 @@ class CodexBackend:
         cli_path: str | None = None,
         timeout_seconds: float = 2700.0,
     ) -> None:
+        if self.transport == "legacy_app_server":
+            _require_app_server_sdk()
         from .capabilities import normalize_capability
 
         self.capability = normalize_capability(capability)
@@ -6778,4 +6811,4 @@ async def _deny_approval(request: Any) -> str:
     return "decline"
 
 
-__all__ = ["CodexBackend"]
+__all__ = ["CodexAppServerExtraMissingError", "CodexBackend"]
