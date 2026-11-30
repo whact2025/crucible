@@ -8,9 +8,9 @@ adversarial review into bounded workflows with durable execution evidence.
 SWE-bench Verified and DeepSWE adapters evaluate solutions against their
 separate dataset, authoring, submission, and verifier contracts.
 
-The fourteen public commands are goal, plan, validate, implement, breach,
-review, handoff, tier, architect, reconcile, journal_recover, swebench,
-deepswe, and backend_config_bind_deepseek. Both ``crucible`` and
+The fifteen public commands are goal, plan, validate, implement, breach,
+review, handoff, tier, architect, reconcile, journal_recover, recover_plan,
+swebench, deepswe, and backend_config_bind_deepseek. Both ``crucible`` and
 ``python -m crucible`` discover these commands under ``crucible.workflows``.
 
 Layer map:

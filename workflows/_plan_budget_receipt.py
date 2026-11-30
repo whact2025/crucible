@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import subprocess
 from dataclasses import dataclass, replace
@@ -80,7 +81,10 @@ class Receipt:
             if key.endswith("_commit"):
                 require(re.fullmatch("[0-9a-f]{40}", value), f"invalid {key}")
             if key.endswith("_usd"):
-                require(re.fullmatch(r"(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?", value),
+                # The accepted charge restates the recorded float total exactly as
+                # Python writes it, which can need up to 17 fractional digits.
+                digits = 17 if key == "accepted_actual_usd" else 6
+                require(re.fullmatch(r"(0|[1-9][0-9]{0,8})(\.[0-9]{1,%d})?" % digits, value),
                         f"invalid {key} amount")
         require(re.fullmatch("sha256:[0-9a-f]{64}", receipt.mandate), "invalid mandate")
         require(re.fullmatch("[0-9]{8}T[0-9]{6}Z_plan_[0-9a-f]{8}", receipt.source_run),
@@ -161,6 +165,9 @@ def original_plan(corpus: Corpus, receipt: Receipt, cwd: Path) -> OriginalPlan:
         ("cost_complete", "terminal_complete", "token_usage_complete", "trace_complete"), True),
         "incomplete original execution")
     for cost in (summary["usage"]["cost_usd"], result["cost_usd"], outcome["cost_usd"]):
+        # Only a finite JSON number is a recorded charge; anything else is refused
+        # before the exact decimal comparison.
+        require(type(cost) in (int, float) and math.isfinite(cost), "invalid original charge")
         require(Decimal(str(cost)) == Decimal(receipt.accepted_actual_usd), "original charge mismatch")
 
     provenance = manifest["provenance"]
