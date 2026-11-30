@@ -6,8 +6,11 @@
 # retains Crucible's built-in Codex default.
 #
 # Every DeepSWE comparison role explicitly pins the same GLM-5.3 route, and
-# `expected_served_model` rejects response-identity drift. On 2026-11-18 the
-# hub listed this id and answered one-line requests for it through
+# `expected_served_model` rejects response-identity drift. The one setting a
+# role adds to the default: architect_critic and architect_judge (the plan
+# comparison runs as the Judge) set `extra.max_tokens: 32768`, see the note
+# on those roles. On 2026-11-18 the hub listed this id and answered one-line
+# requests for it through
 # `OpenAIBackend` under this model name (text, a strict `json_schema`
 # response, a tool loop with the constrained finalization, a required write
 # turn). That is a transport observation, not a qualification: the route
@@ -40,18 +43,29 @@ roles:
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
     feature_admission: diagnostic
+  # Plan reviewers: this adapter caps every reply at 16384 output tokens unless
+  # max_tokens is set. On this route one Judge reply and two comparison
+  # replies have used the whole 16384, the comparison replies with no text.
+  # Judge and Critic get 32768, the per-call size that DeepSWE's development
+  # budget already assumes for review calls. An arm difference: the Claude and
+  # Codex routes set no output limit. Planner and forced finalization calls
+  # keep 16384.
   architect_critic:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
     feature_admission: diagnostic
+    extra:
+      max_tokens: 32768
   architect_judge:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
     feature_admission: diagnostic
+    extra:
+      max_tokens: 32768
   implementer:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}

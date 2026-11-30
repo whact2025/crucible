@@ -144,14 +144,17 @@ class PlannerDraftFinalization:
     Set for one call with :func:`planner_draft_finalization`; every other
     call, and so every reviewer and other schema-bound role, is unchanged.
     When the tool loop ends naturally (not at the length limit) with text that
-    ``accepts`` (the caller's own decoder) takes, that text is the answer and
-    no forced call is made. Otherwise the forced call runs as without the
-    opt-in, and ``record_forced`` receives the text the model ended with and
-    the forced reply's text (``None`` when no reply came back). The turn-limit
+    ``accepts`` (the caller's own decoder) takes, the text ``accepts`` hands
+    back is the answer (the transcript keeps the text as written) and no
+    forced call is made; ``accepts`` returns ``None`` to refuse, and anything
+    that is not a non-empty string, ``True`` included, is a refusal too.
+    Otherwise the forced call runs as without the opt-in, and
+    ``record_forced`` receives the text the model ended with and the forced
+    reply's text (``None`` when no reply came back). The turn-limit
     finalization is recorded the same way.
     """
 
-    accepts: Callable[[str], bool]
+    accepts: Callable[[str], str | None]
     record_forced: Callable[[str, str | None], None]
 
 
@@ -173,13 +176,17 @@ def planner_draft_finalization(
         _PLANNER_DRAFT_FINALIZATION.reset(token)
 
 
-def _draft_accepts(opt_in: PlannerDraftFinalization, text: str) -> bool:
-    """Whether an opted-in draft keeps ``text``; a failing check forces as today."""
+def _draft_accepts(opt_in: PlannerDraftFinalization, text: str) -> str | None:
+    """The text an opted-in draft keeps for ``text``, or ``None`` to force.
+
+    Only a non-empty string is kept; a failing check forces as today.
+    """
 
     try:
-        return bool(opt_in.accepts(text))
+        kept = opt_in.accepts(text)
     except Exception:  # noqa: BLE001 - the opt-in never fails the call
-        return False
+        return None
+    return kept if isinstance(kept, str) and kept else None
 
 
 def _record_forced_draft(
@@ -1658,17 +1665,22 @@ class OpenAIBackend:
                 # therefore run without the response schema.  Once exploration
                 # ends naturally, make one no-tools completion that turns the
                 # draft into the schema-constrained final response (an
-                # opted-in planner draft whose text already decodes skips it).
+                # opted-in planner draft whose check hands back a text to
+                # keep, the text as written or the body of its one whole json
+                # fence, skips it).
                 if invocation.response_schema is not None:
                     draft_opt_in = _PLANNER_DRAFT_FINALIZATION.get()
-                    if (
-                        draft_opt_in is not None
+                    kept = (
+                        _draft_accepts(draft_opt_in, text)
+                        if draft_opt_in is not None
                         and stop_reason == "end_turn"
                         and text
-                        and _draft_accepts(draft_opt_in, text)
-                    ):
+                        else None
+                    )
+                    if kept is not None:
                         # An opted-in planner draft ended with text its own
-                        # decoder accepts; ``final_text`` already holds it.
+                        # decoder accepts; the answer is the text it keeps.
+                        final_text = kept
                         break
                     final_messages = messages + [
                         _assistant_text_message(msg, text),

@@ -3696,7 +3696,7 @@ def _digest(requests):
 
 def _draft_opt_in(accepted, records):
     return openai_compat.PlannerDraftFinalization(
-        accepts=lambda text: text in accepted,
+        accepts=lambda text: text if text in accepted else None,
         record_forced=lambda natural, forced: records.append((natural, forced)),
     )
 
@@ -3763,6 +3763,49 @@ def test_planner_draft_opt_in_keeps_a_natural_end_draft_that_decodes():
     assert result.completeness.token_usage_complete is True
     assert records == []
     assert openai_compat._PLANNER_DRAFT_FINALIZATION.get() is None
+
+
+def test_planner_draft_opt_in_returns_the_text_its_check_hands_back():
+    # The check may keep less than the model wrote (an unwrapped body): the
+    # answer is the text it hands back, the transcript keeps what was written.
+    written = '```json\n{"answer":"natural"}\n```'
+    records = []
+    result, requests = _recorded_requests(
+        [_tool_round(), _stub_response(written)],
+        opt_in=openai_compat.PlannerDraftFinalization(
+            accepts=lambda text: '{"answer":"natural"}' if text == written else None,
+            record_forced=lambda natural, forced: records.append((natural, forced)),
+        ),
+    )
+
+    assert len(requests) == 2
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == '{"answer":"natural"}'
+    assert [message.content for message in result.transcript][-1] == written
+    assert records == []
+
+
+@pytest.mark.parametrize("kept", [True, "", 1])
+def test_a_planner_draft_check_that_hands_back_no_text_forces_as_today(kept):
+    script = [
+        _tool_round(),
+        _stub_response('{"answer":"natural"}'),
+        _stub_response('{"answer":"final"}'),
+    ]
+    _plain, today = _recorded_requests(copy.deepcopy(script))
+    records = []
+    result, requests = _recorded_requests(
+        script,
+        opt_in=openai_compat.PlannerDraftFinalization(
+            accepts=lambda _text: kept,
+            record_forced=lambda natural, forced: records.append((natural, forced)),
+        ),
+    )
+
+    assert requests == today
+    assert result.final_message == '{"answer":"final"}'
+    assert records == [('{"answer":"natural"}', '{"answer":"final"}')]
 
 
 def test_planner_draft_opt_in_forces_as_today_when_the_draft_does_not_decode():
@@ -3854,6 +3897,7 @@ def test_a_draft_nested_too_deep_to_read_is_forced_and_recorded_without_ids(tmp_
     assert result.final_message == '{"answer":"final"}'
     assert record == {
         "natural_end_kept": False,
+        "natural_end_unwrapped": False,
         "forced_calls": [
             {
                 "natural_slice_ids": None,

@@ -59,7 +59,8 @@ from tests.test_backends_openai_compat import _StubToolSet, _stub_response, _too
 KEPT = "plan_competition_inconclusive"
 NO_CANDIDATE = "no independently reviewed candidate was selected"
 ABSTAINED = "comparison selected no acceptable plan"
-SELECTOR_LOST = "selector review failed or its accounting is incomplete"
+SELECTOR_LOST = "selector review failed"
+SELECTOR_UNACCOUNTED = "selector accounting is incomplete"
 BUNDLE_REFUSED = "candidate evidence is invalid: "
 
 DRAFTS = ("plan_1", "plan_2", "plan_3")
@@ -803,6 +804,29 @@ def test_every_candidate_ruled_against_stays_judged_without_a_comparison_answer(
         f"the comparison gave no answer ({status}); {SELECTOR_LOST}",
         calls,
     )
+    assert accepted.report["comparison"]["error"] == SELECTOR_LOST
+
+
+def _unaccounted(result):
+    """A valid comparison answer whose cost the provider did not prove."""
+    return replace(
+        result,
+        completeness=replace(result.completeness, cost_complete=False),
+        pricing_evidence=replace(result.pricing_evidence, complete=False),
+    )
+
+
+def test_a_selector_answer_without_complete_accounting_is_named_as_such(
+    tmp_path, monkeypatch,
+):
+    # The answer itself is valid; only its accounting is incomplete, and the
+    # selector's error says so, apart from a failed selector review.
+    run = _compete(tmp_path, monkeypatch, faults={"comparison": _unaccounted})
+
+    assert run.report["comparison"]["error"] == SELECTOR_UNACCOUNTED
+    assert run.report["comparison"]["mode"] == "none"
+    assert run.outcome.accepted is False
+    assert run.corpus.latest_spec() == run.spec
 
 
 # --- a cancel request in a window without a typed stop ------------------------------
