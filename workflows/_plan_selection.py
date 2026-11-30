@@ -423,8 +423,10 @@ def select_plan_candidate(
     response = None
     if candidates and evidence_error is None:
         try:
-            if is_review_infrastructure_failure(verdict) or verdict.accounting_debt:
-                raise ValueError("selector review failed or its accounting is incomplete")
+            if is_review_infrastructure_failure(verdict):
+                raise ValueError("selector review failed")
+            if verdict.accounting_debt:
+                raise ValueError("selector accounting is incomplete")
             completeness = verdict.execution_completeness
             if completeness is None or not (
                 completeness.token_usage_complete and completeness.cost_complete

@@ -357,12 +357,17 @@ def _finalize(mode, opt_in, text):
     if mode is None:
         return
     if mode == "keep":
-        assert opt_in.accepts(text)
+        assert opt_in.accepts(text) == text
+        return
+    if mode == "unwrap":
+        # The natural end is the plan in one whole json fence: its body is
+        # kept, and the adapter returns that body as the draft's answer.
+        assert opt_in.accepts(" \n```json\n" + text + "\n```\n") == text
         return
     if mode == "deep":
         # A degenerate natural end nested too deep for any JSON reader.
         natural = "[" * 30000 + "]" * 30000
-        assert not opt_in.accepts(natural)
+        assert opt_in.accepts(natural) is None
         opt_in.record_forced(natural, text)
         return
     payload = json.loads(text)
@@ -385,9 +390,9 @@ def _finalize(mode, opt_in, text):
         payload["tiers"].append(
             {"tier_id": "t1", "depends_on": ["t0"], "slices": [extra]}
         )
-    natural = "```json\n" + json.dumps(payload) + "\n```"
-    # The competition decoder handles a fence as it does in the final reply.
-    assert not opt_in.accepts(natural)
+    natural = "The plan follows.\n```json\n" + json.dumps(payload) + "\n```"
+    # Prose outside the fence: neither the decoder nor the unwrap keeps it.
+    assert opt_in.accepts(natural) is None
     opt_in.record_forced(natural, text)
 
 
@@ -481,6 +486,7 @@ def test_only_planner_drafts_opt_in_to_keeping_their_natural_end(tmp_path):
         "finalization" not in row and "draft_notes" not in row
         for row in report["candidates"]
     )
+    assert report["natural_end_unwrap_count"] == 0
     assert all(
         PLANNER_DRAFT_NOTES_FIELD not in invocation.user
         for backend in pool.backends
@@ -499,6 +505,7 @@ def test_forced_finalization_slice_ids_are_recorded_and_a_loss_reaches_review(
     rows = {row["id"]: row for row in report["candidates"]}
     assert rows["plan_1"]["finalization"] == {
         "natural_end_kept": False,
+        "natural_end_unwrapped": False,
         "forced_calls": [
             {
                 "natural_slice_ids": ["plan_1", "lost_one"],
@@ -517,6 +524,7 @@ def test_forced_finalization_slice_ids_are_recorded_and_a_loss_reaches_review(
     ]
     assert rows["plan_2"]["finalization"] == {
         "natural_end_kept": False,
+        "natural_end_unwrapped": False,
         "forced_calls": [
             {
                 "natural_slice_ids": ["plan_2"],
@@ -528,8 +536,10 @@ def test_forced_finalization_slice_ids_are_recorded_and_a_loss_reaches_review(
     }
     assert rows["plan_3"]["finalization"] == {
         "natural_end_kept": True,
+        "natural_end_unwrapped": False,
         "forced_calls": [],
     }
+    assert report["natural_end_unwrap_count"] == 0
     assert "draft_notes" not in rows["plan_2"] and "draft_notes" not in rows["plan_3"]
     field = "context:" + PLANNER_DRAFT_NOTES_FIELD
     for backend in pool.backends:
@@ -540,6 +550,101 @@ def test_forced_finalization_slice_ids_are_recorded_and_a_loss_reaches_review(
                 assert "lost_one" in json.dumps(frames[field])
             else:
                 assert field not in frames
+
+
+def test_an_unwrapped_natural_end_is_recorded_with_its_as_written_text(tmp_path):
+    pool, _, corpus, _, outcome, report = _run(
+        tmp_path, finalize={"plan_1": "unwrap", "plan_2": "unwrap", "plan_3": "keep"}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert report["natural_end_unwrap_count"] == 2
+    for name in ("plan_1", "plan_2"):
+        body = pool.drafts[name]
+        written = " \n```json\n" + body + "\n```\n"
+        record = rows[name]["finalization"]
+        as_written = corpus.get_artifact(record["natural_end_as_written_ref"])
+        assert as_written == written.encode()
+        assert record == {
+            "natural_end_kept": True,
+            "natural_end_unwrapped": True,
+            "natural_end_chars_outside": len(written) - len(body),
+            "natural_end_as_written_sha256": "sha256:"
+            + hashlib.sha256(written.encode()).hexdigest(),
+            "natural_end_body_sha256": "sha256:"
+            + hashlib.sha256(body.encode()).hexdigest(),
+            "natural_end_as_written_ref": record["natural_end_as_written_ref"],
+            "forced_calls": [],
+        }
+        # raw_ref is the unwrapped body, the text the draft is decoded from.
+        assert corpus.get_artifact(rows[name]["raw_ref"]) == body.encode()
+        assert "draft_notes" not in rows[name]
+    assert rows["plan_3"]["finalization"]["natural_end_unwrapped"] is False
+    assert "natural_end_as_written_ref" not in rows["plan_3"]["finalization"]
+
+
+def _fenced_plan_forms():
+    body = _serialize_tier_dag(_dag("plan_1")).decode()
+    payload = json.loads(body)
+    payload["tiers"][0]["slices"][0]["slice_id"] = payload["tiers"][0]["slices"][0].pop(
+        "id"
+    )
+    return body, {
+        "prose_outside": "Here is the plan.\n```json\n" + body + "\n```",
+        "prose_after": "```json\n" + body + "\n```\nDone.",
+        "two_fences": "```json\n" + body + "\n```\n\n```json\n" + body + "\n```",
+        "upper_case_tag": "```JSON\n" + body + "\n```",
+        "untagged": "```\n" + body + "\n```",
+        "other_tag": "```jsonc\n" + body + "\n```",
+        "one_line": "```json" + body + "```",
+        "no_newline_before_close": "```json\n" + body + "```",
+        "inner_fence_line": "```json\n" + body + "\n```text\n```",
+        "truncated": "```json\n" + body[: len(body) // 2],
+        "truncated_close": "```json\n" + body[: len(body) // 2] + "\n```",
+        "crlf_after_tag": "```json\r\n" + body + "\n```",
+        "slice_id_body": "```json\n" + json.dumps(payload) + "\n```",
+        # Only ASCII whitespace may stand outside the fence.
+        "no_break_space_outside": "\u00a0```json\n" + body + "\n```",
+        "byte_order_mark_outside": "\ufeff```json\n" + body + "\n```",
+        "line_separator_after": "```json\n" + body + "\n```\u2028",
+    }
+
+
+def test_only_one_whole_json_fence_is_unwrapped(tmp_path):
+    _, root, _, spec = _repo(tmp_path)
+    body, refused = _fenced_plan_forms()
+
+    for form, text in refused.items():
+        record = {}
+        accepts = competition._draft_finalization(spec, root, record).accepts
+        assert accepts(text) is None, form
+        assert record["natural_end_kept"] is False, form
+        assert record["natural_end_unwrapped"] is False, form
+    for text in (
+        "```json\n" + body + "\n```",
+        "```json   \n" + body + "\n```",
+        "\n\t ```json\n" + body + "\n```  \n",
+    ):
+        record = {}
+        assert competition._draft_finalization(spec, root, record).accepts(text) == body
+        assert record["natural_end_unwrapped"] is True
+        assert record["natural_end_chars_outside"] == len(text) - len(body)
+
+
+def test_the_strict_decoders_refuse_a_fenced_text(tmp_path):
+    from crucible.workflows._plan_selection import _decode_authored_dag
+
+    _, root, _, spec = _repo(tmp_path)
+    body = _serialize_tier_dag(_dag("plan_1")).decode()
+    fenced = ("```json\n" + body + "\n```").encode()
+    # The forced, correction and synthesis replies and the final answer are
+    # decoded here, a --review-candidate file by the strict review decoder.
+    with pytest.raises(ValueError):
+        _decode_authored_dag(fenced, spec, str(root))
+    with pytest.raises(ValueError):
+        plan._decode_review_candidate(fenced)
+    assert _decode_authored_dag(body.encode(), spec, str(root)) == _dag("plan_1")
 
 
 def test_a_reference_the_forced_reply_dropped_but_its_intent_names_is_noted(
@@ -666,21 +771,79 @@ def test_a_draft_opt_in_reaches_the_openai_compatible_tool_loop(
 
     assert result.error is None
     assert result.final_message == text
-    assert len(sent) == (3 if fenced else 2)
-    assert record["natural_end_kept"] is not fenced
-    assert record["forced_calls"] == (
-        [
-            {
-                "natural_slice_ids": ["plan_1"],
-                "natural_reference_ids": [],
-                "forced_slice_ids": ["plan_1"],
-                "lost_slice_ids": [],
-            }
-        ]
-        if fenced
-        else []
-    )
+    # A whole json fence is unwrapped: no forced call either way.
+    assert len(sent) == 2
+    assert next(script, None) is not None
+    assert record["natural_end_kept"] is True
+    assert record["natural_end_unwrapped"] is fenced
+    assert record["forced_calls"] == []
     assert openai_compat._PLANNER_DRAFT_FINALIZATION.get() is None
+
+
+@pytest.mark.parametrize("finish_reason", [None, "length"])
+def test_a_truncated_fenced_draft_is_forced_whatever_its_finish_reason(
+    tmp_path, monkeypatch, finish_reason,
+):
+    # A gateway that leaves finish_reason out is read as a natural stop; the
+    # cut fence then fails the exact form and the draft is forced as today.
+    from assay import Invocation
+    from tests.test_backends_openai_compat import (
+        _policy,
+        _StubToolSet,
+        _stub_response,
+        _tool_round,
+    )
+
+    monkeypatch.delenv("INFER_BASE_URL", raising=False)
+    monkeypatch.delenv("INFER_AUTH_TOKEN", raising=False)
+    pricing = tmp_path / "pricing.yaml"
+    pricing.write_text("x:\n  input_per_mtok: 0\n  output_per_mtok: 0\n")
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    _, root, _, spec = _repo(tmp_path)
+    text = _serialize_tier_dag(_dag("plan_1")).decode()
+    cut = "```json\n" + text[: len(text) - 40]
+    script = iter(
+        [
+            _tool_round(),
+            _stub_response(cut, finish_reason=finish_reason),
+            _stub_response(text),
+        ]
+    )
+    sent = []
+
+    def create(**kwargs):
+        sent.append(kwargs)
+        return next(script)
+
+    adapter = openai_compat.OpenAIBackend(model="x", capability="read_only")
+    toolset = _StubToolSet()
+    adapter.attach_toolset(toolset)
+    adapter._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    record = {}
+    draft = competition._DraftBackend(
+        adapter, spec, toolset, competition._draft_finalization(spec, root, record)
+    )
+
+    result = draft.invoke(
+        Invocation(
+            system="s",
+            user="u",
+            tools=None,
+            max_turns=5,
+            budget_usd=None,
+            policy=_policy(2, timeout_seconds=600.0),
+        )
+    )
+
+    # A cut reply that reports "length" keeps today's max-turns outcome.
+    assert (result.error is None) is (finish_reason is None)
+    assert result.final_message == text
+    assert len(sent) == 3
+    assert record["natural_end_kept"] is False
+    assert record["natural_end_unwrapped"] is False
+    assert len(record["forced_calls"]) == 1
 
 
 def test_a_kept_natural_end_draft_was_asked_under_the_stated_rules(
@@ -738,7 +901,11 @@ def test_a_kept_natural_end_draft_was_asked_under_the_stated_rules(
 
     assert result.error is None
     assert result.final_message == text
-    assert record == {"natural_end_kept": True, "forced_calls": []}
+    assert record == {
+        "natural_end_kept": True,
+        "natural_end_unwrapped": False,
+        "forced_calls": [],
+    }
     assert len(sent) == 2
     rules = plan.planner_rule_guidance()
     for request in sent:

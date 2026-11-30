@@ -5410,8 +5410,10 @@ declared_differences:
       After a tool loop that ends naturally the adapter sends exactly one
       further request (since 2026-11-29, except for a competition planner
       draft that opts in and whose natural-end text already decodes with the
-      competition decoder, see docs/workflows/plan.md; no matrix scenario
-      opts in), which advertises no
+      competition decoder, and since 2026-11-30 also one whose natural-end
+      text is exactly one whole json fence whose body that decoder accepts,
+      the body then being the answer, see docs/workflows/plan.md; no matrix
+      scenario opts in), which advertises no
       tools and carries the schema in the schema field of the provider; no
       tool-bearing request carries it. The answer to that request is the final
       message (the script answers it with another valid text than the draft of

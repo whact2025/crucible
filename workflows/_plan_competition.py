@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import re
 import threading
 from collections import Counter
 from contextlib import contextmanager
@@ -402,14 +403,51 @@ class _DraftBackend:
         return getattr(self._backend, name)
 
 
+# Exactly one whole json fence: ```json, optional spaces, a newline, the body,
+# a newline, ```; only space, tab, CR or LF may stand outside it.
+_WHOLE_JSON_FENCE = re.compile(r"```json *\n(.*)\n```", re.DOTALL)
+
+
+def _whole_json_fence_body(text: str) -> str | None:
+    """The body of a text that is one whole json fence, else ``None``.
+
+    No other fence is read: a case change of the tag, an untagged or one-line
+    fence, prose outside the fence, and a body with a line that begins with
+    ``` (a second or inner fence) all return ``None``. The body is not
+    decoded here; it is kept only if the strict decoder then accepts it.
+    """
+
+    # Space, tab, CR and LF only: a no-break space, a byte-order mark or any
+    # other character outside the fence is refused.
+    match = _WHOLE_JSON_FENCE.fullmatch(text.strip(" \t\r\n"))
+    if match is None:
+        return None
+    body = match.group(1)
+    if any(line.startswith("```") for line in body.split("\n")):
+        return None
+    return body
+
+
+def _sha256_text(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _draft_finalization(
-    spec: Any, root: Path, record: dict[str, Any]
+    spec: Any,
+    root: Path,
+    record: dict[str, Any],
+    as_written: dict[str, str] | None = None,
 ) -> PlannerDraftFinalization:
     """One planner draft's opt-in, recording into ``record``.
 
-    A natural end is kept only when the competition's own decoder accepts its
-    text exactly as it decodes a draft's final reply (a fenced text is not
-    unwrapped there, so it is not here). Every forced finalization records the
+    A natural end is kept when the competition's own decoder accepts its text
+    exactly as it decodes a draft's final reply. A text that is one whole json
+    fence (``_whole_json_fence_body``) whose body that same decoder accepts is
+    kept as its body: the adapter returns the body as the draft's answer,
+    ``record`` holds ``natural_end_unwrapped``, the characters outside the
+    body and the digests of both texts, and ``as_written["text"]`` receives
+    the text as written for the competition to keep as an artifact. Every
+    other text is forced as before. Every forced finalization records the
     slice ids of the text the model ended with and of the forced reply, the
     reference ids the ended-with text declared, and the slice ids the reply
     lost; no other part of either text is kept, and a text that cannot be read
@@ -420,15 +458,33 @@ def _draft_finalization(
     from ._plan_selection import _decode_authored_dag
 
     record.setdefault("natural_end_kept", False)
+    record.setdefault("natural_end_unwrapped", False)
     record.setdefault("forced_calls", [])
 
-    def accepts(text: str) -> bool:
+    def decodes(text: str) -> bool:
         try:
             _decode_authored_dag(text.encode("utf-8"), spec, str(root))
         except Exception:  # noqa: BLE001 - any refusal means: force as today
             return False
-        record["natural_end_kept"] = True
         return True
+
+    def accepts(text: str) -> str | None:
+        if decodes(text):
+            record["natural_end_kept"] = True
+            return text
+        body = _whole_json_fence_body(text)
+        if body is None or not decodes(body):
+            return None
+        record.update(
+            natural_end_kept=True,
+            natural_end_unwrapped=True,
+            natural_end_chars_outside=len(text) - len(body),
+            natural_end_as_written_sha256=_sha256_text(text),
+            natural_end_body_sha256=_sha256_text(body),
+        )
+        if as_written is not None:
+            as_written["text"] = text
+        return body
 
     def record_forced(natural: str, forced: str | None) -> None:
         try:
@@ -832,6 +888,7 @@ def run_plan_competition(
         "status": "running",
         "selected_id": None,
         "reference_repair_count": 0,
+        "natural_end_unwrap_count": 0,
     }
     if max_draft_corrections:
         report.update(correction_count=0, corrections_admitted=0)
@@ -840,6 +897,8 @@ def run_plan_competition(
     # or Assay's pre-review gates rejected, by candidate id.
     gate_rejections: dict[str, tuple[Finding, ...]] = {}
     draft_records: dict[str, dict[str, Any]] = {}
+    # The as-written natural end of each draft whose fence was unwrapped.
+    draft_as_written: dict[str, dict[str, str]] = {}
     calls: list[tuple[Any, Any, Any]] = []
     physical_receipts: list[dict[str, Any]] = []
     initial_ledger = call_ledger.to_dict() if call_ledger is not None else {}
@@ -1455,7 +1514,10 @@ def run_plan_competition(
                 spec,
                 toolset,
                 _draft_finalization(
-                    spec, root, draft_records.setdefault(request.child_id, {})
+                    spec,
+                    root,
+                    draft_records.setdefault(request.child_id, {}),
+                    draft_as_written.setdefault(request.child_id, {}),
                 ),
             )
 
@@ -1535,6 +1597,18 @@ def run_plan_competition(
                 )
                 if consulted:
                     row["finalization"] = record
+                written = draft_as_written.get(child.child_id, {}).get("text")
+                if record.get("natural_end_unwrapped") and written is not None:
+                    # raw_ref holds the unwrapped body; the text as the model
+                    # wrote it is kept beside it.
+                    record["natural_end_as_written_ref"] = str(
+                        corpus.put_artifact(
+                            written.encode("utf-8"),
+                            kind="plan_candidates",
+                            name_hint=child.child_id + "_as_written.txt",
+                        )
+                    )
+                    report["natural_end_unwrap_count"] += 1
                 try:
                     dag = _decode_authored_dag(
                         child.result.final_message.encode("utf-8"), spec, str(root)

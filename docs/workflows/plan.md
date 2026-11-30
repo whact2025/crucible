@@ -41,8 +41,19 @@ naturally makes one more no-tools call that returns the schema-bound answer,
 because some gateways drop tool calls when tools and a strict response format
 are sent together. A competition draft, and no other call, opts out of that
 call when the text the planner ended with already decodes with the
-competition's own draft decoder (a fenced text does not, there as here); the
-draft is then that text. Otherwise the forced call runs unchanged, and its
+competition's own draft decoder; the draft is then that text. It also opts out
+when that text is exactly one whole json fence (only spaces, tabs, carriage
+returns and line feeds outside it, the tag `json` in lower case, optional
+spaces and a newline after it, the body, a newline, the closing fence; no body
+line beginning with a fence) whose
+body that same strict decoder accepts; the draft is then the body. Prose
+outside the fence, two fences, an untagged, upper-case-tagged or one-line
+fence, and a cut fence are not unwrapped, whatever the reply's finish reason
+(a reply without one counts as a natural stop). The forced reply, the
+correction, a synthesis and `--review-candidate` are decoded strictly as
+before; a fenced text is refused there. This covers every OpenAI-compatible
+competition draft, benchmark or not; other routes never consult it.
+Otherwise the forced call runs unchanged, and its
 record keeps the slice ids of the text the planner ended with and of the
 forced reply, the reference ids the ended-with text declared, and the slice
 ids the reply lost. The record covers every adapter attempt of the draft, a
@@ -217,6 +228,21 @@ OpenAI-compatible adapter returns for a connection or HTTP error, stays the
 accounting terminal `budget_accounting_incomplete`, as it stays
 `incomplete_accounting` with one planner.
 
+The comparison's own record (`comparison.error` in `plan_competition.json`)
+says `selector review failed` when the comparison review was lost or broke its
+contract, and `selector accounting is incomplete` when it answered without
+complete token or cost accounting; when both hold, the text names the review
+failure. Known gap: a selector that fails this way
+discards an accepted candidate too; the run then ends without a plan even
+when one draft was accepted by its Critic and Judge. On the NVIDIA Inference
+Hub routing files the Architect's plan Critic and Judge (the roles
+`architect_critic` and `architect_judge`; the comparison runs as the Judge)
+may write 32768 output tokens instead of the adapter's 16384; a call that uses
+its whole limit is estimated at about 190 s on that route. A plain
+`crucible plan`, whose reviewers are `plan_critic` and `plan_judge`, keeps
+16384 there, as do planner and forced finalization calls; the Claude and Codex
+routes set no output limit.
+
 The status is not always the one single-track planning reports for the same
 events. A run in which every planner stopped on its turn limit or a content
 rejection keeps `plan_competition_inconclusive`, where one planner ends on
@@ -348,7 +374,8 @@ files; events, traces, and domain artifacts are conditional. A competition also
 retains `plan_competition.json`, content-addressed physical call receipts and
 prompts, every candidate and review, the comparison packet/decision, synthesis
 gates, source identity, policy, and implementation digests. A draft's `raw_ref`
-and the comparison response keep the model's text as written; candidate
+(an unwrapped natural end: its body, see below) and the comparison response
+keep the model's text as written; candidate
 artifacts, digests, reviews, the comparison packet, and the published DAG hold
 the plan that was judged, with canonical scope paths. Losing drafts never
 become canonical Spec versions. Each repaired candidate leaves one
@@ -358,7 +385,9 @@ candidate as it entered the repair (after any caller transform, the language
 projection and, in a competition, canonical scope paths; recorded under
 `raw_candidate_ref` as a `plan_candidates` artifact with its digest), and the
 digest of the repaired candidate. A draft's text as the model wrote it is its
-row's `raw_ref`. The label is for reading only (a call without one numbers its
+row's `raw_ref`, except for an unwrapped natural end: its `raw_ref` is the
+unwrapped body, and the text as written is kept as its own `plan_candidates`
+artifact under the row's `finalization` (see below). The label is for reading only (a call without one numbers its
 candidates from `candidate_1`; an Architect validation repair re-plan labels
 both its reply and its one correction `validation_repair_<n>`); the record's
 ref identifies it. Every slipped reference counts, also one whose repair
@@ -369,10 +398,19 @@ under `reference_repairs`, also on a failure terminal;
 row (zero for a draft that was not reviewed, and for one whose review raised:
 its repair is then only in `reference_repair_count` and the run summary), for
 a synthesis, and in `reference_repair_count`. A draft row holds `finalization`
-when its adapter consulted the opt-in above (`natural_end_kept`, and per forced
-call `natural_slice_ids`, `natural_reference_ids`, `forced_slice_ids` and
-`lost_slice_ids`; an unreadable text records `null` ids and no lost ids), and
+when its adapter consulted the opt-in above (`natural_end_kept`,
+`natural_end_unwrapped`, and per forced call `natural_slice_ids`,
+`natural_reference_ids`, `forced_slice_ids` and `lost_slice_ids`; an
+unreadable text records `null` ids and no lost ids; an unwrapped natural end
+adds `natural_end_chars_outside`, `natural_end_as_written_sha256`,
+`natural_end_body_sha256` and `natural_end_as_written_ref`), and
 `draft_notes` (id, category, location) when a decoded draft has notes.
+`natural_end_unwrap_count` counts the unwrapped drafts of the run, so per
+route; it is 0 on a route that never consults the opt-in. Like
+`forced_calls`, the unwrap keys cover every attempt of the draft: if the
+adapter retried a whole draft call after an unwrap, they stay set even when a
+later attempt was forced. The run summary (`summary.json`) carries no unwrap
+count.
 Source: [workflows/plan.py](../../workflows/plan.py).
 
 ## Exit codes
