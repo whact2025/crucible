@@ -69,6 +69,11 @@ def _fresh(corpus, child, fingerprint):
     require(state.status == "fresh", f"accepted plan is unavailable to the build reader: {state.reason}")
 
 
+def _current_version(latest, terminal):
+    require(latest is not None and latest.version in (terminal.version, terminal.version + 1),
+            "terminal Spec or its recovered plan has been superseded")
+
+
 def _verified_child(corpus, original, child, reason, judge, validation, fingerprint, run_id):
     base = original.terminal
     appended_events = child.lifecycle_event_refs[len(base.lifecycle_event_refs):]
@@ -93,7 +98,7 @@ def _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation
     run_id = handle.run_dir.name
     reason = _reason(receipt, auth_ref, run_id)
     latest = corpus.latest_spec()
-    require(latest is not None and latest.version >= base.version, "terminal Spec is unavailable")
+    _current_version(latest, base)
     if latest.version == base.version:
         require(hash_record(latest) == hash_record(base), "terminal Spec was replaced")
         stored_auth = corpus.put_artifact(raw, kind="plan_recovery_authorizations")
@@ -160,12 +165,12 @@ def recover(corpus: Corpus, *, cwd: Path, authorization: Path, expected_sha256: 
     def guard():
         require(Receipt.load(authorization, expected_sha256)[0] == raw, "receipt changed")
         require(original_plan(corpus, receipt, cwd) == original, "original authority changed")
-    if check_only:
-        # Read-only preflight runs even on a cold original. Do not create a run or any artifacts.
-        latest = corpus.latest_spec()
-        require(latest is not None and latest.version >= original.terminal.version, "missing predecessor")
+    # A historical successor is evidence of a past release. Only a current
+    # successor may authorize positive reporting or completion of a run.
+    with corpus.locked_spec_authority() as latest:
+        _current_version(latest, original.terminal)
         if latest.version > original.terminal.version:
-            child, _ = corpus.get_spec_with_digest(original.terminal.version + 1)
+            child = latest
             event = corpus.get_record(child.lifecycle_event_refs[-2], as_type=LifecycleEvent)
             require(event.execution is not None and event.execution.run_id, "missing recovery run")
             run_id = event.execution.run_id
@@ -173,8 +178,9 @@ def recover(corpus: Corpus, *, cwd: Path, authorization: Path, expected_sha256: 
                     "persisted authorization differs")
             _verified_child(corpus, original, child, _reason(receipt, auth_ref, run_id), judge,
                             validation, fingerprint, run_id)
-        return {"status": "eligible", "source_run": receipt.source_run, "authorization_ref": auth_ref,
-                "original_incurred_usd": receipt.accepted_actual_usd, "cost_usd": 0, "provider_calls": 0}
+        if check_only:
+            return {"status": "eligible", "source_run": receipt.source_run, "authorization_ref": auth_ref,
+                    "original_incurred_usd": receipt.accepted_actual_usd, "cost_usd": 0, "provider_calls": 0}
     handle = corpus.open_run("recover_plan", idempotency_key=expected_sha256)
     # Serialize a single receipt's run files across workers and through restarts.
     # Other receipts compete for the same exact Spec predecessor via Corpus.commit.
@@ -193,7 +199,11 @@ def recover(corpus: Corpus, *, cwd: Path, authorization: Path, expected_sha256: 
             begin_run(handle.run_dir, workflow="recover_plan", spec=original.terminal,
                       provenance_root=original.product)
         child = _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation, fingerprint, guard)
-        return _complete(handle, original, receipt, child, auth_ref)
+        # A competing writer can commit between exact-parent publication and
+        # run settlement. These file-only writes must observe the same child.
+        with corpus.locked_spec_authority() as current:
+            require(current == child, "recovered plan was superseded before settlement")
+            return _complete(handle, original, receipt, child, auth_ref)
     finally:
         os.close(fd)
 
