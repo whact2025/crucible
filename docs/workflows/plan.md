@@ -240,8 +240,8 @@ Hub routing files the Architect's plan Critic and Judge (the roles
 may write 32768 output tokens instead of the adapter's 16384; a call that uses
 its whole limit is estimated at about 190 s on that route. A plain
 `crucible plan`, whose reviewers are `plan_critic` and `plan_judge`, keeps
-16384 there, as do planner and forced finalization calls; the Claude and Codex
-routes set no output limit.
+16384 there, as do planner calls, their forced finalization included; the
+Claude and Codex routes set no output limit.
 
 The status is not always the one single-track planning reports for the same
 events. A run in which every planner stopped on its turn limit or a content
