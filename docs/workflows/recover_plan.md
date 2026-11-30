@@ -42,4 +42,6 @@ The receipt is a UTF-8 JSON object. Every value is a string. The digest passed t
 
 `--check-only` prints `eligible` when both retained replies reproduce under the strict native parser and full source and validation checks pass. Publication records a separate `recover_plan` run with a zero-cost typed outcome, the new decision, validation verdict, accepted-plan contract, original refs and receipt. Exact-parent publication permits one successor from the original terminal version. Repeating the same authorization re-verifies that successor and repairs interrupted publication of the run summary or outcome while the successor is still current. Once the Spec advances, both verification and retry refuse to report the past release as current. The historical receipt and financial record remain available for audit. A competing receipt, changed source, incomplete accounting, other backend failure or nonpassing review also causes refusal.
 
+If a competing writer wins after recovery has opened its run, recovery records a completed refusal with zero cost. The winning branch can then be transferred normally. If the process stops after publishing its own current successor, retry the same receipt to finish the run record.
+
 The command returns 0 for eligibility or acceptance and 1 for refusal. Invalid command syntax returns 2.

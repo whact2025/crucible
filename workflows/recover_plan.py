@@ -26,7 +26,7 @@ from crucible import rubrics, rules
 
 from ._atomic_persistence import commit_staged_spec
 from ._outcome import TerminalClass, begin_run, finalize_run
-from ._plan_budget_receipt import OriginalPlan, Receipt, exact_json, original_plan, require
+from ._plan_budget_receipt import OriginalPlan, Receipt, exact_json, original_plan, require, sha256
 from ._plan_provenance import accepted_plan_contract_state, bind_plan_contract, plan_contract_fingerprint
 from ._plan_validation import build_pre_review_candidate_validator
 from ._retained_plan_review import verify_retained_reviews
@@ -92,6 +92,18 @@ def _verified_child(corpus, original, child, reason, judge, validation, fingerpr
     _fresh(corpus, child, fingerprint)
 
 
+def _current_release(corpus, current, original, reason):
+    """A durable release still awaiting settlement must remain resumable."""
+    base = original.terminal
+    if current is None or current.version != base.version + 1 or current.parent != hash_record(base):
+        return False
+    added = current.lifecycle_event_refs[len(base.lifecycle_event_refs):]
+    if not added:
+        return False
+    event = corpus.get_record(added[0], as_type=LifecycleEvent)
+    return event.kind == "planned" and event.reason == reason
+
+
 def _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation, fingerprint, guard):
     """The Corpus exact-base transaction is the only release of build authority."""
     base = original.terminal
@@ -122,6 +134,34 @@ def _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation
     return child
 
 
+def _settle_result(handle, *, status, version):
+    if handle.finalized:
+        old_result = exact_json(handle.run_dir / "result.json")[1]
+        elapsed = old_result["duration_s"]
+        require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0,
+                "invalid recorded recovery duration")
+        handle.finalize(RunResult(status=status, cost_usd=0, duration_s=elapsed))
+    else:
+        handle.finalize_elapsed(RunResult(status=status, cost_usd=0))
+    return finalize_run(handle.run_dir, spec_version=version)
+
+
+def _refuse(handle, *, receipt, auth_ref, version, reason):
+    """A lost release race is a completed zero-cost operation, eligible for transfer."""
+    summary_file = handle.run_dir / "summary.json"
+    if summary_file.exists():
+        summary = exact_json(summary_file)[1]
+        require(summary["status"] == "rejected" and summary["authorization_ref"] == auth_ref
+                and summary["source_run"] == receipt.source_run and summary["cost_usd"] == 0,
+                "conflicting recovery summary")
+        version = summary["version"]
+    else:
+        handle.write_summary({"status": "rejected", "workflow": "recover_plan", "version": version,
+                              "reason": reason, "source_run": receipt.source_run,
+                              "authorization_ref": auth_ref, "cost_usd": 0, "provider_calls": 0})
+    _settle_result(handle, status="rejected", version=version)
+
+
 def _complete(handle, original, receipt, child, authorization_ref):
     summary = {
         "schema_version": "crucible.retained-plan-recovery.v1",
@@ -143,15 +183,7 @@ def _complete(handle, original, receipt, child, authorization_ref):
         require(exact_json(summary_file)[1] == summary, "existing recovery summary disagrees")
     else:
         handle.write_summary(summary)
-    if handle.finalized:
-        old_result = exact_json(handle.run_dir / "result.json")[1]
-        elapsed = old_result["duration_s"]
-        require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0,
-                "invalid recorded recovery duration")
-        handle.finalize(RunResult(status="accepted", cost_usd=0, duration_s=elapsed))
-    else:
-        handle.finalize_elapsed(RunResult(status="accepted", cost_usd=0))
-    outcome = finalize_run(handle.run_dir, spec_version=child.version)
+    outcome = _settle_result(handle, status="accepted", version=child.version)
     require(outcome.terminal_class == TerminalClass.SUCCEEDED and outcome.cost_usd == 0 and outcome.spec_version == child.version,
             "could not settle the zero-cost recovery outcome")
     return summary
@@ -167,21 +199,28 @@ def recover(corpus: Corpus, *, cwd: Path, authorization: Path, expected_sha256: 
         require(original_plan(corpus, receipt, cwd) == original, "original authority changed")
     # A historical successor is evidence of a past release. Only a current
     # successor may authorize positive reporting or completion of a run.
-    with corpus.locked_spec_authority() as latest:
-        _current_version(latest, original.terminal)
-        if latest.version > original.terminal.version:
-            child = latest
-            event = corpus.get_record(child.lifecycle_event_refs[-2], as_type=LifecycleEvent)
-            require(event.execution is not None and event.execution.run_id, "missing recovery run")
-            run_id = event.execution.run_id
-            require(corpus.get_artifact_bounded(auth_ref, max_bytes=16384) == raw,
-                    "persisted authorization differs")
-            _verified_child(corpus, original, child, _reason(receipt, auth_ref, run_id), judge,
-                            validation, fingerprint, run_id)
-        if check_only:
-            return {"status": "eligible", "source_run": receipt.source_run, "authorization_ref": auth_ref,
-                    "original_incurred_usd": receipt.accepted_actual_usd, "cost_usd": 0, "provider_calls": 0}
+    # Assay exposes creation through open_run but no read-only lookup by key.
+    # Follow its idempotent run naming to distinguish an interrupted operation
+    # requiring truthful settlement from a fresh stale request requiring no writes.
+    run_id = "idempotent_recover_plan_" + sha256(("recover_plan\0" + expected_sha256).encode())[:24]
+    run_path = corpus.spec_dir / "runs" / run_id
+    if check_only or not run_path.exists():
+        with corpus.locked_spec_authority() as latest:
+            _current_version(latest, original.terminal)
+            if latest.version > original.terminal.version:
+                _verified_child(corpus, original, latest, _reason(receipt, auth_ref, run_id), judge,
+                                validation, fingerprint, run_id)
+                require(corpus.get_artifact_bounded(auth_ref, max_bytes=16384) == raw,
+                        "persisted authorization differs")
+            if check_only:
+                summary_path = run_path / "summary.json"
+                if summary_path.exists():
+                    require(exact_json(summary_path)[1].get("status") != "rejected",
+                            "this recovery operation already ended in refusal")
+                return {"status": "eligible", "source_run": receipt.source_run, "authorization_ref": auth_ref,
+                        "original_incurred_usd": receipt.accepted_actual_usd, "cost_usd": 0, "provider_calls": 0}
     handle = corpus.open_run("recover_plan", idempotency_key=expected_sha256)
+    require(handle.run_dir.name == run_id, "runtime idempotency identity differs")
     # Serialize a single receipt's run files across workers and through restarts.
     # Other receipts compete for the same exact Spec predecessor via Corpus.commit.
     fd = os.open(handle.run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -198,12 +237,25 @@ def recover(corpus: Corpus, *, cwd: Path, authorization: Path, expected_sha256: 
                     "recovery manifest missing from existing run")
             begin_run(handle.run_dir, workflow="recover_plan", spec=original.terminal,
                       provenance_root=original.product)
-        child = _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation, fingerprint, guard)
-        # A competing writer can commit between exact-parent publication and
-        # run settlement. These file-only writes must observe the same child.
-        with corpus.locked_spec_authority() as current:
-            require(current == child, "recovered plan was superseded before settlement")
-            return _complete(handle, original, receipt, child, auth_ref)
+        summary_file = handle.run_dir / "summary.json"
+        if summary_file.exists() and exact_json(summary_file)[1].get("status") == "rejected":
+            _refuse(handle, receipt=receipt, auth_ref=auth_ref, version=None, reason=None)
+            raise ValueError("this recovery operation already ended in refusal")
+        try:
+            child = _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation, fingerprint, guard)
+            # A competing writer can commit between exact-parent publication and
+            # run settlement. These file-only writes must observe the same child.
+            with corpus.locked_spec_authority() as current:
+                require(current == child, "recovered plan was superseded before settlement")
+                return _complete(handle, original, receipt, child, auth_ref)
+        except (ValueError, RuntimeError, KeyError, OSError, subprocess.SubprocessError) as exc:
+            with corpus.locked_spec_authority() as current:
+                if not handle.finalized and not _current_release(
+                    corpus, current, original, _reason(receipt, auth_ref, handle.run_dir.name),
+                ):
+                    _refuse(handle, receipt=receipt, auth_ref=auth_ref,
+                            version=current.version if current else None, reason=str(exc))
+            raise
     finally:
         os.close(fd)
 
