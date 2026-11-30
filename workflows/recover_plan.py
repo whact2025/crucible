@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from assay.primitives.validate import validate
 from crucible import rubrics, rules
 
 from ._atomic_persistence import commit_staged_spec
-from ._outcome import begin_run, finalize_run
+from ._outcome import TerminalClass, begin_run, finalize_run
 from ._plan_budget_receipt import OriginalPlan, Receipt, exact_json, original_plan, require
 from ._plan_provenance import accepted_plan_contract_state, bind_plan_contract, plan_contract_fingerprint
 from ._plan_validation import build_pre_review_candidate_validator
@@ -81,7 +82,7 @@ def _verified_child(corpus, original, child, reason, judge, validation, fingerpr
             and event.execution is not None and event.execution.recipe == "recover_plan"
             and event.execution.run_id == run_id, "existing plan belongs to another receipt or run")
     existing_judge, existing_validation = (corpus.get_record(ref, as_type=Verdict) for ref in appended_verdicts)
-    require(replace(judge, execution=existing_judge.execution) == existing_judge
+    require(replace(judge, execution=event.execution) == existing_judge
             and validation == existing_validation, "persisted recovery verdicts do not reproduce")
     _fresh(corpus, child, fingerprint)
 
@@ -93,12 +94,13 @@ def _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation
     reason = _reason(receipt, auth_ref, run_id)
     latest = corpus.latest_spec()
     require(latest is not None and latest.version >= base.version, "terminal Spec is unavailable")
-    stored_auth = corpus.put_artifact(raw, kind="plan_recovery_authorizations")
-    require(stored_auth == auth_ref, "unexpected stored receipt digest")
     if latest.version == base.version:
         require(hash_record(latest) == hash_record(base), "terminal Spec was replaced")
+        stored_auth = corpus.put_artifact(raw, kind="plan_recovery_authorizations")
+        require(stored_auth == auth_ref, "unexpected stored receipt digest")
         planned = LifecycleEvent(kind="planned", reason=reason, affected_versions=(base.version + 1,),
                                  execution=exec_ctx_now("recover_plan", run_id))
+        judge = replace(judge, execution=planned.execution)
         verdict_refs = tuple(corpus.put_record(v, kind="verdicts") for v in (judge, validation))
         event_ref = corpus.put_record(planned, kind="lifecycle_events")
         draft = base.with_appended_refs(tier_dag=original.candidate, verdict_refs=verdict_refs,
@@ -110,6 +112,7 @@ def _publish(corpus, original, receipt, raw, auth_ref, handle, judge, validation
     else:
         child, _ = corpus.get_spec_with_digest(base.version + 1)
         guard()
+    require(corpus.get_artifact_bounded(auth_ref, max_bytes=16384) == raw, "persisted authorization differs")
     _verified_child(corpus, original, child, reason, judge, validation, fingerprint, run_id)
     return child
 
@@ -135,10 +138,16 @@ def _complete(handle, original, receipt, child, authorization_ref):
         require(exact_json(summary_file)[1] == summary, "existing recovery summary disagrees")
     else:
         handle.write_summary(summary)
-    result = RunResult(status="accepted", cost_usd=0)
-    handle.finalize(result)
+    if handle.finalized:
+        old_result = exact_json(handle.run_dir / "result.json")[1]
+        elapsed = old_result["duration_s"]
+        require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0,
+                "invalid recorded recovery duration")
+        handle.finalize(RunResult(status="accepted", cost_usd=0, duration_s=elapsed))
+    else:
+        handle.finalize_elapsed(RunResult(status="accepted", cost_usd=0))
     outcome = finalize_run(handle.run_dir, spec_version=child.version)
-    require(outcome.terminal_class == "success" and outcome.cost_usd == 0 and outcome.spec_version == child.version,
+    require(outcome.terminal_class == TerminalClass.SUCCEEDED and outcome.cost_usd == 0 and outcome.spec_version == child.version,
             "could not settle the zero-cost recovery outcome")
     return summary
 
@@ -160,6 +169,8 @@ def recover(corpus: Corpus, *, cwd: Path, authorization: Path, expected_sha256: 
             event = corpus.get_record(child.lifecycle_event_refs[-2], as_type=LifecycleEvent)
             require(event.execution is not None and event.execution.run_id, "missing recovery run")
             run_id = event.execution.run_id
+            require(corpus.get_artifact_bounded(auth_ref, max_bytes=16384) == raw,
+                    "persisted authorization differs")
             _verified_child(corpus, original, child, _reason(receipt, auth_ref, run_id), judge,
                             validation, fingerprint, run_id)
         return {"status": "eligible", "source_run": receipt.source_run, "authorization_ref": auth_ref,

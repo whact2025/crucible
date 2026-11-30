@@ -1,0 +1,45 @@
+<!--
+SPDX-FileCopyrightText: 2026 Whact Inc.
+SPDX-License-Identifier: MIT
+-->
+
+# Recover a retained plan review
+
+`recover_plan` handles one narrow terminal state. A fixed-candidate Plan run completed its critic and judge model calls. The critic passed, and the backend stopped after measuring the judge's charge against the remaining budget. An operator can publish the independently verified verdict into a new, linked Spec version after the sponsor accepts the exact historical charge.
+
+The original run stays in the Corpus with its original budget-exhausted outcome and full charge. The recovery run records zero calls and zero additional cost. An accepted recovery makes that plan available to the normal build reader. A separate work order and allowance govern implementation.
+
+## Operator procedure
+
+1. Restore the complete immutable Corpus, including the original run’s SDK receipts, exact transcripts, both version manifests and referenced artifacts. Use clean source checkouts for the exact product and Assay commits recorded in that run. Use a trusted checkout of Crucible containing this recovery workflow on the original runtime revision, with its frozen environment. The command checks Git source identity, plan policy, rubrics and rules. It does not check out or execute code from the receipt.
+2. Obtain a sponsor-approved recovery receipt and its SHA-256 digest through an authenticated dispatch channel. The orchestrator must confirm that the mandate and current work item are still active for the same historical request. This local operator command assumes an authorized caller. A name or a hash generated from a newly supplied file does not authenticate the sponsor.
+3. Run the read-only checks with the values below. Remove `--check-only` to publish. Keep the workspace, authorization and expected digest identical when retrying an interrupted invocation.
+
+```bash
+uv run crucible recover_plan --spec "$corpus" --cwd "$workspace" \
+  --authorization "$approved_receipt" --authorization-sha256 "$trusted_digest" \
+  --check-only
+```
+
+`--cwd` is the original workspace root. For a Spec with a submodule path the command resolves the product under that root. `--authorization-sha256` is lowercase hexadecimal without a prefix. Both verification and publication require the complete historical evidence, an independently obtained authorization digest and a clean workspace. Publication performs the candidate pre-review and final validation gates using that workspace.
+
+## Authorization format
+
+The receipt is a UTF-8 JSON object. Every value is a string. The digest passed to the command covers its exact file bytes.
+
+| Fields | Contents |
+|---|---|
+| `schema_version` | `crucible.plan-budget-recovery-authorization.v1` |
+| `approved_by`, `mandate`, `request_id`, `recovery_work_item` | Sponsor attribution, external immutable mandate reference (`sha256:<hex>`), original request SHA-256, and currently issued recovery work item. |
+| `source_run` | Original native Plan run ID. |
+| `reviewed_spec_sha256`, `terminal_spec_sha256` | Raw SHA-256 digests of the exact reviewed and immediately following terminal version. |
+| `terminal_records_sha256` | SHA-256 of UTF-8 compact sorted-key JSON mapping the four literal basenames `run_manifest.json`, `summary.json`, `result.json`, `outcome.json` to the lowercase raw SHA-256 of each file. |
+| `raw_candidate_sha256`, `canonical_candidate_sha256`, `tier_dag_sha256` | Submitted source bytes, canonical candidate blob and typed DAG digest. |
+| `product_commit`, `crucible_commit`, `assay_commit` | Full 40-character Git revisions from the original native run. |
+| `requested_usd`, `accepted_actual_usd`, `max_new_usd` | The positive original limit, exact incurred total the sponsor approved, and zero. Decimal amounts support up to six fractional digits. |
+
+## Result and retry
+
+`--check-only` prints `eligible` when both retained replies reproduce under the strict native parser and full source and validation checks pass. Publication records a separate `recover_plan` run with a zero-cost typed outcome, the new decision, validation verdict, accepted-plan contract, original refs and receipt. Exact-parent publication permits one successor from the original terminal version. Repeating the same authorization re-verifies that successor and repairs interrupted publication of the run summary or outcome. A competing receipt, changed source, incomplete accounting, other backend failure, nonpassing review or stale Spec causes refusal.
+
+The command returns 0 for eligibility or acceptance and 1 for refusal. Invalid command syntax returns 2.
