@@ -2024,6 +2024,49 @@ def _diagnostic_output(
     return combined[-available:] + "\n" + note
 
 
+_COMPILER_ERROR_HEADERS = ("error[", "error:")
+
+
+def _errors_first_output(combined: str, limit: int) -> str:
+    """Fit ``combined`` into ``limit`` characters, compiler errors first.
+
+    A plain tail drops the earliest errors when warnings follow them. When
+    the output does not fit, each diagnostic block that starts with an
+    ``error[`` or ``error:`` header (up to the next blank line) is kept in
+    order ahead of the output's tail. Output without such headers keeps the
+    plain tail.
+    """
+
+    if limit <= 0:
+        return ""
+    if len(combined) <= limit:
+        return combined
+    blocks: list[list[str]] = []
+    current: list[str] | None = None
+    for line in combined.splitlines():
+        if line.startswith(_COMPILER_ERROR_HEADERS):
+            current = [line]
+            blocks.append(current)
+        elif current is not None:
+            if line.strip():
+                current.append(line)
+            else:
+                current = None
+    if not blocks:
+        return combined[-limit:]
+    errors = (
+        "[crucible compiler errors]\n"
+        + "\n\n".join("\n".join(block) for block in blocks)
+    )
+    if len(errors) >= limit:
+        return errors[:limit]
+    marker = "\n[crucible output tail]\n"
+    rest = limit - len(errors) - len(marker)
+    if rest <= 0:
+        return errors
+    return errors + marker + combined[-rest:]
+
+
 def _parse_counts(language: str, text: str) -> dict[str, float]:
     """Parse passed/failed/skipped counts from test output where the
     framework summary is stable (python, rust). Other languages return
@@ -4166,10 +4209,26 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             values["dev_verify_gate_created_paths_removed"] = float(
                 removed_paths
             )
-    raw_diagnostic = (
-        observation_error
-        or _diagnostic_output(combined, candidate, comparison)
-    )
+    if observation_error and not candidate.structurally_valid:
+        # The candidate's own gate command did not produce a parseable run
+        # (a compile error, typically), so the observer's failure is a
+        # consequence of it.  Keep the gate's output ahead of the observer
+        # line, its compiler errors first: a breach repair turn needs every
+        # error, not only the observer's capped tail.
+        observer_part = "\n[crucible exact observer]\n" + observation_error
+        note_part = _diagnostic_output("", candidate, comparison)
+        gate_part = _errors_first_output(
+            combined,
+            _RAW_OUTPUT_LIMIT - len(note_part) - len(observer_part),
+        )
+        raw_diagnostic = (
+            gate_part + note_part + observer_part
+        )[-_RAW_OUTPUT_LIMIT:]
+    else:
+        raw_diagnostic = (
+            observation_error
+            or _diagnostic_output(combined, candidate, comparison)
+        )
     if declared_diagnostic:
         raw_diagnostic = (
             raw_diagnostic + "\n" + declared_diagnostic

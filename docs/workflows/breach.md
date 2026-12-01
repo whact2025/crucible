@@ -40,7 +40,14 @@ so the `infrastructure` failure that follows the timeout keeps `incomplete`
 unless the runner also set its flag, as Tier files the same timeout as a
 failed gate. An exact-observation failure of kind `channel` or `configuration`
 without that flag keeps `incomplete` too, because the candidate or the
-generated test can cause it. A gate that changed source or Git state keeps its
+generated test can cause it. One post-fix case is attributed to the Defender:
+when the pre-fix gate parsed a complete run and the post-fix gate's own
+command did not, a `channel` failure sends the Defender its single recovery
+turn with the gate's compiler output, if that turn (shared with the
+empty-edit and no-progress repairs) is still unspent and budget remains.
+Otherwise the round ends `incomplete` as before. After the turn, the round
+ends as an observation failure only if its gate still cannot be observed.
+A gate that changed source or Git state keeps its
 integrity status whether or not it could run.
 
 A captured Corpus diff can be selected with `--diff-hash` instead of a file.

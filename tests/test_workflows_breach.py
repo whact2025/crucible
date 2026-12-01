@@ -10665,6 +10665,575 @@ def test_empty_and_no_progress_share_one_defender_recovery_budget(
     assert summary["rounds"][0]["defender_recovery_attempts"] == 1
 
 
+# A Defender edit that stops the post-fix test build from compiling.  The
+# runner reports it as a gate whose own command is not structurally valid,
+# plus a ``channel`` envelope from the exact observer that could not list
+# the tests.
+
+_BUILD_BREAK_COMPILER_TEXT = (
+    "error[E0425]: cannot find value `ordering_key` in this scope"
+)
+
+
+def _build_break_envelope(detail: str = "cargo test discovery failed") -> dict:
+    from crucible.common.runners.breach_observation import (
+        BREACH_OBSERVATION_FAILURE_SCHEMA,
+    )
+
+    return {
+        "schema_version": BREACH_OBSERVATION_FAILURE_SCHEMA,
+        "kind": "channel",
+        "detail": detail,
+    }
+
+
+def _structural_gate(
+    *result_lines: str,
+    valid: bool,
+    returncode: int = 1,
+    observation_failure: dict[str, str] | None = None,
+    diagnostic: str | None = None,
+    classification: str = "dev_verify_failed",
+    extra_values: dict[str, float] | None = None,
+):
+    from crucible.workflows._build_verify import BuildVerifyOutcome
+
+    values = {"dev_verify_structurally_valid": 1.0 if valid else 0.0}
+    values.update(extra_values or {})
+    return BuildVerifyOutcome(
+        classification,
+        build=None,
+        verify=None,
+        dev_verify=dataclasses.replace(
+            _runner_result(
+                *result_lines,
+                returncode=returncode,
+                values=values,
+                diagnostic=diagnostic,
+                observation_failure=observation_failure,
+            ),
+            role="dev_verify",
+            runner="crucible.products.deepswe.runners.deepswe_dev_verify",
+        ),
+    )
+
+
+def _pre_fix_attack_failed():
+    return _structural_gate(
+        "tests/test_breach.py::test_race_a FAILED", valid=True,
+    )
+
+
+def _post_fix_build_break():
+    return _structural_gate(
+        valid=False,
+        returncode=101,
+        observation_failure=_build_break_envelope(),
+        diagnostic=(
+            _BUILD_BREAK_COMPILER_TEXT
+            + "\n[crucible exact observer]\ncargo test discovery failed"
+        ),
+        extra_values={"dev_verify_candidate_process_returncode": 101.0},
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param({}, True, id="build-break"),
+        pytest.param({"kind": "infrastructure"}, False, id="infrastructure"),
+        pytest.param({"kind": "configuration"}, False, id="configuration"),
+        pytest.param({"no_failure": True}, False, id="no-envelope"),
+        pytest.param({"pre_envelope": True}, False, id="pre-fix-envelope"),
+        pytest.param({"pre_valid": 0.0}, False, id="pre-not-valid"),
+        pytest.param({"pre_valid": None}, False, id="pre-key-missing"),
+        pytest.param({"post_valid": 1.0}, False, id="post-valid"),
+        pytest.param({"post_valid": None}, False, id="post-key-missing"),
+        pytest.param(
+            {"classification": "dev_verify_unavailable"}, False,
+            id="post-unavailable",
+        ),
+        pytest.param(
+            {"infrastructure_flag": True}, False, id="infrastructure-flag",
+        ),
+        pytest.param({"post_rc": 124.0}, False, id="gate-command-timeout"),
+        pytest.param({"no_pre": True}, False, id="no-pre-outcome"),
+    ],
+)
+def test_defender_build_break_predicate(change: dict, expected: bool) -> None:
+    from crucible.workflows.breach import _defender_broke_build
+
+    def outcome(valid, *, envelope, classification, extra):
+        values: dict[str, float] = dict(extra)
+        if valid is not None:
+            values["dev_verify_structurally_valid"] = valid
+        return dataclasses.replace(
+            _structural_gate(
+                valid=True,
+                observation_failure=envelope,
+                classification=classification,
+            ),
+            dev_verify=dataclasses.replace(
+                _runner_result(observation_failure=envelope, values=values),
+                role="dev_verify",
+            ),
+        )
+
+    failure = (
+        None if change.get("no_failure")
+        else _build_break_envelope() | (
+            {"kind": change["kind"]} if "kind" in change else {}
+        )
+    )
+    pre = outcome(
+        change.get("pre_valid", 1.0),
+        envelope=_build_break_envelope() if change.get("pre_envelope") else None,
+        classification="dev_verify_failed",
+        extra={},
+    )
+    post_extra: dict[str, float] = {
+        "dev_verify_candidate_process_returncode": change.get("post_rc", 101.0),
+    }
+    if change.get("infrastructure_flag"):
+        post_extra["dev_verify_infrastructure_unavailable"] = 1.0
+    post = outcome(
+        change.get("post_valid", 0.0),
+        envelope=failure,
+        classification=change.get("classification", "dev_verify_failed"),
+        extra=post_extra,
+    )
+
+    assert _defender_broke_build(
+        None if change.get("no_pre") else pre, post, failure,
+    ) is expected
+
+
+def _build_break_round(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    gates: tuple,
+    responses: list[str],
+    repaired_source: str = "defender-repaired\n",
+):
+    """Drive one in-container breach round over scripted gate outcomes."""
+
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff = _setup_corpus(tmp_path)
+    scripted = ScriptedBackend(responses, mutate_production=True)
+    original_invoke = scripted.invoke
+    defender_prompts: list[str] = []
+
+    def invoke(invocation: Invocation) -> InvocationResult:
+        result = original_invoke(invocation)
+        if "# BREACH DEFENDER — production fix" in invocation.user:
+            defender_prompts.append(invocation.user)
+            if len(defender_prompts) > 1:
+                (Path.cwd() / "file").write_text(
+                    repaired_source, encoding="utf-8",
+                )
+        return result
+
+    scripted.invoke = invoke
+    _patch_backend(monkeypatch, scripted)
+    monkeypatch.setattr(
+        breach_mod,
+        "_load_deepswe_metadata",
+        lambda _path: {"container_id": "cid", "language": "python"},
+    )
+    monkeypatch.setattr(
+        breach_mod,
+        "validate_breach_observation_runner",
+        lambda *args, **kwargs: None,
+    )
+    outcomes = iter(gates)
+    gate_slices: list[str] = []
+
+    def gate(*args, **kwargs):
+        gate_slices.append(str(kwargs.get("slice_id", "")))
+        return next(outcomes)
+
+    monkeypatch.setattr(
+        breach_mod._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(gate),
+    )
+    monkeypatch.chdir(tmp_path)
+    return corpus, diff, scripted, defender_prompts, gate_slices
+
+
+def test_defender_build_break_gets_one_recovery_turn_then_reaches_judge(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff, scripted, defender_prompts, gate_slices = _build_break_round(
+        tmp_path,
+        monkeypatch,
+        gates=(
+            _pre_fix_attack_failed(),
+            _post_fix_build_break(),
+            _structural_gate(
+                "tests/test_breach.py::test_race_a PASSED",
+                valid=True,
+                returncode=0,
+                classification="success",
+            ),
+            _structural_gate(valid=True, returncode=0, classification="success"),
+        ),
+        responses=[
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_confirms("race_a"),
+        ],
+    )
+
+    rc = breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ])
+
+    assert len(defender_prompts) == 2
+    assert "BUILD-BREAK REPAIR (attempt 1)" in defender_prompts[1]
+    assert _BUILD_BREAK_COMPILER_TEXT in defender_prompts[1]
+    assert "NO-PROGRESS REPAIR" not in defender_prompts[1]
+    assert gate_slices[2].endswith("_post_fix_build_break_1")
+    assert "technical judge evaluating" in scripted.calls[-1].system
+    summary, outcome, events = _breach_run_files(corpus)
+    round_summary = summary["rounds"][0]
+    assert round_summary["defender_recovery_attempts"] == 1
+    assert round_summary.get("skip_reason") is None
+    assert round_summary.get("observation_failure") is None
+    statuses = [event.get("status") for event in events]
+    assert "post_fix_build_break" in statuses
+    assert "post_fix_observation_failure" not in statuses
+    assert any(
+        event.get("status") == "defender_build_break_repair"
+        and event.get("attempt") == 1
+        for event in events
+    )
+    # The Judge's ruling, not an observation failure, files the round.
+    assert round_summary["judge_findings"] == 1
+    assert summary["status"] not in {
+        "incomplete", "inconclusive_gate_unavailable",
+    }
+    assert rc != 3
+    assert outcome["terminal_class"] != "inconclusive"
+
+
+def test_defender_build_break_still_broken_after_recovery_stays_incomplete(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import breach as breach_mod
+
+    source_before = (tmp_path / "file").read_bytes() if (
+        tmp_path / "file"
+    ).exists() else None
+    corpus, diff, scripted, defender_prompts, _gate_slices = _build_break_round(
+        tmp_path,
+        monkeypatch,
+        gates=(
+            _pre_fix_attack_failed(),
+            _post_fix_build_break(),
+            _post_fix_build_break(),
+        ),
+        responses=[
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+        ],
+    )
+    if source_before is None:
+        source_before = (tmp_path / "file").read_bytes()
+
+    assert breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ]) == 3
+
+    assert len(defender_prompts) == 2
+    assert all(
+        "technical judge evaluating" not in call.system
+        for call in scripted.calls
+    )
+    summary, outcome, events = _breach_run_files(corpus)
+    assert summary["status"] == "incomplete"
+    assert outcome["terminal_class"] == "permanent_failure"
+    round_summary = summary["rounds"][0]
+    assert round_summary["skip_reason"] == "observation_failure"
+    assert round_summary["observation_failure"] == _build_break_envelope()
+    assert round_summary["defender_recovery_attempts"] == 1
+    assert any(
+        event.get("status") == "post_fix_observation_failure"
+        and event.get("recovery") == "build_break"
+        for event in events
+    )
+    assert (tmp_path / "file").read_bytes() == source_before
+    assert not (tmp_path / "tests" / "test_breach.py").exists()
+
+
+def test_defender_build_break_consumes_the_shared_recovery_budget(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff, scripted, defender_prompts, _gate_slices = _build_break_round(
+        tmp_path,
+        monkeypatch,
+        gates=(
+            _pre_fix_attack_failed(),
+            _post_fix_build_break(),
+            _pre_fix_attack_failed(),
+            _structural_gate(valid=True, returncode=0, classification="success"),
+        ),
+        responses=[
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_confirms("race_a"),
+        ],
+    )
+
+    breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ])
+
+    assert len(defender_prompts) == 2
+    assert "technical judge evaluating" in scripted.calls[-1].system
+    _summary, _outcome, events = _breach_run_files(corpus)
+    statuses = [event.get("status") for event in events]
+    assert "defender_build_break_repair" in statuses
+    assert "defender_no_progress_repair" not in statuses
+
+
+def test_defender_build_break_turn_ending_on_transport_keeps_the_failure(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A repair turn that ends before its re-gate keeps the post-fix envelope."""
+
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff, scripted, defender_prompts, gate_slices = _build_break_round(
+        tmp_path,
+        monkeypatch,
+        gates=(_pre_fix_attack_failed(), _post_fix_build_break()),
+        responses=[
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+        ],
+    )
+    original = breach_mod.is_transport_failure_implementation
+    monkeypatch.setattr(
+        breach_mod,
+        "is_transport_failure_implementation",
+        lambda impl: len(defender_prompts) > 1 or original(impl),
+    )
+
+    assert breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ]) == 3
+
+    assert len(defender_prompts) == 2
+    assert len(gate_slices) == 2
+    assert all(
+        "technical judge evaluating" not in call.system
+        for call in scripted.calls
+    )
+    summary, _outcome, events = _breach_run_files(corpus)
+    round_summary = summary["rounds"][0]
+    assert round_summary["skip_reason"] == "observation_failure"
+    assert round_summary["observation_failure"] == _build_break_envelope()
+    assert any(
+        event.get("status") == "post_fix_observation_failure"
+        and event.get("recovery") == "build_break"
+        for event in events
+    )
+
+
+def test_defender_build_break_turn_out_of_budget_is_tagged_build_break(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff, _scripted, defender_prompts, _gate_slices = (
+        _build_break_round(
+            tmp_path,
+            monkeypatch,
+            gates=(_pre_fix_attack_failed(), _post_fix_build_break()),
+            responses=[
+                _breaker_with_attacks("race_a"),
+                _implementation_response(),
+                _implementation_response(),
+                _implementation_response(),
+            ],
+        )
+    )
+    original = breach_mod._is_closed_budget_terminal_implementation
+    monkeypatch.setattr(
+        breach_mod,
+        "_is_closed_budget_terminal_implementation",
+        lambda impl: len(defender_prompts) > 1 or original(impl),
+    )
+
+    breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ])
+
+    assert len(defender_prompts) == 2
+    _summary, _outcome, events = _breach_run_files(corpus)
+    exhausted = [
+        event for event in events
+        if event.get("status") == "defender_budget_exhausted"
+    ]
+    assert len(exhausted) == 1
+    assert exhausted[0]["recovery"] == "build_break"
+
+
+def test_defender_build_break_turn_is_offered_once_per_break(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """With a larger budget, a repaired build that made no progress gets a
+    no-progress turn next, not a second build-break turn."""
+
+    from crucible.workflows import breach as breach_mod
+
+    monkeypatch.setattr(breach_mod, "_BREACH_DEFENDER_RECOVERY_BUDGET", 2)
+    corpus, diff, _scripted, defender_prompts, gate_slices = (
+        _build_break_round(
+            tmp_path,
+            monkeypatch,
+            gates=(
+                _pre_fix_attack_failed(),
+                _post_fix_build_break(),
+                _pre_fix_attack_failed(),
+                _structural_gate(
+                    "tests/test_breach.py::test_race_a PASSED",
+                    valid=True,
+                    returncode=0,
+                    classification="success",
+                ),
+                _structural_gate(
+                    valid=True, returncode=0, classification="success",
+                ),
+            ),
+            responses=[
+                _breaker_with_attacks("race_a"),
+                _implementation_response(),
+                _implementation_response(),
+                _implementation_response(),
+                _implementation_response(),
+                _judge_confirms("race_a"),
+            ],
+        )
+    )
+
+    breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ])
+
+    assert len(defender_prompts) == 3
+    assert "BUILD-BREAK REPAIR (attempt 1)" in defender_prompts[1]
+    assert "BUILD-BREAK REPAIR" not in defender_prompts[2]
+    assert gate_slices[2].endswith("_post_fix_build_break_1")
+    assert gate_slices[3].endswith("_post_fix_no_progress_2")
+    _summary, _outcome, events = _breach_run_files(corpus)
+    repairs = [
+        (event.get("status"), event.get("attempt")) for event in events
+        if event.get("status") in {
+            "defender_build_break_repair", "defender_no_progress_repair",
+        }
+    ]
+    assert repairs == [
+        ("defender_build_break_repair", 1),
+        ("defender_no_progress_repair", 2),
+    ]
+
+
+@pytest.mark.parametrize("closed_by", ["cost", "spent_budget"])
+def test_defender_build_break_without_recovery_open_ends_as_today(
+    tmp_path: Path,
+    monkeypatch,
+    closed_by: str,
+):
+    from crucible.common.cost import CostAccumulator
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff, scripted, defender_prompts, _gate_slices = _build_break_round(
+        tmp_path,
+        monkeypatch,
+        gates=(_pre_fix_attack_failed(), _post_fix_build_break()),
+        responses=[
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+        ],
+    )
+    if closed_by == "cost":
+        # Spend authority is gone once the Defender's edit is in place.
+        original_remaining = CostAccumulator.remaining
+
+        def remaining(self):
+            if defender_prompts:
+                return 0.0
+            return original_remaining(self)
+
+        monkeypatch.setattr(CostAccumulator, "remaining", remaining)
+    else:
+        # The first Defender turn writes nothing: its empty-edit recovery
+        # turn spends the shared budget before the post-fix gate.
+        scripted.mutate_production = False
+        scripted._responses.append(_implementation_response())
+
+    assert breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ]) == 3
+
+    assert len(defender_prompts) == (1 if closed_by == "cost" else 2)
+    assert all("BUILD-BREAK REPAIR" not in prompt for prompt in defender_prompts)
+    summary, outcome, events = _breach_run_files(corpus)
+    assert summary["status"] == "incomplete"
+    assert outcome["terminal_class"] == "permanent_failure"
+    assert summary["rounds"][0]["skip_reason"] == "observation_failure"
+    statuses = [event.get("status") for event in events]
+    assert "post_fix_build_break" not in statuses
+    assert {
+        "round": 0,
+        "status": "post_fix_observation_failure",
+        "skipped": True,
+        "failure": _build_break_envelope(),
+    } in [
+        {key: event[key] for key in event if key in {
+            "round", "status", "skipped", "failure", "recovery",
+        }}
+        for event in events
+    ]
+
+
 def test_pre_fix_attack_pass_skips_defender_but_retains_judge(
     tmp_path: Path,
     monkeypatch,
