@@ -167,7 +167,10 @@ were handed to execution but ended without one (a lifecycle conflict or a
 checkpoint or lease error, possibly after the cascade ran), and
 `tasks_not_started` were never reached. The task status decides what is a
 grade: `tasks_graded` are the `resolved` and `unresolved` summaries
-(`tasks_resolved` plus `tasks_unresolved`), `tasks_lease_busy` belong to
+(`tasks_resolved` plus `tasks_unresolved`; `tasks_graded_nonzero_exit` of
+them, listed in `graded_nonzero_exit`, were graded by a verifier that exited
+with code 1, and the headline counts them like any other grade),
+`tasks_lease_busy` belong to
 another process, and `tasks_ungraded` are the rest, executed or resumed with
 any other status. `tasks_rerun_by_default` counts results a plain re-run does
 not reuse; it is the lifecycle status policy, not a claim that the failure was
@@ -240,10 +243,18 @@ the breach breakdowns then means that the phase did not run.
 A DeepSWE 1.1 task summary reports the `reward_counts` of its valid reward
 artifact: fail-to-pass and pass-to-pass passed and total, and whether the
 grader could not apply the patch. A valid artifact alone is not a grade. A
-verifier that wrote one and then exited non-zero, timed out, or failed the
-candidate patch proof leaves the task `verification_failed`; its summary and
-lifecycle record still show the `reward` and `reward_counts` the artifact
-held, and the task stays ungraded. The run-level `reward_counts` sums the
+verifier that timed out, failed the candidate patch proof, or exited non-zero
+leaves the task `verification_failed`, with one exception: a valid
+`reward.json` bound to the whitelist, with no failed patch application, written
+during this invocation (the workflow removes any reward artifact before it
+starts the verifier), from a verifier that exited with code 1. That result is a
+grade. Its task status is `resolved` or `unresolved`, its `verifier_status` is
+`resolved_nonzero_exit` or `unresolved_nonzero_exit`, and `summary.json`
+counts it in `tasks_graded_nonzero_exit` and lists it in `graded_nonzero_exit`
+with its exit code. A `reward.txt` token, any other non-zero exit code, and
+every reward that is missing, invalid or mismatched stay ungraded. An ungraded
+task's summary and lifecycle record still show the `reward` and
+`reward_counts` the artifact held. The run-level `reward_counts` sums the
 per-test counts of graded tasks only: `tasks_counted` of them carry counts and
 `tasks_apply_failed` of those report a patch that did not apply. These counts
 do not change the exit status.

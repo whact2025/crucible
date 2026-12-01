@@ -14,10 +14,12 @@ container-backed smoke tests.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import json
 import stat
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1660,6 +1662,100 @@ def test_emit_summary_rolls_up_cost_and_counts(tmp_path: Path):
     assert payload["tasks"][0]["verifier_stderr_truncated"] is False
     assert "costs" not in payload
     assert stat.S_IMODE(out.stat().st_mode) == 0o600
+
+
+def test_emit_summary_lists_grades_of_nonzero_exit_verifiers(tmp_path: Path):
+    from crucible.common.cost import CostAccumulator
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+
+    def _counts(f2p_passed: int) -> dict:
+        return {
+            "apply_failed": False,
+            "f2p_passed": f2p_passed,
+            "f2p_total": 2,
+            "p2p_passed": 3,
+            "p2p_total": 3,
+        }
+
+    task_summaries = [
+        {
+            "task_id": "t1",
+            "ext_id": "e1",
+            "status": "resolved",
+            "verifier_status": "resolved_nonzero_exit",
+            "command_returncode": 1.0,
+            "reward": 1.0,
+            "reward_counts": _counts(2),
+        },
+        {
+            "task_id": "t2",
+            "ext_id": "e2",
+            "status": "resolved",
+            "verifier_status": "resolved",
+            "command_returncode": 0.0,
+            "reward": 1.0,
+        },
+        {
+            "task_id": "t3",
+            "ext_id": "e3",
+            "status": "verification_failed",
+            "verifier_status": "command_failed",
+            "command_returncode": 2.0,
+            "reward": 0.0,
+            "reward_counts": _counts(1),
+        },
+    ]
+
+    corpus = wf._open_or_create_corpus(ns.spec)
+    with wf.open_run_with_capture(corpus, "deepswe") as handle:
+        out = wf._emit_summary(
+            handle=handle,
+            args=ns,
+            task_summaries=task_summaries,
+            cost=CostAccumulator(),
+            status="tasks_failed",
+            halt_reason=None,
+            tasks_selected=3,
+            tasks_not_started=0,
+        )
+
+    payload = json.loads(out.read_text())
+    assert payload["tasks_resolved"] == 2
+    assert payload["tasks_graded"] == 2
+    assert payload["tasks_by_status"] == {
+        "resolved": 2,
+        "verification_failed": 1,
+    }
+    assert payload["headline_denominator"] == 3
+    assert payload["tasks_graded_nonzero_exit"] == 1
+    assert payload["graded_nonzero_exit"] == [
+        {
+            "task_id": "t1",
+            "status": "resolved",
+            "verifier_status": "resolved_nonzero_exit",
+            "command_returncode": 1.0,
+        }
+    ]
+    # The graded exit-1 task's counts enter the run sum; the ungraded
+    # task's counts do not.
+    assert payload["reward_counts"] == {
+        "tasks_counted": 1,
+        "tasks_apply_failed": 0,
+        "f2p_passed": 2,
+        "f2p_total": 2,
+        "p2p_passed": 3,
+        "p2p_total": 3,
+    }
 
 
 def test_emit_summary_persists_optional_physical_pricing_ledger(tmp_path: Path):
@@ -5279,9 +5375,19 @@ def _run_cascade_with_reward_artifact(
     *,
     whitelist: tuple[list[str], list[str]] | None,
     artifact: str,
-    payload: str,
+    payload: str | None,
+    exit_code: int = 0,
+    leftover: Callable[[Path], None] | None = None,
+    verifier_patch_status: object = None,
+    calls: dict | None = None,
 ):
-    """Run one stubbed cascade whose verifier leaves ``payload`` at its stop."""
+    """Run one stubbed cascade whose verifier leaves ``payload`` at its stop.
+
+    ``exit_code`` is both the runner rc and the verifier command's exit code.
+    ``payload`` None writes no artifact. ``leftover`` receives the hidden
+    verifier log directory before the run, to plant a stale artifact.
+    ``verifier_patch_status`` replaces the post-stop candidate patch proof.
+    """
 
     from crucible.common.cost import CostAccumulator
 
@@ -5303,7 +5409,8 @@ def _run_cascade_with_reward_artifact(
             f2p=whitelist[0],
             p2p=whitelist[1],
         )
-    calls: dict = {}
+    if calls is None:
+        calls = {}
     actual_reward_validation = wf._validate_stopped_verifier_reward
     _patch_container_lifecycle(monkeypatch, tmp_path, calls)
     monkeypatch.setattr(
@@ -5311,10 +5418,27 @@ def _run_cascade_with_reward_artifact(
         "_validate_stopped_verifier_reward",
         actual_reward_validation,
     )
+    if verifier_patch_status is not None:
+        matched_patch = wf.verify_hidden_model_patch
+
+        def _post_stop_patch(*args, **kwargs):
+            report = matched_patch(*args, **kwargs)
+            if "verifier-cid" not in calls.get("strict_stop", []):
+                return report
+            return dataclasses.replace(report, status=verifier_patch_status)
+
+        monkeypatch.setattr(wf, "verify_hidden_model_patch", _post_stop_patch)
+    persist_marker = wf._persist_hidden_invocation_marker
+
+    def _record_marker(*args, **kwargs):
+        calls["marker_calls"] = calls.get("marker_calls", 0) + 1
+        return persist_marker(*args, **kwargs)
+
+    monkeypatch.setattr(wf, "_persist_hidden_invocation_marker", _record_marker)
 
     def _strict_stop(container_id):
         calls.setdefault("strict_stop", []).append(container_id)
-        if container_id == "verifier-cid":
+        if container_id == "verifier-cid" and payload is not None:
             reward = Path(calls["verifier"][0]["logs"]) / "verifier" / artifact
             reward.parent.mkdir(parents=True, exist_ok=True)
             reward.write_text(payload, encoding="utf-8")
@@ -5327,21 +5451,24 @@ def _run_cascade_with_reward_artifact(
             cost_usd=0.0,
         ),
     )
-    monkeypatch.setattr(
-        wf,
-        "_run_dataset_verify",
-        lambda *args, **kwargs: {
-            "rc": 0,
+    def _dataset_verify(*args, **kwargs):
+        calls["dataset_verify_calls"] = calls.get("dataset_verify_calls", 0) + 1
+        return {
+            "rc": exit_code,
             "reward": None,
             "resolved": None,
-            "command_returncode": 0.0,
-            "verify_returncode": 0.0,
-        },
-    )
+            "command_returncode": float(exit_code),
+            "verify_returncode": float(exit_code),
+        }
+
+    monkeypatch.setattr(wf, "_run_dataset_verify", _dataset_verify)
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "reward-artifact")
+    if leftover is not None:
+        leftover(run_dir / "instances" / inst.task_id / "logs" / "hidden-verifier")
     summary = wf._run_task_cascade(
         inst,
         args=ns,
-        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "reward-artifact"),
+        run_dir=run_dir,
         cost=CostAccumulator(),
     )
     corpus = Corpus(tmp_path / "s" / "instances" / inst.task_id / "corpus")
@@ -5438,6 +5565,133 @@ def test_run_task_cascade_reports_unresolved_counts(
         "p2p_passed": 3,
         "p2p_total": 3,
     }
+
+
+def test_run_task_cascade_grades_bound_reward_of_exit_1_verifier(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A fresh, whitelist-bound grade survives exit 1 and stays marked."""
+
+    summary, _corpus = _run_cascade_with_reward_artifact(
+        tmp_path,
+        monkeypatch,
+        whitelist=_FIXTURE_WHITELIST,
+        artifact="reward.json",
+        payload=json.dumps(
+            _v11_reward(f2p_passed=2, f2p_total=2, p2p_passed=3, p2p_total=3)
+        ),
+        exit_code=1,
+    )
+
+    assert summary["status"] == "resolved"
+    assert summary["verifier_status"] == "resolved_nonzero_exit"
+    assert summary["reward_absent_before_invocation"] is True
+    assert summary["command_returncode"] == 1.0
+    assert summary["verification_rc"] == 1
+    assert summary["reward_counts"] == {
+        "apply_failed": False,
+        "f2p_passed": 2,
+        "f2p_total": 2,
+        "p2p_passed": 3,
+        "p2p_total": 3,
+    }
+    record = wf._validate_lifecycle_record(
+        wf._lifecycle_record(summary),
+        line_number=1,
+    )
+    assert record["status"] == "resolved"
+    assert record["verifier_status"] == "resolved_nonzero_exit"
+    assert record["command_returncode"] == 1.0
+
+
+def test_run_task_cascade_exit_1_grade_keeps_patch_proof_veto(
+    tmp_path: Path,
+    monkeypatch,
+):
+    summary, _corpus = _run_cascade_with_reward_artifact(
+        tmp_path,
+        monkeypatch,
+        whitelist=_FIXTURE_WHITELIST,
+        artifact="reward.json",
+        payload=json.dumps(
+            _v11_reward(f2p_passed=2, f2p_total=2, p2p_passed=3, p2p_total=3)
+        ),
+        exit_code=1,
+        verifier_patch_status=wf.VerifierPatchStatus.MISMATCH,
+    )
+
+    assert summary["status"] == "verification_failed"
+    assert summary["verifier_status"] == "patch_mismatch"
+
+
+@pytest.mark.parametrize("exit_code", (0, 1), ids=("exit_0", "exit_1"))
+@pytest.mark.parametrize("artifact", ("reward.json", "reward.txt"))
+def test_run_task_cascade_removes_stale_reward_before_invocation(
+    tmp_path: Path,
+    monkeypatch,
+    exit_code: int,
+    artifact: str,
+):
+    """A reward left from before the invocation is never read as its grade."""
+
+    stale = json.dumps(
+        _v11_reward(f2p_passed=2, f2p_total=2, p2p_passed=3, p2p_total=3)
+    )
+
+    def _plant(log_dir: Path) -> None:
+        reward = log_dir / "verifier" / artifact
+        reward.parent.mkdir(parents=True)
+        reward.write_text(
+            stale if artifact == "reward.json" else "1\n",
+            encoding="utf-8",
+        )
+
+    calls: dict = {}
+    summary, _corpus = _run_cascade_with_reward_artifact(
+        tmp_path,
+        monkeypatch,
+        whitelist=_FIXTURE_WHITELIST,
+        artifact=artifact,
+        payload=None,
+        exit_code=exit_code,
+        leftover=_plant,
+        calls=calls,
+    )
+
+    assert calls["marker_calls"] == 1
+    assert calls["dataset_verify_calls"] == 1
+    assert summary["status"] == "verification_failed"
+    assert summary["verifier_status"] == "reward_missing"
+    assert summary["reward"] is None
+    assert summary["reward_counts"] is None
+
+
+def test_unremovable_stale_reward_consumes_no_oracle_authority(
+    tmp_path: Path,
+    monkeypatch,
+):
+    def _plant_directory(log_dir: Path) -> None:
+        (log_dir / "verifier" / "reward.json").mkdir(parents=True)
+
+    calls: dict = {}
+    summary, _corpus = _run_cascade_with_reward_artifact(
+        tmp_path,
+        monkeypatch,
+        whitelist=_FIXTURE_WHITELIST,
+        artifact="reward.json",
+        payload=None,
+        exit_code=1,
+        leftover=_plant_directory,
+        calls=calls,
+    )
+
+    assert summary["status"] == "cascade_error"
+    assert summary["hidden_invocation_measurement_ref"] is None
+    assert summary["hidden_invocation_lifecycle_ref"] is None
+    assert calls.get("marker_calls", 0) == 0
+    assert calls.get("dataset_verify_calls", 0) == 0
+    assert "verifier" not in calls
 
 
 @pytest.mark.parametrize(
@@ -6243,6 +6497,25 @@ def test_hidden_patch_mismatch_fails_closed_but_persists_atomic_evidence(
     assert restored["status"] == "verification_failed"
 
 
+_EXIT_1_GRADE = {
+    "rc": 1,
+    "reward": 1.0,
+    "resolved": 1.0,
+    "command_returncode": 1.0,
+    "verify_returncode": 1.0,
+    "reward_valid": True,
+    "reward_state": "valid",
+    "reward_absent_before_invocation": True,
+    "reward_counts": {
+        "apply_failed": False,
+        "f2p_passed": 44,
+        "f2p_total": 44,
+        "p2p_passed": 12,
+        "p2p_total": 12,
+    },
+}
+
+
 def test_hidden_patch_preload_failure_consumes_no_oracle_authority(
     tmp_path: Path,
     monkeypatch,
@@ -6355,6 +6628,28 @@ def test_hidden_patch_preload_failure_consumes_no_oracle_authority(
             },
             "verification_failed",
         ),
+        # A hand-built exit-1 verdict whose counts earn 0 cannot grade 1.
+        (
+            {
+                **_EXIT_1_GRADE,
+                "reward_counts": {
+                    **_EXIT_1_GRADE["reward_counts"],
+                    "f2p_passed": 43,
+                },
+            },
+            "verification_failed",
+        ),
+        # A signal kill is never a grade, however complete its reward.
+        (
+            {
+                **_EXIT_1_GRADE,
+                "rc": 137,
+                "command_returncode": 137.0,
+                "verify_returncode": 137.0,
+            },
+            "verification_failed",
+        ),
+        (_EXIT_1_GRADE, "resolved"),
     ],
 )
 def test_dataset_verdict_is_authoritative(verdict, expected):
@@ -6399,6 +6694,33 @@ def _pending_verdict() -> dict:
         "verify_returncode": 0.0,
         "reward_pending": True,
     }
+
+
+def _exit_verdict(code: float) -> dict:
+    """A pending verdict whose runner and verifier command both exit ``code``."""
+
+    return {
+        **_pending_verdict(),
+        "rc": int(code),
+        "command_returncode": code,
+        "verify_returncode": code,
+    }
+
+
+_BOUND_INVENTORY = RewardTestInventory(f2p_total=44, p2p_total=12)
+_ALL_PASSING_COUNTS = {
+    "apply_failed": False,
+    "f2p_passed": 44,
+    "f2p_total": 44,
+    "p2p_passed": 12,
+    "p2p_total": 12,
+}
+
+
+def _write_reward(tmp_path: Path, artifact: str, text: str) -> None:
+    reward = tmp_path / "verifier" / artifact
+    reward.parent.mkdir()
+    reward.write_text(text, encoding="utf-8")
 
 
 def test_post_stop_v11_json_reward_is_sole_kpi_authority(tmp_path: Path):
@@ -6495,12 +6817,14 @@ def test_post_stop_v11_json_reward_is_sole_kpi_authority(tmp_path: Path):
         "token_with_whitelist",
     ),
 )
+@pytest.mark.parametrize("exit_1", (False, True), ids=("exit_0", "exit_1_fresh"))
 def test_post_stop_reward_mismatch_is_not_a_grade(
     tmp_path: Path,
     artifact: str,
     document: dict | None,
     inventory: RewardTestInventory | None,
     reason: str,
+    exit_1: bool,
 ):
     reward = tmp_path / "verifier" / artifact
     reward.parent.mkdir()
@@ -6510,9 +6834,10 @@ def test_post_stop_reward_mismatch_is_not_a_grade(
     )
 
     validated = wf._validate_stopped_verifier_reward(
-        _pending_verdict(),
+        _exit_verdict(1.0) if exit_1 else _pending_verdict(),
         instance_log_dir=tmp_path,
         test_inventory=inventory,
+        reward_absent_before_invocation=exit_1,
     )
 
     assert validated["raw_reward"] == ""
@@ -6570,8 +6895,10 @@ def test_post_stop_valid_reward_of_failed_verifier_is_not_a_grade(
     }
 
 
+@pytest.mark.parametrize("exit_1", (False, True), ids=("exit_0", "exit_1_fresh"))
 def test_post_stop_reward_json_without_contract_fields_is_not_a_grade(
     tmp_path: Path,
+    exit_1: bool,
 ):
     reward = tmp_path / "verifier" / "reward.json"
     reward.parent.mkdir()
@@ -6581,9 +6908,10 @@ def test_post_stop_reward_json_without_contract_fields_is_not_a_grade(
     )
 
     validated = wf._validate_stopped_verifier_reward(
-        _pending_verdict(),
+        _exit_verdict(1.0) if exit_1 else _pending_verdict(),
         instance_log_dir=tmp_path,
         test_inventory=RewardTestInventory(f2p_total=44, p2p_total=12),
+        reward_absent_before_invocation=exit_1,
     )
 
     assert validated["reward"] is None
@@ -6594,6 +6922,203 @@ def test_post_stop_reward_json_without_contract_fields_is_not_a_grade(
         "reward.json fields are not the exact v1.1 contract"
     )
     assert validated["verifier_status"] == "reward_invalid"
+    assert wf._dataset_verdict_status(validated) == "verification_failed"
+
+
+def test_post_stop_missing_reward_of_exit_1_verifier_is_not_a_grade(
+    tmp_path: Path,
+):
+    validated = wf._validate_stopped_verifier_reward(
+        _exit_verdict(1.0),
+        instance_log_dir=tmp_path,
+        test_inventory=_BOUND_INVENTORY,
+        reward_absent_before_invocation=True,
+    )
+
+    assert validated["reward_state"] == "missing"
+    assert validated["verifier_status"] == "reward_missing"
+    assert wf._dataset_verdict_status(validated) == "verification_failed"
+
+
+@pytest.mark.parametrize(
+    "command_returncode",
+    (2.0, 125.0, 126.0, 127.0, 137.0, -9.0, 1.5),
+)
+def test_post_stop_bound_reward_of_other_nonzero_exit_is_not_a_grade(
+    tmp_path: Path,
+    command_returncode: float,
+):
+    """Only exit 1 is admitted; runner, exec-layer and signal exits are not.
+
+    A fractional code is not an exit code and is never rounded to 1.
+    """
+
+    _write_reward(
+        tmp_path,
+        "reward.json",
+        json.dumps(
+            _v11_reward(f2p_passed=44, f2p_total=44, p2p_passed=12, p2p_total=12)
+        ),
+    )
+
+    validated = wf._validate_stopped_verifier_reward(
+        _exit_verdict(command_returncode),
+        instance_log_dir=tmp_path,
+        test_inventory=_BOUND_INVENTORY,
+        reward_absent_before_invocation=True,
+    )
+
+    status = wf._dataset_verdict_status(validated)
+    assert validated["verifier_status"] == "command_failed"
+    assert status == "verification_failed"
+    assert status not in wf._GRADED_TASK_STATUSES
+    assert validated["reward_valid"] is True
+    assert validated["reward"] == 1.0
+    assert validated["reward_counts"] == _ALL_PASSING_COUNTS
+
+
+@pytest.mark.parametrize(
+    ("counts", "verifier_status", "task_status"),
+    (
+        ((44, 44, 12, 12), "resolved_nonzero_exit", "resolved"),
+        ((40, 44, 12, 12), "unresolved_nonzero_exit", "unresolved"),
+    ),
+    ids=("reward_1", "reward_0"),
+)
+def test_post_stop_bound_reward_with_exit_1_is_a_marked_grade(
+    tmp_path: Path,
+    counts: tuple[int, int, int, int],
+    verifier_status: str,
+    task_status: str,
+):
+    f2p_passed, f2p_total, p2p_passed, p2p_total = counts
+    _write_reward(
+        tmp_path,
+        "reward.json",
+        json.dumps(
+            _v11_reward(
+                f2p_passed=f2p_passed,
+                f2p_total=f2p_total,
+                p2p_passed=p2p_passed,
+                p2p_total=p2p_total,
+            )
+        ),
+    )
+
+    validated = wf._validate_stopped_verifier_reward(
+        _exit_verdict(1.0),
+        instance_log_dir=tmp_path,
+        test_inventory=_BOUND_INVENTORY,
+        reward_absent_before_invocation=True,
+    )
+
+    assert validated["verifier_status"] == verifier_status
+    assert wf._dataset_verdict_status(validated) == task_status
+    assert task_status in wf._GRADED_TASK_STATUSES
+    # The exit code stays in the record beside the grade.
+    assert validated["command_returncode"] == 1.0
+    assert validated["verify_returncode"] == 1.0
+    assert validated["rc"] == 1
+    assert validated["reward_absent_before_invocation"] is True
+    assert validated["reward_counts"] == {
+        "apply_failed": False,
+        "f2p_passed": f2p_passed,
+        "f2p_total": f2p_total,
+        "p2p_passed": p2p_passed,
+        "p2p_total": p2p_total,
+    }
+
+
+@pytest.mark.parametrize(
+    "freshness",
+    ({}, {"reward_absent_before_invocation": False}),
+    ids=("omitted", "false"),
+)
+def test_post_stop_exit_1_requires_fresh_reward(
+    tmp_path: Path,
+    freshness: dict,
+):
+    _write_reward(
+        tmp_path,
+        "reward.json",
+        json.dumps(
+            _v11_reward(f2p_passed=44, f2p_total=44, p2p_passed=12, p2p_total=12)
+        ),
+    )
+
+    validated = wf._validate_stopped_verifier_reward(
+        _exit_verdict(1.0),
+        instance_log_dir=tmp_path,
+        test_inventory=_BOUND_INVENTORY,
+        **freshness,
+    )
+
+    assert validated["reward_absent_before_invocation"] is False
+    assert validated["verifier_status"] == "command_failed"
+    assert wf._dataset_verdict_status(validated) == "verification_failed"
+
+
+def test_post_stop_exit_1_requires_runner_agreement(tmp_path: Path):
+    _write_reward(
+        tmp_path,
+        "reward.json",
+        json.dumps(
+            _v11_reward(f2p_passed=44, f2p_total=44, p2p_passed=12, p2p_total=12)
+        ),
+    )
+
+    validated = wf._validate_stopped_verifier_reward(
+        {**_exit_verdict(1.0), "rc": 0},
+        instance_log_dir=tmp_path,
+        test_inventory=_BOUND_INVENTORY,
+        reward_absent_before_invocation=True,
+    )
+
+    assert validated["verifier_status"] == "command_failed"
+    assert wf._dataset_verdict_status(validated) == "verification_failed"
+
+
+@pytest.mark.parametrize("token", ("1", "0"))
+def test_post_stop_exit_1_reward_txt_is_not_a_grade(tmp_path: Path, token: str):
+    _write_reward(tmp_path, "reward.txt", f"{token}\n")
+
+    validated = wf._validate_stopped_verifier_reward(
+        _exit_verdict(1.0),
+        instance_log_dir=tmp_path,
+        test_inventory=None,
+        reward_absent_before_invocation=True,
+    )
+
+    assert validated["reward_state"] == "valid"
+    assert validated["reward_counts"] is None
+    assert validated["verifier_status"] == "command_failed"
+    assert wf._dataset_verdict_status(validated) == "verification_failed"
+
+
+def test_post_stop_exit_1_apply_failed_is_not_a_grade(tmp_path: Path):
+    _write_reward(
+        tmp_path,
+        "reward.json",
+        json.dumps(
+            {
+                **_v11_reward(
+                    f2p_passed=0, f2p_total=44, p2p_passed=0, p2p_total=12
+                ),
+                "apply_failed": 1,
+            }
+        ),
+    )
+
+    validated = wf._validate_stopped_verifier_reward(
+        _exit_verdict(1.0),
+        instance_log_dir=tmp_path,
+        test_inventory=_BOUND_INVENTORY,
+        reward_absent_before_invocation=True,
+    )
+
+    assert validated["reward_state"] == "valid"
+    assert validated["reward_counts"]["apply_failed"] is True
+    assert validated["verifier_status"] == "command_failed"
     assert wf._dataset_verdict_status(validated) == "verification_failed"
 
 
@@ -9298,6 +9823,59 @@ def test_completed_single_track_checkpoint_cannot_be_relabelled_as_competition(
     assert summary["tasks_total"] == 0
     assert summary["tasks_unrecorded"] == 1
     assert summary["tasks_not_started"] == 0
+    assert lifecycle.read_bytes() == original_record
+
+
+def test_stored_exit_1_verification_failure_is_never_reclassified(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A row graded under an older rule needs --rerun, not a silent regrade."""
+
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    ns = wf._parse_args(
+        [
+            "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+            "--implement", "--planner-count", "1",
+            "--lifecycle-out", str(lifecycle),
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    prior = _lifecycle_summary(inst.task_id, inst.ext_id, status="verification_failed")
+    prior.update(
+        {
+            "rc": 1,
+            "reward": 1.0,
+            "resolved": 1.0,
+            "verifier_status": "command_failed",
+            "command_returncode": 1.0,
+            "verify_returncode": 1.0,
+            "reward_counts": dict(_EXIT_1_GRADE["reward_counts"]),
+            "failure_phase": "hidden_verifier",
+            "failure_kind": "command_failed",
+        }
+    )
+    # The recipe of an older rule: any other fingerprint.
+    assert prior["checkpoint_fingerprint"] != wf._deepswe_checkpoint_fingerprint(
+        wf.dataclasses.replace(inst, docker_image=prior["image_digest"]),
+        args=ns,
+        child_budget_usd=None,
+    )
+    wf._append_lifecycle_record(out_path=lifecycle, summary=prior)
+    original_record = lifecycle.read_bytes()
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("hidden-oracle rerun needs explicit authority"),
+    )
+
+    assert wf._implement_serial((inst,), args=ns) == 1
+    run_dir = next((tmp_path / "s" / "runs").iterdir())
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["halt_reason"] == "lifecycle_identity_conflict"
+    assert summary["tasks_resolved"] == 0
+    assert summary["tasks_graded_nonzero_exit"] == 0
+    assert summary["graded_nonzero_exit"] == []
     assert lifecycle.read_bytes() == original_record
 
 
