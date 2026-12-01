@@ -815,7 +815,7 @@ def test_gateway_identity_tables_agree_on_current_ids() -> None:
     glm = "nvidia/zai-org/glm-5.3"
     kimi = "nvidia/moonshotai/kimi-k3.1-pro"
 
-    assert review_module._NVIDIA_GLM_MODEL == glm
+    assert glm in review_module._GLM_5_3_MODEL_IDS
     for product in PRODUCT_ROLES:
         profiles = _catalog(product)["profiles"]
         assert profiles["openai_glm53_diagnostic"]["model"] == glm
