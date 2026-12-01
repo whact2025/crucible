@@ -25,10 +25,11 @@
 # - Every SWE-bench comparison role explicitly pins
 #   `nvidia/zai-org/glm-5.3`; the default also fail-closes future roles to the
 #   same route. `expected_served_model` rejects response-identity drift.
-# - The one setting a role adds to the default: architect_critic and
+# - The settings a role adds to the default: architect_critic and
 #   architect_judge (the plan comparison runs as the Judge), implementer and
-#   breach_defender set `extra.max_tokens: 32768`, see the notes on those
-#   roles.
+#   breach_defender set `extra.max_tokens: 32768`, and the tool-less build
+#   roles (swebench_impl_breaker, breach_judge and the tier review rubrics)
+#   set `effort: low`, see the notes on those roles.
 # - On 2026-11-18 the hub listed this id and answered one-line requests for
 #   it through `OpenAIBackend` under this model name: text, a strict
 #   `json_schema` response, a tool loop that ended in the constrained
@@ -119,33 +120,47 @@ roles:
     feature_admission: diagnostic
     extra:
       max_tokens: 32768
+  # Tool-less build roles: the breaker, the breach Judge and the tier review
+  # rubrics. On this model most output tokens of a reply are hidden reasoning.
+  # On this route replies of these roles have been cut at the 16384 cap, and a
+  # role has used most of its per-role output-token budget for a task within a
+  # few calls. The gateway honours the top-level `reasoning_effort` parameter
+  # for this model; `effort: low` is sent as `reasoning_effort: low` on every
+  # request of these roles. The planner, the plan reviewers and the writers keep
+  # the gateway's default effort. An arm difference: the Claude routes set
+  # effort high on these roles.
   swebench_impl_breaker:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
+    effort: low
     feature_admission: diagnostic
   breach_judge:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
+    effort: low
     feature_admission: diagnostic
   diff_scope:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
+    effort: low
     feature_admission: diagnostic
   tier_completeness:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
+    effort: low
     feature_admission: diagnostic
   review_conflict_authority:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
     api_key: ${INFER_AUTH_TOKEN}
     model: nvidia/zai-org/glm-5.3
+    effort: low
     feature_admission: diagnostic

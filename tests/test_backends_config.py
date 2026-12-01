@@ -1012,6 +1012,25 @@ def test_routing_lint_accepts_already_measured_bytes_without_path_reopen(
     assert routing.default == config_module.DEFAULT_ROUTING.default
 
 
+_INFERENCE_HUB_LOW_EFFORT_ROLES = {
+    "deepswe": frozenset({
+        "impl_breaker",
+        "breach_judge",
+        "diff_scope",
+        "tier_completeness",
+        "api_contract_fidelity",
+        "review_conflict_authority",
+    }),
+    "swebench": frozenset({
+        "swebench_impl_breaker",
+        "breach_judge",
+        "diff_scope",
+        "tier_completeness",
+        "review_conflict_authority",
+    }),
+}
+
+
 @pytest.mark.parametrize("product", ["swebench", "deepswe"])
 def test_inference_hub_profile_routes_every_role_to_glm_5_3(product):
     path = Path(__file__).parents[1] / f"products/{product}/backends_inference_hub.yaml"
@@ -1042,18 +1061,25 @@ def test_inference_hub_profile_routes_every_role_to_glm_5_3(product):
     if product == "deepswe":
         expected_roles.add("api_contract_fidelity")
     assert set(routing.roles) == expected_roles
-    # The one difference from the default: the plan reviewers (the comparison
+    # The differences from the default: the plan reviewers (the comparison
     # runs as the Judge) and the writers (the implementer, and breach_defender,
     # which also runs the breach Test Author) may write 32768 output tokens on
-    # this route.
+    # this route, and the tool-less build roles ask for low reasoning effort.
     limited = {
         "architect_critic",
         "architect_judge",
         "implementer",
         "breach_defender",
     }
-    for role in expected_roles - limited:
+    low_effort = _INFERENCE_HUB_LOW_EFFORT_ROLES[product]
+    assert low_effort <= expected_roles
+    assert not low_effort & limited
+    for role in expected_roles - limited - low_effort:
         assert routing.for_role(role) == routing.default
+    for role in low_effort:
+        assert routing.roles[role].effort == "low"
+        assert routing.roles[role].extra == {}
+        assert routing.for_role(role) == replace(routing.default, effort="low")
     for role in limited:
         assert routing.roles[role].extra == {"max_tokens": 32_768}
         assert routing.for_role(role) == replace(
@@ -1204,6 +1230,110 @@ def test_inference_hub_writer_requests_carry_their_own_output_limit(
     assert toolset.dispatched == [("apply_patch", {})]
     # The write turn and the closing turn both send the route's limit.
     assert sent == [(True, 32_768), (True, 32_768)]
+
+
+@pytest.mark.parametrize("product", ["swebench", "deepswe"])
+def test_inference_hub_tool_less_build_roles_send_low_reasoning_effort(
+    product, monkeypatch, tmp_path,
+):
+    from assay import Invocation
+    from crucible.backends.openai_compat import OpenAIBackend
+    from tests.test_backends_openai_compat import (
+        _policy,
+        _StubToolSet,
+        _stub_response,
+        _tool_call,
+    )
+
+    class _WriteToolSet(_StubToolSet):
+        write_names = {"apply_patch"}
+
+        def to_openai_tools(self):
+            return [{
+                "type": "function",
+                "function": {"name": "apply_patch", "parameters": {}},
+            }]
+
+    model = "nvidia/zai-org/glm-5.3"
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    monkeypatch.setenv("INFER_AUTH_TOKEN", "hub-test-token")
+    monkeypatch.setenv("INFER_BASE_URL", "https://hub.example.invalid")
+    pricing = tmp_path / "pricing.yaml"
+    pricing.write_text(f"{model}:\n  input_per_mtok: 0\n  output_per_mtok: 0\n")
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    path = Path(__file__).parents[1] / f"products/{product}/backends_inference_hub.yaml"
+    routing = load_routing(config_path=path)
+
+    def run(role, *, capability, toolset=None, script):
+        kwargs = {"capability": capability}
+        if capability == "workspace_write":
+            kwargs["native_shell"] = False
+        adapter = resolve_for_role(role, routing=routing, **kwargs)
+        assert isinstance(adapter, OpenAIBackend)
+        if toolset is not None:
+            adapter.attach_toolset(toolset)
+        steps, sent = iter(script), []
+
+        def create(**request):
+            sent.append(request)
+            return next(steps)
+
+        adapter._client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        result = adapter.invoke(
+            Invocation(
+                system="s",
+                user="u",
+                tools=None,
+                max_turns=2,
+                budget_usd=None,
+                policy=_policy(2, timeout_seconds=600.0),
+            )
+        )
+        assert result.error is None
+        return result, sent
+
+    for role in sorted(_INFERENCE_HUB_LOW_EFFORT_ROLES[product]):
+        result, sent = run(
+            role, capability="text", script=[_stub_response("ok", model=model)]
+        )
+        assert [request.get("reasoning_effort") for request in sent] == ["low"]
+        # The record keeps the requested effort; the gateway reports no
+        # applied effort, so none is recorded as served.
+        assert result.execution_trace is not None
+        assert result.execution_trace.requested_effort == "low"
+        assert result.execution_trace.served_effort is None
+
+    # The plan reviewers and the writers keep the gateway's default effort.
+    result, sent = run(
+        "architect_judge",
+        capability="text",
+        script=[_stub_response("ok", model=model)],
+    )
+    assert len(sent) == 1
+    assert all("reasoning_effort" not in request for request in sent)
+    assert result.execution_trace is not None
+    assert result.execution_trace.requested_effort is None
+
+    result, sent = run(
+        "implementer",
+        capability="workspace_write",
+        toolset=_WriteToolSet(results={"apply_patch": "ok"}),
+        script=[
+            _stub_response(
+                "",
+                tool_calls=[_tool_call("write-1", "apply_patch", "{}")],
+                model=model,
+            ),
+            _stub_response("done", model=model),
+        ],
+    )
+    assert len(sent) == 2
+    assert all("tools" in request for request in sent)
+    assert all("reasoning_effort" not in request for request in sent)
+    assert result.execution_trace is not None
+    assert result.execution_trace.requested_effort is None
 
 
 def test_deepswe_inference_profile_uses_clean_shell_auth_token(monkeypatch):
