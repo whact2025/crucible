@@ -93,7 +93,13 @@ _CONTRACT_CANONICALIZATION_SCHEMA = (
     "crucible.review-contract-canonicalization.v1"
 )
 _SEVERITY_RANK = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
-_NVIDIA_GLM_MODEL = "nvidia/zai-org/glm-5.3"
+# Exact model ids that serve GLM-5.3: the hosted gateway's prefixed id and the
+# open-weights id other OpenAI-compatible hosts use. Membership is exact; an
+# id that differs in case or carries another prefix gets no GLM recovery.
+_GLM_5_3_MODEL_IDS = frozenset({
+    "nvidia/zai-org/glm-5.3",
+    "zai-org/GLM-5.3",
+})
 _OUTPUT_LENGTH_MESSAGE = "server returned finish_reason=length"
 _OUTPUT_LENGTH_RETRY_BUDGET = 1
 _CHUNK_OUTER_RETRY_DISABLED_REASON = "chunk_protocol_outer_retry_disabled"
@@ -175,6 +181,13 @@ _MUTATION_INTENT_RE = re.compile(
 )
 
 
+def _is_glm_5_3_backend(backend: Any) -> bool:
+    """Return whether the backend's model id is an exact GLM-5.3 id."""
+
+    model = getattr(backend, "model", None)
+    return isinstance(model, str) and model in _GLM_5_3_MODEL_IDS
+
+
 def _is_plan_review_contract(meta: Any) -> bool:
     """Return whether manifest metadata identifies a TierDAG plan review."""
 
@@ -216,7 +229,7 @@ def _assay_response_repair_policy(
         or (
             rollout == "auto"
             and (
-                getattr(backend, "model", None) == _NVIDIA_GLM_MODEL
+                _is_glm_5_3_backend(backend)
                 or getattr(
                     backend,
                     "supports_review_evidence_anchors",
@@ -1746,19 +1759,19 @@ def _retryable_output_length_error(*, backend: Any, verdict: Any) -> str | None:
     """Return bounded re-review feedback for exact GLM output truncation.
 
     Assay deliberately refuses to parse or salvage a response carrying a
-    typed backend error.  NVIDIA's GLM-5.2 route can nevertheless return a
-    fresh, complete structured response when the previous generation ended
-    at the provider's output-token limit.  Let Crucible's existing response
-    retry loop own that fresh call so aggregate usage, budgets, transcripts,
-    and manifests retain every paid attempt.
+    typed backend error.  GLM-5.3 can nevertheless return a fresh, complete
+    structured response when the previous generation ended at the
+    provider's output-token limit.  Let Crucible's existing response retry
+    loop own that fresh call so aggregate usage, budgets, transcripts, and
+    manifests retain every paid attempt.
 
-    Keep this exception exact-route and exact-error.  Generic max-turn
-    failures, tool loops, other providers, and other models remain terminal.
+    Keep this exception exact-model-id and exact-error.  Generic max-turn
+    failures, tool loops, other backends, and other models remain terminal.
     """
 
     if (
         getattr(backend, "name", None) != "openai_compat"
-        or getattr(backend, "model", None) != _NVIDIA_GLM_MODEL
+        or not _is_glm_5_3_backend(backend)
         or verdict.decision != "inconclusive"
         or len(verdict.findings) != 1
     ):
@@ -1802,7 +1815,7 @@ def _glm_plan_decision_consistency_error(
 
     return bool(
         getattr(backend, "name", None) == "openai_compat"
-        and getattr(backend, "model", None) == _NVIDIA_GLM_MODEL
+        and _is_glm_5_3_backend(backend)
         and rubric_name == "plan_judge"
         and response_repair_policy is not None
         and validation_error == _GLM_PLAN_DECISION_CONSISTENCY_ERROR
@@ -3355,7 +3368,7 @@ def review(*args: Any, **kwargs: Any):
     target_ledger_extension_capacity = (
         _GLM_PLAN_TARGET_LEDGER_RETRY_BUDGET
         if effective_response_retry_budget > 0
-        and getattr(backend, "model", None) == _NVIDIA_GLM_MODEL
+        and _is_glm_5_3_backend(backend)
         and _is_plan_review_contract(meta)
         else 0
     )
@@ -3363,7 +3376,7 @@ def review(*args: Any, **kwargs: Any):
         _GLM_PLAN_DECISION_CONSISTENCY_RETRY_BUDGET
         if effective_response_retry_budget > 0
         and getattr(backend, "name", None) == "openai_compat"
-        and getattr(backend, "model", None) == _NVIDIA_GLM_MODEL
+        and _is_glm_5_3_backend(backend)
         and rubric.name == "plan_judge"
         and response_repair_policy is not None
         else 0
@@ -3576,7 +3589,7 @@ def review(*args: Any, **kwargs: Any):
         elif _all_deterministic_inconclusive(verdict):
             # Assay's backend/budget/coverage diagnostics are already typed,
             # fail-closed, and non-forgeable. The one narrow exception is an
-            # exact NVIDIA GLM route's structured response truncated by the
+            # exact GLM-5.3 model id's structured response truncated by the
             # provider output limit. Re-run the original review through this
             # bounded, fully audited loop; never parse or salvage the partial.
             output_length_error = _retryable_output_length_error(
@@ -3685,7 +3698,7 @@ def review(*args: Any, **kwargs: Any):
                 retained_sources=retained_sources,
             )
             if (
-                getattr(backend, "model", None) == _NVIDIA_GLM_MODEL
+                _is_glm_5_3_backend(backend)
                 and response_repair_policy is not None
             ):
                 canonical_verdict, canonical_actions = (

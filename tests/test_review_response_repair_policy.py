@@ -51,6 +51,14 @@ from crucible.workflows._review import (
 
 
 _ARTIFACT = b"The retry limit is ambiguous."
+# GLM-5.3 recoveries switch on these exact model ids and on nothing near them.
+_GLM_5_3_MODEL_IDS = ("nvidia/zai-org/glm-5.3", "zai-org/GLM-5.3")
+_GLM_5_3_NEAR_MISS_MODEL_IDS = (
+    "zai-org/glm-5.3",
+    "nvidia/zai-org/GLM-5.3",
+    "zai-org/GLM-5.2",
+    "other/zai-org/GLM-5.3",
+)
 _JSON_ARTIFACT_TEXT = (
     '{"phase":"post_fix","records":[{"status":"passed"}]}'
 )
@@ -1592,16 +1600,18 @@ def test_anchor_only_fallback_is_exactly_scoped(
     ) is expected
 
 
-def test_glm_review_gates_are_exact_to_the_current_gateway_id():
+@pytest.mark.parametrize(
+    ("model", "enabled"),
+    (
+        *((model, True) for model in _GLM_5_3_MODEL_IDS),
+        *((model, False) for model in _GLM_5_3_NEAR_MISS_MODEL_IDS),
+        # The predecessor still answers on the gateway; it gets no recovery.
+        ("nvidia/zai-org/glm-5.2", False),
+    ),
+)
+def test_glm_review_gates_are_exact_to_the_glm_5_3_model_ids(model, enabled):
     review_module = importlib.import_module("crucible.workflows._review")
-    current = SimpleNamespace(
-        name="openai_compat",
-        model="nvidia/zai-org/glm-5.3",
-    )
-    retired = SimpleNamespace(
-        name="openai_compat",
-        model="nvidia/zai-org/glm-5.2",
-    )
+    backend = SimpleNamespace(name="openai_compat", model=model)
     length_verdict = SimpleNamespace(
         decision="inconclusive",
         findings=(SimpleNamespace(
@@ -1639,15 +1649,14 @@ def test_glm_review_gates_are_exact_to_the_current_gateway_id():
             ),
         )
 
-    assert review_module._NVIDIA_GLM_MODEL == current.model
-    assert gates(current) == (True, True, True)
-    # The predecessor still answers on the gateway; it gets no recovery.
-    assert gates(retired) == (False, False, False)
+    assert review_module._GLM_5_3_MODEL_IDS == frozenset(_GLM_5_3_MODEL_IDS)
+    assert gates(backend) == (enabled, enabled, enabled)
 
 
-def test_glm_review_enables_assay_anchor_materialization(tmp_path):
+@pytest.mark.parametrize("model", _GLM_5_3_MODEL_IDS)
+def test_glm_review_enables_assay_anchor_materialization(tmp_path, model):
     corpus = Corpus(tmp_path / "corpus")
-    backend = _AnchorResponseBackend(model="nvidia/zai-org/glm-5.3")
+    backend = _AnchorResponseBackend(model=model)
 
     verdict = review(
         _ARTIFACT,
@@ -1682,9 +1691,16 @@ def test_glm_review_enables_assay_anchor_materialization(tmp_path):
     assert report["actions"][0]["operation"] == "materialize_source_anchor"
 
 
-def test_default_backend_does_not_enable_assay_response_repair(tmp_path):
+@pytest.mark.parametrize(
+    "model",
+    ("gpt-5.6-sol", *_GLM_5_3_NEAR_MISS_MODEL_IDS),
+)
+def test_default_backend_does_not_enable_assay_response_repair(
+    tmp_path,
+    model,
+):
     corpus = Corpus(tmp_path / "corpus")
-    backend = _AnchorResponseBackend(model="gpt-5.6-sol")
+    backend = _AnchorResponseBackend(model=model)
 
     verdict = review(
         _ARTIFACT,
