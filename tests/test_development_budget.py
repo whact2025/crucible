@@ -1572,3 +1572,23 @@ def test_first_mutation_metrics_are_write_once():
     metrics = ledger.to_summary()["autonomous_development_metrics"]
     assert metrics["time_to_first_mutation_seconds"] == 3.5
     assert metrics["cost_to_first_mutation_usd"] == 1.25
+
+
+def test_single_call_policy_admits_exactly_one_implementer_call():
+    from crucible.workflows import deepswe
+
+    policy = deepswe._single_call_development_budget_policy(10.0)
+    ledger = DevelopmentBudgetLedger(policy)
+
+    with pytest.raises(ValueError, match="no allocation"):
+        ledger.require_role("architect_planner")
+    raw = _Backend([_result(cost=1.0), _result(cost=1.0)])
+    backend = ledger.wrap("implementer", raw)
+    first = backend.invoke(_invocation())
+    second = backend.invoke(_invocation())
+
+    assert first.final_message == "done"
+    assert second.error is not None
+    assert second.error.kind == "budget_exhausted"
+    assert len(raw.invocations) == 1
+    assert ledger.to_summary()["roles"]["implementer"]["usage"]["calls"] == 1
