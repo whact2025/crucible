@@ -321,3 +321,9 @@ def test_rubric_readme_inventory_count_matches_manifest() -> None:
     match = re.search(r"Crucible ships (\d+) active prompt bodies", readme)
     assert match is not None, "rubric README must state its derived inventory"
     assert int(match.group(1)) == len(available_rubrics(include_dormant=False))
+
+
+def test_benchmark_guide_names_the_single_call_comparison() -> None:
+    guide = (ROOT / "docs" / "BENCHMARKS.md").read_text(encoding="utf-8")
+    assert "--single-call" in guide
+    assert "Single-call comparison" in guide

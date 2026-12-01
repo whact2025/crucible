@@ -45,7 +45,10 @@ runs an isolated multi-workspace container model:
    all workspaces and mounts.
 
 The workflow supports serial cascade mode (``--implement``) plus ``--list``
-and ``--dry-run`` validation modes.
+and ``--dry-run`` validation modes. ``--implement --single-call`` is the
+single-call comparison: step 4 is replaced by ONE implementer invocation
+(no planning, review, breach or retry) whose candidate steps 5-7 capture,
+replay and grade unchanged, in a separate per-task Corpus root.
 
 The per-task Corpus is stable across attempts, but every attempt gets a
 fresh workspace populated from the image. Existing lineage therefore forces
@@ -273,6 +276,75 @@ _REVIEW_CUMULATIVE_OUTPUT_TOKENS = (
 )
 
 
+# Calls, cumulative output tokens and wall seconds of the cascade implementer
+# role. The single-call mode reuses the token and wall caps for its one call.
+_IMPLEMENTER_ROLE_LIMITS = (12, 160_000, 10_800.0)
+
+# ``--single-call``: one implementer invocation per task, captured, replayed
+# and graded by the cascade's own code.
+SINGLE_CALL_MODE = "single_call"
+SINGLE_CALL_SLICE_ID = "single-call"
+# Architect's default ``implementer_read_call_limit``; DeepSWE does not
+# override it for the cascade implementer.
+SINGLE_CALL_READ_CALL_LIMIT = 96
+SINGLE_CALL_INSTANCE_ROOT = "single_call_instances"
+CASCADE_INSTANCE_ROOT = "instances"
+SINGLE_CALL_WRITE_SCOPE_RULE = "top_level_tracked_roots.v2"
+SINGLE_CALL_SETTLEMENT_SCHEMA = "crucible.deepswe.single-call-settlement.v1"
+_SINGLE_CALL_ATTESTATION_TIER_ID = "__deepswe_single_call__"
+_SINGLE_CALL_FAILURE_PHASE = "single_call"
+_SINGLE_CALL_LIFECYCLE_KEYS = (
+    "execution_mode",
+    "single_call_operation_id",
+    "single_call_classification",
+    "single_call_terminal_class",
+)
+
+
+def _execution_mode(args: argparse.Namespace) -> str | None:
+    """Return ``"single_call"`` for ``--single-call``; ``None`` for the cascade."""
+
+    return SINGLE_CALL_MODE if getattr(args, "single_call", False) else None
+
+
+def _instance_root_name(args: argparse.Namespace) -> str:
+    """Return the per-task Corpus parent directory of the execution mode."""
+
+    return (
+        SINGLE_CALL_INSTANCE_ROOT
+        if _execution_mode(args) == SINGLE_CALL_MODE
+        else CASCADE_INSTANCE_ROOT
+    )
+
+
+def _single_call_development_budget_policy(
+    task_budget_usd: float,
+) -> DevelopmentBudgetPolicy:
+    """Freeze the one-role, one-call authority of the single-call mode."""
+
+    budget = float(task_budget_usd)
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError("single-call budget policy needs a positive budget")
+    _calls, output_tokens, wall_seconds = _IMPLEMENTER_ROLE_LIMITS
+    return DevelopmentBudgetPolicy(
+        task_budget_usd=budget,
+        planning_review_cap_usd=0.0,
+        implementation_verifier_reserve_usd=budget * 0.9,
+        contingency_usd=budget * 0.1,
+        roles=(
+            RoleAllocation(
+                role="implementer",
+                group="implementation_verifier",
+                max_calls=1,
+                max_output_tokens=output_tokens,
+                max_wall_seconds=wall_seconds,
+                max_cost_usd=budget,
+            ),
+        ),
+        release_unused_planning_authority=False,
+    )
+
+
 def _deepswe_development_budget_policy(
     task_budget_usd: float,
     *,
@@ -333,7 +405,7 @@ def _deepswe_development_budget_policy(
         ),
     }
     development_roles = {
-        "implementer": (12, 160_000, 10_800.0),
+        "implementer": _IMPLEMENTER_ROLE_LIMITS,
         "impl_breaker": (10, 96_000, 7_200.0),
         "breach_defender": (10, 128_000, 10_800.0),
         "breach_judge": (10, 96_000, 7_200.0),
@@ -465,6 +537,37 @@ def _patch_byte_limit_arg(raw: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _validate_single_call_args(
+    p: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> None:
+    """Refuse cascade-only knobs and force breach off for ``--single-call``.
+
+    An explicit value equal to a parser default is inert and accepted.
+    """
+
+    if not args.implement:
+        p.error("--single-call requires --implement")
+    budget = args.budget_usd_per_instance
+    if budget is None or not budget > 0:
+        p.error("--single-call requires a positive --budget-usd-per-instance")
+    if args.planner_count != DEFAULT_PLANNER_COUNT:
+        p.error("--single-call does not accept --planner-count")
+    if args.planner_tool_call_limit != DEFAULT_PLANNER_TOOL_CALL_LIMIT:
+        p.error("--single-call does not accept --planner-tool-call-limit")
+    if args.planner_tool_result_bytes != DEFAULT_PLANNER_TOOL_RESULT_BYTES:
+        p.error("--single-call does not accept --planner-tool-result-bytes")
+    if args.replan:
+        p.error("--single-call does not accept --replan")
+    if args.diagnostic_cost_policy is not None:
+        p.error("--single-call does not accept --diagnostic-cost-policy")
+    if args.lifecycle_out is None:
+        # The lifecycle row is what keeps a settled ungraded attempt from
+        # being called again on resume.
+        p.error("--single-call requires --lifecycle-out")
+    args.no_include_breach = True
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="crucible-workflow-deepswe")
     p.add_argument(
@@ -522,8 +625,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run the cascade per task (plan → tier → breach → review "
              "→ verify) in a serial task loop.",
     )
-    # No single-shot baseline mode is exposed; all implementation runs use the
-    # cascade so CLI matrices cannot select a nonfunctional execution path.
+    # --single-call (below) is the only alternative execution: one implementer
+    # invocation captured and graded by the cascade's own code.
+    p.add_argument(
+        "--single-call", action="store_true", dest="single_call",
+        help="With --implement: attempt each task with ONE implementer "
+             "invocation (no planning, critic, judge, breach, tier review, "
+             "visible-test feedback or retry) and capture, replay and grade "
+             "it with the cascade's own code. Requires a positive "
+             "--budget-usd-per-instance and --lifecycle-out. Use a --spec "
+             "root and --lifecycle-out file of its own.",
+    )
     # Cascade knobs.
     p.add_argument(
         "--backend-config", type=Path, default=None,
@@ -541,7 +653,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--max-turns", type=positive_int_arg, default=90,
-        help="Per-task max architect turns (planner + implementer). "
+        help="Turn limit of every planner and implementer invocation, "
+             "including the one --single-call invocation (default 90). "
              "Default 90 gives the planner headroom to finish "
              "investigating and emit a TierDAG before the cap.",
     )
@@ -623,6 +736,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = p.parse_args(argv)
     validate_backend_limit_args(p, args)
+    if args.single_call:
+        _validate_single_call_args(p, args)
     if args.diagnostic_cost_policy is not None and args.planner_count != 1:
         p.error("diagnostic cost policy requires explicit --planner-count 1")
     if args.implement and args.planner_count > 1:
@@ -1667,9 +1782,88 @@ def _architect_operation_id(task_id: str) -> str:
     return f"architect-{identity.removeprefix('sha256:')}"
 
 
+def _single_call_operation_id(task_id: str) -> str:
+    """Return the saga operation id of one task's single implementer call."""
+
+    identity = canonical_fingerprint({
+        "workflow": "deepswe",
+        "execution_mode": SINGLE_CALL_MODE,
+        "task_id": task_id,
+    })
+    return f"single-call-{identity.removeprefix('sha256:')}"
+
+
+SINGLE_CALL_STARTED_MARKER = "single_call_started.json"
+SINGLE_CALL_STARTED_SCHEMA = "crucible.deepswe.single-call-started.v1"
+
+
+def _single_call_started_marker_path(task_root: Path) -> Path:
+    """Return the durable "call started" marker of one single-call task.
+
+    ``task_root`` is ``<spec>/single_call_instances/<task_id>``, the parent
+    of the task's Corpus.
+    """
+
+    return task_root / SINGLE_CALL_STARTED_MARKER
+
+
+def _persist_single_call_started_marker(
+    task_root: Path,
+    *,
+    inst: DeepSWEInstance,
+    operation_id: str,
+) -> None:
+    """Durably record that the one invocation is about to start.
+
+    Written and fsynced before the call, so an interruption at any later
+    point leaves evidence that a resume cannot call again unasked.
+    """
+
+    payload = {
+        "schema_version": SINGLE_CALL_STARTED_SCHEMA,
+        "task_id": inst.task_id,
+        "ext_id": inst.ext_id,
+        "single_call_operation_id": operation_id,
+    }
+    write_atomic_bytes(
+        _single_call_started_marker_path(task_root),
+        (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+
+def _consume_single_call_started_marker(
+    task_root: Path,
+    *,
+    inst: DeepSWEInstance,
+    rerun_authorized: bool,
+) -> None:
+    """Refuse to start a task whose earlier call left no settled record.
+
+    Called under the task lease after the lifecycle row and the hidden-oracle
+    checkpoint declined to settle the task. A marker then means an earlier
+    run started the one invocation and was interrupted before recording it;
+    only an explicit re-run may attempt the task again, and it consumes the
+    marker so that a setup stop before its own call stays re-runnable.
+    """
+
+    marker = _single_call_started_marker_path(task_root)
+    if not os.path.lexists(marker):
+        return
+    if not rerun_authorized:
+        raise _LifecycleIdentityConflict(
+            f"single-call task {inst.task_id!r} started its one invocation "
+            "in an earlier run that recorded no result; to attempt this task "
+            f"alone again, run with --task-id {inst.task_id} --rerun"
+        )
+    marker.unlink()
+    _fsync_directory(task_root)
+
+
 def _architect_run_cost(
     parent_run_dir: Path | str,
     operation_id: str,
+    *,
+    workflow: str = "architect",
 ) -> tuple[dict[str, Any] | None, _outcome.WorkflowOutcome | None, Path | None]:
     """Return cost data and identity for the saga-bound Architect child.
 
@@ -1686,7 +1880,7 @@ def _architect_run_cost(
         run_dir = _outcome.child_run_dir(parent_run_dir, operation_id)
     except ValueError:
         return None, None, None
-    if outcome.workflow != "architect":
+    if outcome.workflow != workflow:
         return None, None, None
     try:
         summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
@@ -1985,15 +2179,33 @@ def _establish_capture_mutation_settlement(
     inst: DeepSWEInstance,
     host_workspace: Path,
     max_patch_bytes: int,
+    authoring_settlement: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Re-audit journals after quiescence and bind Architect to capture."""
+    """Re-audit journals after quiescence and bind authoring to capture.
 
-    architect_settlement = _require_architect_mutation_settlement(
-        architect_run_dir,
-        inst=inst,
-        host_workspace=host_workspace,
-        max_patch_bytes=max_patch_bytes,
-    )
+    The cascade binds Architect's recorded settlement. ``--single-call``
+    passes ``authoring_settlement`` instead: its own final attestation taken
+    right after the one implementer invocation.
+    """
+
+    if authoring_settlement is None:
+        architect_settlement = _require_architect_mutation_settlement(
+            architect_run_dir,
+            inst=inst,
+            host_workspace=host_workspace,
+            max_patch_bytes=max_patch_bytes,
+        )
+        changed_message = "workspace changed after Architect journal settlement"
+    else:
+        if not isinstance(authoring_settlement.get("final_attestation"), dict):
+            raise ValueError(
+                "single-call journal settlement is unproven: "
+                + str(authoring_settlement.get("final_attestation_error"))
+            )
+        architect_settlement = authoring_settlement
+        changed_message = (
+            "workspace changed after single-call journal settlement"
+        )
     from crucible.workflows.tier import (  # noqa: PLC0415
         attest_mutation_journal_settlement,
     )
@@ -2029,7 +2241,7 @@ def _establish_capture_mutation_settlement(
         != capture_attestation["spec_version"]
         or architect_final["spec_hash"] != capture_attestation["spec_hash"]
     ):
-        raise ValueError("workspace changed after Architect journal settlement")
+        raise ValueError(changed_message)
     return {
         **architect_settlement,
         "capture_attestation": capture_attestation,
@@ -2554,6 +2766,305 @@ def _preserve_architect_primary(
     return True
 
 
+def _single_call_write_roots(
+    workspace: Path,
+    base_commit: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return the tracked top-level entries at ``base_commit`` as write roots.
+
+    Untracked image content (build or dependency trees) never becomes write
+    or journal scope. A name the tool path rules refuse, such as VCS
+    metadata, is returned in the second tuple instead. So is a submodule
+    (gitlink), which the mutation journal refuses as a nested repository; a
+    tracked directory that contains one is replaced by its own tracked
+    entries under the same rule.
+    """
+
+    from crucible.products.deepswe.git_safety import (  # noqa: PLC0415
+        git_argv,
+        sanitized_git_env,
+    )
+    from crucible.tools._paths import _normalized_relative  # noqa: PLC0415
+
+    result = subprocess.run(
+        git_argv("ls-tree", "-r", "-t", "-z", base_commit),
+        cwd=str(workspace),
+        capture_output=True,
+        env=sanitized_git_env(),
+        timeout=120,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise InstanceContainerSetupError(
+            "deepswe: cannot list tracked top-level entries for the "
+            "single-call write scope: "
+            + result.stderr.decode("utf-8", "replace")[-1000:]
+        )
+    children: dict[str, list[tuple[str, bytes]]] = {}
+    gitlinks: list[str] = []
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
+            continue
+        # Each entry is "<mode> <type> <object>\t<path>".
+        header, separator, raw_path = raw.partition(b"\t")
+        if not separator:
+            raise InstanceContainerSetupError(
+                "deepswe: unexpected git ls-tree entry while listing the "
+                "single-call write scope"
+            )
+        path = raw_path.decode("utf-8", "surrogateescape")
+        mode = header.split(b" ", 1)[0]
+        parent = path.rpartition("/")[0]
+        children.setdefault(parent, []).append((path, mode))
+        if mode == b"160000":
+            gitlinks.append(path)
+    kept: set[str] = set()
+    dropped: set[str] = set()
+    pending = [""]
+    while pending:
+        for path, mode in children.get(pending.pop(), ()):
+            if mode == b"160000" or _normalized_relative(path) != path:
+                dropped.add(path)
+            elif mode == b"040000" and any(
+                link.startswith(path + "/") for link in gitlinks
+            ):
+                pending.append(path)
+            else:
+                kept.add(path)
+    return tuple(sorted(kept)), tuple(sorted(dropped))
+
+
+def _single_call_directive(spec: Spec, roots: tuple[str, ...]) -> Any:
+    """Build the plan-less directive of the one implementer invocation."""
+
+    from assay.types.dag import ImplementationDirective  # noqa: PLC0415
+
+    return ImplementationDirective(
+        slice_id=SINGLE_CALL_SLICE_ID,
+        intent=spec.intent,
+        files_in_scope=tuple(roots),
+        creates_paths=(),
+        verify_mode="tests",
+        blast_radius={},
+    )
+
+
+def _single_call_implement_args(
+    args: argparse.Namespace,
+    *,
+    instance_spec_dir: Path,
+    budget_usd: float,
+) -> argparse.Namespace:
+    """Project the sweep options the implement workflow and its pool read."""
+
+    return argparse.Namespace(
+        spec=instance_spec_dir,
+        slice_id=SINGLE_CALL_SLICE_ID,
+        backend_config=args.backend_config,
+        max_turns=args.max_turns,
+        budget_usd=budget_usd,
+        backend_limit_mode=getattr(args, "backend_limit_mode", None),
+        backend_limit_deadline_seconds=getattr(
+            args, "backend_limit_deadline_seconds", None,
+        ),
+        diagnostic_cost_policy=None,
+    )
+
+
+def _run_single_call_authoring(
+    *,
+    inst: DeepSWEInstance,
+    args: argparse.Namespace,
+    run_dir: Path,
+    cost: CostAccumulator,
+    summary: dict[str, Any],
+    instance_corpus: Corpus,
+    instance_spec_dir: Path,
+    host_workspace: Path,
+    authoring_id: str,
+    task_budget_usd: float,
+) -> tuple[int, Exception | None, dict[str, Any]] | None:
+    """Run the ONE implementer invocation of ``--single-call``.
+
+    ``inst`` carries the full base commit. Returns ``None`` after recording
+    a setup refusal before any provider construction, otherwise
+    ``(rc, error, settlement)`` where ``settlement`` holds the final journal
+    attestation taken right after the call (``None`` when unproven).
+    """
+
+    from crucible.workflows import implement as implement_workflow  # noqa: PLC0415
+    from crucible.workflows._development_budget import (  # noqa: PLC0415
+        DevelopmentBudgetLedger,
+    )
+    from crucible.workflows.tier import (  # noqa: PLC0415
+        attest_mutation_journal_settlement,
+    )
+
+    roots, dropped = _single_call_write_roots(
+        host_workspace, inst.base_commit_hash,
+    )
+    summary["single_call_write_roots"] = list(roots)
+    summary["single_call_write_roots_dropped"] = list(dropped)
+    if not roots:
+        summary.update({
+            "rc": 2,
+            "authoring_status": "failed",
+            "status": "setup_failed",
+            "failure_phase": _SINGLE_CALL_FAILURE_PHASE,
+            "failure_kind": "single_call_write_scope_empty",
+            "error": (
+                "the base commit tracks no top-level entry the write tools "
+                "accept; the single call has no write scope"
+            ),
+        })
+        return None
+    spec = instance_corpus.latest_spec()
+    if spec is None:
+        raise RuntimeError("single-call task Corpus has no Spec")
+    directive = _single_call_directive(spec, roots)
+    ledger = DevelopmentBudgetLedger(
+        _single_call_development_budget_policy(task_budget_usd)
+    )
+    impl_args = _single_call_implement_args(
+        args, instance_spec_dir=instance_spec_dir, budget_usd=task_budget_usd,
+    )
+    operation_id = _single_call_operation_id(inst.task_id)
+    try:
+        _persist_single_call_started_marker(
+            instance_spec_dir.parent, inst=inst, operation_id=operation_id,
+        )
+    except OSError as exc:
+        summary.update({
+            "rc": 2,
+            "authoring_status": "failed",
+            "status": "setup_failed",
+            "failure_phase": _SINGLE_CALL_FAILURE_PHASE,
+            "failure_kind": "single_call_start_marker_unwritable",
+            "error": (
+                "cannot durably record the start of the single call; it was "
+                f"not made: {type(exc).__name__}: {exc}"
+            )[:2000],
+        })
+        return None
+    summary["single_call_operation_id"] = operation_id
+    error: Exception | None = None
+    try:
+        with _outcome.child_operation(
+            run_dir,
+            operation_id=operation_id,
+            workflow="implement",
+        ):
+            rc = implement_workflow.run_implement(
+                impl_args,
+                cwd=host_workspace,
+                directive=directive,
+                system_prompt=DEEPSWE_SYSTEM_PROMPT,
+                development_budget_ledger=ledger,
+                container_id=authoring_id,
+                container_workdir="/app",
+                read_call_limit=SINGLE_CALL_READ_CALL_LIMIT,
+            )
+    except Exception as exc:  # noqa: BLE001 - account before returning
+        error = exc
+        rc = 3
+        logger.warning(
+            "deepswe: task %s single call raised %s: %s; recovering its run "
+            "cost before halting",
+            inst.task_id, type(exc).__name__, exc,
+        )
+
+    settlement: dict[str, Any] = {
+        "schema_version": SINGLE_CALL_SETTLEMENT_SCHEMA,
+        "final_attestation": None,
+    }
+    try:
+        final = attest_mutation_journal_settlement(
+            corpus=instance_corpus,
+            cwd=host_workspace,
+            tier_id=_SINGLE_CALL_ATTESTATION_TIER_ID,
+            operation_id=operation_id,
+            task_id=inst.task_id,
+            ext_id=inst.ext_id,
+            expected_base_commit=inst.base_commit_hash,
+            max_patch_bytes=args.max_patch_bytes,
+        )
+        settlement["final_attestation"] = _validate_tier_mutation_settlement(
+            final,
+            inst=inst,
+            host_workspace=host_workspace,
+            tier_id=_SINGLE_CALL_ATTESTATION_TIER_ID,
+            operation_id=operation_id,
+            tier_run_dir=None,
+            max_patch_bytes=args.max_patch_bytes,
+        )
+    except Exception as exc:  # noqa: BLE001 - the capture gate fails closed
+        settlement["final_attestation_error"] = (
+            f"{type(exc).__name__}: {exc}"
+        )[:2000]
+
+    summary["rc"] = int(rc)
+    summary["authoring_status"] = (
+        "error" if error is not None else "passed" if rc == 0 else "failed"
+    )
+    summary["status"] = (
+        "cascade_error" if error is not None else "verification_pending"
+    )
+    if error is not None:
+        summary["error"] = f"{type(error).__name__}: {error}"[:500]
+
+    # The implement child keeps its cost rollup in its own run summary; read
+    # it back through the saga binding exactly as the cascade reads Architect.
+    child_run_dir: Path | None = None
+    try:
+        call_costs, typed_child, child_run_dir = _architect_run_cost(
+            run_dir, operation_id, workflow="implement",
+        )
+        if typed_child is not None:
+            summary["single_call_run_id"] = typed_child.run_id
+            summary["single_call_terminal_class"] = (
+                typed_child.terminal_class.value
+            )
+        if child_run_dir is not None:
+            summary["single_call_run_dir"] = str(child_run_dir)
+        if call_costs is not None:
+            summary["cost_usd"] = _rollup_architect_cost(
+                cost, call_costs, task_id=inst.task_id,
+            )
+            summary["cost_incomplete"] = bool(
+                call_costs.get("rollup_incomplete", False)
+            )
+            if _cost_summary_has_pricing_extension(call_costs):
+                summary["single_call_costs"] = call_costs
+        else:
+            logger.warning(
+                "deepswe: task %s - no single-call cost summary found; "
+                "aggregate budget is no longer trustworthy", inst.task_id,
+            )
+            summary["cost_incomplete"] = True
+    except Exception as exc:  # noqa: BLE001 - cost reporting must not fail the task
+        logger.warning(
+            "deepswe: task %s single-call cost rollup failed (%s); aggregate "
+            "budget is no longer trustworthy",
+            inst.task_id, exc,
+        )
+        summary["cost_incomplete"] = True
+    child_summary = _architect_run_summary(child_run_dir)
+    if child_summary is not None:
+        classification = child_summary.get("classification")
+        if isinstance(classification, str) and classification:
+            summary["single_call_classification"] = classification
+    summary["development_budget"] = ledger.to_summary()
+    if rc != 0 or error is not None:
+        summary["failure_phase"] = _SINGLE_CALL_FAILURE_PHASE
+        summary["failure_kind"] = (
+            type(error).__name__
+            if error is not None
+            else summary.get("single_call_classification")
+            or "single_call_failed"
+        )
+    return int(rc), error, settlement
+
+
 def _run_task_cascade(
     inst: DeepSWEInstance,
     *,
@@ -2596,7 +3107,8 @@ def _run_task_cascade(
     from crucible.workflows.architect import run_architect  # noqa: PLC0415
 
     instance_spec_dir = (
-        run_dir.parent.parent / "instances" / inst.task_id / "corpus"
+        run_dir.parent.parent / _instance_root_name(args) / inst.task_id
+        / "corpus"
     )
     task_run_dir = run_dir / "instances" / inst.task_id
     task_log_root = task_run_dir / "logs"
@@ -2693,6 +3205,9 @@ def _run_task_cascade(
     }
 
     started = time.monotonic()
+    single_call_mode = _execution_mode(args) == SINGLE_CALL_MODE
+    if single_call_mode:
+        summary["execution_mode"] = SINGLE_CALL_MODE
     if getattr(args, "diagnostic_cost_policy", None) is not None:
         summary.update({
             "diagnostic_cost_policy": args.diagnostic_cost_policy,
@@ -3125,131 +3640,150 @@ def _run_task_cascade(
                     exc,
                 )
                 return summary
-        operation_id = _architect_operation_id(inst.task_id)
-        summary["architect_operation_id"] = operation_id
-        architect_error: Exception | None = None
-        try:
-            with _outcome.child_operation(
-                run_dir,
-                operation_id=operation_id,
-                workflow="architect",
-            ):
-                rc = run_architect(**kwargs)
-        except Exception as exc:  # noqa: BLE001 — account before returning
-            architect_error = exc
-            rc = 3
-            logger.warning(
-                "deepswe: task %s architect raised %s: %s; "
-                "recovering its run cost before halting",
-                inst.task_id, type(exc).__name__, exc,
-            )
-        summary["rc"] = int(rc)
-        summary["cascade_status"] = (
-            "error" if architect_error is not None
-            else "passed" if rc == 0 else "failed"
-        )
-        summary["authoring_status"] = summary["cascade_status"]
-        summary["status"] = (
-            "cascade_error"
-            if architect_error is not None else "verification_pending"
-        )
-        if architect_error is not None:
-            summary["error"] = (
-                f"{type(architect_error).__name__}: {architect_error}"
-            )[:500]
-
-        # run_architect returns only an rc and keeps its cost rollup in its own
-        # run summary; read it back so this task's summary AND the sweep-level
-        # accumulator (which drives the --budget-usd halt + cost_total_usd)
-        # reflect real spend instead of $0. The hidden verifier may still
-        # finish the current task, but an incomplete rollup halts the outer
-        # sweep before another paid task starts.
+        single_call_settlement: dict[str, Any] | None = None
         child_run_dir: Path | None = None
-        try:
-            arch_costs, typed_child, child_run_dir = _architect_run_cost(
-                run_dir,
-                operation_id,
+        architect_error: Exception | None = None
+        if single_call_mode:
+            single_call = _run_single_call_authoring(
+                inst=checkout_inst,
+                args=args,
+                run_dir=run_dir,
+                cost=cost,
+                summary=summary,
+                instance_corpus=instance_corpus,
+                instance_spec_dir=instance_spec_dir,
+                host_workspace=host_workspace,
+                authoring_id=authoring_id,
+                task_budget_usd=summary["budget_usd"],
             )
-            if typed_child is not None:
-                summary["architect_run_id"] = typed_child.run_id
-                summary["architect_detail_status"] = typed_child.detail_status
-                summary["architect_terminal_class"] = (
-                    typed_child.terminal_class.value
-                )
-            if child_run_dir is not None:
-                summary["architect_run_dir"] = str(child_run_dir)
-            if arch_costs is not None:
-                summary["cost_usd"] = _rollup_architect_cost(
-                    cost, arch_costs, task_id=inst.task_id
-                )
-                summary["cost_incomplete"] = bool(
-                    arch_costs.get("rollup_incomplete", False)
-                )
-                if _cost_summary_has_pricing_extension(arch_costs):
-                    # Retain validated physical calls so checkpoint resume
-                    # does not collapse them back to dollars alone.
-                    summary["architect_costs"] = arch_costs
-            else:
+            if single_call is None:
+                return summary
+            rc, architect_error, single_call_settlement = single_call
+        else:
+            operation_id = _architect_operation_id(inst.task_id)
+            summary["architect_operation_id"] = operation_id
+            architect_error = None
+            try:
+                with _outcome.child_operation(
+                    run_dir,
+                    operation_id=operation_id,
+                    workflow="architect",
+                ):
+                    rc = run_architect(**kwargs)
+            except Exception as exc:  # noqa: BLE001 — account before returning
+                architect_error = exc
+                rc = 3
                 logger.warning(
-                    "deepswe: task %s — no architect cost summary found; "
-                    "aggregate budget is no longer trustworthy", inst.task_id,
+                    "deepswe: task %s architect raised %s: %s; "
+                    "recovering its run cost before halting",
+                    inst.task_id, type(exc).__name__, exc,
+                )
+            summary["rc"] = int(rc)
+            summary["cascade_status"] = (
+                "error" if architect_error is not None
+                else "passed" if rc == 0 else "failed"
+            )
+            summary["authoring_status"] = summary["cascade_status"]
+            summary["status"] = (
+                "cascade_error"
+                if architect_error is not None else "verification_pending"
+            )
+            if architect_error is not None:
+                summary["error"] = (
+                    f"{type(architect_error).__name__}: {architect_error}"
+                )[:500]
+
+            # run_architect returns only an rc and keeps its cost rollup in its own
+            # run summary; read it back so this task's summary AND the sweep-level
+            # accumulator (which drives the --budget-usd halt + cost_total_usd)
+            # reflect real spend instead of $0. The hidden verifier may still
+            # finish the current task, but an incomplete rollup halts the outer
+            # sweep before another paid task starts.
+            try:
+                arch_costs, typed_child, child_run_dir = _architect_run_cost(
+                    run_dir,
+                    operation_id,
+                )
+                if typed_child is not None:
+                    summary["architect_run_id"] = typed_child.run_id
+                    summary["architect_detail_status"] = typed_child.detail_status
+                    summary["architect_terminal_class"] = (
+                        typed_child.terminal_class.value
+                    )
+                if child_run_dir is not None:
+                    summary["architect_run_dir"] = str(child_run_dir)
+                if arch_costs is not None:
+                    summary["cost_usd"] = _rollup_architect_cost(
+                        cost, arch_costs, task_id=inst.task_id
+                    )
+                    summary["cost_incomplete"] = bool(
+                        arch_costs.get("rollup_incomplete", False)
+                    )
+                    if _cost_summary_has_pricing_extension(arch_costs):
+                        # Retain validated physical calls so checkpoint resume
+                        # does not collapse them back to dollars alone.
+                        summary["architect_costs"] = arch_costs
+                else:
+                    logger.warning(
+                        "deepswe: task %s — no architect cost summary found; "
+                        "aggregate budget is no longer trustworthy", inst.task_id,
+                    )
+                    summary["cost_incomplete"] = True
+            except Exception as e:  # noqa: BLE001 — cost reporting must not fail the task
+                logger.warning(
+                    "deepswe: task %s cost rollup failed (%s); aggregate budget "
+                    "is no longer trustworthy",
+                    inst.task_id, e,
                 )
                 summary["cost_incomplete"] = True
-        except Exception as e:  # noqa: BLE001 — cost reporting must not fail the task
-            logger.warning(
-                "deepswe: task %s cost rollup failed (%s); aggregate budget "
-                "is no longer trustworthy",
-                inst.task_id, e,
-            )
-            summary["cost_incomplete"] = True
 
-        architect_summary = _architect_run_summary(child_run_dir)
-        if architect_summary is not None:
-            summary.update(_architect_outcome_fields(architect_summary))
-            development_budget = architect_summary.get(
-                "development_budget"
-            )
-            if isinstance(development_budget, dict):
-                summary["development_budget"] = development_budget
-                metrics = development_budget.get(
-                    "autonomous_development_metrics"
+            architect_summary = _architect_run_summary(child_run_dir)
+            if architect_summary is not None:
+                summary.update(_architect_outcome_fields(architect_summary))
+                development_budget = architect_summary.get(
+                    "development_budget"
                 )
-                if isinstance(metrics, dict):
-                    summary["autonomous_development_metrics"] = metrics
-            decision = architect_summary.get("decision")
-            if isinstance(decision, str) and decision:
-                summary["architect_decision"] = decision
-            reason = architect_summary.get("reason")
-            if isinstance(reason, str) and reason:
-                summary["architect_reason"] = reason[:2000]
-            tiers_executed = architect_summary.get("tiers_executed")
-            if (
-                not isinstance(tiers_executed, bool)
-                and isinstance(tiers_executed, int)
-                and tiers_executed >= 0
-            ):
-                summary["architect_tiers_executed"] = tiers_executed
-            phase = architect_summary.get("failure_phase")
-            kind = architect_summary.get("failure_kind")
-            if isinstance(phase, str) and phase:
-                summary["architect_failure_phase"] = phase
-            if isinstance(kind, str) and kind:
-                summary["architect_failure_kind"] = kind
+                if isinstance(development_budget, dict):
+                    summary["development_budget"] = development_budget
+                    metrics = development_budget.get(
+                        "autonomous_development_metrics"
+                    )
+                    if isinstance(metrics, dict):
+                        summary["autonomous_development_metrics"] = metrics
+                decision = architect_summary.get("decision")
+                if isinstance(decision, str) and decision:
+                    summary["architect_decision"] = decision
+                reason = architect_summary.get("reason")
+                if isinstance(reason, str) and reason:
+                    summary["architect_reason"] = reason[:2000]
+                tiers_executed = architect_summary.get("tiers_executed")
+                if (
+                    not isinstance(tiers_executed, bool)
+                    and isinstance(tiers_executed, int)
+                    and tiers_executed >= 0
+                ):
+                    summary["architect_tiers_executed"] = tiers_executed
+                phase = architect_summary.get("failure_phase")
+                kind = architect_summary.get("failure_kind")
+                if isinstance(phase, str) and phase:
+                    summary["architect_failure_phase"] = phase
+                if isinstance(kind, str) and kind:
+                    summary["architect_failure_kind"] = kind
 
-        if rc != 0 or architect_error is not None:
-            primary_phase = summary.get("architect_failure_phase") or "architect"
-            primary_kind = (
-                summary.get("architect_failure_kind")
-                or summary.get("architect_detail_status")
-                or (
-                    type(architect_error).__name__
-                    if architect_error is not None else "architect_failed"
+            if rc != 0 or architect_error is not None:
+                primary_phase = summary.get("architect_failure_phase") or "architect"
+                primary_kind = (
+                    summary.get("architect_failure_kind")
+                    or summary.get("architect_detail_status")
+                    or (
+                        type(architect_error).__name__
+                        if architect_error is not None else "architect_failed"
+                    )
                 )
-            )
-            summary["failure_phase"] = primary_phase
-            summary["failure_kind"] = primary_kind
-            if summary.get("architect_reason"):
-                summary["error"] = summary["architect_reason"]
+                summary["failure_phase"] = primary_phase
+                summary["failure_kind"] = primary_kind
+                if summary.get("architect_reason"):
+                    summary["error"] = summary["architect_reason"]
 
         # Candidate capture is a security transition, not final cleanup.
         # Both model-accessible containers must be proven stopped first; ids
@@ -3280,6 +3814,7 @@ def _run_task_cascade(
                     inst=checkout_inst,
                     host_workspace=host_workspace,
                     max_patch_bytes=args.max_patch_bytes,
+                    authoring_settlement=single_call_settlement,
                 )
             )
         except Exception as exc:  # noqa: BLE001 — fail closed before capture
@@ -3326,16 +3861,17 @@ def _run_task_cascade(
         capture_attestation = summary["mutation_journal_settlement"][
             "capture_attestation"
         ]
-        settled_tiers = summary["mutation_journal_settlement"]["tiers_executed"]
-        summary["architect_tiers_executed"] = settled_tiers
-        summary["zero_tier_settlement_proven"] = settled_tiers == 0
-        if rc != 0 and settled_tiers == 0:
-            # Planning/validation ended before implementation. The final and
-            # capture attestations prove the workspace stayed unchanged, but
-            # an empty patch is not a candidate and must never consume hidden
-            # verifier authority.
-            summary["status"] = "candidate_failed"
-            return summary
+        if not single_call_mode:
+            settled_tiers = summary["mutation_journal_settlement"]["tiers_executed"]
+            summary["architect_tiers_executed"] = settled_tiers
+            summary["zero_tier_settlement_proven"] = settled_tiers == 0
+            if rc != 0 and settled_tiers == 0:
+                # Planning/validation ended before implementation. The final and
+                # capture attestations prove the workspace stayed unchanged, but
+                # an empty patch is not a candidate and must never consume hidden
+                # verifier authority.
+                summary["status"] = "candidate_failed"
+                return summary
         # Image Git, not host Git, defines the bytes the hidden verifier will
         # emit. Render directly from the now-quiescent author workspace in a
         # no-tests container, with a streaming hard cap before persistence.
@@ -3991,8 +4527,56 @@ def _emit_summary(
             "rankable": False,
             "promotable": False,
         })
+    if _execution_mode(args) == SINGLE_CALL_MODE:
+        # The single-call comparison has no planner and no Architect outcome;
+        # report its own policy and classification table instead.
+        payload.pop("planner_count")
+        payload.pop("graded_by_architect_outcome")
+        payload.update({
+            "execution_mode": SINGLE_CALL_MODE,
+            "single_call_policy": _single_call_policy_summary(args),
+            "graded_by_single_call_classification": (
+                _graded_by_single_call_classification(task_summaries)
+            ),
+        })
     handle.write_summary(payload)
     return handle.run_dir / "summary.json"
+
+
+def _single_call_policy_summary(args: argparse.Namespace) -> dict[str, Any]:
+    """Describe the one-call authority of a ``--single-call`` sweep."""
+
+    budget = args.budget_usd_per_instance
+    return {
+        "role": "implementer",
+        "max_calls": 1,
+        "max_turns": args.max_turns,
+        "read_call_limit": SINGLE_CALL_READ_CALL_LIMIT,
+        "development_budget_digest": (
+            _single_call_development_budget_policy(budget).digest
+            if budget is not None and budget > 0
+            else None
+        ),
+    }
+
+
+def _graded_by_single_call_classification(
+    task_summaries: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Count graded tasks by the single call's recorded classification."""
+
+    counts: dict[str, int] = {}
+    for summary in task_summaries:
+        if summary.get("status") not in _GRADED_TASK_STATUSES:
+            continue
+        classification = summary.get("single_call_classification")
+        key = (
+            classification
+            if isinstance(classification, str) and classification
+            else "unknown"
+        )
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 # Rows of the graded-task table, keyed on the Architect detail status a task
@@ -4032,6 +4616,7 @@ def _is_typed_setup_refusal(summary: dict[str, Any]) -> bool:
     return (
         summary.get("status") == "setup_failed"
         and summary.get("architect_operation_id") is None
+        and summary.get("single_call_operation_id") is None
         and summary.get("architect_terminal_class") is None
         and (summary.get("failure_phase"), summary.get("failure_kind"))
         in _TYPED_SETUP_REFUSALS
@@ -4209,6 +4794,7 @@ def _task_failure_is_unjudged(summary: dict[str, Any]) -> bool:
         # starts. A started Architect without a typed outcome proves nothing.
         return (
             summary.get("architect_operation_id") is None
+            and summary.get("single_call_operation_id") is None
             and summary.get("status") in _UNJUDGED_SETUP_STATUSES
         )
     return (
@@ -4305,9 +4891,14 @@ def _deepswe_checkpoint_fingerprint(
     common_runner_root = crucible_root / "common" / "runners"
     assay_root = crucible_root.parent / "assay"
     backend_pricing = _effective_deepswe_backend_pricing_identity(args=args)
+    single_call = _execution_mode(args) == SINGLE_CALL_MODE
     development_budget_policy = (
-        _deepswe_development_budget_policy(
-            child_budget_usd, planner_count=args.planner_count,
+        (
+            _single_call_development_budget_policy(child_budget_usd)
+            if single_call
+            else _deepswe_development_budget_policy(
+                child_budget_usd, planner_count=args.planner_count,
+            )
         )
         if child_budget_usd is not None and child_budget_usd > 0
         else None
@@ -4335,6 +4926,14 @@ def _deepswe_checkpoint_fingerprint(
             "child_budget_usd": child_budget_usd,
             **({"diagnostic_cost_policy": args.diagnostic_cost_policy}
                if getattr(args, "diagnostic_cost_policy", None) is not None else {}),
+            **({
+                "execution_mode": SINGLE_CALL_MODE,
+                "implementer_read_call_limit": SINGLE_CALL_READ_CALL_LIMIT,
+                "single_call_write_scope_rule": SINGLE_CALL_WRITE_SCOPE_RULE,
+                # A resume recomputes child_budget_usd from the row itself,
+                # so bind the requested ceiling too: changing it halts.
+                "budget_usd_per_instance": args.budget_usd_per_instance,
+            } if single_call else {}),
             "planning_envelope": _deepswe_planning_envelope(
                 child_budget_usd, planner_count=args.planner_count,
             ),
@@ -4361,6 +4960,11 @@ def _deepswe_checkpoint_fingerprint(
         },
         "recipe": {
             "workflow": file_digest(Path(__file__)),
+            **({
+                "single_call_workflow": file_digest(
+                    workflow_root / "implement.py"
+                ),
+            } if single_call else {}),
             "architect_workflow": file_digest(workflow_root / "architect.py"),
             "planning_contract": planning_recipe_identity(
                 crucible_root, digest_file=file_digest,
@@ -4503,6 +5107,7 @@ def _is_proven_permanent_preimplementation_terminal(
         and rc != 0
         and value.get("authoring_status") == "failed"
         and value.get("architect_terminal_class") == "permanent_failure"
+        and value.get("single_call_operation_id") is None
         and isinstance(value.get("architect_detail_status"), str)
         and bool(value.get("architect_detail_status"))
         and tiers_executed == 0
@@ -4532,11 +5137,46 @@ def _is_proven_permanent_preimplementation_terminal(
     )
 
 
+def _single_call_attempt_recorded(value: dict[str, Any]) -> bool:
+    """Return whether a single-call row may already hold its one invocation.
+
+    The operation id is recorded immediately before the invocation starts,
+    and a row whose accounting was not settled (for example an escaped
+    exception) cannot prove that no invocation started. Only a settled row
+    without an operation id proves the call was never made.
+    """
+
+    return value.get("execution_mode") == SINGLE_CALL_MODE and (
+        value.get("single_call_operation_id") is not None
+        or value.get("cost_incomplete") is not False
+    )
+
+
+def _is_settled_single_call_terminal(value: dict[str, Any]) -> bool:
+    """Return whether a non-graded single-call terminal is kept on resume.
+
+    One call means one attempt: once the invocation was made and its cost
+    settled, a plain re-run reuses the failure instead of calling again.
+    Only ``--rerun`` or ``--rerun-status`` authorizes another invocation.
+    """
+
+    operation_id = value.get("single_call_operation_id")
+    return bool(
+        value.get("execution_mode") == SINGLE_CALL_MODE
+        and isinstance(operation_id, str)
+        and operation_id.startswith("single-call-")
+        and value.get("status") in _LIFECYCLE_RETRYABLE_STATUSES
+        and value.get("cost_incomplete") is False
+        and value.get("diagnostic_cost_policy") is None
+    )
+
+
 def _task_status_policy(summary: dict[str, Any]) -> str:
     """Classify what a later run may do with one task result.
 
     ``reusable`` and a proven ``permanent`` terminal are kept; ``retryable``
     carries no reuse authority, so a plain re-run executes the task again.
+    A settled single-call terminal is ``permanent``: its one call was made.
     """
 
     if summary.get("diagnostic_cost_policy") is not None:
@@ -4544,6 +5184,8 @@ def _task_status_policy(summary: dict[str, Any]) -> str:
     if summary["status"] in _LIFECYCLE_REUSABLE_STATUSES:
         return "reusable"
     if _is_proven_permanent_preimplementation_terminal(summary):
+        return "permanent"
+    if _is_settled_single_call_terminal(summary):
         return "permanent"
     return "retryable"
 
@@ -4558,7 +5200,9 @@ def _checkpoint_is_reusable(
         return False
     policy = record.get("status_policy")
     if policy == "permanent":
-        return _is_proven_permanent_preimplementation_terminal(record)
+        return _is_proven_permanent_preimplementation_terminal(
+            record
+        ) or _is_settled_single_call_terminal(record)
     return policy == "reusable"
 
 
@@ -4646,6 +5290,10 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
             "diagnostic_only": True,
             "rankable": False,
             "promotable": False,
+        })
+    if summary.get("execution_mode") is not None:
+        record.update({
+            field: summary.get(field) for field in _SINGLE_CALL_LIFECYCLE_KEYS
         })
     if (
         type(architect_costs) is dict
@@ -4747,6 +5395,25 @@ def _validate_lifecycle_record(
             or status_policy != "diagnostic_only"
         ):
             raise ValueError("diagnostic lifecycle authority is missing or contradictory")
+    if set(_SINGLE_CALL_LIFECYCLE_KEYS).intersection(value):
+        operation_id = value.get("single_call_operation_id")
+        if (
+            value.get("execution_mode") != SINGLE_CALL_MODE
+            or (
+                operation_id is not None
+                and (
+                    not isinstance(operation_id, str)
+                    or not operation_id.startswith("single-call-")
+                )
+            )
+            or value.get("architect_operation_id") is not None
+            or value.get("architect_terminal_class") is not None
+            or "architect_costs" in value
+        ):
+            raise ValueError(
+                f"lifecycle JSONL line {line_number} has contradictory "
+                "single-call execution identity"
+            )
     if (
         status_policy == "reusable"
         and value["status"] not in _LIFECYCLE_REUSABLE_STATUSES
@@ -4785,6 +5452,7 @@ def _validate_lifecycle_record(
         )
     if status_policy == "permanent" and not (
         _is_proven_permanent_preimplementation_terminal(value)
+        or _is_settled_single_call_terminal(value)
     ):
         raise ValueError(
             f"lifecycle JSONL line {line_number} has unproven permanent policy"
@@ -5113,6 +5781,41 @@ def _load_candidate_measurement_evidence(
 def _load_hidden_oracle_checkpoint(
     spec_root: Path,
     inst: DeepSWEInstance,
+    *,
+    instance_root: str = CASCADE_INSTANCE_ROOT,
+) -> dict[str, Any] | None:
+    """Recover the hidden-oracle checkpoint of one execution mode.
+
+    ``instance_root`` selects the per-task Corpus parent of the mode. An
+    embedded lifecycle record of the other execution mode is refused even
+    there, so one mode's one-shot authority never becomes the other's.
+    """
+
+    if instance_root not in {CASCADE_INSTANCE_ROOT, SINGLE_CALL_INSTANCE_ROOT}:
+        raise ValueError(f"unknown DeepSWE instance root {instance_root!r}")
+    checkpoint = _read_hidden_oracle_checkpoint(
+        spec_root, inst, instance_root=instance_root,
+    )
+    if checkpoint is None:
+        return None
+    requested_mode = (
+        SINGLE_CALL_MODE
+        if instance_root == SINGLE_CALL_INSTANCE_ROOT
+        else None
+    )
+    if checkpoint.get("execution_mode") != requested_mode:
+        raise _LifecycleCheckpointError(
+            "hidden-oracle checkpoint belongs to another execution mode for "
+            f"{inst.task_id}"
+        )
+    return checkpoint
+
+
+def _read_hidden_oracle_checkpoint(
+    spec_root: Path,
+    inst: DeepSWEInstance,
+    *,
+    instance_root: str,
 ) -> dict[str, Any] | None:
     """Recover the checkpoint atomically committed with hidden evidence.
 
@@ -5122,7 +5825,7 @@ def _load_hidden_oracle_checkpoint(
     fails closed instead of re-running the oracle.
     """
 
-    corpus_dir = Path(spec_root) / "instances" / inst.task_id / "corpus"
+    corpus_dir = Path(spec_root) / instance_root / inst.task_id / "corpus"
     if not corpus_dir.is_dir():
         return None
     try:
@@ -5432,12 +6135,15 @@ def _execute_task_with_checkpoint(
     """
 
     with _task_execution_lease(args.spec, inst.task_id):
-        oracle_checkpoint = _load_hidden_oracle_checkpoint(args.spec, inst)
+        oracle_checkpoint = _load_hidden_oracle_checkpoint(
+            args.spec, inst, instance_root=_instance_root_name(args),
+        )
         if oracle_checkpoint is not None and (
             getattr(args, "diagnostic_cost_policy", None) is not None
             or oracle_checkpoint.get("diagnostic_only") is True
         ):
             raise _LifecycleCheckpointError("diagnostic upper-bound pilot cannot reuse prior oracle authority")
+        current: dict[str, Any] | None = None
         if args.lifecycle_out is not None:
             try:
                 current = _load_lifecycle_jsonl(args.lifecycle_out).get(
@@ -5446,6 +6152,11 @@ def _execute_task_with_checkpoint(
             except (OSError, ValueError) as exc:
                 raise _LifecycleCheckpointError(str(exc)) from exc
             if current is not None:
+                if current.get("execution_mode") != _execution_mode(args):
+                    raise _LifecycleCheckpointError(
+                        "lifecycle row belongs to another execution mode; "
+                        "use a separate --lifecycle-out"
+                    )
                 if (
                     getattr(args, "diagnostic_cost_policy", None) is not None
                     or current.get("diagnostic_only") is True
@@ -5492,7 +6203,13 @@ def _execute_task_with_checkpoint(
                         "verification_failed",
                         "verification_incomplete",
                     }
-                    if (oracle_bound_status or current.get("candidate") is not None) and (
+                    # A settled single-call terminal never reached the
+                    # oracle, so only reusable rows need oracle backing.
+                    candidate_needs_oracle = (
+                        current.get("candidate") is not None
+                        and current["status"] in _LIFECYCLE_REUSABLE_STATUSES
+                    )
+                    if (oracle_bound_status or candidate_needs_oracle) and (
                         oracle_checkpoint is None
                         or oracle_checkpoint.get("checkpoint_fingerprint")
                         != current["checkpoint_fingerprint"]
@@ -5513,6 +6230,18 @@ def _execute_task_with_checkpoint(
                         ) from exc
                     _restore_checkpoint_cost(cost, current, task_id=inst.task_id)
                     return {**current, "resumed": True}, True
+                if (
+                    _single_call_attempt_recorded(current)
+                    and not explicitly_rerun_current
+                    and current["status"] not in _LIFECYCLE_REUSABLE_STATUSES
+                ):
+                    raise _LifecycleIdentityConflict(
+                        f"single-call task {inst.task_id!r} may already have "
+                        "made its one invocation and cannot be reused as "
+                        "recorded; to attempt this task alone again, run "
+                        f"with --task-id {inst.task_id} --rerun (--rerun-status "
+                        f"{current['status']} re-runs every row of that status)"
+                    )
 
         if oracle_checkpoint is not None:
             oracle_inst = dataclasses.replace(
@@ -5574,6 +6303,24 @@ def _execute_task_with_checkpoint(
                 )
                 return {**oracle_checkpoint, "resumed": True}, True
 
+        if _execution_mode(args) == SINGLE_CALL_MODE:
+            _consume_single_call_started_marker(
+                args.spec / SINGLE_CALL_INSTANCE_ROOT / inst.task_id,
+                inst=inst,
+                rerun_authorized=bool(
+                    args.rerun
+                    or (
+                        current is not None
+                        and current["status"] in set(args.rerun_status)
+                    )
+                    or (
+                        oracle_checkpoint is not None
+                        and oracle_checkpoint["status"]
+                        in set(args.rerun_status)
+                    )
+                ),
+            )
+
         handle.write_event({
             "phase": "task_start",
             "task_id": inst.task_id,
@@ -5607,6 +6354,8 @@ def _execute_task_with_checkpoint(
                 "cost_incomplete": True,
                 "budget_usd": child_budget_usd,
             }
+            if _execution_mode(args) is not None:
+                task_summary["execution_mode"] = _execution_mode(args)
         immutable_image = str(task_summary.get("image_digest") or inst.docker_image)
         runtime_inst = dataclasses.replace(inst, docker_image=immutable_image)
         checkpoint_fingerprint = task_summary.get("checkpoint_fingerprint")
@@ -5676,6 +6425,17 @@ def _implement_serial(
     if args.lifecycle_out is not None:
         try:
             completed = _load_lifecycle_jsonl(args.lifecycle_out)
+            requested_mode = _execution_mode(args)
+            foreign_rows = sum(
+                1
+                for row in completed.values()
+                if row.get("execution_mode") != requested_mode
+            )
+            if foreign_rows:
+                raise ValueError(
+                    f"lifecycle file holds {foreign_rows} row(s) of another "
+                    "execution mode; use a separate --lifecycle-out"
+                )
         except (OSError, ValueError) as exc:
             logger.error("deepswe: lifecycle checkpoint is invalid: %s", exc)
             status = "lifecycle_output_invalid"

@@ -6,7 +6,9 @@ SPDX-License-Identifier: MIT
 # Running the benchmark suites
 
 SWE-bench Verified and DeepSWE use the same solution-building cascade, with
-separate dataset, submission, and verifier contracts. Start with one explicitly
+separate dataset, submission, and verifier contracts, except the opt-in
+`--single-call` comparison described under "Inspect evidence and resume
+deliberately". Start with one explicitly
 selected task and inspect its evidence before increasing the cohort.
 
 ## Prepare the execution host
@@ -170,7 +172,7 @@ pristine replay, actual cost/completeness, verifier result, and cleanup status.
 | Suite | Result to inspect |
 |---|---|
 | SWE-bench | Published `predictions.jsonl`, candidate eligibility, pristine visible verification, and each instance's official `eval_status`. A zero aggregate exit can include unresolved predictions. |
-| DeepSWE | Each task's status, exact candidate/verifier binding, binary reward, verification completeness, and cleanup. Aggregate success requires every selected task to resolve. `--lifecycle-out` is an optional durable task report, not a predictions file. |
+| DeepSWE | Each task's status, exact candidate/verifier binding, binary reward, verification completeness, and cleanup. Aggregate success requires every selected task to resolve. `--lifecycle-out` is an optional durable task report (required with `--single-call`), not a predictions file. |
 
 A DeepSWE task is resolved when the hidden verifier grades its candidate 1. A
 resolved candidate may have been rejected by a tier, never judged by the
@@ -185,6 +187,57 @@ refusals) together with that table and `include_breach`; `tasks_ok` over
 the adversarial phase on, so compare runs with the phase on and off over the
 tasks both kept, or report both denominators. See the
 [DeepSWE reference](workflows/deepswe.md).
+
+### Single-call comparison (`--single-call`)
+
+`--single-call` answers what the cascade adds over the bare model: each task is
+attempted by one implementer invocation (one tool loop with the cascade
+implementer's route, tools, system prompt, turn limit, read-call bound, reply
+limit and per-task USD ceiling), then captured, replayed and graded by exactly
+the cascade's code. This is not the "baseline" used elsewhere in this guide,
+which means the clean pre-change checkout, container and preflight; that
+preflight runs unchanged in both modes.
+
+```bash
+uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
+  --dataset /datasets/deep-swe/tasks/manifest.json --task-id "$DEEPSWE_TASK_ID" \
+  --budget-usd 20 --budget-usd-per-instance 20 --implement --single-call \
+  --lifecycle-out /data/crucible-benchmarks/deepswe-single-call.lifecycle.jsonl
+```
+
+- Compare `tasks_resolved / headline_denominator` of a `--single-call` run with
+  a cascade run using `--no-include-breach` (or over the tasks both runs kept),
+  with the same dataset filter, `--backend-config`,
+  `--budget-usd-per-instance`, `--max-turns` and deadline settings.
+- Use a separate `--spec` root and `--lifecycle-out` file for each mode;
+  Crucible refuses a lifecycle file or oracle checkpoint from the other mode,
+  even with `--rerun`.
+- One call means a turn, reply, budget, deadline or transport stop restores the
+  workspace and leaves no candidate (`candidate_failed`, counted in the
+  denominator). The per-task summaries and lifecycle rows show these endings in
+  `single_call_classification`; `graded_by_single_call_classification` in
+  `summary.json` counts graded tasks only.
+- `--lifecycle-out` is required in this mode. Resuming does not repeat a call:
+  a task whose one invocation was made and settled is kept as recorded,
+  failures included. A row that cannot prove the call was never made, a call
+  started before an interruption that recorded no result, or a changed
+  `--budget-usd-per-instance` or `--max-turns` stops the resume with
+  `lifecycle_identity_conflict`. To attempt that task alone again, run with
+  `--task-id <task> --rerun`; `--rerun-status <status>` re-runs every row of
+  that status. Either is then a second attempt; compare arms from sweeps that
+  used neither.
+- The shared system prompt mentions workflow-run tests and reinvocation, which
+  do not occur in this mode; it is kept identical so the prompt is not a
+  variable.
+- The write scope is every tracked top-level entry, so the call cannot create a
+  new top-level file. Submodules are left out; a directory that holds one is
+  narrowed to its other tracked entries.
+- The routing file must price every cascade role, so both arms use one file.
+- A single-call sweep that runs to completion with failed or unresolved tasks
+  ends `tasks_failed` (or `inconclusive_tasks_failed` when every failure is a
+  setup stop before the call), never `retryable_tasks_failed`, because that
+  status keys on the Architect terminal class. A halted sweep reports its halt
+  status (for example `cost_incomplete`).
 
 Repeat the same command against the same Corpus to resume. Preserve dataset,
 route-source bytes, policies, recipe, image identity, and budget inputs;
@@ -206,7 +259,8 @@ evaluation cost.
 
 After the one-task result is understood, broaden the explicit filters or limit.
 SWE-bench exposes `--max-concurrent-instances`; DeepSWE executes tasks serially.
-Keep separate output/Corpus roots for different route or convergence treatments.
+Keep separate output/Corpus roots for different route or convergence treatments,
+including `--single-call` and cascade runs.
 Current convergence plans bind three planners and the same per-task budget;
 historical single-track receipts and qualification remain evidence only for
 their original treatment.

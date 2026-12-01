@@ -2691,3 +2691,306 @@ def test_standalone_implement_accounting_debt_restores_inherited_dirt(
     assert summary["costs"]["accounting_debt_by_role"] == {
         "implementer": ["cost_complete", "token_usage_complete"],
     }
+
+
+# ---------- programmatic run_implement entry (DeepSWE --single-call) ----------
+
+
+class _EntryReached(RuntimeError):
+    pass
+
+
+def _plan_less_setup(tmp_path: Path) -> tuple[Path, Corpus]:
+    """A repository with a tracked directory and a Spec with no tier_dag."""
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "implement@test.invalid")
+    _git(repo, "config", "user.name", "implement test")
+    (repo / "allowed.py").write_text("before\n")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "mod.py").write_text("module\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    spec = Spec(
+        version=0,
+        parent=None,
+        root=None,
+        schema_version=1,
+        project_context=ProjectContext(
+            project="implement_entry",
+            repo_url="https://example.invalid/repo.git",
+            base_commit=_git(repo, "rev-parse", "HEAD"),
+            branch=None,
+            submodule_path=None,
+            runners={},
+        ),
+        execution=None,
+        intent="edit the repository",
+        constraints=(),
+        done_criteria=(),
+        plan_policy=None,
+        tier_dag=None,
+    )
+    corpus = Corpus(tmp_path / "corpus")
+    corpus.put_spec(spec)
+    return repo, corpus
+
+
+def _plan_less_directive() -> ImplementationDirective:
+    return ImplementationDirective(
+        slice_id="single-call",
+        intent="edit the repository",
+        files_in_scope=("allowed.py", "pkg"),
+        creates_paths=(),
+        verify_mode="tests",
+        blast_radius={},
+    )
+
+
+def _entry_args(corpus: Corpus, *, slice_id: str):
+    import argparse
+
+    return argparse.Namespace(
+        spec=corpus.spec_dir,
+        slice_id=slice_id,
+        backend_config=None,
+        max_turns=7,
+        budget_usd=5.0,
+        backend_limit_mode=None,
+        backend_limit_deadline_seconds=None,
+        diagnostic_cost_policy=None,
+    )
+
+
+def test_run_implement_defaults_reproduce_the_standalone_command(
+    tmp_path: Path,
+    monkeypatch,
+):
+    repo, corpus = _setup(tmp_path)
+    _patch_backend(monkeypatch, _Backend(repo, raise_after_write=False))
+    monkeypatch.chdir(repo)
+
+    from crucible.workflows import implement as implement_workflow
+
+    find_calls: list[str] = []
+    real_find = implement_workflow._find_slice
+
+    def _spy_find(spec, slice_id):
+        find_calls.append(slice_id)
+        return real_find(spec, slice_id)
+
+    seen: dict = {}
+
+    def _fake_implement(*args, **kwargs):
+        seen["directive"] = args[2]
+        seen["system_prompt"] = kwargs["system_prompt"]
+        seen["cwd"] = kwargs["cwd"]
+        raise _EntryReached("stop before any provider call")
+
+    monkeypatch.setattr(implement_workflow, "_find_slice", _spy_find)
+    monkeypatch.setattr(implement_workflow, "implement", _fake_implement)
+
+    with pytest.raises(_EntryReached):
+        implement_workflow.main(
+            ["--spec", str(corpus.spec_dir), "--slice", "s0"]
+        )
+    assert find_calls == ["s0"]
+    assert seen["system_prompt"] is None
+    assert seen["directive"].files_in_scope == ("allowed.py",)
+    assert Path(seen["cwd"]).resolve() == repo.resolve()
+    assert (repo / "allowed.py").read_text() == "before\n"
+
+
+def test_run_implement_passes_directive_prompt_ledger_and_read_bound(
+    tmp_path: Path,
+    monkeypatch,
+):
+    repo, corpus = _plan_less_setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.tools._dispatch_budget import ProgressBoundedMutatingToolSet
+    from crucible.workflows import deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    gets: list[tuple] = []
+    pools: list[dict] = []
+
+    class _Pool:
+        def get(self, role, *, toolset=None, native_shell=None, **kwargs):
+            gets.append((role, toolset, native_shell, kwargs))
+            return _Backend(repo, raise_after_write=False)
+
+    @contextmanager
+    def _fake_pool(args, log_dir, *, cwd=None, **kwargs):
+        pools.append({"cwd": cwd, **kwargs})
+        yield _Pool()
+
+    seen: dict = {}
+
+    def _fake_implement(spec, slice_id, directive, **kwargs):
+        seen.update(kwargs, slice_id=slice_id, directive=directive)
+        raise _EntryReached("stop before any provider call")
+
+    monkeypatch.setattr(
+        implement_workflow,
+        "_find_slice",
+        lambda *_args: pytest.fail("a supplied directive needs no tier_dag"),
+    )
+    monkeypatch.setattr(implement_workflow, "backend_pool", _fake_pool)
+    monkeypatch.setattr(implement_workflow, "implement", _fake_implement)
+    directive = _plan_less_directive()
+
+    with pytest.raises(_EntryReached):
+        implement_workflow.run_implement(
+            _entry_args(corpus, slice_id="single-call"),
+            cwd=repo,
+            directive=directive,
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+
+    assert seen["slice_id"] == "single-call"
+    assert seen["directive"] is directive
+    assert seen["system_prompt"] == DEEPSWE_SYSTEM_PROMPT
+    assert seen["max_turns"] == 7
+    assert seen["budget_usd"] == 5.0
+    assert Path(seen["cwd"]).resolve() == repo.resolve()
+    assert pools == [{"cwd": str(repo), "development_budget_ledger": ledger}]
+    assert len(gets) == 1
+    role, toolset, native_shell, _kwargs = gets[0]
+    assert role == "implementer"
+    assert native_shell is False
+    assert isinstance(toolset, ProgressBoundedMutatingToolSet)
+    assert toolset._max_consecutive_read_calls == 96
+    assert seen["prompt_toolset"] is toolset
+
+
+def test_run_implement_refuses_a_directive_for_another_slice(
+    tmp_path: Path,
+    monkeypatch,
+):
+    repo, corpus = _plan_less_setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    from crucible.workflows import implement as implement_workflow
+
+    monkeypatch.setattr(
+        implement_workflow,
+        "backend_pool",
+        lambda *args, **kwargs: pytest.fail("refused before any provider"),
+    )
+    assert implement_workflow.run_implement(
+        _entry_args(corpus, slice_id="other"),
+        cwd=repo,
+        directive=_plan_less_directive(),
+    ) == 2
+
+
+class _DirectoryScopeBackend(_Backend):
+    """Write under a tracked directory root and probe the scope edges."""
+
+    def invoke(self, invocation):
+        assert self.toolset is not None
+        nested = self.toolset.dispatch("write_source", {
+            "file_path": "pkg/new_mod.py", "content": "nested\n",
+        })
+        assert nested.startswith("OK:"), nested
+        edited = self.toolset.dispatch("write_source", {
+            "file_path": "allowed.py",
+            "content": "after\n",
+            "expected_sha256": hashlib.sha256(
+                (self.repo / "allowed.py").read_bytes()
+            ).hexdigest(),
+        })
+        assert edited.startswith("OK:"), edited
+        for refused in ("toplevel_new.py", ".git/config"):
+            denied = self.toolset.dispatch("write_source", {
+                "file_path": refused, "content": "denied\n",
+            })
+            assert not denied.startswith("OK:"), denied
+        return InvocationResult(
+            final_message="DONE",
+            transcript=(),
+            usage=Usage(input_tokens=11, output_tokens=7, cost_usd=self.cost_usd),
+            stop_reason="end_turn",
+            error=None,
+            completeness=ExecutionCompleteness(
+                token_usage_complete=True,
+                cost_complete=True,
+                terminal_complete=True,
+                trace_complete=True,
+            ),
+            execution_trace=BackendExecutionTrace(
+                backend=self.name,
+                requested_model=self.model,
+                served_model=self.model,
+                events=(BackendExecutionEvent(
+                    sequence=0,
+                    kind="terminal",
+                    name="end_turn",
+                ),),
+            ),
+        )
+
+
+def test_run_implement_one_budgeted_call_settles_directory_roots(
+    tmp_path: Path,
+    monkeypatch,
+):
+    repo, corpus = _plan_less_setup(tmp_path)
+    _patch_backend(
+        monkeypatch,
+        _DirectoryScopeBackend(repo, raise_after_write=False, cost_usd=0.25),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.workflows import _outcome, deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+
+    parent = tmp_path / "parent-run"
+    parent.mkdir()
+    _outcome.begin_run(parent, workflow="deepswe")
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    operation_id = deepswe._single_call_operation_id("task")
+    with _outcome.child_operation(
+        parent,
+        operation_id=operation_id,
+        workflow="implement",
+    ):
+        rc = implement_workflow.run_implement(
+            _entry_args(corpus, slice_id="single-call"),
+            cwd=repo,
+            directive=_plan_less_directive(),
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+
+    assert rc == 0
+    assert (repo / "pkg" / "new_mod.py").read_text() == "nested\n"
+    assert (repo / "allowed.py").read_text() == "after\n"
+    assert not (repo / "toplevel_new.py").exists()
+    assert not tuple(corpus.spec_dir.glob("runs/*/mutations/*/manifest.json"))
+    child = _outcome.child_outcome(parent, operation_id)
+    assert child.workflow == "implement"
+    child_summary = json.loads(
+        (_outcome.child_run_dir(parent, operation_id) / "summary.json")
+        .read_text(encoding="utf-8")
+    )
+    assert child_summary["classification"].startswith("success")
+    assert child_summary["costs"]["total_usd"] == pytest.approx(0.25)
+    assert ledger.to_summary()["roles"]["implementer"]["usage"]["calls"] == 1

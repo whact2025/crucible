@@ -43,6 +43,7 @@ from assay.primitives.implement import implement
 from crucible.common.cost import CostAccumulator, CostLimitExceeded
 from crucible.tools import ToolMutationIndeterminate
 from crucible.tools._context import ToolContext
+from crucible.tools._dispatch_budget import ProgressBoundedMutatingToolSet
 from crucible.tools.profiles import build_autonomous_implementer_profile
 
 from ._args import (
@@ -1118,7 +1119,33 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
+    return run_implement(_parse_args(argv))
+
+
+def run_implement(
+    args: argparse.Namespace,
+    *,
+    cwd: Path | None = None,
+    directive: Any | None = None,
+    system_prompt: str | None = None,
+    development_budget_ledger: Any | None = None,
+    container_id: str | None = None,
+    container_workdir: str = "/app",
+    read_call_limit: int | None = None,
+) -> int:
+    """Run exactly one journaled, settled implementer invocation.
+
+    Every default reproduces the standalone ``crucible-workflow-implement``
+    command: the slice comes from the spec's ``tier_dag``, the workspace is
+    the process working directory, Assay's default system prompt applies,
+    the provider pool has no development-budget ledger, the tool context has
+    no container binding and the implementer profile is not read-bounded.
+
+    Programmatic callers may supply a plan-less ``directive`` (whose
+    ``slice_id`` must equal ``args.slice_id``), an explicit workspace, a
+    system prompt, a ledger for the provider pool, the authoring container
+    binding and a consecutive read-call bound.
+    """
 
     corpus = Corpus(args.spec)
     spec = corpus.latest_spec()
@@ -1132,7 +1159,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        slice_ = _find_slice(spec, args.slice_id)
+        if directive is None:
+            directive = _find_slice(spec, args.slice_id).directive
+        elif directive.slice_id != args.slice_id:
+            raise SystemExit(
+                f"directive slice {directive.slice_id!r} does not match "
+                f"requested slice {args.slice_id!r}"
+            )
     except SystemExit as exc:
         record_handled_terminal(
             corpus,
@@ -1144,7 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    cwd = Path.cwd()
+    cwd = Path.cwd() if cwd is None else Path(cwd)
     refusal = host_route_write_root_refusal(args, cwd, ("implementer",))
     if refusal is not None:
         record_handled_terminal(
@@ -1165,14 +1198,23 @@ def main(argv: list[str] | None = None) -> int:
     # below is empty, so this path-confined profile is the entire authoring
     # surface.
     write_scope = tuple(dict.fromkeys((
-        *slice_.directive.files_in_scope,
-        *slice_.directive.creates_paths,
+        *directive.files_in_scope,
+        *directive.creates_paths,
     )))
-    ctx = ToolContext(
-        workspace_root=cwd,
-        repo_root=cwd,
-        write_scope=write_scope,
-    )
+    if container_id is None:
+        ctx = ToolContext(
+            workspace_root=cwd,
+            repo_root=cwd,
+            write_scope=write_scope,
+        )
+    else:
+        ctx = ToolContext(
+            workspace_root=cwd,
+            repo_root=cwd,
+            write_scope=write_scope,
+            container_id=container_id,
+            container_workdir=container_workdir,
+        )
     # The boundary acquires the workspace before opening run provenance, then
     # stages immutable RunResults until provider/journal cleanup and workspace
     # release have completed. Its pre-yield failure selector also closes the
@@ -1253,10 +1295,23 @@ def main(argv: list[str] | None = None) -> int:
             # generation before even entering the provider pool so no SDK or
             # tool worker can predate its durable settlement authority.
             settlement_stack.arm_provider_generation((transaction,))
-            pool = settlement_stack.enter_provider_context(
-                backend_pool(args, handle.run_dir, cwd=str(cwd))
-            )
-            implementer_profile = build_autonomous_implementer_profile(ctx)
+            if development_budget_ledger is None:
+                provider_pool = backend_pool(args, handle.run_dir, cwd=str(cwd))
+            else:
+                provider_pool = backend_pool(
+                    args,
+                    handle.run_dir,
+                    cwd=str(cwd),
+                    development_budget_ledger=development_budget_ledger,
+                )
+            pool = settlement_stack.enter_provider_context(provider_pool)
+            implementer_profile: Any = build_autonomous_implementer_profile(ctx)
+            if read_call_limit is not None:
+                implementer_profile = ProgressBoundedMutatingToolSet(
+                    implementer_profile,
+                    max_consecutive_read_calls=read_call_limit,
+                )
+                implementer_profile.begin_invocation()
             backend = pool.get(
                 "implementer",
                 toolset=implementer_profile,
@@ -1563,7 +1618,7 @@ def main(argv: list[str] | None = None) -> int:
                 impl = implement(
                     spec,
                     args.slice_id,
-                    slice_.directive,
+                    directive,
                     backend=observed_backend,
                     corpus=corpus,
                     max_turns=args.max_turns,
@@ -1571,6 +1626,7 @@ def main(argv: list[str] | None = None) -> int:
                     allowed_tools=IMPLEMENTER_BUILTIN_TOOLS,
                     prompt_toolset=implementer_profile,
                     cwd=str(cwd),
+                    system_prompt=system_prompt,
                     before_capture=_prepare_capture_after_provider_quiescence,
                 )
             except ToolMutationIndeterminate as terminal_error:

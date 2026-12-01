@@ -10376,3 +10376,1382 @@ def test_rollup_architect_cost_propagates_incomplete_pricing_state():
     summary = accumulator.to_dict()
     assert summary["pricing_evidence"]["complete"] is False
     assert summary["rollup_incomplete"] is True
+
+
+# ---------- --single-call comparison mode ----------
+
+
+def _single_call_argv(tmp_path: Path, manifest: Path, *extra: str) -> list[str]:
+    # --single-call requires --lifecycle-out; a caller's later
+    # --lifecycle-out replaces this one.
+    return [
+        "--spec", str(tmp_path / "s"),
+        "--dataset", str(manifest),
+        "--implement", "--single-call",
+        "--budget-usd-per-instance", "12",
+        "--lifecycle-out", str(tmp_path / "single-call.lifecycle.jsonl"),
+        *extra,
+    ]
+
+
+def test_single_call_parse_forces_breach_off_and_keeps_inert_defaults(
+    tmp_path: Path,
+):
+    ns = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(tmp_path / "d.json"),
+        "--implement", "--single-call", "--budget-usd-per-instance", "0.5",
+        "--lifecycle-out", str(tmp_path / "l.jsonl"),
+    ])
+    assert ns.single_call is True
+    assert ns.no_include_breach is True
+    assert ns.planner_count == wf.DEFAULT_PLANNER_COUNT
+    assert wf._execution_mode(ns) == "single_call"
+    assert wf._instance_root_name(ns) == "single_call_instances"
+    # An explicit value equal to a parser default is inert and accepted.
+    explicit = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(tmp_path / "d.json"),
+        "--implement", "--single-call", "--budget-usd-per-instance", "2",
+        "--lifecycle-out", str(tmp_path / "l.jsonl"),
+        "--planner-count", str(wf.DEFAULT_PLANNER_COUNT),
+        "--planner-tool-call-limit", str(wf.DEFAULT_PLANNER_TOOL_CALL_LIMIT),
+        "--no-include-breach",
+    ])
+    assert explicit.single_call is True
+
+
+_SC = ["--implement", "--single-call", "--budget-usd-per-instance", "1"]
+
+
+_NO_BUDGET = "--single-call requires a positive --budget-usd-per-instance"
+
+
+@pytest.mark.parametrize(
+    ("argv_tail", "message"),
+    (
+        (["--list", "--single-call"], "--single-call requires --implement"),
+        (["--implement", "--single-call"], _NO_BUDGET),
+        # Only the single-call check refuses an aggregate budget alone.
+        (["--implement", "--single-call", "--budget-usd", "5"], _NO_BUDGET),
+        # The parser's own positive-number type refuses 0 first.
+        (
+            ["--implement", "--single-call", "--budget-usd-per-instance", "0"],
+            None,
+        ),
+        (
+            [*_SC, "--planner-count", "1"],
+            "--single-call does not accept --planner-count",
+        ),
+        (
+            [*_SC, "--planner-tool-call-limit", "7"],
+            "--single-call does not accept --planner-tool-call-limit",
+        ),
+        (
+            [*_SC, "--planner-tool-result-bytes", "4096"],
+            "--single-call does not accept --planner-tool-result-bytes",
+        ),
+        ([*_SC, "--replan"], "--single-call does not accept --replan"),
+        # Without a lifecycle row a settled ungraded attempt could be called
+        # again on resume.
+        (_SC, "--single-call requires --lifecycle-out"),
+        (
+            [
+                *_SC, "--budget-usd", "5",
+                "--backend-limit-mode", "diagnostic",
+                "--backend-limit-deadline-seconds", "60",
+                "--diagnostic-cost-policy",
+                "kimi-k3.1-pro-cache-read-upper-bound-v1",
+            ],
+            "--single-call does not accept --diagnostic-cost-policy",
+        ),
+    ),
+)
+def test_single_call_parse_refusals_exit_2(
+    tmp_path: Path, capsys, argv_tail, message,
+):
+    with pytest.raises(SystemExit) as exc:
+        wf._parse_args([
+            "--spec", str(tmp_path / "s"), "--dataset", str(tmp_path / "d.json"),
+            *argv_tail,
+        ])
+    assert exc.value.code == 2
+    if message is not None:
+        # The exact error line, not the usage line that lists every flag.
+        last_line = capsys.readouterr().err.strip().splitlines()[-1]
+        assert last_line.endswith(f"error: {message}")
+
+
+def test_single_call_flag_absent_keeps_the_cascade_namespace(tmp_path: Path):
+    ns = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(tmp_path / "d.json"),
+        "--implement", "--budget-usd-per-instance", "12",
+    ])
+    assert ns.single_call is False
+    assert ns.no_include_breach is False
+    assert wf._execution_mode(ns) is None
+    assert wf._instance_root_name(ns) == "instances"
+    assert set(vars(ns)) == {
+        "spec", "dataset", "task_id", "repo", "language", "category", "limit",
+        "list_only", "dry_run", "implement", "single_call", "backend_config",
+        "budget_usd", "budget_usd_per_instance", "max_turns", "planner_count",
+        "backend_limit_mode", "backend_limit_deadline_seconds",
+        "diagnostic_cost_policy", "planner_tool_call_limit",
+        "planner_tool_result_bytes", "max_patch_bytes", "no_include_breach",
+        "replan", "rerun", "rerun_status", "lifecycle_out", "skip_disk_check",
+    }
+
+
+def test_single_call_read_bound_and_role_caps_match_their_cascade_sources():
+    import inspect
+
+    from crucible.workflows.architect import run_architect
+
+    assert wf.SINGLE_CALL_READ_CALL_LIMIT == (
+        inspect.signature(run_architect)
+        .parameters["implementer_read_call_limit"]
+        .default
+    )
+    # DeepSWE never overrides Architect's default, so the cascade
+    # implementer runs with exactly that bound.
+    assert "implementer_read_call_limit" not in inspect.getsource(
+        wf._build_run_architect_kwargs
+    )
+    cascade = {
+        role.role: role
+        for role in wf._deepswe_development_budget_policy(12.0).roles
+    }
+    implementer = cascade["implementer"]
+    assert wf._IMPLEMENTER_ROLE_LIMITS == (
+        implementer.max_calls,
+        implementer.max_output_tokens,
+        implementer.max_wall_seconds,
+    ) == (12, 160_000, 10_800.0)
+
+
+def test_single_call_policy_has_one_implementer_call():
+    policy = wf._single_call_development_budget_policy(10.0)
+    assert tuple(role.role for role in policy.roles) == ("implementer",)
+    (role,) = policy.roles
+    assert role.group == "implementation_verifier"
+    assert role.max_calls == 1
+    assert role.max_output_tokens == wf._IMPLEMENTER_ROLE_LIMITS[1]
+    assert role.max_wall_seconds == 10_800.0
+    assert role.max_cost_usd == 10.0
+    assert policy.planning_review_cap_usd == 0.0
+    assert policy.release_unused_planning_authority is False
+    assert policy.digest != wf._deepswe_development_budget_policy(10.0).digest
+    for budget in (0.0, -1.0):
+        with pytest.raises(ValueError):
+            wf._single_call_development_budget_policy(budget)
+
+
+@pytest.mark.parametrize(
+    ("budget", "planner_count", "digest"),
+    (
+        (
+            12.0, 3,
+            "sha256:b23e6e15df4ae547313176c0f90172540dfd28940b2abbba7f633115d771d7bb",
+        ),
+        (
+            12.0, 1,
+            "sha256:b78f6e9247412b482d8373fee2b3b5bc762788156d57ab26d0ecf8c82b9b7e7d",
+        ),
+    ),
+)
+def test_cascade_policy_digest_is_unchanged_by_the_role_limit_hoist(
+    budget, planner_count, digest,
+):
+    # Recorded from the release before the implementer row was hoisted.
+    assert wf._deepswe_development_budget_policy(
+        budget, planner_count=planner_count,
+    ).digest == digest
+
+
+def _checkpoint_payload(monkeypatch, inst, args, budget: float) -> tuple[str, dict]:
+    captured: dict = {}
+    real = wf.canonical_fingerprint
+
+    def _record(value):
+        if isinstance(value, dict) and value.get("schema") == (
+            "crucible.deepswe.checkpoint.v5"
+        ):
+            captured["payload"] = value
+        return real(value)
+
+    monkeypatch.setattr(wf, "canonical_fingerprint", _record)
+    fingerprint = wf._deepswe_checkpoint_fingerprint(
+        inst, args=args, child_budget_usd=budget,
+    )
+    monkeypatch.setattr(wf, "canonical_fingerprint", real)
+    return fingerprint, captured["payload"]
+
+
+_CASCADE_EXECUTION_KEYS = {
+    "max_turns", "max_patch_bytes", "child_budget_usd", "planning_envelope",
+    "include_breach", "replan", "planner_source_tool_budget",
+    "development_budget_policy", "backend_pricing",
+    "image_verification_policy", "hidden_tests",
+}
+
+
+def test_single_call_fingerprint_adds_only_conditional_keys(
+    tmp_path: Path, monkeypatch,
+):
+    manifest = _build_corpus(tmp_path)
+    cascade_args = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--implement", "--budget-usd-per-instance", "12",
+    ])
+    single_args = wf._parse_args(_single_call_argv(tmp_path, manifest))
+    inst = wf._load_and_filter(cascade_args)[0]
+
+    cascade_fp, cascade = _checkpoint_payload(
+        monkeypatch, inst, cascade_args, 12.0,
+    )
+    single_fp, single = _checkpoint_payload(monkeypatch, inst, single_args, 12.0)
+
+    assert set(cascade["execution"]) == _CASCADE_EXECUTION_KEYS
+    assert "single_call_workflow" not in cascade["recipe"]
+    assert cascade["execution"]["development_budget_policy"]["digest"] == (
+        wf._deepswe_development_budget_policy(12.0).digest
+    )
+    assert set(single["execution"]) - set(cascade["execution"]) == {
+        "execution_mode",
+        "implementer_read_call_limit",
+        "single_call_write_scope_rule",
+        "budget_usd_per_instance",
+    }
+    assert single["execution"]["execution_mode"] == "single_call"
+    assert single["execution"]["implementer_read_call_limit"] == 96
+    assert single["execution"]["single_call_write_scope_rule"] == (
+        "top_level_tracked_roots.v2"
+    )
+    assert single["execution"]["budget_usd_per_instance"] == 12.0
+    assert single["execution"]["development_budget_policy"]["digest"] == (
+        wf._single_call_development_budget_policy(12.0).digest
+    )
+    assert set(single["recipe"]) - set(cascade["recipe"]) == {
+        "single_call_workflow"
+    }
+    assert single_fp != cascade_fp
+
+
+def _git_repo(path: Path, files: dict[str, str]) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    for relative, content in files.items():
+        target = path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=path, check=True)
+    subprocess.run(
+        [
+            "git", "-c", "user.name=fixture", "-c",
+            "user.email=crucible@example.invalid", "commit", "-q",
+            "--allow-empty", "-m", "base",
+        ],
+        cwd=path,
+        check=True,
+    )
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=path, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_single_call_write_roots_are_tracked_top_level_entries(tmp_path: Path):
+    repo = tmp_path / "repo"
+    head = _git_repo(repo, {
+        "README.md": "readme\n",
+        "src/a.py": "a\n",
+        ".hg/keep": "vcs metadata\n",
+    })
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "dep.js").write_text("untracked\n")
+
+    roots, dropped = wf._single_call_write_roots(repo, head)
+
+    assert roots == ("README.md", "src")
+    assert dropped == (".hg",)
+
+    from crucible.tools._context import ToolContext
+    from crucible.tools._paths import resolve_for_write
+
+    ctx = ToolContext(workspace_root=repo, repo_root=repo, write_scope=roots)
+    assert resolve_for_write(ctx, "src/new_module.py") is not None
+    assert resolve_for_write(ctx, "README.md") is not None
+    assert resolve_for_write(ctx, "new_top_level.py") is None
+    assert resolve_for_write(ctx, ".git/config") is None
+    assert resolve_for_write(ctx, "node_modules/dep.js") is None
+
+
+def test_single_call_write_roots_drop_a_top_level_submodule(tmp_path: Path):
+    # The mutation journal refuses a scope that enters a submodule, so a
+    # gitlink root would make every attempt of the task fail before the call.
+    repo = tmp_path / "repo"
+    _git_repo(repo, {
+        "a.py": "a\n",
+        "third_party/README": "r\n",
+        "third_party/tools/x.py": "x\n",
+    })
+    for gitlink in ("vendor", "third_party/lib"):
+        subprocess.run(
+            [
+                "git", "update-index", "--add", "--cacheinfo",
+                "160000," + "1" * 40 + "," + gitlink,
+            ],
+            cwd=repo, check=True,
+        )
+    subprocess.run(
+        [
+            "git", "-c", "user.name=fixture", "-c",
+            "user.email=crucible@example.invalid", "commit", "-q", "-m", "sub",
+        ],
+        cwd=repo, check=True,
+    )
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+    roots, dropped = wf._single_call_write_roots(repo, head)
+
+    # A directory holding a submodule is replaced by its other entries.
+    assert roots == ("a.py", "third_party/README", "third_party/tools")
+    assert dropped == ("third_party/lib", "vendor")
+
+
+def test_single_call_empty_write_scope_is_refused_before_any_provider(
+    tmp_path: Path, monkeypatch,
+):
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(_single_call_argv(tmp_path, manifest))
+    inst = wf._load_and_filter(ns)[0]
+    repo = tmp_path / "empty"
+    head = _git_repo(repo, {})
+    monkeypatch.setattr(
+        "crucible.workflows.implement.run_implement",
+        lambda *args, **kwargs: pytest.fail("refused before any provider"),
+    )
+    summary: dict = {"status": "pending", "rc": None}
+
+    result = wf._run_single_call_authoring(
+        inst=wf.dataclasses.replace(inst, base_commit_hash=head),
+        args=ns,
+        run_dir=tmp_path / "run",
+        cost=None,
+        summary=summary,
+        instance_corpus=None,
+        instance_spec_dir=tmp_path / "corpus",
+        host_workspace=repo,
+        authoring_id="authoring-cid",
+        task_budget_usd=12.0,
+    )
+
+    assert result is None
+    assert summary["status"] == "setup_failed"
+    assert summary["rc"] == 2
+    assert summary["failure_phase"] == "single_call"
+    assert summary["failure_kind"] == "single_call_write_scope_empty"
+    assert "single_call_operation_id" not in summary
+    # No call was made, so nothing marks one as started.
+    assert not (tmp_path / "single_call_started.json").exists()
+
+
+class _SingleCallFixture:
+    def __init__(self) -> None:
+        self.calls: dict = {}
+        self.seen: dict = {}
+        self.verifier_calls = 0
+        self.head: str | None = None
+
+
+def _run_single_call_task(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    candidate,
+    fake_run_implement,
+    attest=None,
+) -> tuple[dict, _SingleCallFixture, object, Path]:
+    from crucible.common.cost import CostAccumulator
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(_single_call_argv(tmp_path, manifest))
+    inst = wf._load_and_filter(ns)[0]
+    fixture = _SingleCallFixture()
+    real_establish = wf._establish_capture_mutation_settlement
+    _patch_container_lifecycle(
+        monkeypatch, tmp_path, fixture.calls, candidate=candidate,
+    )
+    # The single call is bound by its own final attestation: keep the real
+    # capture gate so it compares that attestation with the capture one.
+    monkeypatch.setattr(
+        wf, "_establish_capture_mutation_settlement", real_establish,
+    )
+
+    def _populate(
+        image, ws, *, base_commit=None, labels=None, register_container=None,
+    ):
+        fixture.calls.setdefault("populate", []).append(
+            (image, str(ws), base_commit, labels, register_container)
+        )
+        if Path(ws).name == "candidate":
+            fixture.head = _git_repo(Path(ws), {
+                "pkg/mod.py": "before\n",
+                "README.md": "readme\n",
+            })
+            return fixture.head
+        return base_commit
+
+    monkeypatch.setattr(wf, "populate_workspace_from_image", _populate)
+
+    def _no_architect(**_kwargs):
+        raise _ArchitectReached("the single call never starts Architect")
+
+    monkeypatch.setattr(
+        "crucible.workflows.architect.run_architect", _no_architect,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows.implement.run_implement", fake_run_implement,
+    )
+    if attest is not None:
+        monkeypatch.setattr(
+            "crucible.workflows.tier.attest_mutation_journal_settlement",
+            attest,
+        )
+    persist_marker = wf._persist_hidden_invocation_marker
+
+    def _record_marker(*args, **kwargs):
+        fixture.calls.setdefault("events", []).append("persist_hidden_marker")
+        return persist_marker(*args, **kwargs)
+
+    monkeypatch.setattr(wf, "_persist_hidden_invocation_marker", _record_marker)
+
+    def _verify(inst, *, container_id, instance_log_dir):
+        fixture.verifier_calls += 1
+        return {
+            "rc": 0,
+            "reward": 1.0,
+            "resolved": 1.0,
+            "command_returncode": 0.0,
+            "verify_returncode": 0.0,
+            "baseline_test_returncode": 0.0,
+            "new_test_returncode": 0.0,
+            "diagnostics_persisted": True,
+            "verifier_stdout_bytes": 1.0,
+            "verifier_stderr_bytes": 1.0,
+            "verifier_stdout_truncated": False,
+            "verifier_stderr_truncated": False,
+        }
+
+    monkeypatch.setattr(wf, "_run_dataset_verify", _verify)
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
+    cost = CostAccumulator()
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=cost)
+    return summary, fixture, inst, run_dir
+
+
+def _publish_implement_child(
+    spec_dir: Path, *, classification: str, cost_usd: float,
+) -> None:
+    corpus = Corpus(spec_dir)
+    with open_run_with_capture(corpus, "implement") as handle:
+        handle.write_summary({
+            "slice_id": "single-call",
+            "classification": classification,
+            "costs": {"total_usd": cost_usd, "rollup_incomplete": False},
+        })
+        handle.finalize(RunResult(status=classification, cost_usd=cost_usd))
+
+
+def _editing_run_implement(fixture_box: dict, *, classification="success", rc=0):
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.products.deepswe.spec_synthesis import synthesize_starter_spec
+
+    def _fake(
+        args,
+        *,
+        cwd,
+        directive,
+        system_prompt,
+        development_budget_ledger,
+        container_id,
+        container_workdir,
+        read_call_limit,
+    ):
+        inst = fixture_box["inst"]
+        assert directive.slice_id == args.slice_id == "single-call"
+        assert directive.intent == synthesize_starter_spec(
+            inst, task_budget_usd=12.0,
+        ).intent
+        assert directive.files_in_scope == ("README.md", "pkg")
+        assert directive.creates_paths == ()
+        assert system_prompt == DEEPSWE_SYSTEM_PROMPT
+        assert container_id == "authoring-cid"
+        assert container_workdir == "/app"
+        assert read_call_limit == 96
+        assert args.max_turns == 90
+        assert args.budget_usd == 12.0
+        assert "single_call_instances" in Path(args.spec).parts
+        development_budget_ledger.require_role("implementer")
+        with pytest.raises(ValueError, match="no allocation"):
+            development_budget_ledger.require_role("architect_planner")
+        fixture_box["called"] = fixture_box.get("called", 0) + 1
+        if fixture_box.get("edit", True):
+            (Path(cwd) / "pkg" / "mod.py").write_text("after\n")
+        _publish_implement_child(
+            Path(args.spec), classification=classification, cost_usd=0.5,
+        )
+        return rc
+
+    return _fake
+
+
+def _single_call_candidate():
+    return wf.candidate_from_image_patch(
+        b"single call candidate\n",
+        files_modified=("pkg/mod.py",),
+        raw_diff_bytes=22,
+        max_bytes=wf.configured_patch_byte_limit(),
+    )
+
+
+def test_single_call_task_is_graded_by_the_cascade_capture_and_verifier(
+    tmp_path: Path, monkeypatch,
+):
+    box: dict = {}
+    real_load = wf._load_and_filter
+
+    def _load(args):
+        filtered = real_load(args)
+        box["inst"] = filtered[0]
+        return filtered
+
+    monkeypatch.setattr(wf, "_load_and_filter", _load)
+    summary, fixture, inst, run_dir = _run_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=_single_call_candidate(),
+        fake_run_implement=_editing_run_implement(box),
+    )
+
+    assert box["called"] == 1
+    assert summary["status"] == "resolved"
+    assert summary["rc"] == 0
+    assert summary["authoring_status"] == "passed"
+    assert fixture.verifier_calls == 1
+    assert fixture.calls["strict_stop"] == [
+        "authoring-cid",
+        "baseline-cid",
+        "source-render-cid",
+        "proof-render-cid",
+        "verifier-cid",
+    ]
+    # The cascade's post-authoring order: both model-reachable containers
+    # stop, the two image renderers run, the one-shot marker is persisted,
+    # then the single verifier runs on its own grading checkout.
+    assert fixture.calls["events"] == [
+        "stop_authoring-cid",
+        "stop_baseline-cid",
+        "start_source-render-cid",
+        "stop_source-render-cid",
+        "start_proof-render-cid",
+        "stop_proof-render-cid",
+        "persist_hidden_marker",
+        "start_verifier",
+        "stop_verifier-cid",
+    ]
+    assert len(fixture.calls["render"]) == 2
+    assert len(fixture.calls["verifier"]) == 1
+    assert [
+        Path(entry[1]).name for entry in fixture.calls["populate"]
+    ] == ["candidate", "baseline", "verifier", "grading"]
+    assert summary["dev_verify_preflight"]["classification"] == "success"
+    # Records of the mode, apart from every Architect field.
+    assert summary["execution_mode"] == "single_call"
+    assert summary["single_call_operation_id"] == (
+        wf._single_call_operation_id(inst.task_id)
+    )
+    assert summary["single_call_operation_id"].startswith("single-call-")
+    assert summary["single_call_classification"] == "success"
+    assert isinstance(summary["single_call_terminal_class"], str)
+    assert summary["single_call_run_id"]
+    assert summary["single_call_write_roots"] == ["README.md", "pkg"]
+    assert summary["single_call_write_roots_dropped"] == []
+    assert summary["development_budget"]["roles"]["implementer"]["limits"][
+        "calls"
+    ] == 1
+    assert "architect_operation_id" not in summary
+    assert "cascade_status" not in summary
+    assert summary["architect_terminal_class"] is None
+    assert summary["zero_tier_settlement_proven"] is False
+    settlement = summary["mutation_journal_settlement"]
+    assert settlement["schema_version"] == (
+        "crucible.deepswe.single-call-settlement.v1"
+    )
+    assert settlement["final_attestation"]["tier_id"] == (
+        "__deepswe_single_call__"
+    )
+    assert settlement["final_attestation"]["workspace_files_modified"] == [
+        "pkg/mod.py"
+    ]
+    assert settlement["capture_attestation"]["workspace_patch_sha256"] == (
+        settlement["final_attestation"]["workspace_patch_sha256"]
+    )
+    assert summary["cost_usd"] == pytest.approx(0.5)
+    assert summary["cost_incomplete"] is False
+    single_root = tmp_path / "s" / "single_call_instances" / inst.task_id
+    assert (single_root / "corpus").is_dir()
+    assert not (tmp_path / "s" / "instances").exists()
+    record = wf._validate_lifecycle_record(
+        wf._lifecycle_record(summary), line_number=1,
+    )
+    assert record["execution_mode"] == "single_call"
+    assert record["single_call_classification"] == "success"
+    assert "architect_costs" not in record
+
+
+def test_single_call_failed_call_with_clean_workspace_is_never_graded(
+    tmp_path: Path, monkeypatch,
+):
+    box: dict = {"edit": False}
+    real_load = wf._load_and_filter
+
+    def _load(args):
+        filtered = real_load(args)
+        box["inst"] = filtered[0]
+        return filtered
+
+    monkeypatch.setattr(wf, "_load_and_filter", _load)
+    summary, fixture, _inst, _run_dir = _run_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=_empty_candidate(),
+        fake_run_implement=_editing_run_implement(
+            box, classification="hard_fail_empty_diff", rc=1,
+        ),
+    )
+
+    assert summary["status"] == "candidate_failed"
+    assert summary["rc"] == 1
+    assert summary["failure_phase"] == "single_call"
+    assert summary["failure_kind"] == "hard_fail_empty_diff"
+    assert fixture.verifier_calls == 0
+    assert "persist_hidden_marker" not in fixture.calls.get("events", [])
+    assert summary["hidden_invocation_measurement_ref"] is None
+    assert summary["candidate_capture_status"] == "empty"
+    wf._validate_lifecycle_record(wf._lifecycle_record(summary), line_number=1)
+
+
+def test_single_call_raising_call_is_an_authoring_error_and_not_graded(
+    tmp_path: Path, monkeypatch,
+):
+    def _raise(*_args, **_kwargs):
+        raise RuntimeError("single call exploded")
+
+    summary, fixture, _inst, _run_dir = _run_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=_empty_candidate(),
+        fake_run_implement=_raise,
+    )
+
+    assert summary["rc"] == 3
+    assert summary["authoring_status"] == "error"
+    assert "single call exploded" in summary["error"]
+    assert summary["status"] == "candidate_failed"
+    assert summary["failure_phase"] == "authoring"
+    assert summary["failure_kind"] == "RuntimeError"
+    assert summary["cost_incomplete"] is True
+    assert fixture.verifier_calls == 0
+    assert summary["hidden_invocation_measurement_ref"] is None
+
+
+def test_single_call_unproven_final_attestation_fails_closed(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.workflows import tier
+
+    real_attest = tier.attest_mutation_journal_settlement
+
+    def _attest(**kwargs):
+        if kwargs["tier_id"] == "__deepswe_single_call__":
+            raise RuntimeError("journal still active")
+        return real_attest(**kwargs)
+
+    box: dict = {}
+    real_load = wf._load_and_filter
+
+    def _load(args):
+        filtered = real_load(args)
+        box["inst"] = filtered[0]
+        return filtered
+
+    monkeypatch.setattr(wf, "_load_and_filter", _load)
+    summary, fixture, _inst, _run_dir = _run_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=_single_call_candidate(),
+        fake_run_implement=_editing_run_implement(box),
+        attest=_attest,
+    )
+
+    assert summary["status"] == "candidate_failed"
+    assert summary["failure_phase"] == "mutation_journal_settlement"
+    assert "journal still active" in summary["error"]
+    assert fixture.verifier_calls == 0
+    assert summary["hidden_invocation_measurement_ref"] is None
+
+
+def test_single_call_capture_mismatch_fails_closed(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.common.benchmark_runtime import canonical_fingerprint
+    from crucible.workflows import tier
+
+    real_attest = tier.attest_mutation_journal_settlement
+
+    def _attest(**kwargs):
+        attestation = real_attest(**kwargs)
+        if kwargs["tier_id"] != "__deepswe_single_call__":
+            return attestation
+        forged = dict(attestation)
+        forged.pop("attestation_sha256")
+        forged["workspace_patch_sha256"] = "0" * 64
+        forged["attestation_sha256"] = canonical_fingerprint(forged)
+        return forged
+
+    box: dict = {}
+    real_load = wf._load_and_filter
+
+    def _load(args):
+        filtered = real_load(args)
+        box["inst"] = filtered[0]
+        return filtered
+
+    monkeypatch.setattr(wf, "_load_and_filter", _load)
+    summary, fixture, _inst, _run_dir = _run_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=_single_call_candidate(),
+        fake_run_implement=_editing_run_implement(box),
+        attest=_attest,
+    )
+
+    assert summary["status"] == "candidate_failed"
+    assert "workspace changed after single-call journal settlement" in (
+        summary["error"]
+    )
+    assert fixture.verifier_calls == 0
+
+
+def _single_call_lifecycle_summary(task_id: str, ext_id: str, **extra) -> dict:
+    summary = _lifecycle_summary(task_id, ext_id, **extra)
+    summary.update({
+        "execution_mode": "single_call",
+        "single_call_operation_id": wf._single_call_operation_id(task_id),
+        "single_call_classification": "success",
+        "single_call_terminal_class": "success",
+    })
+    return summary
+
+
+@pytest.mark.parametrize(
+    "rerun", ((), ("--rerun",), ("--rerun-status", "resolved")),
+)
+@pytest.mark.parametrize("stored_mode", ("cascade", "single_call"))
+def test_single_call_lifecycle_rows_never_mix_with_cascade_rows(
+    tmp_path: Path, monkeypatch, stored_mode: str, rerun: tuple,
+):
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    cascade_argv = [
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--implement", "--budget-usd-per-instance", "12",
+        "--lifecycle-out", str(lifecycle), *rerun,
+    ]
+    single_argv = [
+        *_single_call_argv(tmp_path, manifest),
+        "--lifecycle-out", str(lifecycle), *rerun,
+    ]
+    stored_args = wf._parse_args(
+        cascade_argv if stored_mode == "cascade" else single_argv
+    )
+    requested_args = wf._parse_args(
+        single_argv if stored_mode == "cascade" else cascade_argv
+    )
+    inst = wf._load_and_filter(requested_args)[0]
+    prior = (
+        _lifecycle_summary(inst.task_id, inst.ext_id)
+        if stored_mode == "cascade"
+        else _single_call_lifecycle_summary(inst.task_id, inst.ext_id)
+    )
+    prior["checkpoint_fingerprint"] = wf._deepswe_checkpoint_fingerprint(
+        wf.dataclasses.replace(inst, docker_image=prior["image_digest"]),
+        args=stored_args, child_budget_usd=12.0,
+    )
+    wf._append_lifecycle_record(out_path=lifecycle, summary=prior)
+    original = lifecycle.read_bytes()
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("no task may start"),
+    )
+
+    assert wf._implement_serial((inst,), args=requested_args) == 1
+    run_dir = next((tmp_path / "s" / "runs").iterdir())
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["halt_reason"] == "lifecycle_output_invalid"
+    assert summary["tasks_not_started"] == 1
+    assert summary["tasks_total"] == 0
+    assert lifecycle.read_bytes() == original
+
+
+def test_single_call_sweep_reads_and_writes_only_its_own_records(
+    tmp_path: Path, monkeypatch,
+):
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    ns = wf._parse_args([
+        *_single_call_argv(tmp_path, manifest, "--limit", "1"),
+        "--lifecycle-out", str(lifecycle),
+    ])
+    inst = wf._load_and_filter(ns)[0]
+    roots: list = []
+    real_loader = wf._load_hidden_oracle_checkpoint
+
+    def _spy(spec_root, task, **kwargs):
+        roots.append(kwargs.get("instance_root"))
+        return real_loader(spec_root, task, **kwargs)
+
+    monkeypatch.setattr(wf, "_load_hidden_oracle_checkpoint", _spy)
+    executed: list[str] = []
+
+    def _task(task, **kwargs):
+        executed.append(task.task_id)
+        return _single_call_lifecycle_summary(task.task_id, task.ext_id)
+
+    monkeypatch.setattr(wf, "_run_task_cascade", _task)
+
+    assert wf._implement_serial((inst,), args=ns) == 0
+    assert executed == [inst.task_id]
+    assert roots == ["single_call_instances"]
+    (row,) = [json.loads(line) for line in lifecycle.read_text().splitlines()]
+    assert row["execution_mode"] == "single_call"
+    run_dir = next((tmp_path / "s" / "runs").iterdir())
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["execution_mode"] == "single_call"
+    assert summary["include_breach"] is False
+
+
+def _single_call_failed_summary(task_id: str, ext_id: str, **extra) -> dict:
+    """A settled single-call stop: the one call was made and restored."""
+
+    summary = _single_call_lifecycle_summary(
+        task_id, ext_id, status="candidate_failed",
+    )
+    summary.update({
+        "rc": 1,
+        "reward": None,
+        "resolved": None,
+        "authoring_status": "failed",
+        "candidate_capture_status": "failed",
+        "candidate": None,
+        "verifier_status": "not_run",
+        "single_call_classification": "hard_fail_max_turns",
+        "single_call_terminal_class": "permanent_failure",
+        "failure_phase": "single_call",
+        "failure_kind": "hard_fail_max_turns",
+        "cost_usd": 0.25,
+    })
+    summary.update(extra)
+    return summary
+
+
+def _single_call_resume_case(tmp_path: Path, prior: dict, *extra: str):
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    ns = wf._parse_args([
+        *_single_call_argv(tmp_path, manifest, "--limit", "1"),
+        "--lifecycle-out", str(lifecycle), *extra,
+    ])
+    inst = wf._load_and_filter(ns)[0]
+    prior = {
+        **prior,
+        "task_id": inst.task_id,
+        "ext_id": inst.ext_id,
+        "budget_usd": 12.0,
+    }
+    if prior.get("single_call_operation_id") is not None:
+        prior["single_call_operation_id"] = wf._single_call_operation_id(
+            inst.task_id
+        )
+    prior["checkpoint_fingerprint"] = wf._deepswe_checkpoint_fingerprint(
+        wf.dataclasses.replace(inst, docker_image=prior["image_digest"]),
+        args=ns, child_budget_usd=12.0,
+    )
+    wf._append_lifecycle_record(out_path=lifecycle, summary=prior)
+    return ns, inst, lifecycle
+
+
+def _run_summary(tmp_path: Path) -> dict:
+    (run_dir,) = list((tmp_path / "s" / "runs").iterdir())
+    return json.loads((run_dir / "summary.json").read_text())
+
+
+def test_single_call_settled_failure_is_kept_on_plain_resume(
+    tmp_path: Path, monkeypatch,
+):
+    prior = _single_call_failed_summary("task", "ext")
+    assert wf._task_status_policy(prior) == "permanent"
+    record = wf._validate_lifecycle_record(
+        wf._lifecycle_record({
+            **prior, "checkpoint_fingerprint": "sha256:" + "1" * 64,
+        }),
+        line_number=1,
+    )
+    assert record["status_policy"] == "permanent"
+    ns, inst, lifecycle = _single_call_resume_case(tmp_path, prior)
+    original = lifecycle.read_bytes()
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("the one call was already made"),
+    )
+
+    assert wf._implement_serial((inst,), args=ns) == 1
+    summary = _run_summary(tmp_path)
+    assert summary["tasks_by_status"] == {"candidate_failed": 1}
+    assert summary["tasks_rerun_by_default"] == 0
+    assert summary["cost_total_usd"] == pytest.approx(0.25)
+    assert summary["status"] == "tasks_failed"
+    assert lifecycle.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "authority", (("--rerun",), ("--rerun-status", "candidate_failed")),
+)
+def test_single_call_settled_failure_is_called_again_only_with_rerun(
+    tmp_path: Path, monkeypatch, authority: tuple,
+):
+    ns, inst, _ = _single_call_resume_case(
+        tmp_path, _single_call_failed_summary("task", "ext"), *authority,
+    )
+    executed: list[str] = []
+
+    def _task(task, **kwargs):
+        executed.append(task.task_id)
+        return _single_call_lifecycle_summary(task.task_id, task.ext_id)
+
+    monkeypatch.setattr(wf, "_run_task_cascade", _task)
+
+    assert wf._implement_serial((inst,), args=ns) == 0
+    assert executed == [inst.task_id]
+
+
+def test_single_call_row_that_may_hold_a_call_halts_plain_resume(
+    tmp_path: Path, monkeypatch, caplog,
+):
+    # Accounting not settled: the call may have run, so a new invocation
+    # could be a second attempt.
+    prior = _single_call_failed_summary("task", "ext", cost_incomplete=True)
+    assert wf._task_status_policy(prior) == "retryable"
+    ns, inst, _ = _single_call_resume_case(tmp_path, prior)
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("no second call without --rerun"),
+    )
+
+    assert wf._implement_serial((inst,), args=ns) == 1
+    summary = _run_summary(tmp_path)
+    assert summary["halt_reason"] == "lifecycle_identity_conflict"
+    assert summary["status"] == "lifecycle_identity_conflict"
+    # The halt names the task-scoped escape, not only the status-wide one.
+    assert f"--task-id {inst.task_id} --rerun" in caplog.text
+
+
+def test_single_call_setup_stop_before_the_call_runs_again_on_resume(
+    tmp_path: Path, monkeypatch,
+):
+    prior = _single_call_lifecycle_summary("task", "ext", status="setup_failed")
+    prior.update({
+        "rc": None,
+        "reward": None,
+        "resolved": None,
+        "single_call_operation_id": None,
+        "single_call_classification": None,
+        "single_call_terminal_class": None,
+        "failure_phase": "single_call",
+        "failure_kind": "single_call_write_scope_empty",
+    })
+    assert wf._task_status_policy(prior) == "retryable"
+    ns, inst, _ = _single_call_resume_case(tmp_path, prior)
+    executed: list[str] = []
+
+    def _task(task, **kwargs):
+        executed.append(task.task_id)
+        return _single_call_lifecycle_summary(task.task_id, task.ext_id)
+
+    monkeypatch.setattr(wf, "_run_task_cascade", _task)
+
+    assert wf._implement_serial((inst,), args=ns) == 0
+    assert executed == [inst.task_id]
+
+
+def test_single_call_escaped_exception_row_keeps_the_file_in_its_mode(
+    tmp_path: Path, monkeypatch,
+):
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    argv = [
+        *_single_call_argv(tmp_path, manifest, "--limit", "1"),
+        "--lifecycle-out", str(lifecycle),
+    ]
+    ns = wf._parse_args(argv)
+    inst = wf._load_and_filter(ns)[0]
+
+    def _raise(*args, **kwargs):
+        raise RuntimeError("escaped")
+
+    monkeypatch.setattr(wf, "_run_task_cascade", _raise)
+    assert wf._implement_serial((inst,), args=ns) == 1
+    (row,) = [json.loads(line) for line in lifecycle.read_text().splitlines()]
+    assert row["status"] == "cascade_error"
+    assert row["execution_mode"] == "single_call"
+
+    # The next run reads the file as its own mode (no lifecycle_output_invalid)
+    # and, since the escaped task may hold its call, halts for authority.
+    import shutil
+
+    for run_dir in (tmp_path / "s" / "runs").iterdir():
+        shutil.rmtree(run_dir)
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("no second call without --rerun"),
+    )
+    assert wf._implement_serial((inst,), args=wf._parse_args(argv)) == 1
+    assert _run_summary(tmp_path)["halt_reason"] == (
+        "lifecycle_identity_conflict"
+    )
+
+
+def _single_call_task_root(tmp_path: Path, task_id: str) -> Path:
+    return tmp_path / "s" / "single_call_instances" / task_id
+
+
+def test_single_call_start_marker_is_durable_before_the_call(
+    tmp_path: Path, monkeypatch,
+):
+    box: dict = {}
+    real_load = wf._load_and_filter
+
+    def _load(args):
+        filtered = real_load(args)
+        box["inst"] = filtered[0]
+        return filtered
+
+    monkeypatch.setattr(wf, "_load_and_filter", _load)
+    editing = _editing_run_implement(box)
+
+    def _call(args, **kwargs):
+        marker = Path(args.spec).parent / "single_call_started.json"
+        box["marker"] = json.loads(marker.read_text(encoding="utf-8"))
+        return editing(args, **kwargs)
+
+    summary, _fixture, inst, _run_dir = _run_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=_single_call_candidate(),
+        fake_run_implement=_call,
+    )
+
+    assert box["called"] == 1
+    assert box["marker"] == {
+        "schema_version": "crucible.deepswe.single-call-started.v1",
+        "task_id": inst.task_id,
+        "ext_id": inst.ext_id,
+        "single_call_operation_id": wf._single_call_operation_id(inst.task_id),
+    }
+    assert summary["single_call_operation_id"] == box["marker"][
+        "single_call_operation_id"
+    ]
+
+
+@pytest.mark.parametrize("interrupt", ("inside_call", "after_call"))
+def test_single_call_interrupted_call_is_never_repeated_by_a_plain_resume(
+    tmp_path: Path, monkeypatch, interrupt: str,
+):
+    import shutil
+
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    argv = [
+        *_single_call_argv(tmp_path, manifest, "--limit", "1"),
+        "--lifecycle-out", str(lifecycle),
+    ]
+    ns = wf._parse_args(argv)
+    inst = wf._load_and_filter(ns)[0]
+    task_root = _single_call_task_root(tmp_path, inst.task_id)
+    calls: list[str] = []
+
+    def _interrupted(task, **kwargs):
+        # The real authoring path writes the marker before the call; the
+        # process then dies before any lifecycle row or oracle checkpoint.
+        wf._persist_single_call_started_marker(
+            task_root, inst=task,
+            operation_id=wf._single_call_operation_id(task.task_id),
+        )
+        calls.append(interrupt)
+        raise KeyboardInterrupt(interrupt)
+
+    monkeypatch.setattr(wf, "_run_task_cascade", _interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        wf._implement_serial((inst,), args=ns)
+    assert calls == [interrupt]
+    assert not lifecycle.exists() or lifecycle.read_text() == ""
+
+    for run_dir in (tmp_path / "s" / "runs").iterdir():
+        shutil.rmtree(run_dir)
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("no second call without --rerun"),
+    )
+    assert wf._implement_serial((inst,), args=wf._parse_args(argv)) == 1
+    summary = _run_summary(tmp_path)
+    assert summary["halt_reason"] == "lifecycle_identity_conflict"
+    assert (task_root / "single_call_started.json").exists()
+
+    # Only an explicit, task-scoped re-run attempts it again, once.
+    for run_dir in (tmp_path / "s" / "runs").iterdir():
+        shutil.rmtree(run_dir)
+    executed: list[str] = []
+
+    def _task(task, **kwargs):
+        executed.append(task.task_id)
+        assert not (task_root / "single_call_started.json").exists()
+        return _single_call_lifecycle_summary(task.task_id, task.ext_id)
+
+    monkeypatch.setattr(wf, "_run_task_cascade", _task)
+    rerun = wf._parse_args([*argv, "--task-id", inst.task_id, "--rerun"])
+    assert wf._implement_serial((inst,), args=rerun) == 0
+    assert executed == [inst.task_id]
+
+
+@pytest.mark.parametrize("prior_kind", ("settled_failure", "resolved"))
+def test_single_call_changed_per_task_budget_halts_resume(
+    tmp_path: Path, monkeypatch, prior_kind: str,
+):
+    prior = (
+        _single_call_failed_summary("task", "ext")
+        if prior_kind == "settled_failure"
+        else _single_call_lifecycle_summary("task", "ext")
+    )
+    ns, inst, lifecycle = _single_call_resume_case(tmp_path, prior)
+    original = lifecycle.read_bytes()
+    lowered = type(ns)(**{**vars(ns), "budget_usd_per_instance": 11.0})
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("a changed ceiling is no resume"),
+    )
+
+    assert wf._implement_serial((inst,), args=lowered) == 1
+    assert _run_summary(tmp_path)["halt_reason"] == (
+        "lifecycle_identity_conflict"
+    )
+    assert lifecycle.read_bytes() == original
+
+
+@pytest.mark.parametrize("stored_mode", ("cascade", "single_call"))
+def test_single_call_lease_time_recheck_refuses_another_mode_row(
+    tmp_path: Path, monkeypatch, stored_mode: str,
+):
+    """A row of the other mode written after the sweep-level load is refused."""
+
+    manifest = _build_corpus(tmp_path)
+    lifecycle = tmp_path / "lifecycle.jsonl"
+    cascade_args = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--implement", "--budget-usd-per-instance", "12",
+        "--lifecycle-out", str(lifecycle),
+    ])
+    single_args = wf._parse_args([
+        *_single_call_argv(tmp_path, manifest),
+        "--lifecycle-out", str(lifecycle),
+    ])
+    requested = single_args if stored_mode == "cascade" else cascade_args
+    inst = wf._load_and_filter(requested)[0]
+    prior = (
+        _lifecycle_summary(inst.task_id, inst.ext_id)
+        if stored_mode == "cascade"
+        else _single_call_lifecycle_summary(inst.task_id, inst.ext_id)
+    )
+    wf._append_lifecycle_record(out_path=lifecycle, summary=prior)
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("no task may start"),
+    )
+
+    class _NoStart:
+        def write_event(self, event):
+            pytest.fail(f"no task may start: {event}")
+
+    from crucible.common.cost import CostAccumulator
+
+    with pytest.raises(
+        wf._LifecycleCheckpointError, match="another execution mode",
+    ):
+        wf._execute_task_with_checkpoint(
+            inst,
+            args=requested,
+            run_dir=tmp_path / "s" / "runs" / "lease",
+            cost=CostAccumulator(),
+            child_budget_usd=12.0,
+            handle=_NoStart(),
+            index=0,
+        )
+
+
+def test_single_call_lifecycle_validator_rejects_contradictory_rows():
+    base = wf._lifecycle_record(_single_call_lifecycle_summary("task", "ext"))
+    assert wf._validate_lifecycle_record(dict(base), line_number=1)[
+        "execution_mode"
+    ] == "single_call"
+    cascade = wf._lifecycle_record(_lifecycle_summary("task", "ext"))
+    assert "execution_mode" not in cascade
+    wf._validate_lifecycle_record(cascade, line_number=1)
+
+    contradictions = (
+        {**base, "execution_mode": "other"},
+        {
+            key: value for key, value in base.items()
+            if key != "execution_mode"
+        },
+        {**base, "single_call_operation_id": "architect-123"},
+        {**base, "architect_terminal_class": "success"},
+        {**base, "architect_operation_id": "architect-123"},
+        {**base, "architect_costs": {"total_usd": 0.0}},
+        {**cascade, "single_call_classification": "success"},
+    )
+    for value in contradictions:
+        with pytest.raises(ValueError):
+            wf._validate_lifecycle_record(value, line_number=1)
+
+
+def test_single_call_oracle_checkpoint_of_another_mode_is_refused(
+    tmp_path: Path, monkeypatch,
+):
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(_single_call_argv(tmp_path, manifest))
+    inst = wf._load_and_filter(ns)[0]
+    reads: list[str] = []
+    stored: dict = {"value": _lifecycle_summary(inst.task_id, inst.ext_id)}
+
+    def _read(spec_root, task, *, instance_root):
+        reads.append(instance_root)
+        return stored["value"]
+
+    monkeypatch.setattr(wf, "_read_hidden_oracle_checkpoint", _read)
+
+    with pytest.raises(wf._LifecycleCheckpointError, match="execution mode"):
+        wf._load_hidden_oracle_checkpoint(
+            ns.spec, inst, instance_root="single_call_instances",
+        )
+    # The cascade call path still reads its own root and its own rows.
+    assert wf._load_hidden_oracle_checkpoint(ns.spec, inst) == stored["value"]
+    stored["value"] = _single_call_lifecycle_summary(inst.task_id, inst.ext_id)
+    with pytest.raises(wf._LifecycleCheckpointError, match="execution mode"):
+        wf._load_hidden_oracle_checkpoint(ns.spec, inst)
+    assert wf._load_hidden_oracle_checkpoint(
+        ns.spec, inst, instance_root="single_call_instances",
+    ) == stored["value"]
+    assert reads == [
+        "single_call_instances",
+        "instances",
+        "instances",
+        "single_call_instances",
+    ]
+    with pytest.raises(ValueError, match="instance root"):
+        wf._load_hidden_oracle_checkpoint(ns.spec, inst, instance_root="other")
+
+
+def test_single_call_operation_id_is_never_a_typed_refusal_or_unjudged():
+    refusal = {
+        "status": "setup_failed",
+        "architect_operation_id": None,
+        "architect_terminal_class": None,
+        "failure_phase": "breach_admission",
+        "failure_kind": "unsafe_breach_runner_parameters",
+    }
+    assert wf._is_typed_setup_refusal(refusal) is True
+    assert wf._is_typed_setup_refusal({
+        **refusal, "single_call_operation_id": "single-call-1",
+    }) is False
+    unjudged = {
+        "status": "setup_failed",
+        "hidden_invocation_measurement_ref": None,
+        "cost_incomplete": False,
+        "cleanup_status": "complete",
+    }
+    assert wf._task_failure_is_unjudged(unjudged) is True
+    assert wf._task_failure_is_unjudged({
+        **unjudged, "single_call_operation_id": "single-call-1",
+    }) is False
+    permanent = _permanent_planning_summary("task", "ext")
+    assert wf._is_proven_permanent_preimplementation_terminal(permanent) is True
+    assert wf._is_proven_permanent_preimplementation_terminal({
+        **permanent, "single_call_operation_id": "single-call-1",
+    }) is False
+
+
+def test_single_call_summary_reports_its_own_policy_and_table(tmp_path: Path):
+    from crucible.common.cost import CostAccumulator
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(_single_call_argv(tmp_path, manifest))
+    task_summaries = [
+        {"task_id": "t0", "ext_id": "e0", "status": "resolved",
+         "single_call_classification": "success"},
+        {"task_id": "t1", "ext_id": "e1", "status": "unresolved",
+         "single_call_classification": "success"},
+        {"task_id": "t2", "ext_id": "e2", "status": "unresolved"},
+        {"task_id": "t3", "ext_id": "e3", "status": "candidate_failed",
+         "single_call_classification": "hard_fail_max_turns"},
+    ]
+    corpus = wf._open_or_create_corpus(ns.spec)
+    with wf.open_run_with_capture(corpus, "deepswe") as handle:
+        out = wf._emit_summary(
+            handle=handle,
+            args=ns,
+            task_summaries=task_summaries,
+            cost=CostAccumulator(),
+            status="tasks_failed",
+            halt_reason=None,
+            tasks_selected=4,
+            tasks_not_started=0,
+        )
+    payload = json.loads(out.read_text())
+
+    assert payload["execution_mode"] == "single_call"
+    assert payload["include_breach"] is False
+    assert "planner_count" not in payload
+    assert "graded_by_architect_outcome" not in payload
+    assert payload["graded_by_single_call_classification"] == {
+        "success": 2,
+        "unknown": 1,
+    }
+    assert sum(payload["graded_by_single_call_classification"].values()) == (
+        payload["tasks_graded"]
+    )
+    assert payload["single_call_policy"] == {
+        "role": "implementer",
+        "max_calls": 1,
+        "max_turns": 90,
+        "read_call_limit": 96,
+        "development_budget_digest": (
+            wf._single_call_development_budget_policy(12.0).digest
+        ),
+    }
+    assert payload["headline_denominator"] == 4
+
+    (tmp_path / "cascade").mkdir()
+    cascade = _emit_summary_payload(
+        tmp_path / "cascade", task_summaries[:1],
+        tasks_selected=1, tasks_not_started=0,
+    )
+    assert "execution_mode" not in cascade
+    assert "single_call_policy" not in cascade
+    assert "graded_by_single_call_classification" not in cascade
+    assert "planner_count" in cascade
+    assert "graded_by_architect_outcome" in cascade

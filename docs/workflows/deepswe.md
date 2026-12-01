@@ -248,6 +248,32 @@ per-test counts of graded tasks only: `tasks_counted` of them carry counts and
 `tasks_apply_failed` of those report a patch that did not apply. These counts
 do not change the exit status.
 
+With `--single-call` (the single-call comparison; see
+[Running the benchmark suites](../BENCHMARKS.md)), each task summary and
+lifecycle record carries `execution_mode: "single_call"`. The task summary adds
+`single_call_operation_id`, `single_call_run_id`, `single_call_run_dir`,
+`single_call_terminal_class`, `single_call_classification`,
+`single_call_write_roots`, `single_call_write_roots_dropped`,
+`single_call_costs` (with physical pricing only) and its one-role
+`development_budget`; the lifecycle record adds the operation id,
+classification and terminal class. Per-task Corpora live under
+`<spec>/single_call_instances/<task_id>/corpus/` instead of `instances/`; a
+`single_call_started.json` marker next to the Corpus is written and fsynced
+before the call. Submodules are listed in `single_call_write_roots_dropped`
+and are not written; a directory that holds one contributes its other tracked
+entries as roots. `summary.json` omits `planner_count` and
+`graded_by_architect_outcome` in this mode and adds `execution_mode`,
+`single_call_policy` and
+`graded_by_single_call_classification`, which counts graded tasks by the
+recorded classification of their call and sums to `tasks_graded`.
+`include_breach` is false. A settled failure after the call is recorded with
+`status_policy: "permanent"`, so a resume against the required
+`--lifecycle-out` file keeps it instead of calling again. A row that cannot
+prove no call was made, a started-call marker with no recorded result, or a
+changed `--budget-usd-per-instance` halts the resume with
+`lifecycle_identity_conflict`. Only `--rerun` or `--rerun-status` authorizes a
+new invocation; `--task-id <task> --rerun` limits it to the halted task.
+
 ## Options
 
 `uv run crucible deepswe --help` reports accepted values, defaults, mutual
@@ -270,7 +296,7 @@ exclusions, and the precise invocation scope.
 | `--limit` | Cap the post-filter task count (default: no cap). |
 | `--list` | Print the filtered task list (task_id\trepo\tlanguage\tcategory) and exit. No cascade work. |
 | `--max-patch-bytes` | Absolute candidate/model.patch byte cap (default: 64 MiB; bounded above by 512 MiB). |
-| `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
+| `--max-turns` | Turn limit of every planner and implementer invocation, including the one `--single-call` invocation (default 90). |
 | `--no-include-breach` | Disable the breach loop for this run. Default ON via DEEPSWE_BREACH_POLICY.enabled=True. |
 | `--planner-count` | Independent complete proposals per task, 1–8; default 3 sharing one task's planning allowance. Explicit 1 selects the single-track path. |
 | `--planner-tool-call-limit` | Planner tool call limit. See parser help for accepted values and defaults. |
@@ -279,6 +305,7 @@ exclusions, and the precise invocation scope.
 | `--repo` | Whitelist by repo (owner/name short form, e.g. ``abs-lang/abs``); repeatable. |
 | `--rerun` | Re-execute every selected task even when its canonical checkpoint is reusable. |
 | `--rerun-status` | Re-execute checkpoints with this status; repeatable. Pre-oracle infrastructure statuses retry by default; hidden oracle statuses require this flag or --rerun. |
+| `--single-call` | With `--implement`: one implementer invocation per task, graded by the cascade's capture, replay and hidden verifier. Requires `--budget-usd-per-instance` and `--lifecycle-out`; refuses planner, replan and diagnostic options; forces breach off. |
 | `--skip-disk-check` | Skip the free-disk floor check. Equivalent to setting CRUCIBLE_DEEPSWE_SKIP_DISK_CHECK=1. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 | `--task-id` | Whitelist by task_id; repeatable. Empty (default) = no task-id filter. |
