@@ -103,21 +103,121 @@ def test_snapshot_source_tools_never_see_live_sibling_drafts(tmp_path):
     assert (output / "app.py").read_bytes() == source
 
 
-@pytest.mark.parametrize("alias", ["file_symlink", "directory_symlink", "hardlink"])
-def test_snapshot_rejects_git_visible_aliases_without_partial_copy(tmp_path, alias):
+def _snapshot_tree(output: Path) -> dict[str, tuple[str, int, bytes]]:
+    tree = {}
+    for path in sorted(output.rglob("*")):
+        info = path.lstat()
+        kind = "link" if stat.S_ISLNK(info.st_mode) else "dir" if path.is_dir() else "file"
+        tree[path.relative_to(output).as_posix()] = (
+            kind, stat.S_IMODE(info.st_mode), b"" if kind != "file" else path.read_bytes(),
+        )
+    return tree
+
+
+def test_snapshot_leaves_out_links_and_submodule_entries_without_following(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    secret = b"OUTSIDE_TARGET_CONTENT\n"
+    outside = _write(tmp_path, "outside/private.py", secret)
+    regular = {
+        "LICENSE": b"licence text\n",
+        "src/app.py": b"def app():\n    return 1\n",
+        "data/sets/a.txt": b"row\n",
+        "tools/real.sh": b"#!/bin/sh\nexit 0\n",
+    }
+    for relative, blob in regular.items():
+        _write(repo, relative, blob)
+    (repo / "COPYING").symlink_to("LICENSE")
+    (repo / "outside.py").symlink_to(outside)
+    (repo / "dangling.py").symlink_to("missing/nowhere.py")
+    (repo / "data/linked").symlink_to("sets", target_is_directory=True)
+    (repo / "tools/shim").symlink_to("real.sh")
+    _git(repo, "add", ".")
+    module = _repo(tmp_path / "module")
+    _write(module, "inside.py", b"SUBMODULE_CONTENT\n")
+    _git(module, "add", ".")
+    _git(module, "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "m")
+    head = subprocess.run(
+        ["git", "-C", str(module), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    (repo / "vendor/module").mkdir(parents=True)
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor/module")
+    output = snapshot.create_plan_source_snapshot(repo, tmp_path / "snapshot", excluded_roots=())
+    tree = _snapshot_tree(output)
+    assert {name for name, entry in tree.items() if entry[0] == "file"} == set(regular)
+    assert all(entry[0] != "link" for entry in tree.values())
+    for relative, blob in regular.items():
+        assert (output / relative).read_bytes() == blob
+    for left_out in (
+        "COPYING", "outside.py", "dangling.py", "data/linked", "tools/shim",
+        "vendor/module", "vendor",
+    ):
+        assert not os.path.lexists(output / left_out)
+    for path in output.rglob("*"):
+        if path.is_file():
+            assert secret not in path.read_bytes()
+            assert b"SUBMODULE_CONTENT" not in path.read_bytes()
+    assert outside.read_bytes() == secret
+    # A planner handed a left-out name elsewhere gets a plain not-found.
+    tools = build_source_tools(ToolContext(workspace_root=output, repo_root=output))
+    for name in ("COPYING", "outside.py", "tools/shim", "data/linked/a.txt"):
+        assert "file not found" in tools.dispatch("read_source", {"file_path": name})
+    assert tools.dispatch("grep_symbol", {"pattern": "OUTSIDE_TARGET"}).startswith("No matches")
+
+
+def test_snapshot_still_rejects_hard_links_without_partial_copy(tmp_path):
     repo = _repo(tmp_path / "repo")
     outside = _write(tmp_path, "outside/private.py")
-    if alias == "directory_symlink":
-        (repo / "alias").symlink_to(outside.parent, target_is_directory=True)
-    elif alias == "file_symlink":
-        (repo / "alias.py").symlink_to(outside)
-    else:
-        os.link(outside, repo / "alias.py")
+    os.link(outside, repo / "alias.py")
     output = tmp_path / "snapshot"
     with pytest.raises(snapshot.PlanSourceSnapshotError, match="unaliased"):
         snapshot.create_plan_source_snapshot(repo, output, excluded_roots=())
     assert not output.exists()
     assert outside.read_bytes() == b"original\n"
+
+
+@pytest.mark.parametrize("first", ["link", "file"])
+@pytest.mark.parametrize("late", [False, True])
+def test_snapshot_refuses_a_path_swapped_between_link_and_file(tmp_path, monkeypatch, first, late):
+    repo = _repo(tmp_path / "repo")
+    _write(repo, "app.py")
+    _write(repo, "target.py")
+    swapped = repo / "swap.py"
+    if first == "link":
+        swapped.symlink_to("target.py")
+    else:
+        _write(repo, "swap.py")
+    real_read = snapshot._read_file
+    real_inventory = snapshot._source_paths
+    calls = []
+
+    def swap() -> None:
+        swapped.unlink()
+        if first == "link":
+            _write(repo, "swap.py")
+        else:
+            swapped.symlink_to("target.py")
+
+    def racing_read(root, relative, submodule):
+        blob = real_read(root, relative, submodule)
+        # The swapped path was already looked at; the next file is later.
+        if not late and relative == "target.py":
+            swap()
+        return blob
+
+    def racing_inventory(*arguments):
+        paths = real_inventory(*arguments)
+        if late and calls:
+            swap()
+        calls.append("inventory")
+        return paths
+
+    monkeypatch.setattr(snapshot, "_read_file", racing_read)
+    monkeypatch.setattr(snapshot, "_source_paths", racing_inventory)
+    output = tmp_path / "snapshot"
+    with pytest.raises(snapshot.PlanSourceSnapshotError, match="changed"):
+        snapshot.create_plan_source_snapshot(repo, output, excluded_roots=())
+    assert not output.exists()
 
 
 def test_snapshot_detects_source_changes_after_a_read_and_cleans_up(tmp_path, monkeypatch):

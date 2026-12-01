@@ -26,6 +26,7 @@ workflow-owned; under Architect each competing planner has its own ledger.
 The default is three concurrent planners. Each receives the same goal and a
 separate backend, tools, conversation, and debug directory. Source tools read
 one frozen copy of the project's tracked and nonignored untracked files;
+symbolic links and submodule entries are left out without being followed, and
 Corpus state, sibling proposals, instructions, secrets, and control files are
 excluded by the existing source policy. Snapshot capture preserves current
 source bytes and modes, including local edits, with limits of two MiB per
