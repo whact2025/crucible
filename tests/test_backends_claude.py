@@ -264,7 +264,12 @@ def test_claude_session_requires_exact_reviewed_direct_model():
 
 @pytest.mark.parametrize(
     "model",
-    ["claude-opus-5", "claude-fable-5-1", "claude-mythos-5-1"],
+    [
+        "claude-opus-5",
+        "claude-fable-5-1",
+        "claude-mythos-5-1",
+        "claude-opus-5-5",
+    ],
 )
 def test_claude_session_accepts_reviewed_direct_models(tmp_path, model):
     backend = ClaudeBackend(
@@ -483,6 +488,21 @@ def test_claude_fable51_documented_aliases_share_one_identity(alias):
     assert claude_model_identities_match(
         "aws/anthropic/bedrock-claude-fable-5-1",
         alias,
+    )
+
+
+def test_claude_opus_5_and_opus_5_5_are_distinct_served_identities():
+    assert not claude_model_identities_match(
+        "claude-opus-5",
+        "claude-opus-5-5",
+    )
+    assert not claude_model_identities_match(
+        "claude-opus-5-5",
+        "claude-opus-5",
+    )
+    assert claude_model_identities_match(
+        "claude-opus-5-5",
+        "claude-opus-5-5",
     )
 
 
@@ -846,6 +866,8 @@ def test_claude_session_identity_failure_is_non_retriable():
         "aws/anthropic/bedrock-claude-mythos-5-1",
         "azure/anthropic/claude-mythos-5-1",
         "gateway/claude-mythos-5-1",
+        "claude-opus-5-5[1m]",
+        "anthropic.claude-opus-5-5",
         object(),
     ],
 )
@@ -1101,10 +1123,15 @@ def test_mythos_cli_api_error_extension_is_exact_and_immutable():
         requested_model="claude-mythos-5-1",
         validated_cli_version="2.1.263",
     ) == frozenset({"model_not_found"})
+    from crucible.backends._claude_session_transport import (
+        REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION,
+    )
+
     for model, version in (
         ("claude-fable-5-1", "2.1.263"),
         ("claude-mythos-5-1", "2.1.261"),
         ("claude-mythos-5-1", None),
+        ("claude-opus-5-5", REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION),
     ):
         assert not _claude_session_api_error_category_extensions(
             requested_model=model,
@@ -9292,3 +9319,156 @@ def test_direct_messages_chat_rejects_conversation_before_tool_wiring():
             invocation,
             object(),
         )
+
+
+# ----------------------------------------------------------------------
+# Opus 5.5 organization-session accounting (made-up token counts)
+# ----------------------------------------------------------------------
+
+
+_OPUS_5_5_ORDINARY_INPUT = 7
+_OPUS_5_5_OUTPUT = 23
+_OPUS_5_5_CACHE_WRITE = 4_096
+_OPUS_5_5_CACHE_READ = 1_024
+# The built-in list rates times 1.1, as an account multiplier would bill.
+_OPUS_5_5_MULTIPLIED_RATES = {
+    "input_per_mtok": 4.4,
+    "output_per_mtok": 22.0,
+    "cache_write_per_mtok": 5.5,
+    "cache_read_per_mtok": 0.22,
+}
+
+
+def _opus_5_5_rate_cost(rates):
+    inclusive_input = (
+        _OPUS_5_5_ORDINARY_INPUT
+        + _OPUS_5_5_CACHE_WRITE
+        + _OPUS_5_5_CACHE_READ
+    )
+    from crucible.backends.pricing import ModelPricing
+
+    return ModelPricing(**rates).compute_cost(
+        input_tokens=inclusive_input,
+        output_tokens=_OPUS_5_5_OUTPUT,
+        cache_creation_tokens=_OPUS_5_5_CACHE_WRITE,
+        cache_read_tokens=_OPUS_5_5_CACHE_READ,
+    )
+
+
+def _opus_5_5_success_messages(cost):
+    from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+    usage = {
+        "input_tokens": _OPUS_5_5_ORDINARY_INPUT,
+        "output_tokens": _OPUS_5_5_OUTPUT,
+        "cache_creation_input_tokens": _OPUS_5_5_CACHE_WRITE,
+        "cache_read_input_tokens": _OPUS_5_5_CACHE_READ,
+    }
+    return [
+        AssistantMessage(
+            content=[TextBlock(text="offline answer")],
+            model="claude-opus-5-5",
+            usage=usage,
+        ),
+        _result_message(
+            input_tokens=_OPUS_5_5_ORDINARY_INPUT,
+            output_tokens=_OPUS_5_5_OUTPUT,
+            cache_creation_tokens=_OPUS_5_5_CACHE_WRITE,
+            cache_read_tokens=_OPUS_5_5_CACHE_READ,
+            cost=cost,
+            result="offline answer",
+            model_usage=_terminal_model_usage(
+                input_tokens=_OPUS_5_5_ORDINARY_INPUT,
+                output_tokens=_OPUS_5_5_OUTPUT,
+                cache_creation_tokens=_OPUS_5_5_CACHE_WRITE,
+                cache_read_tokens=_OPUS_5_5_CACHE_READ,
+                cost=cost,
+                model_key="claude-opus-5-5",
+                canonicalModel="claude-opus-5-5",
+            ),
+        ),
+    ]
+
+
+def _invoke_opus_5_5_session(tmp_path, cost):
+    tmp_path.mkdir(exist_ok=True)
+    backend = ClaudeBackend(
+        model="claude-opus-5-5",
+        credential_source="claude_session",
+        cli_path=_executable_claude_cli(tmp_path),
+        **_NVIDIA_SESSION_IDENTITY,
+    )
+    return _drive_invoke_once(
+        backend,
+        Invocation(
+            system="s",
+            user="u",
+            tools=None,
+            max_turns=4,
+            budget_usd=None,
+        ),
+        _opus_5_5_success_messages(cost),
+    )
+
+
+def test_opus_5_5_session_list_price_stream_has_complete_pricing_evidence(
+    monkeypatch,
+    tmp_path,
+):
+    from crucible.backends.pricing import DEFAULT_PRICING
+
+    monkeypatch.delenv("CRUCIBLE_PRICING_CONFIG", raising=False)
+    row = DEFAULT_PRICING["claude-opus-5-5"]
+    cost = _opus_5_5_rate_cost({
+        "input_per_mtok": row.input_per_mtok,
+        "output_per_mtok": row.output_per_mtok,
+        "cache_write_per_mtok": row.cache_write_per_mtok,
+        "cache_read_per_mtok": row.cache_read_per_mtok,
+    })
+    result = _invoke_opus_5_5_session(tmp_path, cost)
+
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == "offline answer"
+    assert result.usage.input_tokens == (
+        _OPUS_5_5_ORDINARY_INPUT + _OPUS_5_5_CACHE_WRITE + _OPUS_5_5_CACHE_READ
+    )
+    assert result.usage.output_tokens == _OPUS_5_5_OUTPUT
+    assert result.usage.cost_usd == pytest.approx(cost, rel=1e-12)
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is True
+    assert len(result.pricing_evidence.segments) == 1
+    assert result.pricing_evidence.reconciles(result.usage)
+    assert result.execution_trace is not None
+    assert result.execution_trace.served_model == "claude-opus-5-5"
+
+
+def test_opus_5_5_account_multiplier_needs_an_operator_override(
+    monkeypatch,
+    tmp_path,
+):
+    import yaml
+
+    monkeypatch.delenv("CRUCIBLE_PRICING_CONFIG", raising=False)
+    cost = _opus_5_5_rate_cost(_OPUS_5_5_MULTIPLIED_RATES)
+
+    built_in = _invoke_opus_5_5_session(tmp_path / "built-in", cost)
+    assert built_in.error is None
+    assert built_in.pricing_evidence is not None
+    assert built_in.pricing_evidence.complete is False
+
+    override = tmp_path / "pricing.yaml"
+    override.write_text(
+        yaml.safe_dump({"claude-opus-5-5": _OPUS_5_5_MULTIPLIED_RATES}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(override))
+    overridden = _invoke_opus_5_5_session(tmp_path / "override", cost)
+    assert overridden.error is None
+    assert overridden.usage.cost_usd == pytest.approx(cost, rel=1e-12)
+    assert overridden.pricing_evidence is not None
+    assert overridden.pricing_evidence.complete is True
+    assert len(overridden.pricing_evidence.segments) == 1
+    assert overridden.pricing_evidence.reconciles(overridden.usage)
