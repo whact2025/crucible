@@ -2700,6 +2700,149 @@ def test_gate_that_ends_before_its_observations_is_typed_for_a_breach_round(
     assert read == failure
 
 
+def _rust_breach_gate_with_discovery_failure(monkeypatch, gate_answer):
+    """Script a Rust breach gate whose ``cargo test -- --list`` fails."""
+
+    calls: list[str] = []
+
+    def fake_exec(_container_id, command, **_kwargs):
+        calls.append(command)
+        if "-- --list" in command:
+            return 101, "", "error: could not compile `widget` (bin test)\n"
+        return gate_answer
+
+    monkeypatch.setattr(dv, "_run_docker_exec", fake_exec)
+    parameters = _params(language="rust")
+    parameters.update({
+        "breach_observations": True,
+        "breach_attack_ids": ["attack_ordering_contract"],
+    })
+    return calls, parameters
+
+
+def test_observation_failure_after_an_invalid_gate_keeps_compiler_output(
+    monkeypatch,
+) -> None:
+    """A gate that did not compile keeps its own output for a repair turn."""
+
+    from crucible.common.runners.breach_observation import (
+        BREACH_OBSERVATION_FAILURE_KEY,
+    )
+
+    first_error = "error[E0599]: no method named `rank_by` found for `Rows`"
+    filler = "".join(
+        f"   --> src/order.rs:{line}:9 note: unrelated context line\n"
+        for line in range(60)
+    )
+    compiler_output = (
+        "   Compiling widget v0.1.0 (/app)\n"
+        + first_error + "\n"
+        + filler
+        + "error: could not compile `widget` (bin \"widget\") due to 1 previous"
+        " error\n"
+    )
+    assert len(compiler_output) > 1_000
+    _calls, parameters = _rust_breach_gate_with_discovery_failure(
+        monkeypatch, (101, "", compiler_output),
+    )
+
+    rc, payload = _run(parameters)
+
+    assert rc != 0
+    assert payload["values"]["dev_verify_structurally_valid"] == 0.0
+    failure = payload[BREACH_OBSERVATION_FAILURE_KEY]
+    assert failure["kind"] == "channel"
+    assert "cargo test discovery failed" in failure["detail"]
+    raw_output = payload["raw_output"]
+    assert first_error in raw_output
+    assert "[crucible exact observer]" in raw_output
+    assert raw_output.index(first_error) < raw_output.index(
+        "[crucible exact observer]"
+    )
+    assert raw_output.endswith(failure["detail"])
+
+
+def test_observation_failure_keeps_every_compiler_error_ahead_of_warnings(
+    monkeypatch,
+) -> None:
+    """Errors survive the raw-output cap when long warnings follow them."""
+
+    from crucible.common.runners.breach_observation import (
+        BREACH_OBSERVATION_FAILURE_KEY,
+    )
+
+    errors = [
+        "error[E0382]: borrow of moved value: `rows`",
+        "error[E0308]: mismatched types",
+        "error[E0599]: no method named `rank_by` found for `Rows`",
+    ]
+    blocks = "".join(
+        f"{header}\n  --> src/order.rs:{index + 10}:5\n   |\n\n"
+        for index, header in enumerate(errors)
+    )
+    warnings = "".join(
+        f"warning: unused variable: `slot_{index}`\n"
+        f"  --> src/order.rs:{index + 100}:9\n"
+        "   = note: `#[warn(unused_variables)]` on by default\n\n"
+        for index in range(120)
+    )
+    compiler_output = (
+        "   Compiling widget v0.1.0 (/app)\n"
+        + blocks
+        + warnings
+        + "error: could not compile `widget` due to 3 previous errors\n"
+    )
+    assert len(compiler_output) > dv._RAW_OUTPUT_LIMIT
+    _calls, parameters = _rust_breach_gate_with_discovery_failure(
+        monkeypatch, (101, "", compiler_output),
+    )
+
+    rc, payload = _run(parameters)
+
+    assert rc != 0
+    failure = payload[BREACH_OBSERVATION_FAILURE_KEY]
+    assert failure["kind"] == "channel"
+    raw_output = payload["raw_output"]
+    assert len(raw_output) <= dv._RAW_OUTPUT_LIMIT
+    for header in errors:
+        assert header in raw_output
+    assert raw_output.index(errors[0]) < raw_output.index(errors[2])
+    assert "could not compile `widget` due to 3 previous errors" in raw_output
+    assert raw_output.endswith(failure["detail"])
+
+
+def test_errors_first_output_keeps_a_plain_tail_without_error_headers() -> None:
+    text = "".join(f"line {index}\n" for index in range(500))
+
+    assert dv._errors_first_output(text, 100) == text[-100:]
+    assert dv._errors_first_output("short", 100) == "short"
+    assert dv._errors_first_output(text, 0) == ""
+
+
+def test_observation_failure_after_a_valid_gate_keeps_todays_raw_output(
+    monkeypatch,
+) -> None:
+    from crucible.common.runners.breach_observation import (
+        BREACH_OBSERVATION_FAILURE_KEY,
+    )
+
+    _calls, parameters = _rust_breach_gate_with_discovery_failure(
+        monkeypatch,
+        (0, "test result: ok. 1 passed; 0 failed; 0 ignored", ""),
+    )
+
+    rc, payload = _run(parameters)
+
+    assert rc == 2
+    assert payload["values"]["dev_verify_structurally_valid"] == 1.0
+    failure = payload[BREACH_OBSERVATION_FAILURE_KEY]
+    assert failure["kind"] == "channel"
+    assert payload["raw_output"] == (
+        "cargo test discovery failed: "
+        "error: could not compile `widget` (bin test)\n"
+    )
+
+
 @pytest.mark.parametrize(
     "evidence",
     [
