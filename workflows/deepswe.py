@@ -2559,6 +2559,96 @@ def _cost_summary_has_pricing_extension(costs: dict[str, Any]) -> bool:
     ))
 
 
+def _implement_child_costs(costs: dict[str, Any]) -> dict[str, Any]:
+    """Return an implement child's cost record in the reconciled shape.
+
+    ``run_implement`` writes ``CostAccumulator.to_dict()``. It carries the
+    aggregate ``pricing_evidence.complete`` but not Architect's derived
+    ``pricing_rollup_incomplete``, which ``_architect_pricing_calls``
+    requires. Derive that flag from the child's own evidence, and mark the
+    copy's rollup incomplete whenever the evidence is incomplete, so an
+    incomplete child record never reads as a complete cost. A record that
+    has no pricing extension, already carries the flag, or lacks a boolean
+    completeness to derive it from is returned unchanged for the shared
+    reconciliation to judge.
+    """
+
+    if (
+        not _cost_summary_has_pricing_extension(costs)
+        or "pricing_rollup_incomplete" in costs
+    ):
+        return costs
+    evidence = costs.get("pricing_evidence")
+    complete = evidence.get("complete") if type(evidence) is dict else None
+    rollup_incomplete = costs.get("rollup_incomplete")
+    if type(complete) is not bool or type(rollup_incomplete) is not bool:
+        return costs
+    unloaded_refs = costs.get("unloaded_refs", 0)
+    # CostAccumulator never reports complete evidence beside an incomplete
+    # rollup, unloaded refs, or accounting debt; deriving the flag from all
+    # of them makes such a contradiction fail the reconciliation instead of
+    # passing it.
+    pricing_rollup_incomplete = (
+        not complete
+        or rollup_incomplete
+        or type(unloaded_refs) is not int
+        or unloaded_refs != 0
+        or costs.get("accounting_debt", False) is not False
+    )
+    return {
+        **costs,
+        "pricing_rollup_incomplete": pricing_rollup_incomplete,
+        "rollup_incomplete": pricing_rollup_incomplete,
+    }
+
+
+def _implement_child_declares_accounting_debt(run_dir: Path | None) -> bool:
+    """Return whether an implement child's summary declares accounting debt.
+
+    A failing ``run_implement`` records its debt beside ``costs`` (status
+    ``incomplete_accounting``, ``cost_usd_is_lower_bound``, cleanup-pending
+    flags, ``accounting_debt_by_gate``) while the embedded cost record itself
+    can still read complete. Read those terminal markers with Architect's own
+    child-accounting vocabulary, from the top level and from an exception
+    ``partial_summary``. An unreadable or malformed summary counts as debt.
+    """
+
+    from crucible.workflows.architect import (  # noqa: PLC0415
+        _CHILD_ACCOUNTING_INCOMPLETE_STATUSES,
+        _CHILD_TERMINAL_ACCOUNTING_FLAGS,
+    )
+
+    if run_dir is None:
+        return True
+    try:
+        raw = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(raw, dict):
+        return True
+    layers = [raw]
+    if "partial_summary" in raw:
+        partial = raw["partial_summary"]
+        if not isinstance(partial, dict):
+            return True
+        layers.append(partial)
+    for layer in layers:
+        if "status" in layer and (
+            not isinstance(layer["status"], str)
+            or layer["status"] in _CHILD_ACCOUNTING_INCOMPLETE_STATUSES
+        ):
+            return True
+        for field_name in _CHILD_TERMINAL_ACCOUNTING_FLAGS:
+            if field_name in layer and layer[field_name] is not False:
+                return True
+        if layer.get("accounting_evidence", "complete") != "complete":
+            return True
+        for field_name in ("accounting_debt_by_gate", "accounting_debt_by_role"):
+            if field_name in layer and layer[field_name] != {}:
+                return True
+    return False
+
+
 def _rollup_architect_cost(
     cost: CostAccumulator, arch_costs: dict[str, Any], *, task_id: str
 ) -> float:
@@ -3027,12 +3117,18 @@ def _run_single_call_authoring(
         if child_run_dir is not None:
             summary["single_call_run_dir"] = str(child_run_dir)
         if call_costs is not None:
+            call_costs = _implement_child_costs(call_costs)
             summary["cost_usd"] = _rollup_architect_cost(
                 cost, call_costs, task_id=inst.task_id,
             )
             summary["cost_incomplete"] = bool(
                 call_costs.get("rollup_incomplete", False)
             )
+            # Debt the child declares beside its cost record makes the
+            # recorded dollars a lower bound for the task and the sweep.
+            if _implement_child_declares_accounting_debt(child_run_dir):
+                summary["cost_incomplete"] = True
+                cost.note_unloaded_ref()
             if _cost_summary_has_pricing_extension(call_costs):
                 summary["single_call_costs"] = call_costs
         else:

@@ -10775,6 +10775,26 @@ def _run_single_call_task(
 ) -> tuple[dict, _SingleCallFixture, object, Path]:
     from crucible.common.cost import CostAccumulator
 
+    ns, inst, fixture = _patch_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=candidate,
+        fake_run_implement=fake_run_implement,
+        attest=attest,
+    )
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
+    cost = CostAccumulator()
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=cost)
+    return summary, fixture, inst, run_dir
+
+
+def _patch_single_call_task(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    candidate,
+    fake_run_implement,
+    attest=None,
+) -> tuple[object, object, _SingleCallFixture]:
     manifest = _build_corpus(tmp_path)
     ns = wf._parse_args(_single_call_argv(tmp_path, manifest))
     inst = wf._load_and_filter(ns)[0]
@@ -10845,10 +10865,7 @@ def _run_single_call_task(
         }
 
     monkeypatch.setattr(wf, "_run_dataset_verify", _verify)
-    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
-    cost = CostAccumulator()
-    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=cost)
-    return summary, fixture, inst, run_dir
+    return ns, inst, fixture
 
 
 def _publish_implement_child(
@@ -11755,3 +11772,451 @@ def test_single_call_summary_reports_its_own_policy_and_table(tmp_path: Path):
     assert "graded_by_single_call_classification" not in cascade
     assert "planner_count" in cascade
     assert "graded_by_architect_outcome" in cascade
+
+
+# ---------- --single-call cost read back from the real implement writer ----
+
+
+class _PricedSingleCallBackend:
+    """Provider-free implementer: one scoped edit, then priced usage.
+
+    Driven through the real ``run_implement``, so the child run summary is
+    the one the implement workflow itself writes.
+    """
+
+    name = "single-call-cost-stub"
+    model = "single-call-cost-model"
+
+    def __init__(
+        self, *, pricing_complete: bool = True, accounting_complete: bool = True,
+    ) -> None:
+        self.pricing_complete = pricing_complete
+        self.accounting_complete = accounting_complete
+        self.toolset = None
+        self.calls = 0
+
+    def attach_toolset(self, toolset, *, context_budget=None) -> None:
+        self.toolset = toolset
+
+    def close(self) -> None:
+        pass
+
+    def invoke(self, invocation):
+        from assay import (
+            BackendExecutionEvent,
+            BackendExecutionTrace,
+            ExecutionCompleteness,
+            InvocationResult,
+        )
+
+        assert self.toolset is not None
+        self.calls += 1
+        written = self.toolset.dispatch("write_source", {
+            "file_path": "pkg/mod.py",
+            "content": "after\n",
+            "expected_sha256": hashlib.sha256(b"before\n").hexdigest(),
+        })
+        assert written.startswith("OK:"), written
+        segments = (
+            UsagePricingSegment(
+                input_tokens=80, output_tokens=20,
+                cache_creation_tokens=10, cache_read_tokens=30,
+                cost_usd=0.25,
+            ),
+            UsagePricingSegment(
+                input_tokens=40, output_tokens=10,
+                cache_creation_tokens=0, cache_read_tokens=20,
+                cost_usd=0.125,
+            ),
+        )
+        complete = self.pricing_complete and self.accounting_complete
+        return InvocationResult(
+            final_message="DONE",
+            transcript=(),
+            usage=Usage(
+                input_tokens=120,
+                output_tokens=30,
+                cost_usd=0.375,
+                cache_creation_tokens=10,
+                cache_read_tokens=50,
+            ),
+            stop_reason="end_turn",
+            error=None,
+            completeness=ExecutionCompleteness(
+                token_usage_complete=self.accounting_complete,
+                cost_complete=self.accounting_complete,
+                terminal_complete=True,
+                trace_complete=True,
+            ),
+            execution_trace=BackendExecutionTrace(
+                backend=self.name,
+                requested_model=self.model,
+                served_model=self.model,
+                events=(BackendExecutionEvent(
+                    sequence=0, kind="terminal", name="end_turn",
+                ),),
+            ),
+            pricing_evidence=UsagePricingEvidence(
+                segments=segments, complete=complete,
+            ),
+        )
+
+
+def _real_writer_single_call(
+    tmp_path: Path, monkeypatch, backend: _PricedSingleCallBackend,
+):
+    """Patch the single-call task so the REAL ``run_implement`` writes."""
+
+    from crucible.workflows import implement as implement_workflow
+
+    real_run_implement = implement_workflow.run_implement
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: backend,
+    )
+    return _patch_single_call_task(
+        tmp_path, monkeypatch,
+        candidate=_single_call_candidate(),
+        fake_run_implement=real_run_implement,
+    )
+
+
+def _child_costs(summary: dict) -> dict:
+    child = json.loads(
+        (Path(summary["single_call_run_dir"]) / "summary.json").read_text()
+    )
+    return child["costs"]
+
+
+def test_single_call_real_implement_writer_records_its_true_cost(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.common.cost import CostAccumulator
+
+    backend = _PricedSingleCallBackend()
+    ns, inst, fixture = _real_writer_single_call(tmp_path, monkeypatch, backend)
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
+    cost = CostAccumulator()
+
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=cost)
+
+    assert backend.calls == 1
+    assert fixture.verifier_calls == 1
+    assert summary["status"] == "resolved"
+    assert summary["single_call_classification"] == "success"
+    child = _child_costs(summary)
+    # The implement writer's own record: no Architect-only completeness flag.
+    assert "pricing_rollup_incomplete" not in child
+    assert child["pricing_evidence"]["complete"] is True
+    assert child["rollup_incomplete"] is False
+    assert summary["cost_usd"] == child["total_usd"]
+    assert summary["cost_usd"] == pytest.approx(0.375)
+    assert summary["cost_incomplete"] is False
+    recorded = summary["single_call_costs"]
+    assert recorded["pricing_rollup_incomplete"] is False
+    assert {
+        key: value for key, value in recorded.items()
+        if key != "pricing_rollup_incomplete"
+    } == child
+    # The sweep accumulator replays the child's physical call exactly.
+    parent = cost.to_dict()
+    assert parent["total_usd"] == pytest.approx(0.375)
+    assert parent["total_cache_read_tokens"] == 50
+    assert parent["pricing_evidence"]["complete"] is True
+    assert parent["rollup_incomplete"] is False
+    record = wf._validate_lifecycle_record(
+        wf._lifecycle_record(summary), line_number=1,
+    )
+    assert record["cost_incomplete"] is False
+    assert record["status_policy"] == "reusable"
+
+
+def test_single_call_real_implement_writer_sweep_is_not_cost_incomplete(
+    tmp_path: Path, monkeypatch,
+):
+    backend = _PricedSingleCallBackend()
+    ns, inst, _fixture = _real_writer_single_call(
+        tmp_path, monkeypatch, backend,
+    )
+
+    assert wf._implement_serial((inst,), args=ns) == 0
+
+    payload = _run_summary(tmp_path)
+    assert payload["status"] != "cost_incomplete"
+    assert payload["halt_reason"] is None
+    assert payload["cost_incomplete"] is False
+    assert payload["cost_total_usd"] == pytest.approx(0.375)
+    (task,) = payload["tasks"]
+    assert task["cost_incomplete"] is False
+    assert task["cost_usd"] == pytest.approx(0.375)
+    assert "single_call_costs" in task
+
+
+@pytest.mark.parametrize(
+    ("pricing_complete", "accounting_complete"),
+    ((False, True), (True, False)),
+)
+def test_single_call_real_implement_writer_incomplete_cost_stays_incomplete(
+    tmp_path: Path, monkeypatch, pricing_complete, accounting_complete,
+):
+    from crucible.common.cost import CostAccumulator
+
+    backend = _PricedSingleCallBackend(
+        pricing_complete=pricing_complete,
+        accounting_complete=accounting_complete,
+    )
+    ns, inst, _fixture = _real_writer_single_call(
+        tmp_path, monkeypatch, backend,
+    )
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
+    cost = CostAccumulator()
+
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=cost)
+
+    assert backend.calls == 1
+    child = _child_costs(summary)
+    assert child["pricing_evidence"]["complete"] is False
+    assert summary["cost_incomplete"] is True
+    assert cost.to_dict()["rollup_incomplete"] is True
+    record = wf._lifecycle_record(summary)
+    assert record["cost_incomplete"] is True
+    assert record["status_policy"] != "permanent"
+
+
+class _ImplementUsage:
+    """Usage as the implement workflow projects one call."""
+
+    input_tokens = 50
+    output_tokens = 5
+    cost_usd = 0.5
+    cache_creation_tokens = 0
+    cache_read_tokens = 10
+
+    def __init__(self, accounting_debt: tuple[str, ...] = ()) -> None:
+        self.accounting_debt = accounting_debt
+
+
+def _implement_child_record(
+    *, pricing_complete: bool = True, debt: bool = False, unloaded: bool = False,
+) -> dict:
+    """A record written exactly as ``run_implement`` writes its costs."""
+
+    from crucible.common.cost import CostAccumulator
+
+    accumulator = CostAccumulator(max_cost_usd=12.0)
+    accumulator.record(
+        role="implementer",
+        usage=_ImplementUsage(("cost_complete",) if debt else ()),
+        backend_name="stub",
+        model="stub-model",
+        pricing_evidence=UsagePricingEvidence(
+            segments=(UsagePricingSegment(
+                input_tokens=50, output_tokens=5,
+                cache_creation_tokens=0, cache_read_tokens=10,
+                cost_usd=0.5,
+            ),),
+            complete=pricing_complete,
+        ),
+    )
+    if unloaded:
+        accumulator.note_unloaded_ref()
+    return accumulator.to_dict()
+
+
+@pytest.mark.parametrize(
+    "damage", ("pricing_incomplete", "unloaded_refs", "accounting_debt"),
+)
+def test_single_call_incomplete_implement_record_is_never_complete(damage):
+    from crucible.common.cost import CostAccumulator
+
+    record = _implement_child_record(
+        pricing_complete=damage != "pricing_incomplete",
+        unloaded=damage == "unloaded_refs",
+        debt=damage == "accounting_debt",
+    )
+    assert record["pricing_evidence"]["complete"] is False
+    parent = CostAccumulator()
+
+    normalized = wf._implement_child_costs(record)
+    total = wf._rollup_architect_cost(parent, normalized, task_id="t")
+
+    assert total == pytest.approx(0.5)
+    assert normalized["pricing_rollup_incomplete"] is True
+    assert normalized["rollup_incomplete"] is True
+    assert parent.to_dict()["rollup_incomplete"] is True
+
+
+def test_single_call_contradictory_implement_record_is_rejected():
+    from crucible.common.cost import CostAccumulator
+
+    # Complete evidence cannot coexist with an incomplete implement rollup.
+    record = {**_implement_child_record(), "rollup_incomplete": True}
+    parent = CostAccumulator()
+
+    with pytest.raises(ValueError, match="completeness flags"):
+        wf._rollup_architect_cost(
+            parent, wf._implement_child_costs(record), task_id="t",
+        )
+    assert parent.total_cost_usd == 0.0
+
+
+def test_single_call_implement_record_normalization_leaves_other_shapes():
+    from crucible.common.cost import CostAccumulator
+
+    complete = _implement_child_record()
+    normalized = wf._implement_child_costs(complete)
+    assert normalized is not complete
+    assert "pricing_rollup_incomplete" not in complete
+    assert normalized["pricing_rollup_incomplete"] is False
+    assert {
+        key: value for key, value in normalized.items()
+        if key != "pricing_rollup_incomplete"
+    } == complete
+    # A record that already carries the flag (Architect's shape) and a
+    # legacy record are passed through untouched, so the strict
+    # reconciliation judges them exactly as before.
+    flagged = {**complete, "pricing_rollup_incomplete": True}
+    assert wf._implement_child_costs(flagged) is flagged
+    with pytest.raises(ValueError, match="completeness flags"):
+        wf._rollup_architect_cost(CostAccumulator(), flagged, task_id="t")
+    legacy = {"total_usd": 0.5, "rollup_incomplete": False}
+    assert wf._implement_child_costs(legacy) is legacy
+    # Without the derivation the real record is refused, as in the first
+    # real run of the mode.
+    with pytest.raises(ValueError, match="completeness flags"):
+        wf._rollup_architect_cost(CostAccumulator(), complete, task_id="t")
+
+
+@pytest.mark.parametrize(
+    "damage", ({"unloaded_refs": 1}, {"accounting_debt": True}),
+)
+def test_single_call_implement_record_with_debt_beside_complete_evidence_fails_closed(
+    damage,
+):
+    from crucible.common.cost import CostAccumulator
+
+    # Unloaded refs or accounting debt cannot sit beside complete evidence
+    # in a CostAccumulator record; such a record must never read complete.
+    record = {**_implement_child_record(), **damage}
+    normalized = wf._implement_child_costs(record)
+    assert normalized["pricing_rollup_incomplete"] is True
+    assert normalized["rollup_incomplete"] is True
+    with pytest.raises(ValueError, match="completeness flags"):
+        wf._rollup_architect_cost(CostAccumulator(), normalized, task_id="t")
+
+
+class _CloseFailsSingleCallBackend(_PricedSingleCallBackend):
+    """A complete priced call whose provider cleanup then fails once."""
+
+    close_failures = 1
+
+    def close(self) -> None:
+        if self.close_failures:
+            self.close_failures -= 1
+            raise RuntimeError("provider cleanup failed")
+
+
+def _close_fails_single_call(tmp_path: Path, monkeypatch):
+    """Real writer whose cleanup fails; keep the owner the call raises."""
+
+    from crucible.workflows import implement as implement_workflow
+
+    backend = _CloseFailsSingleCallBackend()
+    ns, inst, _fixture = _real_writer_single_call(
+        tmp_path, monkeypatch, backend,
+    )
+    real_run_implement = implement_workflow.run_implement
+    caught: list[Exception] = []
+
+    def _run_implement(*args, **kwargs):
+        try:
+            return real_run_implement(*args, **kwargs)
+        except Exception as exc:
+            caught.append(exc)
+            raise
+
+    monkeypatch.setattr(implement_workflow, "run_implement", _run_implement)
+    return backend, ns, inst, caught
+
+
+def _settle_caught_owner(caught: list[Exception]) -> None:
+    (error,) = caught
+    error.retry_cleanup()  # type: ignore[attr-defined]
+    assert error.owner.cleanup_complete  # type: ignore[attr-defined]
+
+
+def test_single_call_real_implement_writer_declared_debt_is_cost_incomplete(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.common.cost import CostAccumulator
+
+    backend, ns, inst, caught = _close_fails_single_call(tmp_path, monkeypatch)
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
+    cost = CostAccumulator()
+
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=cost)
+    _settle_caught_owner(caught)
+
+    assert backend.calls == 1
+    child = json.loads(
+        (Path(summary["single_call_run_dir"]) / "summary.json").read_text()
+    )
+    # The child declares its debt beside a cost record that reads complete.
+    assert child["status"] == "incomplete_accounting"
+    assert child["cost_usd_is_lower_bound"] is True
+    assert child["costs"]["rollup_incomplete"] is False
+    assert child["costs"]["pricing_evidence"]["complete"] is True
+    assert summary["cost_usd"] == child["costs"]["total_usd"]
+    assert summary["cost_incomplete"] is True
+    assert cost.to_dict()["rollup_incomplete"] is True
+    record = wf._lifecycle_record(summary)
+    assert record["cost_incomplete"] is True
+    assert record["status_policy"] != "permanent"
+
+
+def test_single_call_real_implement_writer_declared_debt_sweep_is_cost_incomplete(
+    tmp_path: Path, monkeypatch,
+):
+    _backend, ns, inst, caught = _close_fails_single_call(
+        tmp_path, monkeypatch,
+    )
+
+    wf._implement_serial((inst,), args=ns)
+    _settle_caught_owner(caught)
+
+    payload = _run_summary(tmp_path)
+    assert payload["cost_incomplete"] is True
+    (task,) = payload["tasks"]
+    assert task["cost_incomplete"] is True
+
+
+@pytest.mark.parametrize(
+    ("child", "declared"),
+    (
+        ({"status": "success", "costs": {}}, False),
+        ({"status": "incomplete_accounting"}, True),
+        ({"status": 3}, True),
+        ({"cost_usd_is_lower_bound": True}, True),
+        ({"workspace_cleanup_pending": True}, True),
+        ({"accounting_debt": "yes"}, True),
+        ({"accounting_evidence": "incomplete"}, True),
+        ({"accounting_evidence": "complete"}, False),
+        ({"accounting_debt_by_gate": {"gate": ["cost_complete"]}}, True),
+        ({"accounting_debt_by_gate": {}}, False),
+        ({"partial_summary": {"cleanup_pending": True}}, True),
+        ({"partial_summary": "broken"}, True),
+        ([], True),
+    ),
+)
+def test_single_call_child_declared_accounting_debt(
+    tmp_path: Path, child, declared,
+):
+    (tmp_path / "summary.json").write_text(json.dumps(child))
+    assert wf._implement_child_declares_accounting_debt(tmp_path) is declared
+
+
+def test_single_call_child_declared_accounting_debt_unreadable(tmp_path: Path):
+    assert wf._implement_child_declares_accounting_debt(None) is True
+    assert wf._implement_child_declares_accounting_debt(tmp_path) is True
+    (tmp_path / "summary.json").write_text("{not json")
+    assert wf._implement_child_declares_accounting_debt(tmp_path) is True
