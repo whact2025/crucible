@@ -89,7 +89,8 @@ authority. Failed and discarded attempts count toward the same total. Provider
 limits can be post-hoc: these are disjoint workflow allowances, not a provider
 hard-stop guarantee. An overrun, missing pricing, or incomplete execution
 evidence stops later calls and approval, except an overrun of a draft
-correction, which ends that draft only. Cancellation closes and joins leases
+correction, which ends that draft only; an overrun of a synthesis correction
+ends the competition `budget_exhausted`. Cancellation closes and joins leases
 before a terminal is published. The configured route/model/effort is preserved.
 
 A draft whose every blocking finding comes from the candidate validator or
@@ -101,9 +102,11 @@ because the competition's full rule-set check runs after that review.
 shares and `plan_competition.json` are then exactly as they are without
 corrections; the stated rule text and, on the OpenAI-compatible route, the
 draft record (`finalization`, `draft_notes`) and its reviewer notes still
-apply. A draft that did not decode, a
-missing draft and a Judge synthesis are never corrected, and nothing here
-changes `--review-candidate` or single-track planning. The correction is one
+apply. A draft that did not decode and a missing draft are never corrected,
+and nothing here changes `--review-candidate` or single-track planning. A
+Judge synthesis rejected only by those deterministic gates gets the same one
+guarded correction, described after the correction statuses below. The
+correction is one
 call without tools on a fresh exclusive text lease of the planner route,
 opened in the project root as the reviewers' leases are, not the draft's lease
 on its source snapshot. It is sent
@@ -168,7 +171,7 @@ after the call); `cancelled` (the competition was cancelled as the correction
 lease opened, after it opened and before the call was sent, during the call,
 or while its reply was handled); and `error` (anything else raised: opening
 the lease, rendering the prompt, or handling the reply). A `budget_exhausted`
-correction ends that
+draft correction ends that
 draft only. For `accounting_incomplete` and `cancelled` the whole competition
 stops with its own status (`budget_accounting_incomplete`, `cancelled` or
 `cleanup_failed`); when both apply the row reads `cancelled` while the
@@ -188,7 +191,8 @@ correction call was not entered), any
 `findings_left_out`, the pre-correction candidate and verdicts, the
 reply, the guard's findings, the changed fields, the cost and the notes the
 corrected draft's reviewers received (`correction_count` counts the correction
-calls entered: a cancellation seen as the lease opens or just before the call
+calls entered, the synthesis correction call included: a cancellation seen as
+the lease opens or just before the call
 is not counted, while a call that the transport then withholds is, and
 `corrections_admitted` the admitted replies that changed a field and whose
 handling completed, including one that came back under cancellation; a reply
@@ -204,6 +208,24 @@ the draft opt-in that is its only intent note. Plain `plan` and `architect`
 runs and SWE-bench and DeepSWE competitions with more than one planner can
 make up to one paid call more per draft unless the allowance is 0 (SWE-bench
 and DeepSWE have no switch for it).
+
+A Judge synthesis whose fixed-candidate review was rejected only by those
+deterministic gates, before any reviewer call, gets the same one guarded
+correction: one no-tools call on a fresh exclusive lease of the planner route,
+with the same prompt renderer, grant table, guard and whole recheck as a
+draft; its guidance says "an earlier plan" instead of "your own earlier plan".
+It is capped as a draft correction and paid from what is left of the
+synthesis-review share: each of the synthesis's review calls and its
+correction call is capped at what that share has left. It is recorded under `synthesis.correction` with the
+same statuses, its lease is labelled `synthesis_correction` and its recheck
+`synthesis_corrected`; after a recheck, the synthesis record's status,
+acceptance, candidate and verdicts are those of the recheck. A synthesis
+correction that ends `budget_exhausted` ends the competition
+`budget_exhausted`, and one that ends `accounting_incomplete` ends it
+`budget_accounting_incomplete`; on the synthesis a typed budget denial of the
+call reads `budget_exhausted`, not `no_reply`. `no_grant`, `guard_rejected`,
+`invalid_reply` and `no_reply` keep the rejection's status, with a reason that
+names how the correction ended. There is never a second correction.
 
 A competition that ends without a plan reports why.
 `plan_competition_inconclusive` is kept when a ruling ended the run: the
@@ -221,7 +243,10 @@ reviewer or the comparison reviewer gave no verdict while a draft had no
 ruling against it; `budget_exhausted` when such a call stopped on its budget
 instead; and `cancelled` when a cancel request arrived before the comparison
 or before the review of a proposed synthesis. A lost draft is not retried, and
-no plan is published in any of these cases.
+no plan is published in any of these cases. A synthesis rejected by a
+deterministic gate before any reviewer call keeps that rejection's status
+(`candidate_validation_rejected`, or `validate_blocked`), not
+`budget_exhausted`.
 
 These statuses name a lost call only when its backend reported complete usage
 and pricing evidence. A lost call with incomplete usage, which the

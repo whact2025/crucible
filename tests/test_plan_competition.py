@@ -165,8 +165,11 @@ class Pool:
         finalize=None,
         draft_edit=None,
         correct=None,
+        synthesized=None,
     ):
         self.correct = correct or {}
+        # The plan a synthesizing comparison proposes, as a payload.
+        self.synthesized = synthesized
         self.drafts = {}
         self.finalize = finalize or {}
         self.draft_edit = draft_edit or {}
@@ -211,6 +214,7 @@ class Backend:
     def invoke(self, invocation):
         self.invocations.append(invocation)
         draft = self.label in self.pool.finished
+        error = None
         opt_in = openai_compat._PLANNER_DRAFT_FINALIZATION.get()
         with self.pool.lock:
             self.pool.opt_ins[self.label] = opt_in
@@ -264,9 +268,8 @@ class Backend:
                     "mode": "synthesize",
                     "selected_id": None,
                     "selected_digest": None,
-                    "synthesized_dag": json.loads(
-                        _serialize_tier_dag(_dag("combined"))
-                    ),
+                    "synthesized_dag": self.pool.synthesized
+                    or json.loads(_serialize_tier_dag(_dag("combined"))),
                 }
                 if self.pool.synthesis
                 else {}
@@ -280,9 +283,11 @@ class Backend:
             # The scripted reply of one draft's correction call; unscripted,
             # the planner sends its draft again.
             owner = self.label.removesuffix("_correction")
-            text, cost, complete = self.pool.correct.get(
+            # A scripted reply may add a typed backend error as a fourth item.
+            text, cost, complete, *failed = self.pool.correct.get(
                 owner, lambda _invocation: (self.pool.drafts[owner], 0.01, COMPLETE)
             )(invocation)
+            error = failed[0] if failed else None
         else:
             text = _pass_review(invocation, critic="critic" in self.role)
             complete = COMPLETE
@@ -303,7 +308,7 @@ class Backend:
             transcript=(Message(role="assistant", content=text),),
             usage=usage,
             stop_reason="end_turn",
-            error=None,
+            error=error,
             completeness=complete,
             execution_trace=BackendExecutionTrace(
                 backend=self.name,
@@ -2441,37 +2446,532 @@ def test_the_draft_correction_allowance_is_zero_or_one(tmp_path, allowance):
         _run(tmp_path, options={"max_draft_corrections": allowance})
 
 
-def test_a_judge_synthesis_is_never_corrected(tmp_path):
+# A Judge synthesis that only a deterministic gate rejected, before any
+# reviewer call, gets the same one guarded correction as a draft.
+
+_LOOSE = "implement the thing loosely"
+_GATE_STATUSES = {"candidate_validation_rejected", "validate_blocked"}
+_SYNTHESIS_BUDGET_REASON = "synthesis review exceeded its evidence or budget allowance"
+
+
+def _loosely(payload, *slices, intent=_LOOSE):
+    # The named slices (every slice when none is named) get a flagged intent.
+    for tier in payload["tiers"]:
+        for slice_ in tier["slices"]:
+            if not slices or slice_["id"] in slices:
+                slice_["directive"]["intent"] = intent
+
+
+def _loose_validator(*, granted=True):
+    """Flag each slice whose intent says "loosely", at a located finding the
+    grant table grants (or, with ``granted=False``, a check it does not know)."""
+
     from assay import Evidence, Finding
 
     def validator(dag):
-        if dag.tiers[0].slices[0].id != "combined":
-            return ()
-        return (
+        return tuple(
             Finding(
-                id="read_only_source_invalid__combined__ref-a",
+                id=(
+                    f"read_only_source_invalid__{slice_.id}__ref-a"
+                    if granted
+                    else f"made_up_check__{slice_.id}"
+                ),
                 severity="High",
-                category="read_only_source_invalid",
+                category="read_only_source_invalid" if granted else "made_up_check",
                 evidence=(
                     Evidence(
-                        kind="source_reference_validation",
-                        location="t0.combined.read_only_references",
-                        excerpt="src/thing.py: overlaps",
+                        kind="source_reference_validation" if granted else "made_up",
+                        location=f"{tier.tier_id}.{slice_.id}.read_only_references",
+                        excerpt="a loose intent",
                     ),
                 ),
-                suggested_action="Remove the reference.",
+                suggested_action="Say what the slice implements.",
                 source="deterministic",
-            ),
+            )
+            for tier in dag.tiers
+            for slice_ in tier.slices
+            if "loosely" in slice_.directive.intent
         )
 
-    pool, _, _, _, outcome, report = _run(
-        tmp_path, synthesis=True, options={"candidate_validator": validator}
+    return validator
+
+
+def _synthesis_run(
+    tmp_path, *, edits=(_loosely,), reply=None, validator=None, options=None, **kwargs
+):
+    correct = dict(kwargs.pop("correct", None) or {})
+    if reply is not None:
+        correct["synthesis"] = reply
+    return _run(
+        tmp_path,
+        synthesis=True,
+        synthesized=_payload("combined", *edits),
+        correct=correct,
+        options={
+            "candidate_validator": validator or _loose_validator(),
+            **(options or {}),
+        },
+        **kwargs,
+    )
+
+
+def _invoked(pool):
+    return [backend.label for backend in pool.backends if backend.invocations]
+
+
+def _first_gate(corpus, entry):
+    return next(
+        ref
+        for ref in entry["pre_correction_verdict_refs"]
+        if corpus.get_record(ref, as_type=competition.Verdict).rubric
+        == "candidate_validation"
+    )
+
+
+def test_the_synthesis_guidance_differs_from_the_draft_guidance_only_in_whose_plan():
+    assert competition._SYNTHESIS_CORRECTION_GUIDANCE == (
+        competition._CORRECTION_GUIDANCE.replace(
+            "of your own earlier plan", "of an earlier plan"
+        )
+    )
+    assert "of your own earlier plan" in competition._CORRECTION_GUIDANCE
+    assert "your own" not in competition._SYNTHESIS_CORRECTION_GUIDANCE
+
+
+def test_a_synthesis_rejected_only_by_a_granted_gate_gets_one_guarded_correction(
+    tmp_path,
+):
+    from crucible.workflows.plan import _decode_review_candidate
+
+    pool, _, corpus, _, outcome, report = _synthesis_run(
+        tmp_path, reply=_reply(_payload("combined"))
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    invoked = _invoked(pool)
+    assert invoked[invoked.index("comparison") :] == [
+        "comparison",
+        "synthesis_correction",
+        "synthesis_corrected_critic",
+        "synthesis_corrected_judge",
+    ]
+    # The gate refused the synthesis before its reviewers were called.
+    assert not _reviewed(pool, "synthesis")
+    (lease,) = _labels(pool, "synthesis_correction")
+    assert lease.role == "plan_planner" and lease.toolset is None
+    (call,) = lease.invocations
+    assert call.tools is None and call.response_schema is not None
+    words = " ".join(call.user.split())
+    assert "of an earlier plan" in words
+    assert "your own earlier plan" not in words
+    synthesis = report["synthesis"]
+    entry = synthesis["correction"]
+    assert entry["status"] == "corrected"
+    assert entry["delta"] == [{"tier": "t0", "slice": "combined", "field": "intent"}]
+    assert entry["guard"] == []
+    assert report["correction_count"] == report["corrections_admitted"] == 1
+    assert synthesis["accepted"] is True and synthesis["status"] == "accepted"
+    assert _decode_review_candidate(
+        corpus.get_artifact(synthesis["candidate_ref"])
+    ) == outcome.spec.tier_dag
+    assert outcome.spec.tier_dag == _dag("combined")
+    kinds = {
+        corpus.get_record(ref, as_type=competition.Verdict).kind
+        for ref in synthesis["verdict_refs"]
+    }
+    assert {"critic", "judge"} <= kinds
+    # The recheck's rule-set verdict names the first validation verdict.
+    assert _linked_verdicts(corpus, synthesis["verdict_refs"]) == [
+        _first_gate(corpus, entry)
+    ]
+    assert set(entry["pre_correction_verdict_refs"]).isdisjoint(
+        synthesis["verdict_refs"]
+    )
+
+
+def _invented_refs_plan():
+    """Five tiers of one slice each whose requirement references are two
+    invented phrases, used in six places, that are not excerpts of the intent."""
+
+    first, second = "build it as planned", "the thing works well"
+    refs = [[first], [second], [first, second], [first], [second]]
+    base = _payload("combined")["tiers"][0]["slices"][0]
+    tiers = []
+    for index, slice_refs in enumerate(refs):
+        slice_ = json.loads(json.dumps(base))
+        slice_["id"] = slice_["directive"]["slice_id"] = f"step_{index}"
+        slice_["directive"]["requirement_refs"] = slice_refs
+        tiers.append(
+            {
+                "tier_id": f"t{index}",
+                "depends_on": [f"t{index - 1}"] if index else [],
+                "slices": [slice_],
+            }
+        )
+    return {"tiers": tiers}
+
+
+def test_the_recorded_failure_shape_is_corrected_through_the_requirement_reference_grant(
+    tmp_path,
+):
+    import re
+
+    invented = _invented_refs_plan()
+    verbatim = json.loads(json.dumps(invented))
+    for tier in verbatim["tiers"]:
+        tier["slices"][0]["directive"]["requirement_refs"] = ["implement the thing"]
+
+    pool, ledger, corpus, _, outcome, report = _run(
+        tmp_path,
+        synthesis=True,
+        synthesized=invented,
+        correct={"synthesis": _reply(verbatim)},
+    )
+
+    synthesis = report["synthesis"]
+    entry = synthesis["correction"]
+    # Assay's own requirement-reference gate rejected the synthesis.
+    gate = corpus.get_record(_first_gate(corpus, entry), as_type=competition.Verdict)
+    assert [
+        (finding.category, finding.evidence[0].kind) for finding in gate.findings
+    ] == [("other", "non_root_requirement_ref")] * 6
+    for finding in gate.findings:
+        assert re.fullmatch(
+            r"tiers\[[0-4]\]\.slices\[0\]\.directive\.requirement_refs\[[01]\]",
+            finding.evidence[0].location,
+        )
+    assert entry["status"] == "corrected", entry
+    assert len(entry["findings_sent"]) + len(entry.get("findings_left_out", [])) == 6
+    assert {item["field"] for item in entry["delta"]} == {"requirement_refs"}
+    assert len(entry["delta"]) == 5
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert _reviewed(pool, "synthesis_corrected") == {
+        "synthesis_corrected_critic",
+        "synthesis_corrected_judge",
+    }
+    assert synthesis["accepted"] is True
+    architect._require_plan_outcome_pricing_reconciliation(
+        outcome=outcome,
+        usage_before=CostAccumulator().to_dict(),
+        planning_usage=ledger,
+        role="competition",
+    )
+    # Three drafts and the correction ran on the planner route.
+    assert [row["role"] for row in report["calls"]].count("plan_planner") == 4
+
+
+def test_a_gate_rejected_synthesis_keeps_its_status_without_corrections(tmp_path):
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path,
+        reply=lambda _invocation: pytest.fail("no correction allowed"),
+        options={"max_draft_corrections": 0},
     )
 
     assert not outcome.accepted
-    assert not _labels(pool, "_correction")
-    assert report["correction_count"] == 0
+    assert outcome.status in _GATE_STATUSES, (outcome.status, outcome.reason)
+    assert outcome.reason != _SYNTHESIS_BUDGET_REASON
+    assert (report["status"], report["reason"]) == (outcome.status, outcome.reason)
     assert "correction" not in report["synthesis"]
+    assert not _labels(pool, "_correction")
+    assert report["budget_shares"] == competition._competition_shares(3, 0)
+
+
+def test_a_synthesis_rejected_by_an_ungranted_check_makes_no_correction_call(
+    tmp_path,
+):
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path,
+        validator=_loose_validator(granted=False),
+        reply=lambda _invocation: pytest.fail("nothing can be granted"),
+    )
+
+    assert not outcome.accepted
+    entry = report["synthesis"]["correction"]
+    assert entry["status"] == "no_grant" and entry["cost_usd"] == 0
+    assert not _labels(pool, "synthesis_correction")
+    assert outcome.status in _GATE_STATUSES, (outcome.status, outcome.reason)
+    assert outcome.reason.endswith("; its correction ended no_grant")
+    assert report["correction_count"] == 0
+
+
+def test_a_synthesis_correction_outside_its_grant_is_refused_by_the_guard(tmp_path):
+    def touch_later(payload):
+        payload["tiers"][1]["slices"][0]["directive"]["intent"] = (
+            "implement the thing again"
+        )
+
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path,
+        edits=(_add_later_slice, lambda p: _loosely(p, "combined")),
+        reply=_reply(_payload("combined", _add_later_slice, touch_later)),
+    )
+
+    assert not outcome.accepted
+    entry = report["synthesis"]["correction"]
+    assert entry["status"] == "guard_rejected"
+    assert entry["guard"]
+    assert not _labels(pool, "synthesis_corrected_critic")
+    assert not _labels(pool, "synthesis_corrected_judge")
+    assert outcome.status in _GATE_STATUSES, (outcome.status, outcome.reason)
+    assert outcome.reason.endswith("; its correction ended guard_rejected")
+    assert report["correction_count"] == 1 and report["corrections_admitted"] == 0
+
+
+def test_a_corrected_synthesis_sent_back_by_reviewers_gets_no_second_correction(
+    tmp_path, monkeypatch
+):
+    from assay import Evidence, Finding
+
+    review = plan.strict_review
+
+    def ruled(artifact, *args, **kwargs):
+        verdict = review(artifact, *args, **kwargs)
+        # The corrected synthesis's Judge sends it back (a Critic finding
+        # would need the Judge's adjudication, which this fixture lacks).
+        if getattr(kwargs.get("backend"), "label", None) != "synthesis_corrected_judge":
+            return verdict
+        return replace(
+            verdict,
+            decision="revise",
+            reasoning="the judge asks for a revision",
+            findings=(
+                Finding(
+                    id="fixture_revision",
+                    severity="High",
+                    category="other",
+                    evidence=(
+                        Evidence(
+                            kind="source_quote",
+                            location="json:$.tiers[0]",
+                            excerpt="implement the thing",
+                        ),
+                    ),
+                    suggested_action="fixture ruling",
+                    source="llm",
+                    criterion_id="intent_coverage",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(plan, "strict_review", ruled)
+    pool, _, corpus, _, outcome, report = _synthesis_run(
+        tmp_path, reply=_reply(_payload("combined"))
+    )
+
+    assert not outcome.accepted
+    synthesis = report["synthesis"]
+    assert synthesis["correction"]["status"] == "corrected"
+    assert outcome.status == synthesis["status"] == "candidate_revision_required", (
+        outcome.status,
+        outcome.reason,
+    )
+    assert len(_labels(pool, "synthesis_correction")) == 1
+    assert _reviewed(pool, "synthesis_corrected") == {
+        "synthesis_corrected_critic",
+        "synthesis_corrected_judge",
+    }
+    assert synthesis["correction"]["pre_correction_verdict_refs"]
+    assert synthesis["verdict_refs"]
+    kinds = {
+        corpus.get_record(ref, as_type=competition.Verdict).kind
+        for ref in synthesis["verdict_refs"]
+    }
+    assert {"critic", "judge"} <= kinds
+
+
+def test_the_synthesis_correction_is_paid_within_the_synthesis_review_share(tmp_path):
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path, reply=_reply(_payload("combined"), cost=0.02)
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    share = report["budget_shares"]["synthesis_review"] * 10
+    assert share == pytest.approx(2.25)
+    (lease,) = _labels(pool, "synthesis_correction")
+    assert lease.invocations[0].budget_usd == pytest.approx(min(0.025 * 10, share))
+    (critic,) = _labels(pool, "synthesis_corrected_critic")
+    assert critic.invocations[0].budget_usd <= share - 0.02 + 1e-9
+    assert report["synthesis"]["correction"]["cost_usd"] == pytest.approx(0.02)
+    assert report["budget_shares"] == competition._competition_shares(3, 1)
+
+
+def test_a_synthesis_correction_overrun_ends_the_competition_budget_exhausted(
+    tmp_path,
+):
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path, reply=_reply(_payload("combined"), cost=0.5)
+    )
+
+    assert not outcome.accepted
+    entry = report["synthesis"]["correction"]
+    assert entry["status"] == "budget_exhausted"
+    assert entry["cost_usd"] == pytest.approx(0.5)
+    assert (outcome.status, outcome.reason) == (
+        "budget_exhausted",
+        "the synthesis correction exceeded its budget allowance",
+    )
+    assert not _labels(pool, "synthesis_corrected_critic")
+
+
+def test_a_synthesis_correction_without_budget_or_role_authority_ends_budget_exhausted(
+    tmp_path, monkeypatch
+):
+    from assay import BudgetExhausted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(competition, "_DRAFT_CORRECTION_SHARE", 0.0)
+        pool, _, _, _, outcome, report = _synthesis_run(
+            tmp_path / "share",
+            reply=lambda _invocation: pytest.fail("no allowance is left"),
+        )
+    entry = report["synthesis"]["correction"]
+    assert entry["status"] == "budget_exhausted" and entry["cost_usd"] == 0
+    assert not _labels(pool, "synthesis_correction")
+    assert (outcome.status, outcome.reason) == (
+        "budget_exhausted",
+        "no budget allowance left for the synthesis correction",
+    )
+
+    # The development ledger refuses the call before transport: zero usage.
+    def denied(_invocation):
+        return "", 0.0, COMPLETE, BudgetExhausted(message="role allowance spent")
+
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path / "ledger",
+        reply=denied,
+        draft_edit={"plan_2": _loosely},
+        correct={"plan_2": denied},
+    )
+    rows = {row["id"]: row for row in report["candidates"]}
+    # A draft keeps reading a typed denial as no reply.
+    assert rows["plan_2"]["correction"]["status"] == "no_reply"
+    entry = report["synthesis"]["correction"]
+    assert entry["status"] == "budget_exhausted" and entry["cost_usd"] == 0
+    assert len(_labels(pool, "synthesis_correction")) == 1
+    assert (outcome.status, outcome.reason) == (
+        "budget_exhausted",
+        "no budget allowance left for the synthesis correction",
+    )
+    assert report["correction_count"] == 2
+
+
+def _raising(_invocation):
+    raise RuntimeError("the connection dropped")
+
+
+def _transport_error(_invocation):
+    from assay import TransportError
+
+    return "", 0.0, COMPLETE, TransportError(message="provider unavailable")
+
+
+@pytest.mark.parametrize(
+    "reply,entry_status,gate_kept",
+    [
+        (_raising, "accounting_incomplete", False),
+        (_reply("not JSON"), "invalid_reply", True),
+        (_transport_error, "no_reply", True),
+    ],
+    ids=["raises", "undecodable", "provider_error"],
+)
+def test_a_synthesis_correction_that_fails_or_returns_nothing(
+    tmp_path, reply, entry_status, gate_kept
+):
+    pool, _, _, _, outcome, report = _synthesis_run(tmp_path, reply=reply)
+
+    assert not outcome.accepted
+    entry = report["synthesis"]["correction"]
+    assert entry["status"] == entry_status
+    assert not _labels(pool, "synthesis_corrected_critic")
+    if gate_kept:
+        assert outcome.status in _GATE_STATUSES, (outcome.status, outcome.reason)
+        assert outcome.reason.endswith(f"; its correction ended {entry_status}")
+        if entry_status == "invalid_reply":
+            assert entry["reason"]
+    else:
+        assert (outcome.status, outcome.reason) == (
+            "budget_accounting_incomplete",
+            "the synthesis correction lacks complete execution evidence",
+        )
+        assert "draft" not in outcome.reason
+
+
+@pytest.mark.parametrize("when", ["during_call", "before_call"])
+def test_cancellation_around_the_synthesis_correction(tmp_path, monkeypatch, when):
+    event = threading.Event()
+    if when == "before_call":
+        granted = competition.candidate_correction_grants
+
+        def grants(before, *args, **kwargs):
+            found = granted(before, *args, **kwargs)
+            if found and before.tiers[0].slices[0].id == "combined":
+                event.set()
+            return found
+
+        monkeypatch.setattr(competition, "candidate_correction_grants", grants)
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path,
+        reply=(
+            _reply(_payload("combined"))
+            if when == "during_call"
+            else lambda _invocation: pytest.fail("no call after cancel")
+        ),
+        cancel_event=event,
+        cancel_at="synthesis_correction" if when == "during_call" else None,
+    )
+
+    assert not outcome.accepted
+    entry = report["synthesis"]["correction"]
+    assert entry["status"] == "cancelled"
+    assert not _labels(pool, "synthesis_corrected_critic")
+    if when == "during_call":
+        assert (outcome.status, outcome.reason) == (
+            "cancelled",
+            "cancelled during the synthesis correction",
+        )
+        assert report["correction_count"] == 1
+    else:
+        assert (outcome.status, outcome.reason) == (
+            "cancelled",
+            "cancelled before the synthesis correction call",
+        )
+        assert report["correction_count"] == 0
+        assert not _labels(pool, "synthesis_correction")
+
+
+@pytest.mark.parametrize(
+    "corrected,entry_status",
+    [
+        (_payload("combined", _loosely), "unchanged"),
+        (
+            _payload(
+                "combined", lambda p: _loosely(p, intent="implement the thing, loosely")
+            ),
+            "corrected",
+        ),
+    ],
+    ids=["unchanged", "still_invalid"],
+)
+def test_a_corrected_synthesis_still_rejected_by_a_gate_keeps_that_status(
+    tmp_path, corrected, entry_status
+):
+    pool, _, corpus, _, outcome, report = _synthesis_run(
+        tmp_path, reply=_reply(corrected)
+    )
+
+    assert not outcome.accepted
+    synthesis = report["synthesis"]
+    assert synthesis["correction"]["status"] == entry_status
+    assert len(_labels(pool, "synthesis_correction")) == 1
+    # The recheck opened its reviewers but the gate refused it before a call.
+    assert _labels(pool, "synthesis_corrected_critic")
+    assert not _reviewed(pool, "synthesis_corrected")
+    assert outcome.status in _GATE_STATUSES, (outcome.status, outcome.reason)
+    assert outcome.reason != _SYNTHESIS_BUDGET_REASON
+    assert synthesis["status"] in _GATE_STATUSES
+    assert _linked_verdicts(corpus, synthesis["verdict_refs"]) == [
+        _first_gate(corpus, synthesis["correction"])
+    ]
 
 
 def test_a_corrected_draft_notes_an_intent_naming_a_dropped_reference_on_any_route(
@@ -2668,9 +3168,32 @@ def test_the_workflow_page_states_how_a_correction_is_rechecked_and_paid():
         "`accounting_incomplete`",
         "`cancelled` (the competition was cancelled",
         "and `error` (anything else raised",
+        # A synthesis rejected only by deterministic gates is corrected once.
+        "A draft that did not decode and a missing draft are never corrected",
+        "A Judge synthesis rejected only by those deterministic gates gets the "
+        "same one guarded correction",
+        "one no-tools call on a fresh exclusive lease of the planner route, with "
+        "the same prompt renderer, grant table, guard and whole recheck as a draft",
+        "It is capped as a draft correction and paid from what is left of the "
+        "synthesis-review share: each of the synthesis's review calls and its "
+        "correction call is capped at what that share has left",
+        "It is recorded under `synthesis.correction` with the same statuses",
+        "A synthesis correction that ends `budget_exhausted` ends the competition "
+        "`budget_exhausted`, and one that ends `accounting_incomplete` ends it "
+        "`budget_accounting_incomplete`",
+        "`no_grant`, `guard_rejected`, `invalid_reply` and `no_reply` keep the "
+        "rejection's status",
+        "There is never a second correction.",
+        "an overrun of a synthesis correction ends the competition "
+        "`budget_exhausted`",
+        "the synthesis correction call included",
+        "A synthesis rejected by a deterministic gate before any reviewer call "
+        "keeps that rejection's status (`candidate_validation_rejected`, or "
+        "`validate_blocked`), not `budget_exhausted`",
     ):
         assert words in page, words
     assert "exactly as without corrections" not in page
+    assert "a Judge synthesis are never corrected" not in page
 
 
 def test_plan_cli_forwards_the_allowance_to_the_competition(tmp_path, monkeypatch):
