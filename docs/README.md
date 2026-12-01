@@ -20,6 +20,7 @@ benchmark suites.
 | Understand executable invariants | [Design axioms](../DESIGN_AXIOMS.md) |
 | Change review prompts | [Rubric contracts](../rubrics/README.md) |
 | Validate rubric behavior | [Rubric calibration](RUBRIC_CALIBRATION.md) |
+| Review the proposal to post-train an open-weight arm | [Post-training plan](POST_TRAINING_PLAN.md) |
 | Test a change | [Test guide](../tests/TEST_BASELINE.md) |
 
 The filesystem dispatcher owns command inventory. Each current workflow has
