@@ -12,6 +12,7 @@ import subprocess
 
 import pytest
 
+from crucible.common import read_only_sources
 from crucible.tools import ToolContext
 from crucible.tools.source import build_source_tools
 from crucible.workflows import _plan_source_snapshot as snapshot
@@ -250,3 +251,89 @@ def test_snapshot_limits_fail_closed_and_existing_destination_is_preserved(tmp_p
     with pytest.raises(snapshot.PlanSourceSnapshotError, match="already exists"):
         snapshot.create_plan_source_snapshot(repo, output, excluded_roots=())
     assert sentinel.read_bytes() == b"original\n"
+
+
+# The shared whole-file bound is patched down so the tests do not depend on it.
+_LIMIT = 32
+_OVER = b"OVER_LIMIT_CONTENT" * 4
+
+
+def test_snapshot_leaves_out_an_over_size_file_and_keeps_the_rest(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_only_sources, "MAX_FILE_BYTES", _LIMIT)
+    repo = _repo(tmp_path / "repo")
+    regular = {"main.go": b"package main\n", "data/small.txt": b"row\n"}
+    for relative, blob in regular.items():
+        _write(repo, relative, blob)
+    _write(repo, "data/generated.bin", _OVER)
+    _write(repo, "data/exact.bin", b"e" * _LIMIT)
+    _git(repo, "add", ".")
+    output = snapshot.create_plan_source_snapshot(repo, tmp_path / "first", excluded_roots=())
+    tree = _snapshot_tree(output)
+    assert {name for name, entry in tree.items() if entry[0] == "file"} == {
+        *regular, "data/exact.bin",
+    }
+    assert not os.path.lexists(output / "data/generated.bin")
+    assert (repo / "data/generated.bin").read_bytes() == _OVER
+    again = snapshot.create_plan_source_snapshot(repo, tmp_path / "second", excluded_roots=())
+    assert _snapshot_tree(again) == tree
+    # A planner sees a left-out file exactly as a left-out link: not found.
+    tools = build_source_tools(ToolContext(workspace_root=output, repo_root=output))
+    assert "file not found" in tools.dispatch("read_source", {"file_path": "data/generated.bin"})
+    assert tools.dispatch("grep_symbol", {"pattern": "OVER_LIMIT"}).startswith("No matches")
+
+
+def test_snapshot_records_an_over_size_file_by_kind_and_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_only_sources, "MAX_FILE_BYTES", _LIMIT)
+    repo = _repo(tmp_path / "repo")
+    big = _write(repo, "big.bin", _OVER)
+    assert snapshot._left_out(big.lstat()) == ("over_file_byte_limit", len(_OVER))
+    assert snapshot._left_out(_write(repo, "small.txt").lstat()) is None
+    os.link(big, repo / "alias.bin")
+    assert snapshot._left_out(big.lstat()) is None
+    output = tmp_path / "snapshot"
+    with pytest.raises(snapshot.PlanSourceSnapshotError, match="unaliased"):
+        snapshot.create_plan_source_snapshot(repo, output, excluded_roots=())
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("change", ["grows_before_read", "grows_after_read", "shrinks", "grows_further"])
+def test_snapshot_refuses_a_file_crossing_the_bound_during_capture(tmp_path, monkeypatch, change):
+    monkeypatch.setattr(read_only_sources, "MAX_FILE_BYTES", _LIMIT)
+    repo = _repo(tmp_path / "repo")
+    _write(repo, "a.txt")
+    changing = _write(repo, "b.bin", _OVER if change in {"shrinks", "grows_further"} else b"small\n")
+    _write(repo, "c.txt")
+    _git(repo, "add", ".")
+    real_read = snapshot._read_file
+
+    def racing_read(root, relative, submodule):
+        if change == "grows_before_read" and relative == "b.bin":
+            changing.write_bytes(_OVER)
+        blob = real_read(root, relative, submodule)
+        if relative == "c.txt":
+            changing.write_bytes({
+                "grows_after_read": _OVER, "shrinks": b"small\n", "grows_further": _OVER * 2,
+            }.get(change, _OVER))
+        return blob
+
+    monkeypatch.setattr(snapshot, "_read_file", racing_read)
+    output = tmp_path / "snapshot"
+    with pytest.raises(snapshot.PlanSourceSnapshotError, match="changed"):
+        snapshot.create_plan_source_snapshot(repo, output, excluded_roots=())
+    assert not output.exists()
+
+
+def test_snapshot_of_only_over_size_files_is_empty_as_one_of_only_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_only_sources, "MAX_FILE_BYTES", _LIMIT)
+    links = _repo(tmp_path / "links")
+    (links / "COPYING").symlink_to("missing")
+    _git(links, "add", ".")
+    big = _repo(tmp_path / "big")
+    _write(big, "one.bin", _OVER)
+    _write(big, "two/two.bin", _OVER * 2)
+    _git(big, "add", ".")
+    for repo in (links, big):
+        output = snapshot.create_plan_source_snapshot(
+            repo, tmp_path / f"{repo.name}_snapshot", excluded_roots=(),
+        )
+        assert _snapshot_tree(output) == {}
