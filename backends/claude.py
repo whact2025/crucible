@@ -82,6 +82,7 @@ CLAUDE_SESSION_MODELS = frozenset({
     CLAUDE_SESSION_MODEL,
     "claude-mythos-5-1",
     "claude-opus-5",
+    "claude-opus-5-5",
 })
 CLAUDE_NVIDIA_ORG_ID = "76f2dd92-7d56-4550-afaf-abd363e3235c"
 CLAUDE_NVIDIA_ORG_NAME = "NVIDIA Corporation - Power Users"

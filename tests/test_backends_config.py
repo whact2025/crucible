@@ -905,6 +905,111 @@ def test_claude_session_route_accepts_exact_fable_5_1_model(
     assert routing.default.model == "claude-fable-5-1"
 
 
+def test_claude_session_route_accepts_exact_opus_5_5_model(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    path = tmp_path / "opus55-claude-session.yaml"
+    _write_yaml(
+        path,
+        {
+            "default": {
+                "backend": "claude",
+                "model": "claude-opus-5-5",
+                "extra": {
+                    "credential_source": "claude_session",
+                    "expected_org_id": CLAUDE_NVIDIA_ORG_ID,
+                },
+            },
+        },
+    )
+
+    routing = load_routing(config_path=path)
+
+    assert routing.default.model == "claude-opus-5-5"
+
+
+def test_deepswe_claude_opus55_route_is_session_closed_and_admitted(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    deepswe = Path(__file__).parents[1] / "products" / "deepswe"
+    path = deepswe / "backends_claude_opus55_org.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    fable = yaml.safe_load(
+        (deepswe / "backends_claude_fable51_org.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert list(raw["roles"]) == list(fable["roles"])
+    assert "sonnet" not in path.read_text(encoding="utf-8").lower()
+    forbidden = {
+        "cli_path",
+        "base_url",
+        "api_key",
+        "max_tokens",
+        "max_response_tokens",
+        "fallback",
+        "fallback_model",
+    }
+    expected_extra = {
+        "credential_source": "claude_session",
+        "expected_org_id": CLAUDE_NVIDIA_ORG_ID,
+        "expected_org_name": CLAUDE_NVIDIA_ORG_NAME,
+    }
+    for block in (raw["default"], *raw["roles"].values()):
+        assert set(block) == {
+            "backend",
+            "model",
+            "effort",
+            "feature_admission",
+            "extra",
+        }
+        assert not forbidden & set(block)
+        assert block["extra"] == expected_extra
+
+    routing = load_routing(config_path=path)
+    assert lint_routing_config(path) == routing
+    configs = [routing.default, *(routing.for_role(r) for r in raw["roles"])]
+    for config in configs:
+        assert config.backend == "claude"
+        assert config.model == "claude-opus-5-5"
+        assert config.effort == "high"
+        assert config.feature_admission == "enforce"
+        assert config.base_url is None
+        assert config.api_key is None
+        assert config.extra == expected_extra
+
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def fake_resolve(name: str, **kwargs: object) -> object:
+        calls.append((name, kwargs))
+        return object()
+
+    monkeypatch.setattr(config_module, "_resolve_backend", fake_resolve)
+    for role in raw["roles"]:
+        if role == "architect_planner":
+            capability = "read_only"
+        elif role in {"implementer", "breach_defender"}:
+            capability = "workspace_write"
+        else:
+            capability = "text"
+        resolved = resolve_for_role(
+            role,
+            routing=routing,
+            capability=capability,
+            native_shell=False,
+            allow_trusted_project_instructions=False,
+            cwd=str(tmp_path.resolve()),
+        )
+        assert type(resolved) is object
+        assert calls[-1][0] == "claude"
+        assert calls[-1][1]["model"] == "claude-opus-5-5"
+    assert len(calls) == len(raw["roles"])
+
+
 def test_claude_session_route_requires_expected_org_id(
     tmp_path,
     monkeypatch,
@@ -1992,6 +2097,10 @@ def test_active_organization_claude_profiles_are_opus_only_and_credential_closed
         ),
         root / "products/deepswe/backends_claude_opus5_org.yaml": (
             "claude-opus-5",
+            "claude_session",
+        ),
+        root / "products/deepswe/backends_claude_opus55_org.yaml": (
+            "claude-opus-5-5",
             "claude_session",
         ),
     }

@@ -230,6 +230,13 @@ REVIEWED_CLAUDE_LEGACY_CODE_VERSION = "2.1.220"
 REVIEWED_CLAUDE_CODE_VERSION = "2.1.261"
 REVIEWED_CLAUDE_FABLE_CODE_VERSION = "2.1.263"
 REVIEWED_CLAUDE_MYTHOS_CODE_VERSION = "2.1.263"
+# One Claude Code version is admitted for claude-opus-5-5, and for that model
+# only. Releases before 2.1.280 do not serve the model. With the fixed child
+# environment below, a request through the admitted version billed cache
+# writes at the five-minute rate and its usage record named one model. That
+# is not a completed semantic review of this pairing; the renewed-review rule
+# below still applies.
+REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION = "2.1.280"
 CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL = MappingProxyType({
     "claude-opus-5": frozenset({
         REVIEWED_CLAUDE_LEGACY_CODE_VERSION,
@@ -241,6 +248,9 @@ CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL = MappingProxyType({
     }),
     "claude-mythos-5-1": frozenset({
         REVIEWED_CLAUDE_MYTHOS_CODE_VERSION,
+    }),
+    "claude-opus-5-5": frozenset({
+        REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION,
     }),
 })
 CLAUDE_SESSION_FRONTIER_MODELS = frozenset(

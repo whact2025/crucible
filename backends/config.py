@@ -121,6 +121,7 @@ _CLAUDE_SESSION_MODELS = frozenset({
     "claude-fable-5-1",
     "claude-mythos-5-1",
     "claude-opus-5",
+    "claude-opus-5-5",
 })
 _CODEX_CREDENTIAL_SOURCES = frozenset({"environment", "chatgpt_session"})
 _CODEX_CHATGPT_MODELS = frozenset({"gpt-5.6-sol", "gpt-6-astra"})
