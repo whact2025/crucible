@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import email.utils
 import json
 import logging
 import math
@@ -320,6 +321,151 @@ def _mark_prior_attempts_incomplete(
     )
 
 
+# Waiting on HTTP 429. A reply with status 429 is the provider's statement
+# that it refused the request before serving it, so nothing was consumed and
+# the request is sent again after a wait. Each request of a call (the
+# single-shot request, one completion of the tool loop, the forced
+# finalization) has its own allowance of 429 waits, separate from the
+# attempts of ``policy.retry_budget`` that other transient faults use. The
+# wall and a stop request bound every wait as they bound any other.
+#
+# At most this many waits for one request. With the schedule below they add
+# up to the total bound exactly: 4, 8, 16, 32, then 60 four times.
+_RATE_LIMIT_MAX_WAITS = 8
+# At most this many seconds of 429 waits for one request. A wait that would
+# go past it is not started and the 429 ends the call as it does today.
+_RATE_LIMIT_TOTAL_WAIT_SECONDS = 300.0
+# The first wait when the reply names none; each further one doubles. A rate
+# limit is usually counted per minute, so a wait of seconds is the start.
+_RATE_LIMIT_FIRST_WAIT_SECONDS = 4.0
+# The longest single wait, whether the reply asked for it or the schedule
+# chose it: a longer request is cut to this.
+_RATE_LIMIT_MAX_WAIT_SECONDS = 60.0
+# The shortest wait a reply may ask for: a request for no wait (or a fraction
+# of a second) is raised to this, so refusals are never answered back to back.
+_RATE_LIMIT_MIN_WAIT_SECONDS = 1.0
+_RATE_LIMIT_EVENT_NAME = "http_429"
+
+
+def _is_rate_limit_refusal(
+    exc: BaseException,
+    error: ClassifiedError | None,
+) -> bool:
+    """Return whether ``exc`` is a real HTTP 429 reply from the provider.
+
+    Only an SDK status error that carries the reply itself counts: the
+    classified error has ``http_status`` 429 (a connection or timeout fault
+    never has a status) and the exception's ``response`` reports 429.
+    """
+
+    if not isinstance(error, TransportError) or error.http_status != 429:
+        return False
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return type(status) is int and status == 429
+
+
+def _header_value(headers: Any, name: str) -> str | None:
+    try:
+        value = headers.get(name)
+    except Exception:  # noqa: BLE001 - an odd header object names no wait
+        return None
+    if value is None and isinstance(headers, Mapping):
+        for key, candidate in headers.items():
+            if isinstance(key, str) and key.lower() == name:
+                value = candidate
+                break
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """Return the wait a 429 reply asks for, or ``None`` when it asks none.
+
+    ``retry-after-ms`` is read first, then ``Retry-After`` in its seconds
+    form or its HTTP-date form. A missing, negative, non-finite or
+    unparsable value is ignored.
+    """
+
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None:
+        return None
+    raw_ms = _header_value(headers, "retry-after-ms")
+    if raw_ms is not None:
+        try:
+            seconds = float(raw_ms) / 1000.0
+        except ValueError:
+            seconds = math.nan
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    raw = _header_value(headers, "retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        seconds = when.timestamp() - time.time()
+    if math.isfinite(seconds) and seconds >= 0:
+        return seconds
+    return None
+
+
+class _RateLimitWaits:
+    """The HTTP 429 allowance of one provider request.
+
+    A route whose retry budget is 1 is held to exactly one physical request
+    per call, so it never waits and a 429 ends the call as before.
+    """
+
+    def __init__(self, retry_budget: int) -> None:
+        self._enabled = retry_budget > 1
+        self.count = 0
+        self.waited_seconds = 0.0
+
+    def next_wait(self, exc: BaseException) -> float | None:
+        """Return the wait before sending again, or ``None`` when spent."""
+
+        if not self._enabled or self.count >= _RATE_LIMIT_MAX_WAITS:
+            return None
+        asked = _retry_after_seconds(exc)
+        delay = min(
+            (
+                _RATE_LIMIT_FIRST_WAIT_SECONDS * 2 ** self.count
+                if asked is None
+                else max(asked, _RATE_LIMIT_MIN_WAIT_SECONDS)
+            ),
+            _RATE_LIMIT_MAX_WAIT_SECONDS,
+        )
+        if self.waited_seconds + delay > _RATE_LIMIT_TOTAL_WAIT_SECONDS:
+            return None
+        self.count += 1
+        self.waited_seconds += delay
+        return delay
+
+    def wait(
+        self,
+        control: _InvocationControl,
+        delay: float,
+        *,
+        where: str,
+    ) -> str | None:
+        """Record the refusal and wait under the call's wall and stop."""
+
+        logger.info(
+            "OpenAIBackend: HTTP 429 on %s (refusal %d); sending again in "
+            "%.1fs",
+            where,
+            self.count,
+            delay,
+        )
+        control.record("retry", name=_RATE_LIMIT_EVENT_NAME)
+        return control.wait(delay)
+
+
 def _endpoint_identity(base_url: str) -> str | None:
     """Return a credential- and query-free endpoint identity."""
 
@@ -481,7 +627,15 @@ class OpenAIBackend:
             timeout_seconds=policy.timeout_seconds,
             close_event=self._close_event,
         )
-        for attempt in range(max(1, policy.retry_budget)):
+        # ``attempt`` counts the attempts of the retry budget; a wait on an
+        # HTTP 429 refusal of the single-shot request uses its own allowance
+        # and leaves both the count and the accounting of the call as they
+        # were. Only a discarded attempt of another kind makes the usage of
+        # a later reply a lower bound.
+        rate_limits = _RateLimitWaits(policy.retry_budget)
+        attempt_discarded = False
+        attempt = 0
+        while attempt < max(1, policy.retry_budget):
             stopped = control.stopped()
             if stopped is not None:
                 return self._control_result(
@@ -544,6 +698,30 @@ class OpenAIBackend:
                     usage_complete=False,
                     events=control.events,
                 )
+                # The tool loop waits on its own 429 refusals; one that
+                # escaped it may follow served replies and is not waited on.
+                if self._toolset is None and _is_rate_limit_refusal(exc, err):
+                    self._sdk_sink.dump(
+                        invocation=invocation, result=result,
+                        started_iso=started_iso,
+                        duration_s=time.monotonic() - start_mono,
+                        attempt=attempt,
+                    )
+                    delay = rate_limits.next_wait(exc)
+                    if delay is None:
+                        return result
+                    stopped = rate_limits.wait(
+                        control, delay, where="single-shot request",
+                    )
+                    if stopped is not None:
+                        return self._control_result(
+                            stopped,
+                            policy,
+                            transcript=(),
+                            usage=Usage(),
+                            control=control,
+                        )
+                    continue
                 if not err.retriable or attempt + 1 >= policy.retry_budget:
                     self._sdk_sink.dump(
                         invocation=invocation, result=result,
@@ -577,6 +755,8 @@ class OpenAIBackend:
                         usage=Usage(),
                         control=control,
                     )
+                attempt_discarded = True
+                attempt += 1
                 continue
             self._sdk_sink.dump(
                 invocation=invocation, result=result,
@@ -626,10 +806,12 @@ class OpenAIBackend:
                         ),
                         control=control,
                     )
+                attempt_discarded = True
+                attempt += 1
                 continue
             return (
                 _mark_prior_attempts_incomplete(result)
-                if attempt > 0
+                if attempt_discarded
                 else result
             )
         return self._result_with_evidence(
@@ -1407,13 +1589,21 @@ class OpenAIBackend:
                 # tool call prevents a write-only completion from ending in
                 # planning prose without changing the workspace.
                 request_kwargs["tool_choice"] = "required"
-            for attempt in range(1, max(1, policy.retry_budget) + 1):
+            # A wait on an HTTP 429 refusal uses the request's own allowance:
+            # it neither spends an attempt nor marks the usage incomplete,
+            # because the provider refused the request before serving it.
+            rate_limits = _RateLimitWaits(policy.retry_budget)
+            attempt = 1
+            request_number = 0
+            while attempt <= max(1, policy.retry_budget):
                 stopped = control.stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
                 request_kwargs["timeout"] = control.request_timeout()
+                request_number += 1
                 request_name = (
-                    f"{request_phase}_round_{turn + 1}_attempt_{attempt}"
+                    f"{request_phase}_round_{turn + 1}_attempt_"
+                    f"{request_number}"
                 )
                 control.record("request", name=request_name)
                 try:
@@ -1426,7 +1616,22 @@ class OpenAIBackend:
                     err = self._classify(exc)
                     if err is None:
                         raise
-                    if getattr(err, "retriable", False) and attempt < policy.retry_budget:
+                    refused = _is_rate_limit_refusal(exc, err)
+                    delay = rate_limits.next_wait(exc) if refused else None
+                    if delay is not None:
+                        stopped = rate_limits.wait(
+                            control,
+                            delay,
+                            where=f"turn {turn} request {request_number}",
+                        )
+                        if stopped is not None:
+                            return stopped_result(stopped)
+                        continue
+                    if (
+                        not refused
+                        and getattr(err, "retriable", False)
+                        and attempt < policy.retry_budget
+                    ):
                         # A transport fault can occur after the provider has
                         # accepted/billed the request but before usage reaches
                         # us. The successful retry cannot make that discarded
@@ -1448,6 +1653,7 @@ class OpenAIBackend:
                         stopped = control.wait(backoff)
                         if stopped is not None:
                             return stopped_result(stopped)
+                        attempt += 1
                         continue
                     return self._result_with_evidence(
                         pricing_segments=tuple(pricing_segments),
@@ -2127,9 +2333,10 @@ class OpenAIBackend:
         success. The caller must reject ``model_identity_error`` before
         admitting the returned text.
         A budget skip returns ``(None, None)``; a classified transport
-        failure returns ``(None, error)`` after Crucible's retry budget is
-        exhausted.  Appends an explicit user nudge so the model knows the
-        investigation phase is over and it must answer now.
+        failure returns ``(None, error)`` after Crucible's retry budget, or
+        for an HTTP 429 refusal its allowance of waits, is exhausted.
+        Appends an explicit user nudge so the model knows the investigation
+        phase is over and it must answer now.
         """
         if budget_usd is not None:
             if spent_usd >= budget_usd:
@@ -2146,14 +2353,20 @@ class OpenAIBackend:
         }]
         response = None
         retried = False
-        for attempt in range(1, max(1, policy.retry_budget) + 1):
+        # As in the tool loop, an HTTP 429 refusal is waited on from its own
+        # allowance and does not make the finalization's accounting partial.
+        rate_limits = _RateLimitWaits(policy.retry_budget)
+        attempt = 1
+        request_number = 0
+        while attempt <= max(1, policy.retry_budget):
             stopped = control.stopped()
             if stopped is not None:
                 error, _stop_reason = self._control_error(stopped, policy)
                 return None, error
+            request_number += 1
             control.record(
                 "request",
-                name=f"forced_finalization_attempt_{attempt}",
+                name=f"forced_finalization_attempt_{request_number}",
             )
             try:
                 response = client.chat.completions.create(
@@ -2182,7 +2395,19 @@ class OpenAIBackend:
                     # boundary instead of returning a plausibly complete
                     # lower-bound accounting result.
                     raise
-                if err.retriable and attempt < policy.retry_budget:
+                refused = _is_rate_limit_refusal(exc, err)
+                delay = rate_limits.next_wait(exc) if refused else None
+                if delay is not None:
+                    stopped = rate_limits.wait(
+                        control,
+                        delay,
+                        where=f"no-tools finalization request {request_number}",
+                    )
+                    if stopped is not None:
+                        error, _stop_reason = self._control_error(stopped, policy)
+                        return None, error
+                    continue
+                if not refused and err.retriable and attempt < policy.retry_budget:
                     backoff = min(2 ** (attempt - 1), 16) + (
                         time.monotonic() % 1.0
                     )
@@ -2204,6 +2429,7 @@ class OpenAIBackend:
                     if stopped is not None:
                         error, _stop_reason = self._control_error(stopped, policy)
                         return None, error
+                    attempt += 1
                     continue
                 logger.warning(
                     "OpenAIBackend: forced finalization turn faulted: %s", exc,
