@@ -6,8 +6,10 @@
 Draft tools share this read-only copy, never the live checkout or its Corpus.
 The caller still validates source identity and every selected DAG against the
 original project. Copies retain exact bytes and executable/read permissions;
-write permissions are removed. Capture fails closed on aliases, races, and
-the existing two-MiB source-file bound, with a 128-MiB/20,000-file total bound.
+write permissions are removed. A path that is a symbolic link or a directory
+(a submodule entry) is left out without being followed or read. Capture fails
+closed on hard links, other special files, races, and the existing two-MiB
+source-file bound, with a 128-MiB/20,000-file total bound.
 """
 
 from __future__ import annotations
@@ -106,8 +108,14 @@ def _source_paths(root: Path, excluded: tuple[PurePosixPath, ...]) -> tuple[str,
     return tuple(selected)
 
 
-def _identity(path: Path) -> tuple[int, int, int, int, int, int]:
-    info = path.lstat()
+def _left_out(info: os.stat_result) -> int | None:
+    """Return the file type of a path the snapshot leaves out, else ``None``."""
+    if stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
+        return stat.S_IFMT(info.st_mode)
+    return None
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise PlanSourceSnapshotError("snapshot source must be a regular unaliased file")
     return (
@@ -161,12 +169,22 @@ def create_plan_source_snapshot(
     output.mkdir(mode=0o700)
     try:
         copied = {}
+        # A symbolic link or a directory (a submodule entry) is decided once,
+        # from lstat, and never followed or read. The Git inventory itself is
+        # unfiltered, so its re-check below compares like with like.
+        left_out: dict[str, int] = {}
         total_bytes = 0
         for relative in paths:
             original = root / relative
-            before = _identity(original)
+            first = original.lstat()
+            kind = _left_out(first)
+            if kind is not None:
+                left_out[relative] = kind
+                continue
+            before = _identity(first)
             blob = _read_file(root, relative, None)
-            if _identity(original) != before:
+            second = original.lstat()
+            if _left_out(second) is not None or _identity(second) != before:
                 raise PlanSourceSnapshotError("source changed during snapshot capture")
             total_bytes += len(blob)
             if total_bytes > _MAX_SNAPSHOT_BYTES:
@@ -179,9 +197,14 @@ def create_plan_source_snapshot(
             copied[relative] = before
         if _source_paths(root, exclusions) != paths:
             raise PlanSourceSnapshotError("source inventory changed during snapshot capture")
+        for relative, kind in left_out.items():
+            if _left_out((root / relative).lstat()) != kind:
+                raise PlanSourceSnapshotError("source changed during snapshot capture")
         for relative, before in copied.items():
+            current = (root / relative).lstat()
             if (
-                _identity(root / relative) != before
+                _left_out(current) is not None
+                or _identity(current) != before
                 or _read_file(root, relative, None) != (output / relative).read_bytes()
             ):
                 raise PlanSourceSnapshotError("source changed during snapshot capture")
