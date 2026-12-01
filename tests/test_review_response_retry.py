@@ -49,6 +49,14 @@ from crucible.workflows._review import (
 
 
 _ARTIFACT = b"ORIGINAL REVIEW INPUT -- retain this exact source"
+# GLM-5.3 recoveries switch on these exact model ids and on nothing near them.
+_GLM_5_3_MODEL_IDS = ("nvidia/zai-org/glm-5.3", "zai-org/GLM-5.3")
+_GLM_5_3_NEAR_MISS_MODEL_IDS = (
+    "zai-org/glm-5.3",
+    "nvidia/zai-org/GLM-5.3",
+    "zai-org/GLM-5.2",
+    "other/zai-org/GLM-5.3",
+)
 _COMPLETE_EXECUTION = ExecutionCompleteness(
     token_usage_complete=True,
     cost_complete=True,
@@ -1016,6 +1024,7 @@ class _SequenceBackend:
     name = "review-response-retry-stub"
     model = "review-response-retry-model"
     capability = "text"
+    supports_review_evidence_anchors = False
 
     def __init__(self, *replies: _Reply) -> None:
         self.replies = replies
@@ -1170,8 +1179,14 @@ class _TargetLedgerGlmPlanJudgeBackend:
         ledger_repair_assay_failure: bool = False,
         output_length_attempt: int | None = None,
         decision_mismatch_after_ledger: bool = False,
+        model: str = "nvidia/zai-org/glm-5.3",
+        supports_review_evidence_anchors: bool = False,
     ) -> None:
         assert cardinality_attempt >= 0
+        self.model = model
+        self.supports_review_evidence_anchors = (
+            supports_review_evidence_anchors
+        )
         assert ledger_repair_failures >= 0
         self.invocations: list[Invocation] = []
         self.aliases: list[str] = []
@@ -1440,10 +1455,13 @@ class _TargetLedgerGlmPlanJudgeBackend:
         )
 
 
-def _glm_sequence_backend(*replies: _Reply) -> _SequenceBackend:
+def _glm_sequence_backend(
+    *replies: _Reply,
+    model: str = "nvidia/zai-org/glm-5.3",
+) -> _SequenceBackend:
     backend = _SequenceBackend(*replies)
     backend.name = "openai_compat"
-    backend.model = "nvidia/zai-org/glm-5.3"
+    backend.model = model
     return backend
 
 
@@ -2703,8 +2721,10 @@ def test_entailment_repeated_semantic_inconclusive_exhausts_fail_closed(
         assert ledger["ordered_finding_ids"] == list(finding_ids)
 
 
+@pytest.mark.parametrize("model", _GLM_5_3_MODEL_IDS)
 def test_glm_output_length_gets_separate_audited_retry_after_schema_budget(
     tmp_path,
+    model,
 ):
     corpus = Corpus(tmp_path / "corpus")
     private_partial = "PRIVATE_TRUNCATED_RESPONSE_MUST_NOT_BE_REPLAYED"
@@ -2721,6 +2741,7 @@ def test_glm_output_length_gets_separate_audited_retry_after_schema_budget(
             ),
         ),
         _Reply(json.dumps(_pass_response()), 0.10),
+        model=model,
     )
 
     verdict = review(
@@ -2889,17 +2910,23 @@ def test_glm_generic_max_turns_remains_terminal(tmp_path):
     assert "review_retry_manifest" not in verdict.artifacts
 
 
-def test_non_glm_output_length_remains_terminal(tmp_path):
-    backend = _SequenceBackend(_Reply(
-        "truncated",
-        0.10,
-        MaxTurnsExceeded(
-            turns_used=1,
-            turns_limit=1,
-            message="server returned finish_reason=length",
+@pytest.mark.parametrize(
+    "model",
+    ("review-response-retry-model", *_GLM_5_3_NEAR_MISS_MODEL_IDS),
+)
+def test_non_glm_output_length_remains_terminal(tmp_path, model):
+    backend = _glm_sequence_backend(
+        _Reply(
+            "truncated",
+            0.10,
+            MaxTurnsExceeded(
+                turns_used=1,
+                turns_limit=1,
+                message="server returned finish_reason=length",
+            ),
         ),
-    ))
-    backend.name = "openai_compat"
+        model=model,
+    )
 
     verdict = review(
         _ARTIFACT,
@@ -2925,10 +2952,14 @@ def test_non_glm_output_length_remains_terminal(tmp_path):
         "reducer_backend_max_turns",
     ],
 )
-def test_glm_output_length_detector_covers_all_review_phases(finding_id):
+@pytest.mark.parametrize("model", _GLM_5_3_MODEL_IDS)
+def test_glm_output_length_detector_covers_all_review_phases(
+    finding_id,
+    model,
+):
     backend = SimpleNamespace(
         name="openai_compat",
-        model="nvidia/zai-org/glm-5.3",
+        model=model,
     )
     verdict = SimpleNamespace(
         decision="inconclusive",
@@ -4126,8 +4157,17 @@ def test_glm_plan_judge_materializes_container_json_path_without_retry(
     assert "review_retry_manifest" not in verdict.artifacts
 
 
+@pytest.mark.parametrize(
+    ("model", "canonicalized"),
+    (
+        *((model, True) for model in _GLM_5_3_MODEL_IDS),
+        *((model, False) for model in _GLM_5_3_NEAR_MISS_MODEL_IDS),
+    ),
+)
 def test_glm_plan_judge_canonicalizes_unproved_closure_without_retry(
     tmp_path,
+    model,
+    canonicalized,
 ):
     corpus = Corpus(tmp_path / "corpus")
     context = {
@@ -4206,9 +4246,13 @@ def test_glm_plan_judge_canonicalizes_unproved_closure_without_retry(
             ))
         ],
     })
-    backend = _SequenceBackend(_Reply(response, 0.0))
-    backend.name = "openai_compat"
-    backend.model = "nvidia/zai-org/glm-5.3"
+    backend = _glm_sequence_backend(
+        *(_Reply(response, 0.0) for _ in range(3)),
+        model=model,
+    )
+    # Keep Assay response repair on for every id so that only the model-id
+    # gate decides whether the verdict is canonicalized.
+    backend.supports_review_evidence_anchors = True
 
     verdict = review(
         _PLAN_ARTIFACT,
@@ -4219,6 +4263,11 @@ def test_glm_plan_judge_canonicalizes_unproved_closure_without_retry(
         response_retry_budget=2,
     )
 
+    if not canonicalized:
+        assert len(backend.invocations) == 3
+        assert verdict.decision != "pass"
+        assert "review_contract_canonicalization" not in verdict.artifacts
+        return
     assert len(backend.invocations) == 1
     assert verdict.decision == "revise"
     assert verdict.findings[0].category == "unresolved_critic"
@@ -4992,12 +5041,15 @@ def test_glm_plan_target_cardinality_retry_uses_fail_closed_ledger(
     } == {"materialize_source_anchor"}
 
 
+@pytest.mark.parametrize("model", _GLM_5_3_MODEL_IDS)
 def test_glm_plan_gets_one_target_ledger_extension_at_normal_retry_cap(
     tmp_path,
+    model,
 ):
     corpus = Corpus(tmp_path / "corpus")
     backend = _TargetLedgerGlmPlanJudgeBackend(
         cardinality_attempt=2,
+        model=model,
     )
 
     verdict = review(
@@ -5040,8 +5092,84 @@ def test_glm_plan_gets_one_target_ledger_extension_at_normal_retry_cap(
     assert manifest["attempts"][3]["validation_error"] is None
 
 
+@pytest.mark.parametrize("model", _GLM_5_3_NEAR_MISS_MODEL_IDS)
+def test_near_miss_model_id_gets_no_target_ledger_extension(tmp_path, model):
+    backend = _TargetLedgerGlmPlanJudgeBackend(
+        cardinality_attempt=2,
+        model=model,
+        # Keep Assay response repair on so only the model-id gate differs.
+        supports_review_evidence_anchors=True,
+    )
+
+    verdict = review(
+        _PLAN_ARTIFACT,
+        load("plan_judge"),
+        backend=backend,
+        corpus=Corpus(tmp_path / "corpus"),
+        context=_plan_target_ledger_context(),
+        response_retry_budget=2,
+    )
+
+    assert verdict.decision != "pass"
+    assert len(backend.invocations) == 3
+    assert all(
+        "CRUCIBLE MATERIAL-PRIOR TARGET REPAIR" not in invocation.system
+        for invocation in backend.invocations
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "recovered"),
+    (
+        *((model, True) for model in _GLM_5_3_MODEL_IDS),
+        *((model, False) for model in _GLM_5_3_NEAR_MISS_MODEL_IDS),
+    ),
+)
+def test_glm_decision_consistency_recovery_is_exact_to_model_ids(
+    tmp_path,
+    model,
+    recovered,
+):
+    backend = _TargetLedgerGlmPlanJudgeBackend(
+        cardinality_attempt=1,
+        decision_mismatch_after_ledger=True,
+        model=model,
+        # Keep Assay response repair on so only the model-id gate differs.
+        supports_review_evidence_anchors=True,
+    )
+
+    verdict = review(
+        _PLAN_ARTIFACT,
+        load("plan_judge"),
+        backend=backend,
+        corpus=Corpus(tmp_path / "corpus"),
+        context=_plan_target_ledger_context(),
+        response_retry_budget=2,
+    )
+
+    assert "CRUCIBLE MATERIAL-PRIOR TARGET REPAIR" in (
+        backend.invocations[2].system
+    )
+    if recovered:
+        assert verdict.decision == "pass"
+        assert len(backend.invocations) == 4
+        assert "CRUCIBLE BOUNDED DECISION-CONSISTENCY RECOVERY" in (
+            backend.invocations[3].system
+        )
+    else:
+        assert verdict.decision != "pass"
+        assert len(backend.invocations) == 3
+        assert all(
+            "CRUCIBLE BOUNDED DECISION-CONSISTENCY RECOVERY"
+            not in invocation.system
+            for invocation in backend.invocations
+        )
+
+
+@pytest.mark.parametrize("model", _GLM_5_3_MODEL_IDS)
 def test_glm_plan_final_sequence_recovers_only_decision_scalar_after_closure(
     tmp_path,
+    model,
 ):
     """Reproduce JSON failure -> length -> cardinality -> scalar mismatch."""
 
@@ -5050,6 +5178,7 @@ def test_glm_plan_final_sequence_recovers_only_decision_scalar_after_closure(
         cardinality_attempt=2,
         output_length_attempt=1,
         decision_mismatch_after_ledger=True,
+        model=model,
     )
 
     verdict = review(
