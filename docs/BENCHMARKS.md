@@ -144,6 +144,10 @@ fails only deterministic checks gets one guarded correction call (see
 [Plan](workflows/plan.md)), paid from a per-draft share of 2.5% of the
 planning budget (1 USD per draft at a 100 USD task) taken from the
 synthesis-review share; DeepSWE allows its planner role two calls per draft.
+A synthesis that fails only deterministic checks gets the same one correction,
+paid from what is left of the synthesis-review share; in DeepSWE it uses a
+planner call a draft left unused, and when none is left the ledger denies it
+and planning ends `budget_exhausted`.
 DeepSWE also retains its 50%
 implementation/verifier reserve and 10% contingency. Adapter-specific spending
 and settlement limits still apply; the split is not a guarantee that an

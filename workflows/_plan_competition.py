@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterator, Mapping
 from assay import (
     BackendExecutionEvent,
     BackendExecutionTrace,
+    BudgetExhausted,
     ContentHash,
     ExecutionCompleteness,
     ExternalCancellation,
@@ -122,6 +123,13 @@ _CORRECTION_GUIDANCE = (
     "tier, slice, slice id or depends_on beyond this policy, and the findings "
     "it lists are Crucible's deterministic findings, given as data."
 )
+
+# The same guidance for the one guarded correction of a Judge synthesis,
+# which the planner route did not write.
+_SYNTHESIS_CORRECTION_GUIDANCE = _CORRECTION_GUIDANCE.replace(
+    "of your own earlier plan", "of an earlier plan", 1
+)
+assert _SYNTHESIS_CORRECTION_GUIDANCE != _CORRECTION_GUIDANCE
 
 
 def _competition_shares(planner_count: int, corrections: int) -> dict[str, float]:
@@ -776,12 +784,19 @@ def run_plan_competition(
 
     ``max_draft_corrections`` (0 or 1) allows one guarded correction per
     planner draft whose every blocking finding comes from the candidate
-    validator or Assay's pre-review gates; a Judge synthesis is never
-    corrected. The correction is one no-tools call on a fresh exclusive lease
-    of the planner route, sent the planner system prompt, the draft's own
-    canonical plan and its own findings with their suggested actions. Assay's
-    correction guard checks the reply, and a new fixed-candidate review then
-    checks the corrected draft whole. A guard rejection, an unreadable reply
+    validator or Assay's pre-review gates. A synthesis whose fixed-candidate
+    review Assay rejected only by those deterministic gates gets the same one
+    guarded correction, on a fresh no-tools lease of the planner route. That
+    correction is capped as a draft correction and paid from what is left of
+    the synthesis-review share, each call capped at what that share has
+    left; the corrected synthesis gets a new fixed-candidate
+    review whole. A synthesis rejected before any reviewer call keeps that
+    rejection's status. A draft's correction is one no-tools call on a fresh
+    exclusive lease of the planner route, sent the planner system prompt, the
+    draft's own canonical plan and its own findings with their suggested
+    actions. Assay's correction guard checks the reply, and a new
+    fixed-candidate review then checks the corrected draft whole. A guard
+    rejection, an unreadable reply
     or a second failure ends that draft. The call is paid from a per-draft
     share fixed before drafting and carved from the synthesis-review share:
     an overrun ends that draft only, while incomplete accounting stops the
@@ -1239,6 +1254,10 @@ def run_plan_competition(
         findings: tuple[Finding, ...],
         record: dict[str, Any],
         row: dict[str, Any],
+        *,
+        share_left: float | None = None,
+        guidance: str = _CORRECTION_GUIDANCE,
+        typed_budget_denial: bool = False,
     ) -> tuple[Any, Callable[[Any], tuple[Finding, ...]], str] | str | None:
         """Run one draft's guarded correction.
 
@@ -1246,6 +1265,10 @@ def run_plan_competition(
         verdict's ref, ``None`` when the draft ends here, or the reason the
         whole competition stops. No call is made when the findings grant the
         guard nothing to change.
+
+        A synthesis's correction passes the USD its phase has left
+        (``share_left``), its own guidance, and ``typed_budget_denial`` so a
+        typed budget denial of the call reads ``budget_exhausted``.
         """
 
         def listed(chosen: tuple[Finding, ...]) -> list[dict[str, str]]:
@@ -1276,14 +1299,16 @@ def run_plan_competition(
             entry["status"] = "no_grant"
             return None
         cap = remaining(_DRAFT_CORRECTION_SHARE)
+        if share_left is not None:
+            cap = min(cap, share_left)
         if cap <= 0:
             entry["status"] = "budget_exhausted"
             return None
         policy = spec.plan_policy or PlanPolicy()
-        guidance = plan_workflow.compose_planner_guidance(
+        composed = plan_workflow.compose_planner_guidance(
             "\n\n".join(
                 text.strip()
-                for text in (policy.planner_guidance, _CORRECTION_GUIDANCE)
+                for text in (policy.planner_guidance, guidance)
                 if text is not None and text.strip()
             )
         )
@@ -1296,7 +1321,7 @@ def run_plan_competition(
                     before,
                     findings,
                     backend=planner,
-                    policy=replace(policy, planner_guidance=guidance),
+                    policy=replace(policy, planner_guidance=composed),
                 )
                 if cancelled():
                     # Seen after the lease opened: no call is sent or counted
@@ -1354,7 +1379,15 @@ def run_plan_competition(
             raise
         try:
             ended = _correction_after_call(
-                candidate_id, before, findings, record, entry, result, cap, sent
+                candidate_id,
+                before,
+                findings,
+                record,
+                entry,
+                result,
+                cap,
+                sent,
+                typed_budget_denial,
             )
         except Exception:
             # Handling the reply raised: whatever end was already written,
@@ -1375,6 +1408,7 @@ def run_plan_competition(
         result: Any,
         cap: float,
         sent: tuple[Finding, ...],
+        typed_budget_denial: bool,
     ) -> tuple[Any, Callable[[Any], tuple[Finding, ...]], str] | str | None:
         entry["cost_usd"] = result.usage.cost_usd
         if not complete(result.completeness) or not receipts_complete():
@@ -1384,7 +1418,11 @@ def run_plan_competition(
             entry["status"] = "budget_exhausted"
             return None
         if result.error is not None:
-            entry["status"] = "no_reply"
+            entry["status"] = (
+                "budget_exhausted"
+                if typed_budget_denial and isinstance(result.error, BudgetExhausted)
+                else "no_reply"
+            )
             return None
         entry["reply_ref"] = str(
             corpus.put_artifact(
@@ -1458,6 +1496,99 @@ def run_plan_competition(
             # Counted once the reply's handling is complete.
             report["corrections_admitted"] += 1
         return after, noted, first_gate
+
+    def synthesis_stop(
+        outcome: PlanOutcome, cap: float, before: int
+    ) -> tuple[str, str] | None:
+        # A review that made no call (a deterministic gate rejected the plan
+        # first) has no execution evidence to lack.
+        if cancelled():
+            return "cancelled", "cancelled during synthesis review"
+        if (
+            (len(calls) > before and not complete(outcome.execution_completeness))
+            or not receipts_complete()
+            or outcome.cost_usd > cap + 1e-12
+        ):
+            return (
+                "budget_exhausted",
+                "synthesis review exceeded its evidence or budget allowance",
+            )
+        return None
+
+    def correct_synthesis(
+        outcome: PlanOutcome, phase_left: Callable[[], float]
+    ) -> tuple[PlanOutcome | None, tuple[str, str] | None]:
+        """The one guarded correction of a gate-rejected synthesis and its
+        whole recheck: the outcome that stands, and a stop when one fired."""
+
+        row = report["synthesis"]
+        try:
+            corrected = correct_draft(
+                "synthesis",
+                outcome.candidate_dag,
+                gate_rejections["synthesis"],
+                {},
+                row,
+                share_left=phase_left(),
+                guidance=_SYNTHESIS_CORRECTION_GUIDANCE,
+                typed_budget_denial=True,
+            )
+        except _CompetitionCancelled:
+            raise _CompetitionCancelled(
+                "cancelled before the synthesis correction call"
+            ) from None
+        save_progress()
+        entry = row["correction"]
+        if isinstance(corrected, str):
+            # correct_draft's own reason names a draft.
+            return None, (
+                "budget_accounting_incomplete",
+                "the synthesis correction lacks complete execution evidence",
+            )
+        if cancelled():
+            return None, ("cancelled", "cancelled during the synthesis correction")
+        if corrected is None:
+            if entry["status"] == "budget_exhausted":
+                return None, (
+                    "budget_exhausted",
+                    "no budget allowance left for the synthesis correction"
+                    if entry["cost_usd"] == 0
+                    else "the synthesis correction exceeded its budget allowance",
+                )
+            return (
+                replace(
+                    outcome,
+                    reason=f"{outcome.reason}; its correction ended {entry['status']}",
+                ),
+                None,
+            )
+        dag, notes, first_gate = corrected
+        cap = phase_left()
+        if cap <= 0:
+            return None, (
+                "budget_exhausted",
+                "no budget allowance left to review the corrected synthesis",
+            )
+        before = len(calls)
+        rechecked = review_candidate("synthesis_corrected", dag, cap, notes, first_gate)
+        # Updated, not replaced: the correction entry stays on the record.
+        row.update(
+            status=rechecked.status,
+            accepted=rechecked.accepted,
+            candidate_ref=str(rechecked.candidate_ref or ""),
+            verdict_refs=[
+                str(ref)
+                for ref in rechecked.spec.verdict_refs[len(spec.verdict_refs) :]
+            ],
+            **_repair_fields(
+                [
+                    *candidate_repairs["synthesis"],
+                    *candidate_repairs["synthesis_corrected"],
+                ]
+            ),
+        )
+        save_progress()
+        return rechecked, synthesis_stop(rechecked, cap, before)
 
     try:
         snapshot_root = create_plan_source_snapshot(
@@ -1791,8 +1922,31 @@ def run_plan_competition(
                             selection.mode == "synthesize"
                             and selection.candidate_dag is not None
                         ):
+                            # The synthesis's reviews and its correction are
+                            # all paid from the synthesis-review share.
+                            synthesis_usd = budget_usd * shares["synthesis_review"]
+                            phase_start = len(calls)
+
+                            def phase_left(
+                                start: int = phase_start,
+                                share_usd: float = synthesis_usd,
+                            ) -> float:
+                                return max(
+                                    0.0,
+                                    min(
+                                        share_usd
+                                        - math.fsum(
+                                            call[0].cost_usd
+                                            for call in calls[start:]
+                                        ),
+                                        budget_usd
+                                        - math.fsum(call[0].cost_usd for call in calls),
+                                    ),
+                                )
+
                             cap = remaining(shares["synthesis_review"])
                             if cap > 0 and not cancelled():
+                                before = len(calls)
                                 winner = review_candidate(
                                     "synthesis", selection.candidate_dag, cap
                                 )
@@ -1810,22 +1964,20 @@ def run_plan_competition(
                                         candidate_repairs["synthesis"]
                                     ),
                                 }
-                                if cancelled():
-                                    status, reason, winner = (
-                                        "cancelled",
-                                        "cancelled during synthesis review",
-                                        None,
-                                    )
-                                elif (
-                                    not complete(winner.execution_completeness)
-                                    or not receipts_complete()
-                                    or winner.cost_usd > cap + 1e-12
+                                stop = synthesis_stop(winner, cap, before)
+                                # At most one correction, only of a plan that
+                                # a deterministic gate alone rejected.
+                                if (
+                                    stop is None
+                                    and max_draft_corrections
+                                    and "synthesis" in gate_rejections
+                                    and winner.candidate_dag is not None
                                 ):
-                                    status, reason, winner = (
-                                        "budget_exhausted",
-                                        "synthesis review exceeded its evidence or budget allowance",
-                                        None,
+                                    winner, stop = correct_synthesis(
+                                        winner, phase_left
                                     )
+                                if stop is not None:
+                                    (status, reason), winner = stop, None
                         else:
                             reason = "comparison selected no acceptable plan"
                 elif not source_unchanged():
