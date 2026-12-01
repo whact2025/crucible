@@ -7,9 +7,10 @@ Draft tools share this read-only copy, never the live checkout or its Corpus.
 The caller still validates source identity and every selected DAG against the
 original project. Copies retain exact bytes and executable/read permissions;
 write permissions are removed. A path that is a symbolic link or a directory
-(a submodule entry) is left out without being followed or read. Capture fails
-closed on hard links, other special files, races, and the existing two-MiB
-source-file bound, with a 128-MiB/20,000-file total bound.
+(a submodule entry) is left out without being followed or read, and so is a
+regular file over the existing two-MiB source-file bound, recorded with its
+size and never partially copied. Capture fails closed on hard links, other
+special files and races, with a 128-MiB/20,000-file total bound.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import stat
 import subprocess
 import time
 
+from crucible.common import read_only_sources
 from crucible.common.read_only_sources import (
     _DENIED_COMPONENTS,
     _read_file,
@@ -40,6 +42,7 @@ _MAX_FILES = 20_000
 _MAX_LIST_BYTES = 8 * 1024 * 1024
 _MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
 _DENIED = _DENIED_COMPONENTS | {".crucible", ".agents"}
+_OVER_FILE_LIMIT = "over_file_byte_limit"
 
 
 class PlanSourceSnapshotError(ValueError):
@@ -108,10 +111,21 @@ def _source_paths(root: Path, excluded: tuple[PurePosixPath, ...]) -> tuple[str,
     return tuple(selected)
 
 
-def _left_out(info: os.stat_result) -> int | None:
-    """Return the file type of a path the snapshot leaves out, else ``None``."""
+def _left_out(info: os.stat_result) -> tuple[int | str, int | None] | None:
+    """Return the record of a path the snapshot leaves out, else ``None``.
+
+    A link or directory records its file type alone. An unaliased regular
+    file over the shared whole-file bound records that kind and its size; it
+    is never read. A hard link of any size stays refused by ``_identity``.
+    """
     if stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
-        return stat.S_IFMT(info.st_mode)
+        return stat.S_IFMT(info.st_mode), None
+    if (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and info.st_size > read_only_sources.MAX_FILE_BYTES
+    ):
+        return _OVER_FILE_LIMIT, info.st_size
     return None
 
 
@@ -169,10 +183,11 @@ def create_plan_source_snapshot(
     output.mkdir(mode=0o700)
     try:
         copied = {}
-        # A symbolic link or a directory (a submodule entry) is decided once,
-        # from lstat, and never followed or read. The Git inventory itself is
-        # unfiltered, so its re-check below compares like with like.
-        left_out: dict[str, int] = {}
+        # A symbolic link, a directory (a submodule entry) or a regular file
+        # over the whole-file bound is decided once, from lstat, and never
+        # followed or read. The Git inventory itself is unfiltered, so its
+        # re-check below compares like with like.
+        left_out: dict[str, tuple[int | str, int | None]] = {}
         total_bytes = 0
         for relative in paths:
             original = root / relative
@@ -182,7 +197,16 @@ def create_plan_source_snapshot(
                 left_out[relative] = kind
                 continue
             before = _identity(first)
-            blob = _read_file(root, relative, None)
+            try:
+                blob = _read_file(root, relative, None)
+            except SourceReferenceError:
+                # A file that grew over the bound after lstat is a race.
+                current = original.lstat()
+                if _left_out(current) is not None or _identity(current) != before:
+                    raise PlanSourceSnapshotError(
+                        "source changed during snapshot capture"
+                    ) from None
+                raise
             second = original.lstat()
             if _left_out(second) is not None or _identity(second) != before:
                 raise PlanSourceSnapshotError("source changed during snapshot capture")

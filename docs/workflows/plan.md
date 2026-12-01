@@ -26,11 +26,12 @@ workflow-owned; under Architect each competing planner has its own ledger.
 The default is three concurrent planners. Each receives the same goal and a
 separate backend, tools, conversation, and debug directory. Source tools read
 one frozen copy of the project's tracked and nonignored untracked files;
-symbolic links and submodule entries are left out without being followed, and
+symbolic links and submodule entries are left out without being followed, a
+file over two MiB is left out unread, and
 Corpus state, sibling proposals, instructions, secrets, and control files are
 excluded by the existing source policy. Snapshot capture preserves current
-source bytes and modes, including local edits, with limits of two MiB per
-file, 128 MiB total, and 20,000 files. Read-only citations must match admitted
+source bytes and modes, including local edits, with limits of 128 MiB total
+and 20,000 files. Read-only citations must match admitted
 snapshot bytes and are independently checked against the original project.
 
 Each draft receives one fixed-candidate adjudication. A malformed draft,
