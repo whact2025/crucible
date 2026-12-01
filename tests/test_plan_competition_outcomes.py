@@ -1060,8 +1060,9 @@ def test_statuses_after_an_answered_comparison_are_decided_before_the_rule(
         *(label for label in REVIEW_CALLS if label != "plan_2_judge"),
         "comparison",
     ]
-    # A synthesis the deterministic gate refuses before any reviewer call.
-    assert (gate_refused.status, gate_refused.calls) == ("budget_exhausted", reviewed)
+    # A synthesis the deterministic gate refuses before any reviewer call
+    # keeps that refusal's status: no review evidence was missing.
+    assert (gate_refused.status, gate_refused.calls) == ("validate_blocked", reviewed)
     assert (judge_lost.status, judge_lost.terminal_class, judge_lost.calls) == (
         "judge_infrastructure_failure",
         "inconclusive",
