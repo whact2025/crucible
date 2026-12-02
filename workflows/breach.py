@@ -193,6 +193,7 @@ from ._write_root_guard import (
     WRITE_ROOT_REFUSAL_ERROR_KIND,
     host_route_write_root_refusal,
 )
+from ._writer_epoch import inspect_writer_epoch_family
 
 logger = logging.getLogger(__name__)
 
@@ -8612,6 +8613,29 @@ def _enforce_observation_gate(
     )
 
 
+def _settle_admitted_writer_epoch_family(transaction: MutationTransaction) -> None:
+    """Normalize a mixed writer-epoch family when Breach joins it.
+
+    A nested Breach transaction is begun as a pristine never-armed member
+    under a parent family whose root may already carry a quiesced generation
+    (for example a deferred slice journal). Until a gate or writer arm, that
+    family is ``partial`` and every journal frontier refuses it, including
+    the late scope-escape check and the rollback. A synchronous no-process
+    arm and quiesce settles it before any provider or gate runs. The arm
+    authenticates the quiesced root certificate and pristine additions, so a
+    family with an armed member still raises ``WriterEpochBlockedError``.
+    """
+
+    members = live_writer_epoch_family(transaction)
+    if inspect_writer_epoch_family(members).state != "partial":
+        return
+    _build_verify._settle_no_process_writer_epoch(
+        members,
+        phase="breach_transaction_admission",
+        succeeded=True,
+    )
+
+
 # ----------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------
@@ -9157,6 +9181,7 @@ def _main(
         # Register durable rollback before the first mutating model call.
         # SIGKILL/OOM leaves the journal for the next lock holder's reaper.
         rollback_stack.callback(_restore_if_active)
+        _settle_admitted_writer_epoch_family(transaction)
         gate_sequence = 1
 
         def _guarded_gate(label: str, operation):
