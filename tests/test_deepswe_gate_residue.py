@@ -173,6 +173,48 @@ def _inherit_untracked_directories(checkout: Path) -> None:
     (checkout / _INHERITED_EMPTY_DIRECTORY).mkdir()
 
 
+# Ignored dependency directories the image brought along.  The guarded one
+# holds an untracked attribute-policy file, which every mutation journal
+# snapshots, so the journal keeps that ignored root inside its directory
+# authority and guards every directory below it.  The opaque one holds none
+# and stays outside that authority.
+_GUARDED_IGNORED_ROOT = "vendor-deps"
+_OPAQUE_IGNORED_ROOT = "opaque-deps"
+
+
+def _inherit_ignored_dependency_roots(checkout: Path) -> None:
+    info = checkout / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    with open(info / "exclude", "a", encoding="utf-8") as exclude:
+        exclude.write(f"{_GUARDED_IGNORED_ROOT}/\n{_OPAQUE_IGNORED_ROOT}/\n")
+    for root, attributes in (
+        (_GUARDED_IGNORED_ROOT, True),
+        (_OPAQUE_IGNORED_ROOT, False),
+    ):
+        package = checkout / root / "store" / "pkg-a"
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+        if attributes:
+            (package / ".gitattributes").write_text(
+                "* text=auto\n",
+                encoding="utf-8",
+            )
+        # A linked dependency entry, as package managers lay them out.
+        (checkout / root / "pkg-a").symlink_to("store/pkg-a")
+
+
+# What a gate run can add below those inherited roots.
+_BELOW_IGNORED_ROOTS = {
+    "directory_below_a_guarded_ignored_root": _GateResidue(
+        files=((f"{_GUARDED_IGNORED_ROOT}/.cache/tool/k.json", "{}\n"),),
+        recorded=f"{_GUARDED_IGNORED_ROOT}/.cache",
+    ),
+    "directory_below_an_opaque_ignored_root": _GateResidue(
+        files=((f"{_OPAQUE_IGNORED_ROOT}/.cache/tool/k.json", "{}\n"),),
+    ),
+}
+
+
 def _exception_chain(error: BaseException) -> str:
     """Render an error with its causes and contexts, as a CI log shows it."""
 
@@ -473,6 +515,44 @@ def test_preflight_does_not_record_what_changes_inside_an_inherited_path(
         item.gate_created_paths for item in preflight.receipts[0].workspaces
     ] == [("gate-created.lock",), ("gate-created.lock",)]
     # All of it is restored all the same.
+    preflight.assert_restored()
+
+
+def test_preflight_records_a_directory_added_below_a_guarded_ignored_root(
+    tmp_path: Path,
+    monkeypatch,
+):
+    preflight = _Preflight(
+        tmp_path,
+        monkeypatch,
+        inherit=_inherit_ignored_dependency_roots,
+    )
+    # Only the root holding an attribute-policy file is guarded and walked;
+    # a linked entry is listed as nothing and never followed.
+    residue = baseline_preflight._preflight_gate_residue(preflight.candidate)
+    assert residue[1] == {_GUARDED_IGNORED_ROOT, _OPAQUE_IGNORED_ROOT}
+    assert residue[2] == {_GUARDED_IGNORED_ROOT}
+    assert residue[3] == {
+        f"{_GUARDED_IGNORED_ROOT}/store",
+        f"{_GUARDED_IGNORED_ROOT}/store/pkg-a",
+    }
+
+    def _gate(workspace: Path) -> None:
+        for kind in _BELOW_IGNORED_ROOTS.values():
+            kind.create(workspace)
+
+    outcome = preflight.run(_gate)
+
+    assert outcome.classification == "success"
+    # The topmost new directory below the guarded root, and nothing below
+    # the opaque root, which a slice gate accepts.
+    recorded = _BELOW_IGNORED_ROOTS[
+        "directory_below_a_guarded_ignored_root"
+    ].recorded
+    assert [
+        item.gate_created_paths for item in preflight.receipts[0].workspaces
+    ] == [(recorded,), (recorded,)]
+    assert dv.gate_created_paths_evidence((recorded,)) is not None
     preflight.assert_restored()
 
 
@@ -1079,6 +1159,117 @@ def test_slice_gate_through_the_verifier_charges_only_unrecorded_gate_paths(
     assert _retained_scope_escapes(tmp_path) == (created,)
     assert repo.joinpath("target.py").read_text(encoding="utf-8") == "value = 1\n"
     assert not repo.joinpath(created).exists()
+
+
+@pytest.mark.parametrize(
+    ("created", "recorded"),
+    [
+        # The directory the clean checkout's gate run created, recorded.
+        (".cache", True),
+        # The same directory without the record.
+        (".cache", False),
+        # A recorded checkout, and a directory its clean gate run did not
+        # create.
+        ("gate-out", True),
+    ],
+)
+def test_slice_gate_through_the_verifier_below_a_guarded_ignored_root(
+    tmp_path: Path,
+    monkeypatch,
+    created: str,
+    recorded: bool,
+):
+    record = _BELOW_IGNORED_ROOTS["directory_below_a_guarded_ignored_root"]
+    directory = f"{_GUARDED_IGNORED_ROOT}/{created}"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(dv, "run_contained_docker_exec", _bash_on(repo))
+    metadata: dict[str, object] = {
+        "container_id": "candidate-container",
+        "language": "python",
+        "dev_verify_command": (
+            f"cd /app && mkdir -p {directory}/tool "
+            f"&& printf '{{}}\\n' > {directory}/tool/k.json "
+            "&& printf '1 passed in 0.01s\\n'"
+        ),
+    }
+    if recorded:
+        metadata[dv.GATE_CREATED_PATHS_KEY] = dv.gate_created_paths_evidence(
+            (record.recorded,)
+        )
+    gate_runs: list[tuple[int, dict]] = []
+
+    def _gate(_repo: Path) -> None:
+        stdout = io.StringIO()
+        rc = dv.main(
+            stdin=io.StringIO(
+                json.dumps(
+                    {
+                        "parameters": {
+                            "role": "dev_verify",
+                            "deepswe_metadata": metadata,
+                        },
+                    }
+                )
+            ),
+            stdout=stdout,
+        )
+        gate_runs.append((rc, json.loads(stdout.getvalue())))
+
+    if recorded and directory == record.recorded:
+        # The verifier removes the recorded root after the gate run, so the
+        # slice journal sees the topology it captured and the slice passes.
+        assert _slice_classification(
+            tmp_path,
+            monkeypatch,
+            _gate,
+            inherit=_inherit_ignored_dependency_roots,
+        ) == "success"
+        assert [gate_rc for gate_rc, _payload in gate_runs] == [0]
+        values = gate_runs[0][1]["values"]
+        assert values["dev_verify_gate_created_paths_removed"] == 1.0
+        assert not repo.joinpath(directory).exists()
+        assert repo.joinpath(
+            _GUARDED_IGNORED_ROOT, "store", "pkg-a", "index.js"
+        ).is_file()
+        assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+            "value = 2\n"
+        )
+        return
+
+    # Anything else the gate run adds there is charged as it is without a
+    # record: the journal refuses the changed topology.
+    held_before = _held_by_the_journal()
+    with pytest.raises(
+        (MutationJournalError, ProviderSettlementCleanupError)
+    ) as caught:
+        _slice_classification(
+            tmp_path,
+            monkeypatch,
+            _gate,
+            inherit=_inherit_ignored_dependency_roots,
+        )
+    refusal = _exception_chain(caught.value)
+    assert [gate_rc for gate_rc, _payload in gate_runs] == [0]
+    # The verifier removed nothing: the record names no such directory.
+    assert gate_runs[0][1]["values"].get(
+        "dev_verify_gate_created_paths_removed", 0.0
+    ) == 0.0
+    if isinstance(caught.value, ProviderSettlementCleanupError):
+        owner = caught.value.owner
+        assert not owner.cleanup_complete
+        shutil.rmtree(repo / directory)
+        caught.value.retry_cleanup()
+        assert owner.cleanup_complete
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == "value = 1\n"
+    assert _newly_held_by_the_journal(held_before) == (
+        frozenset(),
+        frozenset(),
+        frozenset(),
+    )
+    assert (
+        "changed guarded worktree directory topology or modes: "
+        f"[{directory!r}, {directory + '/tool'!r}]"
+    ) in refusal
 
 
 # ---------- the record reaches the task summary and the cascade gate ----------
