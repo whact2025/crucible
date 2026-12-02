@@ -137,17 +137,23 @@ and counts in validation verdicts differ from earlier runs, and a scope finding
 now names the offending path in its targets.
 
 Competition receives at most 40% of the task budget for drafts, reviews,
-comparison, draft corrections and synthesis gates combined. For a $20 task,
-that is at most $8 across planning roles, further bounded by remaining funds
-and the development ledger. The total task allowance stays $20. A draft that
-fails only deterministic checks gets one guarded correction call (see
+comparison, draft corrections, synthesis gates and plan revisions combined.
+For a $20 task, that is at most $8 across planning roles, further bounded by
+remaining funds and the development ledger. The total task allowance stays
+$20. A draft that fails only deterministic checks gets one guarded correction
+call (see
 [Plan](workflows/plan.md)), paid from a per-draft share of 2.5% of the
 planning budget (1 USD per draft at a 100 USD task) taken from the
-synthesis-review share; DeepSWE allows its planner role two calls per draft.
-A synthesis that fails only deterministic checks gets the same one correction,
-paid from what is left of the synthesis-review share; in DeepSWE it uses a
-planner call a draft left unused, and when none is left the ledger denies it
-and planning ends `budget_exhausted`.
+synthesis-review share; DeepSWE allows its planner role three calls per
+draft and one more (a draft, its correction, its revision; the synthesis
+correction). A synthesis that fails only deterministic checks gets the same one
+correction, paid from what is left of the synthesis-review share; DeepSWE
+reserves a planner call for it, and when the development ledger denies it
+anyway, planning ends `budget_exhausted`. When the reviewers sent every plan
+back, one plan revision and its fresh review (see [Plan](workflows/plan.md))
+are paid from what the synthesis-review share has left after the comparison;
+DeepSWE's Critic and Judge call ceilings cover the revised reviews, and with
+more than one planner their wall-clock ceilings are 3,600 s.
 DeepSWE also retains its 50%
 implementation/verifier reserve and 10% contingency. Adapter-specific spending
 and settlement limits still apply; the split is not a guarantee that an

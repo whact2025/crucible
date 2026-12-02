@@ -34,7 +34,8 @@ source bytes and modes, including local edits, with limits of 128 MiB total
 and 20,000 files. Read-only citations must match admitted
 snapshot bytes and are independently checked against the original project.
 
-Each draft receives one fixed-candidate adjudication. A malformed draft,
+Each draft receives one fixed-candidate adjudication; a draft or merged plan
+revised at the end (below) receives one more. A malformed draft,
 including one with a scope path that is empty after canonicalization, or a
 deterministically invalid draft stays diagnostic; valid siblings can continue.
 
@@ -85,14 +86,18 @@ default, see below), 2.5% per draft is reserved for that draft's one
 correction and taken from the synthesis-review share, which keeps the rest
 (22.5% with three planners); the shares still sum to the whole budget and are
 fixed before drafting. `budget_shares` in `plan_competition.json` then records
-`draft_correction_each` and the total `draft_corrections`. Unused shares are not additional spending
+`draft_correction_each` and the total `draft_corrections`. A revision after
+the comparison is paid from what the synthesis-review share has left after the
+comparison. Unused shares are not additional spending
 authority. Failed and discarded attempts count toward the same total. Provider
 limits can be post-hoc: these are disjoint workflow allowances, not a provider
 hard-stop guarantee. An overrun, missing pricing, or incomplete execution
 evidence stops later calls and approval, except an overrun of a draft
 correction, which ends that draft only; an overrun of a synthesis correction
-ends the competition `budget_exhausted`. Cancellation closes and joins leases
-before a terminal is published. The configured route/model/effort is preserved.
+ends the competition `budget_exhausted`; an overrun of a plan revision or of
+its review ends the competition `budget_exhausted`. Cancellation closes and
+joins leases before a terminal is published. The configured
+route/model/effort is preserved.
 
 A draft whose every blocking finding comes from the candidate validator or
 Assay's pre-review gates gets one guarded correction. A draft is eligible by
@@ -208,7 +213,10 @@ declared before its correction, is noted on every route; on a route without
 the draft opt-in that is its only intent note. Plain `plan` and `architect`
 runs and SWE-bench and DeepSWE competitions with more than one planner can
 make up to one paid call more per draft unless the allowance is 0 (SWE-bench
-and DeepSWE have no switch for it).
+and DeepSWE have no switch for it). When no plan was accepted, such a
+competition can also make one revision call and one review per sent-back
+draft, or one revision call and one review for the merged plan (see the plan
+revision below).
 
 A Judge synthesis whose fixed-candidate review was rejected only by those
 deterministic gates, before any reviewer call, gets the same one guarded
@@ -226,12 +234,97 @@ correction that ends `budget_exhausted` ends the competition
 `budget_accounting_incomplete`; on the synthesis a typed budget denial of the
 call reads `budget_exhausted`, not `no_reply`. `no_grant`, `guard_rejected`,
 `invalid_reply` and `no_reply` keep the rejection's status, with a reason that
-names how the correction ended. There is never a second correction.
+names how the correction ended, unless a plan revision after it (below) is
+accepted; a revision that publishes nothing adds how it ended to that reason.
+There is never a second correction.
+
+A competition that would otherwise end with no plan because the reviewers sent
+every plan back gets a plan revision: the planner route revises a sent-back
+plan once, and the revised plan gets a whole fresh fixed-candidate review. It
+runs only after the comparison call was made and no typed stop fired. When the
+merged plan's review (of the corrected plan, when it was corrected) ended
+`candidate_revision_required`, the merged plan is revised. Otherwise, when no
+draft was accepted and a ruling ended the run (the comparison answered, or
+every compared draft was refused, and a merged plan, if one was reviewed, was
+rejected by its reviewers or a deterministic gate), the drafts whose review
+ended `candidate_revision_required` are revised one after another, lightest
+findings first, until a revised draft is accepted. A draft's weight is the sum
+of the plan policy's Judge veto severity weights over the findings of its last
+Critic and Judge verdicts, a severity the policy does not weigh counting 1.0;
+a tie keeps the order of the requests. No revision
+runs for a sent-back draft beside an accepted one, after a typed stop, or when
+a lost call names the run, and a merged plan whose revision fails does not
+pass on to the drafts. A revision is one call without tools on a fresh
+exclusive text lease of the planner route, labelled `<id>_revision`
+(`synthesis_revision`, `plan_<n>_revision`). Through the same prompt renderer
+as a correction it is sent the canonical plan the reviewers saw and every
+finding of that plan's last Critic and Judge verdicts, the Critic's first, all
+under the renderer's Critic findings header; its guidance frames the plan and
+the findings as data and allows any change to tiers, slices and dependencies
+that a finding requires. No call is made when those verdicts hold no finding.
+The revised plan is reviewed as a new fixed candidate, `<id>_revised`: fresh
+Critic and Judge sessions that see nothing of the first review or of the
+revision, with no notes, then the full rule set, whose verdict names the
+sent-back candidate under its `pre_revision_candidate` artifact. A revised
+plan is never revised or corrected again, also when a deterministic gate
+rejects it. Each revision call and each revised review is paid from what the
+synthesis-review share has left after the comparison: the call is capped at
+the smaller of a draft's share (the drafts' share divided by the number of
+planners) and that remainder, and the review at the smaller of a
+candidate-review cap and that remainder. A later draft is revised only while
+the remainder is above zero and holds what each earlier revision cost (its
+call and its review); otherwise it and the drafts after it are recorded
+`skipped`, and the reason gives the remainder or says that nothing is left.
+An accepted revised plan is
+published with the reason "independent plans compared; a revised candidate
+passed all gates"; a revised draft is published as the selected candidate
+without a second comparison. A revised merged plan that its reviewers or a
+gate refuse again gives the run its own status, with "(after the synthesis's
+one revision)" appended to its reason. When no revised draft is accepted, the
+run keeps the status it had, and "; revisions ended: " with how each draft's
+revision ended is appended to its reason. A revision that ends with no review
+(no finding to send, no budget left, a missing, unreadable or unchanged reply,
+or a typed budget denial) keeps the sent-back plan's ruling and names how it
+ended in the reason. Three rules differ from the synthesis correction. A typed
+budget denial of the revision call reads `budget_exhausted` on the entry and
+keeps the ruling; it does not end the competition `budget_exhausted`. A
+revised plan's review that ends without a ruling (a lost or inconclusive
+Critic or Judge, or the review's own budget stop) keeps the sent-back plan's
+ruling in both cases; for the merged plan the reason then ends "; its
+revision's review ended" and that review's status. A cancel request ends the
+competition `cancelled` with "cancelled before the plan revision call" when it
+is seen as the revision lease opens or before its call; with "cancelled during
+the plan revision" when it is seen during or right after the call, while its
+reply is handled, or before the review starts, whatever the reply was; with
+"cancelled before constructing another reviewer" when it is seen as a revised
+reviewer's lease opens; and with "cancelled during the revised candidate's
+review" when it is seen during that review. A revision call that raised, or a
+revision call or revised review with incomplete accounting, ends the
+competition `budget_accounting_incomplete`, also when a cancel request was
+seen (the entry then reads `cancelled`). Rows stay one per draft and are
+updated in place: after a revised review, the row's status, acceptance,
+candidate, verdicts, reason, digest and reference repairs are those of the
+revised plan. The row's (or `synthesis`'s) `revision` entry records the
+trigger, the weight, the pre-revision candidate, digest, status, reason,
+verdicts and decisions, the findings sent and any `findings_left_out`, the
+cap, the cost, the reply, the shape before and after, the review's label, cap
+and cost, and the revised review's status and reason. Its `status` is one of
+`skipped`, `no_findings`, `budget_exhausted`, `cancelled`,
+`accounting_incomplete`, `no_reply`, `invalid_reply`, `unchanged`, `revised`
+(while its review runs), `reviewed` and `error`. A top-level `revision` block
+records the trigger, the order, the attempted and skipped ids, the accepted
+id, the remainder at the start and the total cost. A revision is not a
+correction: `budget_shares`, `correction_count` and `corrections_admitted` do
+not change. `run_plan_competition` takes `max_plan_revisions` (0 or 1,
+default 1); with 0 the competition, its shares and its record are as without
+revisions. `plan`, `architect`, SWE-bench and DeepSWE have no switch for it,
+and single-track planning and `--review-candidate` never revise.
 
 A competition that ends without a plan reports why.
 `plan_competition_inconclusive` is kept when a ruling ended the run: the
 comparison reviewer selected nothing, or every draft that came back was
-refused by the decoder, a deterministic gate, or its own reviewers. A Critic
+refused by the decoder, a deterministic gate, or its own reviewers (after its
+revision, when it had one). A Critic
 `reject` is such a refusal even when that draft's Judge gave no verdict. The
 status is also kept when the records do not prove that a lost call ended the
 run, for example when every planner stopped on its turn limit or a content
@@ -243,11 +336,14 @@ returned a draft; `critic_infrastructure_failure`, `critic_protocol_failure`,
 reviewer or the comparison reviewer gave no verdict while a draft had no
 ruling against it; `budget_exhausted` when such a call stopped on its budget
 instead; and `cancelled` when a cancel request arrived before the comparison
-or before the review of a proposed synthesis. A lost draft is not retried, and
-no plan is published in any of these cases. A synthesis rejected by a
-deterministic gate before any reviewer call keeps that rejection's status
+or before the review of a proposed synthesis; a cancel request seen around a
+plan revision, from its lease to the end of its review, also ends the
+competition `cancelled` (see the plan revision above). A lost draft is not
+retried, and no plan is published in any of these cases. A synthesis rejected
+by a deterministic gate before any reviewer call keeps that rejection's status
 (`candidate_validation_rejected`, or `validate_blocked`), not
-`budget_exhausted`.
+`budget_exhausted`, unless a revised draft is then accepted; when none is, the
+reason gains how each revision ended.
 
 These statuses name a lost call only when its backend reported complete usage
 and pricing evidence. A lost call with incomplete usage, which the

@@ -1626,6 +1626,52 @@ def test_architect_keeps_a_judged_refusal_and_plans_again_after_a_lost_run(
         assert run.calls == DRAFT_CALLS
 
 
+SYNTHESIZE = {
+    "mode": "synthesize",
+    "selected_id": None,
+    "selected_digest": None,
+    "synthesized_dag": json.loads(_serialize_tier_dag(harness._dag("combined"))),
+}
+
+
+def test_architect_keeps_the_refusal_when_the_revision_review_is_lost(
+    tmp_path, monkeypatch
+):
+    """A lost reviewer of the revised merged plan leaves the judged refusal."""
+    scenario = dict(
+        faults={
+            # The revision splits the merged plan's slice, so its review runs.
+            "synthesis_revision": _says(json.dumps(harness._split("combined"))),
+            "synthesis_revised_judge": _lost(),
+        },
+        rulings={**_each(JUDGES, "revise"), "synthesis_judge": "revise"},
+        comparison=SYNTHESIZE,
+    )
+    repo = harness._repo(tmp_path)
+    for _attempt in range(2):
+        run = _architect(repo, monkeypatch, **scenario)
+
+        # The merged plan's ruling under exit 2, not the lost call's status.
+        assert (run.exit_code, run.status, run.terminal_class) == (
+            2,
+            "candidate_revision_required",
+            "contract_error",
+        )
+        assert run.failure[:2] == ("architect_planning", "candidate_revision_required")
+        assert run.published is None
+        # One planning in each run: the revision and its review end it.
+        assert run.calls == [
+            *DRAFT_CALLS,
+            *REVIEW_CALLS,
+            "comparison",
+            "synthesis_critic",
+            "synthesis_judge",
+            "synthesis_revision",
+            "synthesis_revised_critic",
+            "synthesis_revised_judge",
+        ]
+
+
 # --- a Claude provider API error inside one draft's call -----------------------
 
 

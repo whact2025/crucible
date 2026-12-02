@@ -84,10 +84,11 @@ flowchart LR
     Final --> Publish[One accepted plan]
 ```
 
-One explicit finite budget covers drafts, candidate reviews, comparison, and
-synthesis review. Disjoint allowances limit new calls; provider enforcement is
-reported honestly as a soft ceiling where applicable. Missing accounting,
-unsettled children, budget overruns, or source changes block acceptance. Retain
+One explicit finite budget covers drafts, candidate reviews, comparison,
+synthesis review, and plan revisions. Disjoint allowances limit new calls;
+provider enforcement is reported honestly as a soft ceiling where applicable.
+Missing accounting, unsettled children, budget overruns, or source changes
+block acceptance. Retain
 all branch evidence and costs, including rejected drafts. Goal approval is the
 interactive design skill's prerequisite, separate from model review decisions.
 The publication owner rechecks the frozen source identity under the Corpus
@@ -103,8 +104,9 @@ competing complete plans. An explicit planner count of one selects the bounded
 single-track path. Diagnostic cost pilots require that explicit choice.
 
 Each benchmark task keeps one total budget. Its competing drafts, candidate
-reviews, comparison, draft corrections and synthesis gates share at most 40% of that task budget,
-further bounded by remaining task funds and any stricter development ledger.
+reviews, comparison, draft corrections, synthesis gates and plan revisions
+share at most 40% of that task budget, further bounded by remaining task funds
+and any stricter development ledger.
 The competition's stage shares divide this planning allowance. DeepSWE retains
 its implementation/verifier reserve and contingency. Source-discovery limits
 apply per planner: each competing draft has its own ledger, so they multiply by

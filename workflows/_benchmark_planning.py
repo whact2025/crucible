@@ -300,7 +300,24 @@ def _competition_proof(
         ):
             raise ValueError("competition report does not contain every independent candidate")
         comparison = report["comparison"]
-        if comparison["mode"] == "select":
+        # A draft revised after the comparison is published without a second
+        # comparison: the revision block, not the comparison, names it.
+        revision = report.get("revision") or {}
+        accepted_id = revision.get("accepted_id")
+        if accepted_id is not None and accepted_id != "synthesis":
+            candidates = [
+                row for row in candidates
+                if row["id"] == report["selected_id"] == accepted_id
+            ]
+            if len(candidates) != 1:
+                raise ValueError("competition report has no unique revised candidate")
+            winner = candidates[0]
+            if (
+                (winner.get("revision") or {}).get("status") != "reviewed"
+                or winner["digest"] != str(hash_record(spec.tier_dag))
+            ):
+                raise ValueError("competition published another revised DAG")
+        elif comparison["mode"] == "select":
             candidates = [
                 row for row in candidates
                 if row["id"] == report["selected_id"] == comparison["selected_id"]

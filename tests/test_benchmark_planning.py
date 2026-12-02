@@ -327,3 +327,96 @@ def test_competition_requires_current_report_and_exact_final_candidate(tmp_path)
         planning.bind_benchmark_planning_policy(
             corpus, valid, planning.BenchmarkPlanningPolicy(planner_count=1),
         )
+
+
+def _revised_draft(report):
+    """No draft was accepted at first; the second, revised, was accepted."""
+
+    for row in report["candidates"]:
+        row.update(accepted=False, status="candidate_revision_required")
+    report["candidates"][1].update(
+        accepted=True, status="accepted", revision={"status": "reviewed"},
+    )
+    report["selected_id"] = "planner-1"
+    report["revision"] = {"trigger": "no_draft_accepted", "accepted_id": "planner-1"}
+    if report["comparison"]["mode"] == "synthesize":
+        report["synthesis"].update(accepted=False, status="candidate_rejected")
+
+
+@pytest.mark.parametrize("mode", ["none", "synthesize"])
+@pytest.mark.parametrize("refusal,message", [
+    (None, None),
+    (
+        lambda r: r["candidates"][1].update(accepted=False, status="candidate_rejected"),
+        {"none": "winner did not pass", "synthesize": "winner did not pass"},
+    ),
+    (
+        lambda r: r.update(selected_id="planner-0"),
+        {"none": "no unique revised candidate", "synthesize": "no unique revised candidate"},
+    ),
+    (
+        lambda r: r["candidates"][1].update(digest="sha256:" + "a" * 64),
+        {"none": "another revised DAG", "synthesize": "another revised DAG"},
+    ),
+    (
+        lambda r: r["candidates"][1]["revision"].update(status="revised"),
+        {"none": "another revised DAG", "synthesize": "another revised DAG"},
+    ),
+    (
+        # Without the revision block the comparison names the winner: none in
+        # mode none, and the rejected merged plan in mode synthesize.
+        lambda r: r["revision"].update(accepted_id=None),
+        {"none": "did not select or synthesize", "synthesize": "winner did not pass"},
+    ),
+], ids=[
+    "accepted", "row_not_accepted", "selected_differs", "digest_differs",
+    "revision_not_reviewed", "no_accepted_id",
+])
+def test_competition_binding_accepts_an_accepted_revised_draft_and_refuses_an_unaccepted_one(
+    tmp_path, mode, refusal, message,
+):
+    corpus, base = _corpus(tmp_path)
+    policy = planning.BenchmarkPlanningPolicy()
+
+    def change(report):
+        _revised_draft(report)
+        if refusal is not None:
+            refusal(report)
+
+    staged = _competition(corpus, base, _stage(corpus, base), policy, mode=mode, change=change)
+    if refusal is None:
+        bound = planning.bind_benchmark_planning_policy(corpus, staged, policy)
+        assert planning.benchmark_plan_matches_policy(corpus, bound, policy)
+        return
+    with pytest.raises(ValueError, match=message[mode]):
+        planning.bind_benchmark_planning_policy(corpus, staged, policy)
+    assert corpus.latest_spec() == base
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "sent_back_again"])
+def test_competition_binding_takes_a_revised_merged_plan_from_the_synthesis_row(
+    tmp_path, accepted,
+):
+    corpus, base = _corpus(tmp_path)
+    policy = planning.BenchmarkPlanningPolicy()
+
+    def change(report):
+        # The merged plan was sent back and revised; its row, updated in
+        # place, describes the revised plan.
+        for row in report["candidates"]:
+            row.update(accepted=False, status="candidate_revision_required")
+        report["synthesis"]["revision"] = {"status": "reviewed"}
+        report["revision"] = {"trigger": "synthesis_sent_back", "accepted_id": "synthesis"}
+        if not accepted:
+            report["synthesis"].update(accepted=False, status="candidate_revision_required")
+
+    staged = _competition(
+        corpus, base, _stage(corpus, base), policy, mode="synthesize", change=change,
+    )
+    if accepted:
+        bound = planning.bind_benchmark_planning_policy(corpus, staged, policy)
+        assert planning.benchmark_plan_matches_policy(corpus, bound, policy)
+        return
+    with pytest.raises(ValueError, match="winner did not pass"):
+        planning.bind_benchmark_planning_policy(corpus, staged, policy)
+    assert corpus.latest_spec() == base
