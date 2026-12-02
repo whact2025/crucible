@@ -851,7 +851,7 @@ def test_deepswe_review_repair_headroom_covers_all_candidates(role):
     assert summary["exhausted_by"] == "call_count"
 
 
-@pytest.mark.parametrize("count,critic_calls,judge_calls", [(3, 21, 28), (8, 45, 58)])
+@pytest.mark.parametrize("count,critic_calls,judge_calls", [(3, 55, 70), (8, 130, 160)])
 def test_deepswe_competition_accounts_for_all_reviews_within_shared_authority(
     count, critic_calls, judge_calls,
 ):
@@ -859,8 +859,9 @@ def test_deepswe_competition_accounts_for_all_reviews_within_shared_authority(
 
     policy = _deepswe_development_budget_policy(12.0, planner_count=count)
     allocations = {item.role: item for item in policy.roles}
-    # Each draft makes one generation call and may get one guarded correction.
-    assert allocations["architect_planner"].max_calls == 2 * count
+    # Each draft makes one generation call and may get one guarded correction;
+    # a synthesis correction adds one and revisions at most n.
+    assert allocations["architect_planner"].max_calls == 3 * count + 1
     assert allocations["architect_critic"].max_calls == critic_calls
     assert allocations["architect_judge"].max_calls == judge_calls
     assert allocations["architect_planner"].max_output_tokens >= 147_456
@@ -887,6 +888,24 @@ def test_deepswe_competition_accounts_for_all_reviews_within_shared_authority(
     assert denied.error is not None
     assert denied.error.kind == "budget_exhausted"
     assert len(critic_raw.invocations) == 1
+
+
+@pytest.mark.parametrize(
+    "count,wall", [(1, 1_800.0), (2, 3_600.0), (3, 3_600.0), (8, 3_600.0)]
+)
+def test_deepswe_competition_review_walls_cover_the_revised_reviews(count, wall):
+    from crucible.workflows.deepswe import _deepswe_development_budget_policy
+
+    allocations = {
+        item.role: item
+        for item in _deepswe_development_budget_policy(
+            12.0, planner_count=count
+        ).roles
+    }
+    # Revised candidates are reviewed after every draft and the comparison.
+    assert allocations["architect_critic"].max_wall_seconds == wall
+    assert allocations["architect_judge"].max_wall_seconds == wall
+    assert allocations["architect_planner"].max_wall_seconds == 3_600.0
 
 
 def test_deepswe_planner_output_boundary_settles_after_final_call():

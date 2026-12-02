@@ -27,7 +27,9 @@ requires fresh review and deterministic validation. See [Plan](plan.md) for
 snapshot isolation, evidence, limits, reserved budget shares and the one
 guarded correction a draft that fails only deterministic checks may get
 (`--max-draft-corrections`, 0 or 1, default 1; single-track planning keeps its
-own correction). All discarded
+own correction). When the reviewers sent every plan back, the planner route
+revises a sent-back plan once and the revised plan gets a whole fresh review
+(see [Plan](plan.md)); Architect has no option for it. All discarded
 attempts and comparison calls consume the same Architect budget as subsequent
 implementation. A positive finite budget is required when multiple planners
 actually run; retained-plan reuse and ordinary solution exact reacceptance do
@@ -108,7 +110,7 @@ exclusions, and the precise invocation scope.
 | `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
 | `--no-reap` | Skill-internal postmortem opt-out: skip exact mutation-journal recovery and lifecycle-ordered retained-state reconciliation at each tier's startup. Default behavior restores dead journals first, then atomically reconciles eligible retained failed state. Forward only when an operator must preserve the crashed intermediate state. |
 | `--persistence-veto-threshold` | Override how many surviving rounds halt the tier. |
-| `--planner-count` | Independent concurrent complete proposals, 1–8; default 3. One finite planning/build budget covers drafting, adversarial review, comparison, synthesis gates, and execution. Reuse and exact reacceptance make no draft calls. |
+| `--planner-count` | Independent concurrent complete proposals, 1–8; default 3. One finite planning/build budget covers drafting, adversarial review, comparison, synthesis gates, plan revisions, and execution. Reuse and exact reacceptance make no draft calls. |
 | `--planner-tool-call-limit` | Hard workflow-owned ceiling on planner source-tool dispatches, per planner: each competing draft has its own ledger. Must be paired with --planner-tool-result-bytes. |
 | `--planner-tool-result-bytes` | Hard cumulative UTF-8 ceiling on successful planner tool payload bytes per planner (workflow control/error annotations excluded). With more than one planner, each draft's ceiling is clamped so it plus the 16 KiB tool-control allowance fits the draft's 262,144-byte context (245,760). Must be paired with --planner-tool-call-limit. |
 | `--reaccept-plan-digest` | For ordinary solutions, explicitly reaccept the retained DAG only when its canonical digest exactly matches this value. No planning models are called; current deterministic validation and v3 provenance binding remain mandatory. Rejected with typed benchmark planning policy. |
@@ -162,7 +164,8 @@ reviewer gave no verdict while a candidate had no ruling against it;
 `outcome.json` files these as `inconclusive`. When such a call stopped on its
 budget instead, the status is `budget_exhausted` under exit `1`.
 `plan_competition_inconclusive` under exit `2` is kept when a ruling ended the
-run (the comparison selected nothing, or every candidate was refused) and when
+run (the comparison selected nothing, or every candidate was refused, after
+any revision) and when
 the records do not prove that a lost call ended it, for example when every
 planner stopped on its turn limit or a content rejection, or a draft's
 deterministic gate could not run. A planner that stopped on its budget does

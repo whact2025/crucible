@@ -126,7 +126,9 @@ Implemented defaults:
 - three independent proposals sharing one explicit positive total budget;
 - validation enabled with all bundled rules, including context-aware rules;
 - one guarded correction for a competing draft that fails only deterministic
-  checks (`--max-validate-replan-attempts 0` turns it off); and
+  checks (`--max-validate-replan-attempts 0` turns it off);
+- one revision by the planner of a plan the reviewers sent back, when no plan
+  was accepted, followed by a whole fresh review; and
 - source ToolSet disabled unless `--enable-source-tools` is present.
 
 Use `--planner-count 1` only when the user requests a single planning track.

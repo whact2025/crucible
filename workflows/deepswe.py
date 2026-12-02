@@ -354,22 +354,24 @@ def _deepswe_development_budget_policy(
 
     validate_competition_admission(planner_count, task_budget_usd)
     planner_calls = (
-        _PLANNER_PHYSICAL_CALL_LIMIT if planner_count == 1 else 2 * planner_count
+        _PLANNER_PHYSICAL_CALL_LIMIT if planner_count == 1 else 3 * planner_count + 1
     )
     critic_calls = (
         _REVIEW_PHYSICAL_CALL_LIMIT
         if planner_count == 1
-        else max(_REVIEW_PHYSICAL_CALL_LIMIT, (planner_count + 1) * 5)
+        else max(_REVIEW_PHYSICAL_CALL_LIMIT, (3 * planner_count + 2) * 5)
     )
     judge_calls = (
         _REVIEW_PHYSICAL_CALL_LIMIT
         if planner_count == 1
-        else max(_REVIEW_PHYSICAL_CALL_LIMIT, (planner_count + 1) * 6 + 4)
+        else max(_REVIEW_PHYSICAL_CALL_LIMIT, (3 * planner_count + 2) * 6 + 4)
     )
     planning_roles = {
-        # Independent drafts make one generation call each, and each may get
-        # one guarded correction call. Explicit single-track runs retain their
-        # bounded semantic/correction loop. The dollar
+        # Independent drafts make one generation call each and may get one
+        # guarded correction; a synthesis correction adds one, and a revision
+        # of each sent-back draft or of the merged plan adds at most n more.
+        # Explicit single-track runs retain their bounded semantic/correction
+        # loop. The dollar
         # authority remains shared across the complete task; with more than
         # one planner each draft has its own source ledger.
         "architect_planner": (
@@ -380,7 +382,8 @@ def _deepswe_development_budget_policy(
             ),
             3_600.0,
         ),
-        # Each draft and optional synthesis receives independent review.
+        # Each draft and optional synthesis, and up to n revised candidates,
+        # receives independent review.
         # Comparison is a separate Judge call. Every review owns the same
         # two bounded response repairs. Physical ceilings additionally cover
         # output-length and GLM target-ledger/decision repairs: five Critic
@@ -393,7 +396,7 @@ def _deepswe_development_budget_policy(
                 _REVIEW_CUMULATIVE_OUTPUT_TOKENS,
                 critic_calls * _KIMI_REVIEW_RESPONSE_MAX_TOKENS,
             ),
-            1_800.0,
+            3_600.0 if planner_count > 1 else 1_800.0,
         ),
         "architect_judge": (
             judge_calls,
@@ -401,7 +404,7 @@ def _deepswe_development_budget_policy(
                 _REVIEW_CUMULATIVE_OUTPUT_TOKENS,
                 judge_calls * _KIMI_REVIEW_RESPONSE_MAX_TOKENS,
             ),
-            1_800.0,
+            3_600.0 if planner_count > 1 else 1_800.0,
         ),
     }
     development_roles = {

@@ -166,8 +166,11 @@ class Pool:
         draft_edit=None,
         correct=None,
         synthesized=None,
+        revise=None,
     ):
         self.correct = correct or {}
+        # Scripted replies of the plan revision calls, by revised candidate.
+        self.revise = revise or {}
         # The plan a synthesizing comparison proposes, as a payload.
         self.synthesized = synthesized
         self.drafts = {}
@@ -287,6 +290,25 @@ class Backend:
             text, cost, complete, *failed = self.pool.correct.get(
                 owner, lambda _invocation: (self.pool.drafts[owner], 0.01, COMPLETE)
             )(invocation)
+            error = failed[0] if failed else None
+        elif self.label.endswith("_revision"):
+            # The scripted reply of one plan revision call; unscripted, the
+            # planner sends the plan it was given again, at 0.01.
+            owner = self.label.removesuffix("_revision")
+
+            def again(_invocation):
+                if owner == "synthesis":
+                    text = json.dumps(
+                        self.pool.synthesized
+                        or json.loads(_serialize_tier_dag(_dag("combined")))
+                    )
+                else:
+                    text = self.pool.drafts[owner]
+                return text, 0.01, COMPLETE
+
+            text, cost, complete, *failed = self.pool.revise.get(owner, again)(
+                invocation
+            )
             error = failed[0] if failed else None
         else:
             text = _pass_review(invocation, critic="critic" in self.role)
@@ -2754,8 +2776,11 @@ def test_a_corrected_synthesis_sent_back_by_reviewers_gets_no_second_correction(
         )
 
     monkeypatch.setattr(plan, "strict_review", ruled)
+    # The subject is the correction: the revision that would follow is off.
     pool, _, corpus, _, outcome, report = _synthesis_run(
-        tmp_path, reply=_reply(_payload("combined"))
+        tmp_path,
+        reply=_reply(_payload("combined")),
+        options={"max_plan_revisions": 0},
     )
 
     assert not outcome.accepted
@@ -3243,3 +3268,1369 @@ def test_architect_forwards_the_allowance_to_the_competition(
     except Stop:
         pass
     assert len(_labels(pool, "_correction")) == allowance
+
+
+# The one revision of a plan the reviewers sent back, when the competition
+# would otherwise end with no plan.
+
+_ENTRY_FIELDS = {
+    "status",
+    "trigger",
+    "weight",
+    "pre_revision_ref",
+    "pre_revision_digest",
+    "pre_revision_status",
+    "pre_revision_reason",
+    "pre_revision_verdict_refs",
+    "pre_revision_decisions",
+    "findings_sent",
+    "entered",
+    "cap_usd",
+    "cost_usd",
+    "reply_ref",
+    "shape_before",
+    "shape_after",
+    "review_label",
+    "review_cap_usd",
+    "review_cost_usd",
+    "revised_status",
+    "revised_reason",
+}
+_ROUND_FIELDS = {
+    "trigger",
+    "order",
+    "attempted",
+    "skipped",
+    "accepted_id",
+    "ledger_usd_at_start",
+    "cost_usd",
+}
+_ABSTAIN = {
+    "mode": "none",
+    "selected_id": None,
+    "selected_digest": None,
+    "synthesized_dag": None,
+}
+
+
+def _send_back(monkeypatch, labels, *, decision="revise", action="fixture ruling"):
+    """The named Judges send their candidate back.
+
+    ``labels`` names review labels, or maps each to the severities of the
+    findings its Judge gives (one High finding when only named). A Critic
+    finding would need the Judge's adjudication, which this fixture lacks.
+    ``action`` is each finding's suggested action; the correction renderer
+    merges findings that share it with their criterion and evidence.
+    """
+
+    from assay import Evidence, Finding
+
+    rulings = labels if isinstance(labels, dict) else dict.fromkeys(labels, ("High",))
+    review = plan.strict_review
+
+    def ruled(artifact, *args, **kwargs):
+        verdict = review(artifact, *args, **kwargs)
+        label = getattr(kwargs.get("backend"), "label", None)
+        if label not in rulings:
+            return verdict
+        return replace(
+            verdict,
+            decision=decision,
+            reasoning=f"{label} asks for a revision",
+            findings=tuple(
+                Finding(
+                    id=f"{label}_{index}",
+                    severity=severity,
+                    category="other",
+                    evidence=(
+                        Evidence(
+                            kind="source_quote",
+                            location="json:$.tiers[0]",
+                            excerpt="implement the thing",
+                        ),
+                    ),
+                    suggested_action=action,
+                    source="llm",
+                    criterion_id="intent_coverage",
+                )
+                for index, severity in enumerate(rulings[label])
+            ),
+        )
+
+    monkeypatch.setattr(plan, "strict_review", ruled)
+
+
+def _abstain(monkeypatch):
+    # The comparison answers that no candidate is acceptable.
+    selector = ComparisonBackend
+    monkeypatch.setitem(
+        globals(), "ComparisonBackend", lambda _changes: selector(_ABSTAIN)
+    )
+
+
+def _fault(monkeypatch, faults):
+    # Each named backend label's result is replaced by its fault's.
+    reply = Backend.invoke
+
+    def invoke(backend, invocation):
+        result = reply(backend, invocation)
+        fault = faults.get(backend.label)
+        return result if fault is None else fault(result)
+
+    monkeypatch.setattr(Backend, "invoke", invoke)
+
+
+def _lost(result):
+    from assay import TransportError
+
+    return replace(
+        result,
+        final_message="",
+        transcript=(),
+        stop_reason="error",
+        error=TransportError(message="refused for good", retriable=False),
+    )
+
+
+def _split(label):
+    # A changed plan: the one slice gains a later sibling.
+    return _payload(label, _add_later_slice)
+
+
+def _dag_of(payload):
+    from crucible.workflows.plan import _decode_review_candidate
+
+    return _decode_review_candidate(json.dumps(payload).encode())
+
+
+_DRAFTS = ("plan_1", "plan_2", "plan_3")
+_DRAFT_JUDGES = tuple(f"{name}_judge" for name in _DRAFTS)
+
+
+def _rows(report):
+    return {row["id"]: row for row in report["candidates"]}
+
+
+def test_a_merged_plan_sent_back_gets_one_revision_and_a_whole_fresh_review(
+    tmp_path, monkeypatch
+):
+    _send_back(monkeypatch, ["synthesis_judge"])
+    pool, _, corpus, _, outcome, report = _run(
+        tmp_path, synthesis=True, revise={"synthesis": _reply(_split("combined"))}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    invoked = _invoked(pool)
+    assert invoked[invoked.index("comparison") + 1 :] == [
+        "synthesis_critic",
+        "synthesis_judge",
+        "synthesis_revision",
+        "synthesis_revised_critic",
+        "synthesis_revised_judge",
+    ]
+    assert report["reason"] == (
+        "independent plans compared; a revised candidate passed all gates"
+    )
+    from crucible.workflows.plan import _decode_review_candidate
+
+    synthesis = report["synthesis"]
+    entry = synthesis["revision"]
+    # The row describes the revised plan; the entry keeps the sent-back one.
+    assert synthesis["status"] == "accepted" and synthesis["accepted"] is True
+    assert _decode_review_candidate(
+        corpus.get_artifact(synthesis["candidate_ref"])
+    ) == outcome.spec.tier_dag
+    assert outcome.spec.tier_dag == _dag_of(_split("combined"))
+    assert synthesis["candidate_ref"] != entry["pre_revision_ref"]
+    assert set(synthesis["verdict_refs"]).isdisjoint(
+        entry["pre_revision_verdict_refs"]
+    )
+    assert synthesis["reason"] == entry["revised_reason"]
+    assert set(entry) == _ENTRY_FIELDS
+    assert entry["status"] == "reviewed" and entry["entered"] is True
+    assert entry["trigger"] == "synthesis_sent_back" and entry["weight"] is None
+    assert entry["pre_revision_status"] == "candidate_revision_required"
+    assert entry["pre_revision_digest"] == str(hash_record(_dag("combined")))
+    assert entry["pre_revision_decisions"] == {"critic": "pass", "judge": "revise"}
+    assert entry["findings_sent"] == [
+        {
+            "id": "synthesis_judge_0",
+            "role": "judge",
+            "category": "other",
+            "severity": "High",
+            "location": "json:$.tiers[0]",
+        }
+    ]
+    assert entry["cost_usd"] == pytest.approx(0.02)
+    assert entry["shape_before"] == [1] and entry["shape_after"] == [1, 1]
+    assert entry["review_label"] == "synthesis_revised"
+    assert entry["revised_status"] == "accepted"
+    assert entry["review_cost_usd"] == pytest.approx(0.02)
+    assert set(report["revision"]) == _ROUND_FIELDS
+    assert report["revision"]["trigger"] == "synthesis_sent_back"
+    assert report["revision"]["order"] == []
+    assert report["revision"]["attempted"] == ["synthesis"]
+    assert report["revision"]["skipped"] == []
+    assert report["revision"]["accepted_id"] == "synthesis"
+    # The synthesis review's two calls were paid from the same share.
+    assert report["revision"]["ledger_usd_at_start"] == pytest.approx(2.25 - 0.02)
+    assert report["revision"]["cost_usd"] == pytest.approx(0.04)
+    assert len(report["candidates"]) == 3
+    assert all("revision" not in row for row in report["candidates"])
+    assert report["budget_shares"] == competition._competition_shares(3, 1)
+    assert report["correction_count"] == 0
+
+
+def test_a_corrected_merged_plan_sent_back_gets_the_revision_not_a_second_correction(
+    tmp_path, monkeypatch
+):
+    _send_back(monkeypatch, ["synthesis_corrected_judge"])
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path,
+        reply=_reply(_payload("combined")),
+        revise={"synthesis": _reply(_split("combined"))},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert len(_labels(pool, "synthesis_correction")) == 1
+    assert len(_labels(pool, "synthesis_revision")) == 1
+    assert not _labels(pool, "_revised_correction")
+    synthesis = report["synthesis"]
+    assert synthesis["correction"]["status"] == "corrected"
+    assert report["correction_count"] == report["corrections_admitted"] == 1
+    entry = synthesis["revision"]
+    assert entry["status"] == "reviewed"
+    assert entry["pre_revision_status"] == "candidate_revision_required"
+    # The corrected plan was the one sent back.
+    assert entry["pre_revision_digest"] == str(hash_record(_dag("combined")))
+    assert entry["findings_sent"][0]["id"] == "synthesis_corrected_judge_0"
+    assert report["revision"]["accepted_id"] == "synthesis"
+
+
+def test_a_revised_merged_plan_sent_back_again_ends_the_run(tmp_path, monkeypatch):
+    _send_back(
+        monkeypatch, [*_DRAFT_JUDGES, "synthesis_judge", "synthesis_revised_judge"]
+    )
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        synthesis=True,
+        revise={
+            "synthesis": _reply(_split("combined")),
+            **{name: _reply(_split(name)) for name in _DRAFTS},
+        },
+    )
+
+    assert not outcome.accepted
+    assert outcome.status == "candidate_revision_required", outcome.reason
+    assert outcome.reason.endswith("(after the synthesis's one revision)")
+    assert (report["status"], report["reason"]) == (outcome.status, outcome.reason)
+    assert [backend.label for backend in _labels(pool, "_revision")] == [
+        "synthesis_revision"
+    ]
+    entry = report["synthesis"]["revision"]
+    assert entry["status"] == "reviewed"
+    assert entry["revised_status"] == "candidate_revision_required"
+    assert all("revision" not in row for row in report["candidates"])
+    # The diagnostic candidate is the revised merged plan.
+    assert outcome.candidate_dag == _dag_of(_split("combined"))
+
+
+@pytest.mark.parametrize(
+    "heavier,order",
+    [
+        (False, ["plan_1", "plan_2", "plan_3"]),
+        (True, ["plan_2", "plan_3", "plan_1"]),
+    ],
+    ids=["tie", "heavier_first_draft"],
+)
+def test_sent_back_drafts_are_revised_in_weight_order_until_one_is_accepted(
+    tmp_path, monkeypatch, heavier, order
+):
+    _abstain(monkeypatch)
+    rulings = dict.fromkeys(_DRAFT_JUDGES, ("High",))
+    if heavier:
+        # The Critic's finding weighs as much as the Judge's.
+        _send_back(monkeypatch, ["plan_1_critic"], action="split the one slice")
+    # The first revised draft is sent back again; the second is accepted.
+    _send_back(monkeypatch, {**rulings, f"{order[0]}_revised_judge": ("High",)})
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, revise={name: _reply(_split(name)) for name in _DRAFTS}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert report["comparison"]["mode"] == "none"
+    assert report["revision"]["order"] == [
+        {"id": name, "weight": 6.0 if heavier and name == "plan_1" else 3.0}
+        for name in order
+    ]
+    assert [backend.label for backend in _labels(pool, "_revision")] == [
+        f"{name}_revision" for name in order[:2]
+    ]
+    assert report["selected_id"] == report["revision"]["accepted_id"] == order[1]
+    assert report["revision"]["attempted"] == order[:2]
+    assert report["revision"]["skipped"] == [order[2]]
+    rows = _rows(report)
+    assert rows[order[1]]["digest"] == str(hash_record(outcome.spec.tier_dag))
+    assert outcome.spec.tier_dag == _dag_of(_split(order[1]))
+    assert rows[order[1]]["status"] == "accepted"
+    assert rows[order[1]]["revision"]["status"] == "reviewed"
+    assert rows[order[0]]["revision"]["revised_status"] == (
+        "candidate_revision_required"
+    )
+    assert rows[order[2]]["revision"] == {
+        "status": "skipped",
+        "trigger": "no_draft_accepted",
+        "weight": 6.0 if heavier else 3.0,
+        "reason": "a revised draft was accepted",
+    }
+    assert len(report["candidates"]) == 3
+    assert report["reason"] == (
+        "independent plans compared; a revised candidate passed all gates"
+    )
+
+
+def test_every_revised_draft_sent_back_again_keeps_the_ruling(tmp_path, monkeypatch):
+    _abstain(monkeypatch)
+    _send_back(
+        monkeypatch,
+        [*_DRAFT_JUDGES, *(f"{name}_revised_judge" for name in _DRAFTS)],
+    )
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, revise={name: _reply(_split(name)) for name in _DRAFTS}
+    )
+
+    assert not outcome.accepted
+    assert (outcome.status, outcome.reason) == (
+        "plan_competition_inconclusive",
+        "comparison selected no acceptable plan; revisions ended: "
+        "plan_1 candidate_revision_required, plan_2 candidate_revision_required, "
+        "plan_3 candidate_revision_required",
+    )
+    assert (report["status"], report["reason"]) == (outcome.status, outcome.reason)
+    assert report["revision"]["accepted_id"] is None
+    assert report["selected_id"] is None
+    # The last revised candidate is the diagnostic.
+    assert outcome.candidate_dag == _dag_of(_split("plan_3"))
+    assert len(_labels(pool, "_revision")) == 3
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "kept"])
+def test_a_merged_plan_ended_by_a_gate_leads_to_draft_revisions(
+    tmp_path, monkeypatch, accepted
+):
+    revised_judges = [] if accepted else [f"{name}_revised_judge" for name in _DRAFTS]
+    _send_back(monkeypatch, [*_DRAFT_JUDGES, *revised_judges])
+    pool, _, _, _, outcome, report = _synthesis_run(
+        tmp_path,
+        validator=_loose_validator(granted=False),
+        reply=lambda _invocation: pytest.fail("nothing can be granted"),
+        revise={
+            "synthesis": lambda _invocation: pytest.fail("no merged-plan revision"),
+            **{name: _reply(_split(name)) for name in _DRAFTS},
+        },
+    )
+
+    synthesis = report["synthesis"]
+    assert synthesis["correction"]["status"] == "no_grant"
+    assert synthesis["status"] in _GATE_STATUSES
+    assert "revision" not in synthesis
+    assert report["revision"]["trigger"] == "no_draft_accepted"
+    if accepted:
+        assert outcome.accepted, (outcome.status, outcome.reason, report)
+        assert report["selected_id"] == report["revision"]["accepted_id"] == "plan_1"
+        assert report["revision"]["skipped"] == ["plan_2", "plan_3"]
+        assert outcome.spec.tier_dag == _dag_of(_split("plan_1"))
+    else:
+        assert not outcome.accepted
+        assert outcome.status == synthesis["status"]
+        assert outcome.reason.endswith(
+            "; its correction ended no_grant; revisions ended: "
+            "plan_1 candidate_revision_required, plan_2 candidate_revision_required, "
+            "plan_3 candidate_revision_required"
+        )
+        assert (report["status"], report["reason"]) == (
+            outcome.status,
+            outcome.reason,
+        )
+        # The merged plan stays the diagnostic candidate.
+        assert outcome.candidate_ref == synthesis["candidate_ref"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "accepted_draft_beside_sent_back_ones",
+        "budget_stop_before_comparison",
+        "cancelled_before_comparison",
+        "comparison_cap_zero",
+        "lost_judge_names_the_run",
+        "merged_plan_review_inconclusive",
+        "merged_plan_review_overrun",
+        "merged_plan_review_unaccounted",
+    ],
+)
+def test_no_revision_when_a_draft_was_accepted_or_a_typed_stop_or_lost_call_ended_the_run(
+    tmp_path, monkeypatch, case
+):
+    revise = {
+        name: lambda _invocation: pytest.fail("no revision")
+        for name in (*_DRAFTS, "synthesis")
+    }
+    kwargs: dict = {}
+    if case == "accepted_draft_beside_sent_back_ones":
+        _send_back(monkeypatch, ["plan_1_judge", "plan_2_judge"])
+        _abstain(monkeypatch)
+    elif case == "merged_plan_review_inconclusive":
+        _send_back(monkeypatch, _DRAFT_JUDGES)
+        _send_back(monkeypatch, ["synthesis_judge"], decision="inconclusive")
+        kwargs = {"synthesis": True}
+    elif case == "lost_judge_names_the_run":
+        # Two drafts are sent back while the third's Judge gives no verdict.
+        _send_back(monkeypatch, ["plan_1_judge", "plan_2_judge"])
+        _fault(monkeypatch, {"plan_3_judge": _lost})
+    else:
+        _send_back(monkeypatch, _DRAFT_JUDGES)
+    if case == "budget_stop_before_comparison":
+        # Nothing is left for a candidate review.
+        monkeypatch.setattr(competition, "_REVIEW_SHARE", 0.0)
+    elif case == "cancelled_before_comparison":
+        kwargs = {"cancel_event": threading.Event(), "cancel_at": "plan_3_judge"}
+    elif case == "comparison_cap_zero":
+        monkeypatch.setattr(competition, "_SELECTION_SHARE", 0.0)
+    elif case in {"merged_plan_review_overrun", "merged_plan_review_unaccounted"}:
+        # A typed stop after the comparison: the merged plan's review overran
+        # its share or lacks its accounting, while every draft was sent back.
+        kwargs = {"synthesis": True}
+        _fault(
+            monkeypatch,
+            {
+                "synthesis_judge": _priced(5.0)
+                if case == "merged_plan_review_overrun"
+                else _unaccounted
+            },
+        )
+    pool, _, _, _, outcome, report = _run(tmp_path, revise=revise, **kwargs)
+
+    assert not outcome.accepted
+    assert not _labels(pool, "_revision")
+    assert "revision" not in report
+    assert all("revision" not in row for row in report["candidates"])
+    if case == "budget_stop_before_comparison":
+        assert outcome.status == "budget_exhausted"
+    elif case == "cancelled_before_comparison":
+        assert outcome.status == "cancelled"
+    elif case == "lost_judge_names_the_run":
+        assert outcome.status.startswith("judge_"), (outcome.status, outcome.reason)
+        assert "plan_3" in outcome.reason
+    elif case == "merged_plan_review_inconclusive":
+        status = report["synthesis"]["status"]
+        assert status == "candidate_review_inconclusive", status
+        assert competition._no_ruling(status)
+    elif case in {"merged_plan_review_overrun", "merged_plan_review_unaccounted"}:
+        assert (outcome.status, outcome.reason) == (
+            "budget_exhausted",
+            _SYNTHESIS_BUDGET_REASON,
+        )
+
+
+@pytest.mark.parametrize("shape", ["merged_plan", "drafts"])
+def test_the_revision_allowance_zero_keeps_todays_competition_exactly(
+    tmp_path, monkeypatch, shape
+):
+    if shape == "merged_plan":
+        _send_back(monkeypatch, ["synthesis_judge"])
+        kwargs = {
+            "synthesis": True,
+            "revise": {"synthesis": _reply(_split("combined"))},
+        }
+        status = "candidate_revision_required"
+    else:
+        _abstain(monkeypatch)
+        _send_back(monkeypatch, _DRAFT_JUDGES)
+        kwargs = {"revise": {name: _reply(_split(name)) for name in _DRAFTS}}
+        status = "plan_competition_inconclusive"
+    pool, _, _, _, outcome, report = _run(
+        tmp_path / "off", options={"max_plan_revisions": 0}, **kwargs
+    )
+    on_pool, _, _, _, _, on_report = _run(tmp_path / "on", **kwargs)
+
+    assert not _labels(pool, "_revision")
+    assert outcome.status == report["status"] == status
+    assert report["reason"] == outcome.reason
+    if shape == "drafts":
+        assert outcome.reason == "comparison selected no acceptable plan"
+    else:
+        # The merged plan's own ruling, with nothing appended.
+        assert outcome.reason == (
+            on_report["synthesis"]["revision"]["pre_revision_reason"]
+        )
+        assert "revision" not in report["synthesis"]
+    assert "revision" not in report
+    assert all("revision" not in row for row in report["candidates"])
+    assert report["budget_shares"] == competition._competition_shares(3, 1)
+    # With the allowance on, the same competition runs the same calls up to
+    # the revision and adds only the revision's record on top.
+    invoked, on_invoked = _invoked(pool), _invoked(on_pool)
+    first = next(
+        index for index, label in enumerate(on_invoked) if label.endswith("_revision")
+    )
+    assert on_invoked[:first] == invoked
+    assert set(on_report) - set(report) == {"revision"}
+    assert set(report) <= set(on_report)
+    assert on_report["budget_shares"] == report["budget_shares"]
+
+
+@pytest.mark.parametrize("allowance", [-1, 2, True, 1.0])
+def test_the_revision_allowance_is_zero_or_one(tmp_path, allowance):
+    with pytest.raises(ValueError, match="max_plan_revisions"):
+        _run(tmp_path, options={"max_plan_revisions": allowance})
+
+
+def test_the_revised_plan_rule_set_verdict_names_the_sent_back_candidate(
+    tmp_path, monkeypatch
+):
+    _abstain(monkeypatch)
+    _send_back(monkeypatch, _DRAFT_JUDGES)
+    _, _, corpus, _, outcome, report = _run(
+        tmp_path, revise={"plan_1": _reply(_split("plan_1"))}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    row = _rows(report)["plan_1"]
+    entry = row["revision"]
+
+    def named(refs):
+        return [
+            str(verdict.artifacts["pre_revision_candidate"])
+            for verdict in (
+                corpus.get_record(ref, as_type=competition.Verdict) for ref in refs
+            )
+            if "pre_revision_candidate" in verdict.artifacts
+        ]
+
+    assert named(row["verdict_refs"]) == [entry["pre_revision_ref"]]
+    assert named(entry["pre_revision_verdict_refs"]) == []
+    assert entry["pre_revision_ref"] != row["candidate_ref"]
+
+
+def _revision_case(monkeypatch, case, *, last=False):
+    """Send the merged plan back (``merged_plan``), or every draft while the
+    comparison abstains (``drafts``). Returns the candidate whose revision the
+    test watches and the run's options: the merged plan, the first draft in
+    the revision order, or with ``last`` the last one."""
+
+    if case == "merged_plan":
+        _send_back(monkeypatch, ["synthesis_judge"])
+        return "synthesis", {"synthesis": True}
+    _abstain(monkeypatch)
+    _send_back(monkeypatch, _DRAFT_JUDGES)
+    return ("plan_3" if last else "plan_1"), {}
+
+
+def _owner_row(report, target):
+    return report["synthesis"] if target == "synthesis" else _rows(report)[target]
+
+
+def _same_plan(target):
+    # The plan the revision was sent, as its reply: an unchanged revision.
+    return _payload("combined" if target == "synthesis" else target)
+
+
+def _priced(cost):
+    # The same result at another price, its pricing evidence included.
+    def fault(result):
+        (segment,) = result.pricing_evidence.segments
+        return replace(
+            result,
+            usage=replace(result.usage, cost_usd=cost),
+            pricing_evidence=replace(
+                result.pricing_evidence, segments=(replace(segment, cost_usd=cost),)
+            ),
+        )
+
+    return fault
+
+
+def _unaccounted(result):
+    # A result whose cost the backend could not account for.
+    return replace(
+        result,
+        completeness=replace(COMPLETE, cost_complete=False),
+        pricing_evidence=replace(result.pricing_evidence, complete=False),
+    )
+
+
+def _denied(_invocation):
+    from assay import BudgetExhausted
+
+    return "", 0.0, COMPLETE, BudgetExhausted(message="role allowance spent")
+
+
+def test_the_revision_prompt_carries_both_reviewers_findings_without_tools(
+    tmp_path, monkeypatch
+):
+    # Distinct actions: the renderer would merge findings that share one key.
+    _send_back(monkeypatch, ["synthesis_critic"], action="split the one slice")
+    _send_back(monkeypatch, ["synthesis_judge"])
+    pool, _, corpus, _, outcome, report = _run(
+        tmp_path, synthesis=True, revise={"synthesis": _reply(_split("combined"))}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    (lease,) = _labels(pool, "synthesis_revision")
+    assert lease.role == "plan_planner" and lease.toolset is None
+    (call,) = lease.invocations
+    assert call.tools is None and call.response_schema is not None
+    assert call.system == competition._planner_system_prompt(lease)
+    words = " ".join(call.user.split())
+    assert " ".join(competition._REVISION_GUIDANCE.split()) in words
+    # Both reviewers' findings, the Critic's first, under the one header.
+    assert [finding["id"] for finding in _prompt_findings(call.user)] == [
+        "synthesis_critic_0",
+        "synthesis_judge_0",
+    ]
+    assert words.count("### Critic findings to address:") == 1
+    entry = report["synthesis"]["revision"]
+    assert entry["pre_revision_decisions"] == {"critic": "revise", "judge": "revise"}
+    assert [(sent["id"], sent["role"]) for sent in entry["findings_sent"]] == [
+        ("synthesis_critic_0", "critic"),
+        ("synthesis_judge_0", "judge"),
+    ]
+    assert "findings_left_out" not in entry
+    # The competition's own rule-set verdict is not sent.
+    (rule_set,) = [
+        verdict
+        for verdict in (
+            corpus.get_record(ref, as_type=competition.Verdict)
+            for ref in entry["pre_revision_verdict_refs"]
+        )
+        if verdict.rubric == "competition_candidate"
+    ]
+    assert not [finding for finding in rule_set.findings if finding.id in call.user]
+    assert "competition_candidate" not in call.user
+
+
+@pytest.mark.parametrize("case", ["merged_plan", "drafts"])
+def test_the_revised_plan_review_sees_nothing_of_the_first(tmp_path, monkeypatch, case):
+    if case == "merged_plan":
+        _send_back(monkeypatch, ["synthesis_critic"], action="split the one slice")
+    target, kwargs = _revision_case(monkeypatch, case)
+    if case == "drafts":
+        # This draft's adapter consulted the opt-in: its first reviewers get
+        # draft notes.
+        kwargs = {"finalize": {"plan_1": "lost"}}
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, revise={target: _reply(_split(target))}, **kwargs
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    entry = _owner_row(report, target)["revision"]
+    first = [sent["id"] for sent in entry["findings_sent"]]
+    assert first
+    reviewers = [
+        *_labels(pool, f"{target}_revised_critic"),
+        *_labels(pool, f"{target}_revised_judge"),
+    ]
+    assert len(reviewers) == 2 and all(backend.invocations for backend in reviewers)
+    for backend in reviewers:
+        for invocation in backend.invocations:
+            text = invocation.system + invocation.user
+            assert not [found for found in first if found in text]
+            # Nor the first reviewers' reasoning.
+            assert "asks for a revision" not in text
+            assert PLANNER_DRAFT_NOTES_FIELD not in text
+            assert "one revision of an earlier plan" not in text
+    if case == "drafts":
+        (critic,) = _labels(pool, "plan_1_critic")
+        assert PLANNER_DRAFT_NOTES_FIELD in critic.invocations[0].user
+
+
+@pytest.mark.parametrize(
+    "ledger", ["caps_the_call", "caps_the_review_and_skips", "nothing_left"]
+)
+def test_the_revisions_are_paid_from_what_the_post_comparison_share_left(
+    tmp_path, monkeypatch, ledger
+):
+    if ledger == "caps_the_call":
+        # The merged plan's review takes 1.4 of the 2.25 USD share.
+        _send_back(monkeypatch, ["synthesis_judge"])
+        _fault(
+            monkeypatch,
+            {"synthesis_critic": _priced(0.7), "synthesis_judge": _priced(0.7)},
+        )
+        pool, _, _, _, outcome, report = _run(
+            tmp_path,
+            synthesis=True,
+            revise={"synthesis": _reply(_split("combined"), cost=0.1)},
+        )
+
+        assert outcome.accepted, (outcome.status, outcome.reason, report)
+        entry = report["synthesis"]["revision"]
+        left = report["revision"]["ledger_usd_at_start"]
+        assert left == pytest.approx(0.85)
+        # min(draft cap 1.0, 0.85 left), then min(review cap 1.0, 0.75 left).
+        assert entry["cap_usd"] == pytest.approx(left)
+        (lease,) = _labels(pool, "synthesis_revision")
+        assert lease.invocations[0].budget_usd == pytest.approx(left)
+        assert entry["review_cap_usd"] == pytest.approx(0.75)
+        # The revised Critic is invoked within the review cap.
+        (critic,) = _labels(pool, "synthesis_revised_critic")
+        assert critic.invocations
+        assert all(
+            invocation.budget_usd <= 0.75 + 1e-9 for invocation in critic.invocations
+        )
+        return
+    if ledger == "nothing_left":
+        # Without corrections the merged plan's review spends the whole 30%
+        # share (two 1.5 USD calls of a 10 USD budget).
+        _send_back(monkeypatch, ["synthesis_judge"])
+        pool, _, corpus, spec, outcome, report = _run(
+            tmp_path,
+            synthesis=True,
+            exhaust=True,
+            options={"max_draft_corrections": 0},
+            revise={"synthesis": lambda _invocation: pytest.fail("nothing is left")},
+        )
+
+        assert not _labels(pool, "_revision")
+        entry = report["synthesis"]["revision"]
+        assert entry["status"] == "budget_exhausted" and entry["cost_usd"] == 0
+        assert "entered" not in entry
+        assert report["revision"]["ledger_usd_at_start"] == 0
+        assert not outcome.accepted and corpus.latest_spec() == spec
+        assert outcome.status == "candidate_revision_required"
+        assert outcome.reason.endswith("; its revision ended budget_exhausted")
+        return
+    # plan_1 comes back unchanged at 0.9 USD; plan_2's changed reply costs 0.6
+    # and leaves 0.75 USD for its review; plan_3 would need 0.9 again.
+    _abstain(monkeypatch)
+    _send_back(monkeypatch, [*_DRAFT_JUDGES, "plan_2_revised_judge"])
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        revise={
+            "plan_1": _reply(_payload("plan_1"), cost=0.9),
+            "plan_2": _reply(_split("plan_2"), cost=0.6),
+            "plan_3": lambda _invocation: pytest.fail("plan_3 cannot be paid"),
+        },
+    )
+
+    rows = _rows(report)
+    assert report["revision"]["ledger_usd_at_start"] == pytest.approx(2.25)
+    first, second = rows["plan_1"]["revision"], rows["plan_2"]["revision"]
+    assert first["status"] == "unchanged" and first["cap_usd"] == pytest.approx(1.0)
+    (lease,) = _labels(pool, "plan_1_revision")
+    assert lease.invocations[0].budget_usd == pytest.approx(1.0)
+    assert second["cap_usd"] == pytest.approx(1.0)
+    assert second["review_cap_usd"] == pytest.approx(0.75)
+    for backend in _labels(pool, "plan_2_revised_critic"):
+        assert all(
+            invocation.budget_usd <= 0.75 + 1e-9 for invocation in backend.invocations
+        )
+    third = rows["plan_3"]["revision"]
+    assert third["status"] == "skipped"
+    assert third["reason"].startswith("the post-comparison share has ")
+    assert third["reason"].endswith(" USD left, below an earlier revision's 0.9 USD")
+    assert report["revision"]["skipped"] == ["plan_3"]
+    assert not _labels(pool, "plan_3_revision")
+    assert outcome.status == "plan_competition_inconclusive"
+    assert outcome.reason.endswith(
+        "; revisions ended: plan_1 unchanged, plan_2 candidate_revision_required, "
+        "plan_3 skipped"
+    )
+    assert report["revision"]["cost_usd"] == pytest.approx(0.9 + 0.6 + 0.02)
+
+
+_STOPS = {
+    "call_overrun": (
+        "budget_exhausted",
+        "the plan revision exceeded its budget allowance",
+    ),
+    "unknown_usage": (
+        "budget_accounting_incomplete",
+        "the plan revision lacks complete execution evidence",
+    ),
+    "review_overrun": (
+        "budget_exhausted",
+        "the revised candidate's review exceeded its budget allowance",
+    ),
+    "review_unaccounted": (
+        "budget_accounting_incomplete",
+        "the revised candidate's review lacks complete execution evidence",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", ["merged_plan", "drafts"])
+@pytest.mark.parametrize("stop", list(_STOPS))
+def test_a_revision_overrun_or_incomplete_accounting_stops_the_competition(
+    tmp_path, monkeypatch, case, stop
+):
+    target, kwargs = _revision_case(monkeypatch, case)
+    reply = _reply(_split(target))
+    if stop == "call_overrun":
+        reply = _reply(_split(target), cost=1.5)
+    elif stop == "unknown_usage":
+        reply = _reply(_split(target), complete=replace(COMPLETE, cost_complete=False))
+    elif stop == "review_overrun":
+        _fault(monkeypatch, {f"{target}_revised_judge": _priced(1.5)})
+    else:
+        _fault(monkeypatch, {f"{target}_revised_judge": _unaccounted})
+    pool, _, corpus, spec, outcome, report = _run(
+        tmp_path, revise={target: reply}, **kwargs
+    )
+
+    assert (outcome.status, outcome.reason) == _STOPS[stop]
+    assert (report["status"], report["reason"]) == _STOPS[stop]
+    assert not outcome.accepted and corpus.latest_spec() == spec
+    # The stop ends the round: no later draft is revised.
+    assert [backend.label for backend in _labels(pool, "_revision")] == [
+        f"{target}_revision"
+    ]
+    row = _owner_row(report, target)
+    entry = row["revision"]
+    if stop in {"call_overrun", "unknown_usage"}:
+        assert entry["status"] == (
+            "budget_exhausted" if stop == "call_overrun" else "accounting_incomplete"
+        )
+        assert not _labels(pool, f"{target}_revised_critic")
+        assert row["candidate_ref"] == entry["pre_revision_ref"]
+        return
+    # The paid review is on the row and the entry before the stop.
+    assert entry["status"] == (
+        "budget_exhausted" if stop == "review_overrun" else "accounting_incomplete"
+    )
+    assert entry["review_cost_usd"] > 0
+    assert entry["revised_reason"]
+    assert row["status"] == entry["revised_status"]
+    assert row["candidate_ref"] != entry["pre_revision_ref"]
+    assert row["verdict_refs"]
+    assert set(row["verdict_refs"]).isdisjoint(entry["pre_revision_verdict_refs"])
+
+
+_ENDS = {
+    "no_reply": lambda _target: _transport_error,
+    "budget_exhausted": lambda _target: _denied,
+    "invalid_reply": lambda _target: _reply("not JSON"),
+    "unchanged": lambda target: _reply(_same_plan(target)),
+    "no_findings": lambda _target: lambda _invocation: pytest.fail("nothing to send"),
+}
+
+
+@pytest.mark.parametrize("case", ["merged_plan", "drafts"])
+@pytest.mark.parametrize("end", list(_ENDS))
+def test_a_revision_that_fails_repeats_or_has_nothing_to_address_keeps_the_ruling(
+    tmp_path, monkeypatch, case, end
+):
+    targets = ["synthesis"] if case == "merged_plan" else list(_DRAFTS)
+    if end == "no_findings":
+        # The Judges send the plans back without a single finding.
+        if case == "drafts":
+            _abstain(monkeypatch)
+        labels = ["synthesis_judge"] if case == "merged_plan" else _DRAFT_JUDGES
+        _send_back(monkeypatch, dict.fromkeys(labels, ()))
+        kwargs = {"synthesis": True} if case == "merged_plan" else {}
+    else:
+        _, kwargs = _revision_case(monkeypatch, case)
+    pool, _, corpus, spec, outcome, report = _run(
+        tmp_path,
+        revise={target: _ENDS[end](target) for target in targets},
+        **kwargs,
+    )
+
+    assert not outcome.accepted and corpus.latest_spec() == spec
+    assert (report["status"], report["reason"]) == (outcome.status, outcome.reason)
+    # No revised plan was reviewed.
+    assert not _labels(pool, "_revised_critic")
+    assert len(_labels(pool, "_revision")) == (
+        0 if end == "no_findings" else len(targets)
+    )
+    for target in targets:
+        entry = _owner_row(report, target)["revision"]
+        assert entry["status"] == end
+        if end == "invalid_reply":
+            assert entry["reason"]
+        if end in {"unchanged", "invalid_reply"}:
+            assert entry["reply_ref"]
+    if case == "merged_plan":
+        assert outcome.status == "candidate_revision_required"
+        assert outcome.reason.endswith(f"; its revision ended {end}")
+    else:
+        assert outcome.status == "plan_competition_inconclusive"
+        assert outcome.reason == (
+            "comparison selected no acceptable plan; revisions ended: "
+            + ", ".join(f"{target} {end}" for target in targets)
+        )
+
+
+class _LateCancel(threading.Event):
+    """A cancel request that reads unset until it is armed, then set from its
+    ``reads``-th read on."""
+
+    def __init__(self, reads):
+        super().__init__()
+        self.reads, self.count = reads, None
+
+    def arm(self):
+        self.count = 0
+
+    def is_set(self):
+        if self.count is not None:
+            self.count += 1
+            if self.count >= self.reads:
+                self.set()
+        return super().is_set()
+
+
+_BEFORE_CALL = "cancelled before the plan revision call"
+_DURING_CALL = "cancelled during the plan revision"
+_WINDOWS = {
+    "at_the_lease": ("cancelled", _BEFORE_CALL),
+    "after_the_lease": ("cancelled", _BEFORE_CALL),
+    "before_transport": ("cancelled", _DURING_CALL),
+    "during_the_call_no_reply": ("cancelled", _DURING_CALL),
+    "during_the_call_unchanged": ("cancelled", _DURING_CALL),
+    "during_the_call_unreadable": ("cancelled", _DURING_CALL),
+    "during_the_call_changed": ("cancelled", _DURING_CALL),
+    "before_the_review": ("cancelled", _DURING_CALL),
+    "at_a_revised_reviewer_lease": (
+        "cancelled",
+        "cancelled before constructing another reviewer",
+    ),
+    "during_the_revised_review": (
+        "cancelled",
+        "cancelled during the revised candidate's review",
+    ),
+    "a_raising_call": (
+        "budget_accounting_incomplete",
+        "the plan revision lacks complete execution evidence",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", ["merged_plan", "drafts"])
+@pytest.mark.parametrize("window", list(_WINDOWS))
+def test_cancellation_around_the_revision(tmp_path, monkeypatch, case, window):
+    # In the drafts' case the last draft in the revision order is watched: no
+    # later lease could raise the cancellation for it.
+    target, kwargs = _revision_case(monkeypatch, case, last=True)
+    judge_ids = f"{target}_judge_"
+    earlier = 0 if case == "merged_plan" else 2
+    if window in {"before_the_review", "at_a_revised_reviewer_lease"}:
+        # Armed as the changed reply decodes: unset where the call's end is
+        # checked, set at the check before the review (the second read) or at
+        # the revised Critic's lease (the third).
+        event = _LateCancel(3 if window == "at_a_revised_reviewer_lease" else 2)
+    else:
+        event = threading.Event()
+    reply = _reply(_split(target))
+    cancel_at = None
+    if window == "at_the_lease":
+        composed = plan.compose_planner_guidance
+        seen = []
+
+        def compose(product_guidance):
+            if competition._REVISION_GUIDANCE in (product_guidance or ""):
+                seen.append(product_guidance)
+                if len(seen) > earlier:
+                    event.set()
+            return composed(product_guidance)
+
+        monkeypatch.setattr(plan, "compose_planner_guidance", compose)
+    elif window == "after_the_lease":
+        render = competition.render_candidate_correction_prompt
+
+        def rendered(spec, dag, findings, *args, **kwargs):
+            if findings[0].id.startswith(judge_ids):
+                event.set()
+            return render(spec, dag, findings, *args, **kwargs)
+
+        monkeypatch.setattr(competition, "render_candidate_correction_prompt", rendered)
+    elif window == "before_transport":
+        listed = competition._findings_in_prompt
+
+        def in_prompt(user, findings):
+            if findings[0].id.startswith(judge_ids):
+                event.set()
+            return listed(user, findings)
+
+        monkeypatch.setattr(competition, "_findings_in_prompt", in_prompt)
+    elif window.startswith("during_the_call"):
+        cancel_at = f"{target}_revision"
+        reply = {
+            "during_the_call_no_reply": _transport_error,
+            "during_the_call_unchanged": _reply(_same_plan(target)),
+            "during_the_call_unreadable": _reply("not JSON"),
+            "during_the_call_changed": _reply(_split(target)),
+        }[window]
+    elif window in {"before_the_review", "at_a_revised_reviewer_lease"}:
+        # The competition imports its decoder when it runs.
+        from crucible.workflows import _plan_selection
+
+        decode = _plan_selection._decode_authored_dag
+        changed = json.dumps(_split(target)).encode("utf-8")
+
+        def decoded(data, *args, **kwargs):
+            found = decode(data, *args, **kwargs)
+            if data == changed:
+                event.arm()
+            return found
+
+        monkeypatch.setattr(_plan_selection, "_decode_authored_dag", decoded)
+    elif window == "during_the_revised_review":
+        cancel_at = f"{target}_revised_judge"
+    else:
+
+        def raising(_invocation):
+            event.set()
+            raise RuntimeError("the connection dropped")
+
+        reply = raising
+    revise = {target: reply}
+    if case == "drafts":
+        # The earlier drafts come back unchanged and end without a review.
+        revise.update({name: _reply(_same_plan(name)) for name in ("plan_1", "plan_2")})
+    pool, _, corpus, spec, outcome, report = _run(
+        tmp_path, revise=revise, cancel_event=event, cancel_at=cancel_at, **kwargs
+    )
+
+    assert (outcome.status, outcome.reason) == _WINDOWS[window], report.get(
+        "revision"
+    )
+    assert (report["status"], report["reason"]) == _WINDOWS[window]
+    assert not outcome.accepted and corpus.latest_spec() == spec
+    row = _owner_row(report, target)
+    entry = row["revision"]
+    # Never left reading revised without its review.
+    assert entry["status"] == "cancelled"
+    if case == "drafts":
+        rows = _rows(report)
+        assert [rows[name]["revision"]["status"] for name in ("plan_1", "plan_2")] == [
+            "unchanged",
+            "unchanged",
+        ]
+    leases = _labels(pool, f"{target}_revision")
+    if window == "at_the_lease":
+        assert not leases
+    elif window in {"after_the_lease", "before_transport"}:
+        # No call reached the provider.
+        (lease,) = leases
+        assert not lease.invocations
+    if window in {
+        "during_the_call_unchanged",
+        "during_the_call_changed",
+        "before_the_review",
+        "at_a_revised_reviewer_lease",
+    }:
+        # A reply that came back under cancellation is still kept and decoded.
+        assert entry["reply_ref"] and entry["shape_after"]
+    if window == "during_the_call_unreadable":
+        assert entry["reply_ref"] and "shape_after" not in entry
+    if window == "during_the_revised_review":
+        assert entry["revised_status"]
+        assert row["candidate_ref"] != entry["pre_revision_ref"]
+        assert set(row["verdict_refs"]).isdisjoint(entry["pre_revision_verdict_refs"])
+    else:
+        assert not _reviewed(pool, f"{target}_revised")
+        assert "revised_status" not in entry
+        assert row["candidate_ref"] == entry["pre_revision_ref"]
+
+
+def test_a_revised_plan_rejected_by_a_gate_gets_no_correction(tmp_path, monkeypatch):
+    _send_back(monkeypatch, ["synthesis_judge"])
+    # The restructured plan fails a gate whose finding the correction grant
+    # covers, so only the rule against correcting a revised plan prevents one.
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        synthesis=True,
+        options={"candidate_validator": _loose_validator()},
+        revise={"synthesis": _reply(_payload("combined", _loosely, _add_later_slice))},
+    )
+
+    assert not outcome.accepted
+    assert outcome.status in _GATE_STATUSES, (outcome.status, outcome.reason)
+    assert outcome.reason.endswith("(after the synthesis's one revision)")
+    entry = report["synthesis"]["revision"]
+    assert entry["status"] == "reviewed"
+    assert entry["revised_status"] in _GATE_STATUSES
+    assert not _labels(pool, "_correction")
+    assert "correction" not in report["synthesis"]
+    assert report["correction_count"] == 0 and report["corrections_admitted"] == 0
+
+
+def _out_of_budget(result):
+    # The ledger's typed denial of a reviewer call: no reply.
+    from assay import BudgetExhausted
+
+    return replace(
+        _lost(result),
+        error=BudgetExhausted(spent_usd=0.01, limit_usd=0.01, message="ceiling"),
+    )
+
+
+@pytest.mark.parametrize("case", ["merged_plan", "drafts"])
+@pytest.mark.parametrize(
+    "loss", ["lost_judge", "lost_critic", "inconclusive", "judge_denied_by_budget"]
+)
+def test_a_lost_reviewer_of_a_revised_plan_does_not_rename_the_ruling(
+    tmp_path, monkeypatch, case, loss
+):
+    from crucible.workflows import _outcome
+
+    target, kwargs = _revision_case(monkeypatch, case)
+    label = f"{target}_revised_" + ("critic" if loss == "lost_critic" else "judge")
+    if loss == "inconclusive":
+        _send_back(monkeypatch, [label], decision="inconclusive")
+    elif loss == "judge_denied_by_budget":
+        _fault(monkeypatch, {label: _out_of_budget})
+    else:
+        _fault(monkeypatch, {label: _lost})
+    _, _, corpus, spec, outcome, report = _run(
+        tmp_path, revise={target: _reply(_split(target))}, **kwargs
+    )
+
+    assert not outcome.accepted and corpus.latest_spec() == spec
+    assert (report["status"], report["reason"]) == (outcome.status, outcome.reason)
+    row = _owner_row(report, target)
+    entry = row["revision"]
+    revised = entry["revised_status"]
+    assert entry["status"] == "reviewed"
+    assert competition._no_ruling(revised), revised
+    if loss == "judge_denied_by_budget":
+        # The review's own budget stop, not an unjudged end.
+        assert revised == "budget_exhausted"
+        assert _outcome.classify_terminal_status(revised) not in (
+            _outcome.UNJUDGED_TERMINAL_CLASSES
+        )
+    # The row carries the revised review's refs and status.
+    assert row["status"] == revised
+    assert row["candidate_ref"] != entry["pre_revision_ref"]
+    assert set(row["verdict_refs"]).isdisjoint(entry["pre_revision_verdict_refs"])
+    if case == "merged_plan":
+        assert outcome.status == "candidate_revision_required", outcome.reason
+        assert _outcome.classify_terminal_status(outcome.status).value == (
+            "contract_error"
+        )
+        assert outcome.reason.endswith(f"; its revision's review ended {revised}")
+        # The diagnostic candidate is the merged plan that was sent back.
+        assert outcome.candidate_dag == _dag("combined")
+    else:
+        assert outcome.status == "plan_competition_inconclusive", outcome.reason
+        assert outcome.reason == (
+            "comparison selected no acceptable plan; revisions ended: "
+            f"plan_1 {revised}, plan_2 unchanged, plan_3 unchanged"
+        )
+
+
+def test_a_revised_review_that_fails_cleanup_keeps_its_cost_on_the_round(
+    tmp_path, monkeypatch
+):
+    from crucible.workflows._backends import BackendCleanupError
+
+    _send_back(monkeypatch, ["synthesis_judge"])
+    real_close = Backend.close
+
+    def close(self):
+        if self.label == "synthesis_revised_critic":
+            self.pool.close_attempts[self.label] = 1
+            raise RuntimeError("retained provider cleanup")
+        return real_close(self)
+
+    monkeypatch.setattr(Backend, "close", close)
+    with pytest.raises(BackendCleanupError):
+        _run(
+            tmp_path,
+            synthesis=True,
+            revise={"synthesis": _reply(_split("combined"))},
+        )
+
+    report = _saved_report(tmp_path)
+    assert report["status"] == "cleanup_failed", report
+    entry = report["synthesis"]["revision"]
+    # Never left reading revised: the review ended on a lease that keeps its
+    # provider, and what it paid joins the round's total.
+    assert entry["status"] == "accounting_incomplete"
+    assert entry["cost_usd"] == pytest.approx(0.02)
+    assert entry["review_cost_usd"] == pytest.approx(0.02)
+    assert report["revision"]["cost_usd"] == pytest.approx(0.04)
+
+
+def test_a_severity_the_policy_does_not_weigh_counts_one(tmp_path, monkeypatch):
+    from assay.types.policy import PlanPolicy
+
+    # The policy weighs Critical alone; Medium and Low count 1.0 each.
+    spec = _spec
+    monkeypatch.setitem(
+        globals(),
+        "_spec",
+        lambda: replace(
+            spec(),
+            plan_policy=PlanPolicy(judge_veto_severity_weights=(("Critical", 10.0),)),
+        ),
+    )
+    _abstain(monkeypatch)
+    _send_back(
+        monkeypatch,
+        {
+            "plan_1_judge": ("Medium", "Low"),
+            "plan_2_judge": ("Medium",),
+            "plan_3_judge": ("Low",),
+        },
+    )
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, revise={name: _reply(_split(name)) for name in _DRAFTS}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert report["revision"]["order"] == [
+        {"id": "plan_2", "weight": 1.0},
+        {"id": "plan_3", "weight": 1.0},
+        {"id": "plan_1", "weight": 2.0},
+    ]
+    assert report["revision"]["accepted_id"] == "plan_2"
+    assert report["revision"]["skipped"] == ["plan_3", "plan_1"]
+    assert [backend.label for backend in _labels(pool, "_revision")] == [
+        "plan_2_revision"
+    ]
+
+
+def test_an_empty_post_comparison_share_skips_every_draft_revision(
+    tmp_path, monkeypatch
+):
+    _abstain(monkeypatch)
+    _send_back(monkeypatch, _DRAFT_JUDGES)
+    shares = competition._competition_shares
+    monkeypatch.setattr(
+        competition,
+        "_competition_shares",
+        lambda *args: {**shares(*args), "synthesis_review": 0.0},
+    )
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        revise={
+            name: lambda _invocation: pytest.fail("nothing is left")
+            for name in _DRAFTS
+        },
+    )
+
+    # Recorded, with no call: a draft is revised only while something is left.
+    assert not _labels(pool, "_revision")
+    assert report["revision"]["ledger_usd_at_start"] == 0
+    assert report["revision"]["attempted"] == []
+    assert report["revision"]["skipped"] == list(_DRAFTS)
+    for row in report["candidates"]:
+        assert row["revision"] == {
+            "status": "skipped",
+            "trigger": "no_draft_accepted",
+            "weight": 3.0,
+            "reason": "the post-comparison share has nothing left",
+        }
+    assert (outcome.status, outcome.reason) == (
+        "plan_competition_inconclusive",
+        "comparison selected no acceptable plan; revisions ended: "
+        "plan_1 skipped, plan_2 skipped, plan_3 skipped",
+    )
+
+
+def test_drafts_all_sent_back_are_revised_after_a_comparison_with_no_verdict(
+    tmp_path, monkeypatch
+):
+    # Every compared draft was refused: a ruling, although the comparison call
+    # gave no verdict.
+    _send_back(
+        monkeypatch,
+        [*_DRAFT_JUDGES, *(f"{name}_revised_judge" for name in _DRAFTS)],
+    )
+    _fault(monkeypatch, {"comparison": _lost})
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, revise={name: _reply(_split(name)) for name in _DRAFTS}
+    )
+
+    error = report["comparison"]["error"]
+    assert error
+    assert len(_labels(pool, "_revision")) == 3
+    assert (outcome.status, outcome.reason) == (
+        "plan_competition_inconclusive",
+        error
+        + "; revisions ended: plan_1 candidate_revision_required, "
+        "plan_2 candidate_revision_required, plan_3 candidate_revision_required",
+    )
+    assert (report["status"], report["reason"]) == (outcome.status, outcome.reason)
+
+
+def test_the_workflow_page_states_when_a_plan_is_revised_and_how_it_is_paid():
+    page = " ".join(
+        (Path(plan.__file__).resolve().parents[1] / "docs/workflows/plan.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    for words in (
+        # One more adjudication for a revised plan.
+        "Each draft receives one fixed-candidate adjudication; a draft or merged "
+        "plan revised at the end (below) receives one more.",
+        # What pays for it.
+        "A revision after the comparison is paid from what the synthesis-review "
+        "share has left after the comparison.",
+        "can also make one revision call and one review per sent-back draft, or "
+        "one revision call and one review for the merged plan",
+        # The four extended sentences.
+        "an overrun of a synthesis correction ends the competition "
+        "`budget_exhausted`; an overrun of a plan revision or of its review ends "
+        "the competition `budget_exhausted`.",
+        "names how the correction ended, unless a plan revision after it (below) "
+        "is accepted; a revision that publishes nothing adds how it ended to that "
+        "reason.",
+        "a cancel request seen around a plan revision, from its lease to the end "
+        "of its review, also ends the competition `cancelled`",
+        "not `budget_exhausted`, unless a revised draft is then accepted; when "
+        "none is, the reason gains how each revision ended.",
+        "or its own reviewers (after its revision, when it had one)",
+        # When a plan is revised, and in which order.
+        "A competition that would otherwise end with no plan because the "
+        "reviewers sent every plan back gets a plan revision",
+        "It runs only after the comparison call was made and no typed stop fired.",
+        "and a merged plan, if one was reviewed, was rejected by its reviewers or "
+        "a deterministic gate",
+        "lightest findings first, until a revised draft is accepted",
+        "a tie keeps the order of the requests",
+        "No revision runs for a sent-back draft beside an accepted one, after a "
+        "typed stop, or when a lost call names the run",
+        # What the reviser is sent, and the fresh review.
+        "A revision is one call without tools on a fresh exclusive text lease of "
+        "the planner route",
+        "every finding of that plan's last Critic and Judge verdicts, the "
+        "Critic's first",
+        "fresh Critic and Judge sessions that see nothing of the first review or "
+        "of the revision",
+        "`pre_revision_candidate`",
+        "A revised plan is never revised or corrected again, also when a "
+        "deterministic gate rejects it.",
+        # The ledger and the start rule.
+        "Each revision call and each revised review is paid from what the "
+        "synthesis-review share has left after the comparison",
+        "A later draft is revised only while the remainder is above zero and "
+        "holds what each earlier revision cost",
+        # How the run ends.
+        "independent plans compared; a revised candidate passed all gates",
+        "(after the synthesis's one revision)",
+        "; revisions ended: ",
+        # The three rules that differ from the synthesis correction.
+        "A typed budget denial of the revision call reads `budget_exhausted` on "
+        "the entry and keeps the ruling; it does not end the competition "
+        "`budget_exhausted`.",
+        "A revised plan's review that ends without a ruling (a lost or "
+        "inconclusive Critic or Judge, or the review's own budget stop) keeps the "
+        "sent-back plan's ruling in both cases",
+        '"cancelled before the plan revision call"',
+        '"cancelled during the plan revision"',
+        '"cancelled before constructing another reviewer"',
+        "\"cancelled during the revised candidate's review\"",
+        "also when a cancel request was seen (the entry then reads `cancelled`)",
+        # The record and the switch.
+        "Rows stay one per draft and are updated in place",
+        "A revision is not a correction: `budget_shares`, `correction_count` and "
+        "`corrections_admitted` do not change.",
+        "`max_plan_revisions` (0 or 1, default 1); with 0 the competition, its "
+        "shares and its record are as without revisions.",
+        "single-track planning and `--review-candidate` never revise",
+    ):
+        assert words in page, words

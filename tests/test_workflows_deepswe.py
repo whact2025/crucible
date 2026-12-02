@@ -11127,7 +11127,7 @@ def test_single_call_policy_has_one_implementer_call():
     (
         (
             12.0, 3,
-            "sha256:b23e6e15df4ae547313176c0f90172540dfd28940b2abbba7f633115d771d7bb",
+            "sha256:e7f455fcd070a45d3c7c756c59e9dfa4358fcfb9ebc71060a371521e18906458",
         ),
         (
             12.0, 1,
@@ -11135,10 +11135,11 @@ def test_single_call_policy_has_one_implementer_call():
         ),
     ),
 )
-def test_cascade_policy_digest_is_unchanged_by_the_role_limit_hoist(
+def test_cascade_policy_digest_is_pinned_per_planner_count(
     budget, planner_count, digest,
 ):
-    # Recorded from the release before the implementer row was hoisted.
+    # Recorded from the release that added the plan revision's planner, Critic
+    # and Judge ceilings; count 1 is unchanged since the role-limit hoist.
     assert wf._deepswe_development_budget_policy(
         budget, planner_count=planner_count,
     ).digest == digest
