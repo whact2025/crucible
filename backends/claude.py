@@ -21,12 +21,14 @@ import json
 import logging
 import math
 import os
+import random
 import shutil
 import threading
 import time
 import traceback as _tb
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from dataclasses import replace as _replace
 from pathlib import Path
 from types import MappingProxyType
@@ -244,6 +246,24 @@ def _valid_synthetic_api_error_model_usage(value: object) -> bool:
         type(model) is str
         and model == _CLAUDE_AGENT_API_ERROR_MODEL
         and type(details) is dict
+    )
+
+
+def _synthetic_api_error_model_usage_zero(value: object) -> bool:
+    """Accept only placeholder model usage that reports no spend at all.
+
+    The shape must be valid for a synthetic marker, and the placeholder
+    entry, when present, must be empty or carry only exact numeric zeros.
+    """
+
+    if not _valid_synthetic_api_error_model_usage(value):
+        return False
+    if type(value) is not dict or not value:
+        return True
+    details = next(iter(value.values()))
+    return all(
+        type(item) in (int, float) and item == 0
+        for item in details.values()
     )
 
 
@@ -1235,6 +1255,67 @@ _CLAUDE_RESUME_NUDGE = (
     "--- TASK ---\n{task}"
 )
 
+# Wait before a fresh-session retry of a terminal-confirmed transient provider
+# API error: the first base applies before the second physical attempt, the
+# second before every later one. Each wait adds a uniform jitter of up to this
+# fraction of its base and is capped, so parallel callers that failed at the
+# same moment do not retry in lockstep.
+_API_ERROR_RETRY_BACKOFF_S = (30.0, 60.0)
+_API_ERROR_RETRY_JITTER = 0.25
+_API_ERROR_RETRY_BACKOFF_CAP_S = 120.0
+# Without an exact integer status only these typed categories are transient.
+_TRANSIENT_API_ERROR_CATEGORIES = frozenset({"rate_limit", "server_error"})
+
+
+@dataclass(frozen=True)
+class _ConfirmedApiError:
+    """One physical attempt's terminal-confirmed provider API error."""
+
+    status: int | None
+    category: str
+    admitted_pre_marker_count: int
+    error: TransportError
+
+    @property
+    def transient(self) -> bool:
+        if self.status is not None:
+            return self.status in RETRIABLE_HTTP_STATUSES
+        return self.category in _TRANSIENT_API_ERROR_CATEGORIES
+
+
+def _api_error_retry_backoff(attempt: int) -> float:
+    """Return the jittered wait before the physical attempt after ``attempt``."""
+
+    base = _API_ERROR_RETRY_BACKOFF_S[
+        min(attempt, len(_API_ERROR_RETRY_BACKOFF_S) - 1)
+    ]
+    return min(
+        base + base * _API_ERROR_RETRY_JITTER * random.random(),
+        _API_ERROR_RETRY_BACKOFF_CAP_S,
+    )
+
+
+def _pre_api_error_responses_reconcile(
+    responses: tuple[tuple[int, int, int, int], ...],
+    terminal: UsagePricingSegment,
+) -> bool:
+    """Return whether deduplicated responses fit a terminal API-error ledger.
+
+    Each response is ``(inclusive input, cache creation, cache read, output)``.
+    Input and cache counters are exact per response and must sum to the
+    terminal; output is a stream-start lower bound and may not exceed it.
+    """
+
+    return (
+        sum(response[0] for response in responses) == terminal.input_tokens
+        and sum(response[1] for response in responses)
+        == terminal.cache_creation_tokens
+        and sum(response[2] for response in responses)
+        == terminal.cache_read_tokens
+        and sum(response[3] for response in responses)
+        <= terminal.output_tokens
+    )
+
 
 def _unwrap_exception_group(exc: BaseException) -> BaseException:
     """Drill through ``BaseExceptionGroup`` nesting to the leaf cause.
@@ -1723,6 +1804,9 @@ class ClaudeBackend:
         # turn ceiling cumulative rather than resetting it per reconnect.
         self._last_num_turns: int | None = None
         self._partial_turns = 0
+        # The most recent physical attempt's terminal-confirmed provider API
+        # error, if its terminal reached the confirmed branch.
+        self._last_confirmed_api_error: _ConfirmedApiError | None = None
 
     def _validate_session_cli_path(self) -> None:
         if self._credential_source != CLAUDE_SESSION_CREDENTIAL_SOURCE:
@@ -3402,6 +3486,7 @@ class ClaudeBackend:
             self._partial_pricing_evidence = None
             self._last_num_turns = None
             self._partial_turns = 0
+            self._last_confirmed_api_error = None
 
             try:
                 provider_budget_usd = remaining_budget
@@ -3587,6 +3672,56 @@ class ClaudeBackend:
                 attempt + 1 < policy.retry_budget
                 and prior_turns + max(0, attempt_turns) < invocation.max_turns
             )
+            # A terminal-confirmed transient provider API error is retried in
+            # a fresh session, never by resume: a resumed Claude Code session
+            # restores cumulative spend and can never be cost-complete. The
+            # fresh retry is taken only when no file can have changed: the
+            # error came on the first request, or the backend has no native
+            # shell and no hosted write started. Otherwise the call ends as a
+            # non-retriable transport error with complete accounting and the
+            # caller's transaction or slice rollback restores the workspace.
+            confirmed_api_error = self._last_confirmed_api_error
+            if (
+                confirmed_api_error is not None
+                and result.error is not confirmed_api_error.error
+            ):
+                confirmed_api_error = None
+            fresh_api_error_retry = False
+            if confirmed_api_error is not None and confirmed_api_error.transient:
+                hosted_write_started = (
+                    mutation_host is not None
+                    and bool(mutation_host.ever_started_write)
+                )
+                write_free = (
+                    confirmed_api_error.admitted_pre_marker_count == 0
+                    or (not self._native_shell and not hosted_write_started)
+                )
+                if write_free and external_session_id is None:
+                    # The returned error of a status-less marker is never
+                    # retriable, so the decision comes from the record.
+                    retry_requested = True
+                    fresh_api_error_retry = True
+                elif not write_free and not (
+                    retry_requested
+                    and retry_available
+                    and hosted_write_started
+                ):
+                    # The hosted-write suppression below keeps its own text
+                    # whenever it applies.
+                    assert result.error is not None
+                    result = _replace(
+                        result,
+                        error=_replace(
+                            result.error,
+                            message=(
+                                f"{result.error.message}; automatic retry "
+                                "suppressed: the attempt may have changed "
+                                "files"
+                            ),
+                            retriable=False,
+                        ),
+                    )
+                    retry_requested = False
             if (
                 retry_requested
                 and retry_available
@@ -3655,25 +3790,35 @@ class ClaudeBackend:
                 # be cumulative, so its pricing evidence remains incomplete
                 # unless fresh visible response segments reconcile exactly.
                 prior_turns += max(0, attempt_turns)
-                recovery = True
-                if attempt_resumed:
-                    # The resume attempt failed — the session may be gone.
-                    # Drop it; the next retry is a fresh, context-seeded
-                    # start (recovery prompt restates the task).
-                    if external_session_id is None:
-                        resume_session_id = None
-                elif session_id_holder:
-                    resume_session_id = session_id_holder[0]
-                backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
-                _append_event(
-                    events,
-                    "retry",
-                    name=getattr(
-                        result.error,
-                        "kind",
-                        type(result.error).__name__,
-                    ),
-                )
+                if fresh_api_error_retry:
+                    # Nothing of the failed attempt is on disk or carried
+                    # over: the next attempt is a new session with the
+                    # verbatim task and the logical remainder as its ceiling.
+                    recovery = False
+                    resume_session_id = None
+                    backoff = _api_error_retry_backoff(attempt)
+                    _append_event(events, "retry", name="transport")
+                else:
+                    recovery = True
+                    if attempt_resumed:
+                        # The resume attempt failed — the session may be
+                        # gone. Drop it; the next retry is a fresh,
+                        # context-seeded start (recovery prompt restates the
+                        # task).
+                        if external_session_id is None:
+                            resume_session_id = None
+                    elif session_id_holder:
+                        resume_session_id = session_id_holder[0]
+                    backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
+                    _append_event(
+                        events,
+                        "retry",
+                        name=getattr(
+                            result.error,
+                            "kind",
+                            type(result.error).__name__,
+                        ),
+                    )
                 logger.info(
                     "ClaudeBackend retriable error in result on attempt "
                     "%d (%s); retrying in %.1fs%s",
@@ -4054,6 +4199,7 @@ class ClaudeBackend:
         self._partial_pricing_evidence = None
         self._last_num_turns = None
         self._partial_turns = 0
+        self._last_confirmed_api_error = None
         partial_in = 0
         partial_out = 0
         partial_cache_create = 0
@@ -4063,6 +4209,10 @@ class ClaudeBackend:
         assistant_pricing_stream_complete = True
         admitted_pre_api_error_assistant_count = 0
         admitted_pre_api_error_usage_seen = False
+        # Admitted priced responses keyed by message id (None for an id-less
+        # message): [inclusive input, cache creation, cache read, max output].
+        pre_api_error_responses: dict[str | None, list[int]] = {}
+        pending_api_error_id_conflict = False
         synthetic_api_error_marker_count = 0
         synthetic_api_error_marker_usage_zero = True
         pricing_is_flat = (
@@ -4354,8 +4504,44 @@ class ClaudeBackend:
                     ):
                         # A real terminal ledger after a synthetic API-error
                         # marker is accounting evidence only when this attempt
-                        # first exposed one priced response on the admitted route.
+                        # first exposed priced responses on the admitted route.
+                        # Claude Code sends one AssistantMessage per content
+                        # block, each repeating its response's message-level
+                        # usage, so blocks are grouped by message id here.
                         admitted_pre_api_error_assistant_count += 1
+                        if turn_pricing_segment is not None:
+                            raw_message_id = getattr(
+                                sdk_msg,
+                                "message_id",
+                                None,
+                            )
+                            response_id = (
+                                raw_message_id
+                                if type(raw_message_id) is str
+                                and raw_message_id
+                                else None
+                            )
+                            response_counters = [
+                                turn_pricing_segment.input_tokens,
+                                turn_pricing_segment.cache_creation_tokens,
+                                turn_pricing_segment.cache_read_tokens,
+                                turn_pricing_segment.output_tokens,
+                            ]
+                            recorded = pre_api_error_responses.get(
+                                response_id
+                            )
+                            if recorded is None:
+                                pre_api_error_responses[response_id] = (
+                                    response_counters
+                                )
+                            elif recorded[:3] != response_counters[:3]:
+                                pending_api_error_id_conflict = True
+                            else:
+                                # Output is a stream-start counter per block.
+                                recorded[3] = max(
+                                    recorded[3],
+                                    response_counters[3],
+                                )
                         if (
                             turn_pricing_segment is not None
                             and (
@@ -4641,6 +4827,18 @@ class ClaudeBackend:
                         )
                         else None
                     )
+                    # Claude Code emits one AssistantMessage per content
+                    # block, each repeating the response's message-level usage
+                    # with a stream-start output count. Before a synthetic
+                    # API-error marker, distinct message ids are counted once;
+                    # their input and cache counters must sum exactly to the
+                    # terminal model_usage and their output may not exceed it.
+                    # The terminal is then the authoritative ledger for the
+                    # failed call.
+                    pre_api_error_id_conflict = pending_api_error_id_conflict or (
+                        admitted_pre_api_error_assistant_count >= 2
+                        and None in pre_api_error_responses
+                    )
                     real_api_error_accounting_reconciles = (
                         pending_api_error_category is not None
                         and not synthetic_api_error_model_usage_valid
@@ -4652,7 +4850,8 @@ class ClaudeBackend:
                         and type(getattr(sdk_msg, "subtype", None)) is str
                         and getattr(sdk_msg, "subtype", None) == "success"
                         and pricing_is_flat
-                        and admitted_pre_api_error_assistant_count == 1
+                        and admitted_pre_api_error_assistant_count >= 1
+                        and not pre_api_error_id_conflict
                         and admitted_pre_api_error_usage_seen
                         and synthetic_api_error_marker_count == 1
                         and synthetic_api_error_marker_usage_zero
@@ -4670,9 +4869,40 @@ class ClaudeBackend:
                             (current_usage_pricing,),
                             terminal_model_pricing,
                         )
-                        and _pricing_segments_reconcile(
-                            tuple(assistant_pricing_segments),
+                        and _pre_api_error_responses_reconcile(
+                            tuple(
+                                (
+                                    response[0],
+                                    response[1],
+                                    response[2],
+                                    response[3],
+                                )
+                                for response in (
+                                    pre_api_error_responses.values()
+                                )
+                            ),
                             terminal_model_pricing,
+                        )
+                        and math.isclose(
+                            compute_cost(
+                                self.model,
+                                input_tokens=(
+                                    terminal_model_pricing.input_tokens
+                                ),
+                                output_tokens=(
+                                    terminal_model_pricing.output_tokens
+                                ),
+                                cache_creation_tokens=(
+                                    terminal_model_pricing
+                                    .cache_creation_tokens
+                                ),
+                                cache_read_tokens=(
+                                    terminal_model_pricing.cache_read_tokens
+                                ),
+                            ),
+                            terminal_model_pricing.cost_usd,
+                            rel_tol=1e-12,
+                            abs_tol=1e-12,
                         )
                     )
                     pending_api_error_model_usage_valid = (
@@ -5067,13 +5297,14 @@ class ClaudeBackend:
                                 status if _valid_http_status(status) else None
                             )
                             if admitted_status is None:
-                                # The synthetic assistant marker is not enough
-                                # to infer a provider status.  Preserve any
-                                # exact terminal usage/cost, but keep the
-                                # physical result incomplete unless the SDK
-                                # supplies one exact integer HTTP status.
+                                # Without an exact integer status the attempt
+                                # stays terminal-incomplete; only the typed
+                                # category rate_limit or server_error may
+                                # justify a fresh adapter retry, and the
+                                # logical terminal is complete only if a later
+                                # attempt ends cleanly.
                                 terminal_fields_complete = False
-                            result_error = TransportError(
+                            confirmed_error = TransportError(
                                 http_status=admitted_status,
                                 message=(
                                     "Claude Agent SDK terminal confirmed "
@@ -5091,6 +5322,60 @@ class ClaudeBackend:
                                     if admitted_status is not None
                                     else False
                                 ),
+                            )
+                            result_error = confirmed_error
+                            if (
+                                admitted_status is not None
+                                and admitted_pre_api_error_assistant_count == 0
+                                and synthetic_api_error_marker_count == 1
+                                and synthetic_api_error_marker_usage_zero
+                                and assistant_pricing_stream_complete
+                                and synthetic_api_error_model_usage_valid
+                                and _synthetic_api_error_model_usage_zero(
+                                    raw_model_usage
+                                )
+                                and resume_session_id is None
+                                and terminal_fields_complete
+                                and usage_complete
+                                and cost_complete
+                                and raw_usage_complete
+                                and raw_in == 0
+                                and raw_out == 0
+                                and raw_cache_creation == 0
+                                and raw_cache_read == 0
+                                and raw_cost_complete
+                                and float(raw_cost) == 0.0
+                            ):
+                                # A first-request error billed nothing: the
+                                # terminal confirms zero usage and zero cost
+                                # with an admitted status, no response was
+                                # served, exactly one marker reported zero
+                                # usage and the placeholder ledger reports no
+                                # spend. That zero is exact under any price,
+                                # so the attempt carries one complete zero
+                                # segment and a later attempt's evidence can
+                                # combine with it into a complete account.
+                                pricing_evidence = UsagePricingEvidence(
+                                    segments=(
+                                        UsagePricingSegment(
+                                            input_tokens=0,
+                                            output_tokens=0,
+                                            cache_creation_tokens=0,
+                                            cache_read_tokens=0,
+                                            cost_usd=0.0,
+                                        ),
+                                    ),
+                                    complete=True,
+                                )
+                            self._last_confirmed_api_error = (
+                                _ConfirmedApiError(
+                                    status=admitted_status,
+                                    category=pending_api_error_category,
+                                    admitted_pre_marker_count=(
+                                        admitted_pre_api_error_assistant_count
+                                    ),
+                                    error=confirmed_error,
+                                )
                             )
                     elif reported_errors:
                         stop_reason = "error"

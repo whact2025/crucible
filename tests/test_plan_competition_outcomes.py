@@ -1624,3 +1624,116 @@ def test_architect_keeps_a_judged_refusal_and_plans_again_after_a_lost_run(
         # Nothing is cached for a lost run: the same Corpus plans again.
         _is_planning_stop(run, 2, "planner_infrastructure_failure", "inconclusive")
         assert run.calls == DRAFT_CALLS
+
+
+# --- a Claude provider API error inside one draft's call -----------------------
+
+
+def _claude_draft(monkeypatch, streams, *, retry_budget=3):
+    """What the Claude adapter returns for one draft over constructed streams."""
+    from tests import test_backends_claude as claude
+
+    with monkeypatch.context() as patch:
+        result, queries, _sleeps = claude._invoke_midcall(
+            patch, streams, retry_budget=retry_budget
+        )
+    return result, len(queries)
+
+
+def test_a_claude_api_error_with_complete_accounting_drops_only_its_draft(
+    tmp_path, monkeypatch
+):
+    from tests import test_backends_claude as claude
+
+    failed, physical = _claude_draft(
+        monkeypatch,
+        [
+            claude._midcall_error_stream(
+                claude._MULTIBLOCK,
+                claude._RESPONSE_TERMINAL,
+                api_error_status=400,
+                category="invalid_request",
+            )
+        ],
+    )
+    assert physical == 1
+    assert failed.error.retriable is False and failed.completeness.complete
+    assert failed.pricing_evidence.complete
+
+    run = _compete(tmp_path, monkeypatch, faults={"plan_1": lambda _result: failed})
+
+    assert run.status != "budget_accounting_incomplete", run.reason
+    assert run.report["drafts"]["evidence_complete"] is True
+    assert run.rows["plan_1"] == "failed"
+    # The other drafts go on to review.
+    assert {"plan_2_critic", "plan_3_critic"} <= set(run.calls)
+    assert "plan_1_critic" not in run.calls
+
+
+def test_a_claude_draft_retried_after_an_api_error_is_reviewed(tmp_path, monkeypatch):
+    from tests import test_backends_claude as claude
+
+    combined, physical = _claude_draft(
+        monkeypatch,
+        [
+            claude._midcall_error_stream(claude._MULTIBLOCK, claude._RESPONSE_TERMINAL),
+            claude._clean_stream(claude._CLEAN),
+        ],
+    )
+    assert physical == 2 and combined.error is None
+    assert combined.completeness.complete
+    assert combined.pricing_evidence.complete
+    assert len(combined.pricing_evidence.segments) == 2
+
+    # The adapter's combined account carries the fixture's draft text.
+    run = _compete(
+        tmp_path,
+        monkeypatch,
+        faults={
+            "plan_1": lambda result: replace(
+                combined,
+                final_message=result.final_message,
+                transcript=result.transcript,
+            )
+        },
+    )
+
+    assert run.status != "budget_accounting_incomplete", run.reason
+    assert run.report["drafts"]["evidence_complete"] is True
+    # Reviewed and kept as a candidate like any other draft.
+    assert run.rows["plan_1"] == "accepted"
+    assert "plan_1_critic" in run.calls
+
+
+def test_a_claude_draft_retried_after_a_first_request_api_error_is_reviewed(
+    tmp_path, monkeypatch
+):
+    from tests import test_backends_claude as claude
+
+    combined, physical = _claude_draft(
+        monkeypatch,
+        [claude._first_request_error_stream(), claude._clean_stream(claude._CLEAN)],
+    )
+    assert physical == 2 and combined.error is None
+    assert combined.completeness.complete
+    # The first attempt billed nothing; its zero segment keeps the combined
+    # account complete.
+    assert combined.pricing_evidence.complete
+    assert len(combined.pricing_evidence.segments) == 2
+
+    run = _compete(
+        tmp_path,
+        monkeypatch,
+        faults={
+            "plan_1": lambda result: replace(
+                combined,
+                final_message=result.final_message,
+                transcript=result.transcript,
+            )
+        },
+    )
+
+    assert run.status != "budget_accounting_incomplete", run.reason
+    assert run.report["drafts"]["evidence_complete"] is True
+    assert run.rows["plan_1"] == "accepted"
+    assert "plan_1_critic" in run.calls
