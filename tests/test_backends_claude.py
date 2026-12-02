@@ -26,7 +26,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from assay import BackendPolicy, ConversationTransportRequest, Invocation
+from assay import (
+    BackendPolicy,
+    ConversationTransportRequest,
+    Invocation,
+    UsagePricingSegment,
+)
 from assay.backend.protocol import Backend
 from crucible.backends.claude import (
     CLAUDE_NVIDIA_ORG_ID,
@@ -2416,8 +2421,19 @@ def test_agent_sdk_confirmed_synthetic_auth_error_is_not_model_drift(
     assert result.completeness.token_usage_complete is True
     assert result.completeness.cost_complete is True
     assert result.completeness.terminal_complete is True
+    # The terminal confirms zero usage and zero cost with an admitted status,
+    # so the pricing evidence is one complete zero segment.
     assert result.pricing_evidence is not None
-    assert result.pricing_evidence.complete is False
+    assert result.pricing_evidence.complete is True
+    assert result.pricing_evidence.segments == (
+        UsagePricingSegment(
+            input_tokens=0,
+            output_tokens=0,
+            cache_creation_tokens=0,
+            cache_read_tokens=0,
+            cost_usd=0.0,
+        ),
+    )
     assert result.execution_trace is not None
     assert result.execution_trace.served_model is None
     assert not any(
@@ -2622,6 +2638,9 @@ def test_agent_sdk_synthetic_api_error_requires_exact_http_status(
                 model_usage={"<synthetic>": {}},
             ),
         ],
+        # A status-less server_error may be retried in a fresh session; one
+        # attempt keeps this physical result under inspection.
+        retry_budget=1,
     )
 
     assert calls == 1
@@ -2914,6 +2933,877 @@ def test_agent_sdk_api_error_real_accounting_requires_exact_stream_shape(
 
     assert "terminal model_usage contradicted" in result.error.message
     _assert_q8_accounting_rejected(result)
+
+
+# --- a provider API error reported in the middle of a call --------------------
+#
+# Constructed stream shapes with made-up numbers. Counters are
+# ``(ordinary input, output, cache creation, cache read)``. Claude Code sends
+# one AssistantMessage per content block of a response, each repeating the
+# response's message-level usage with a stream-start output counter.
+
+_MIDCALL_MODEL = "claude-opus-5"
+_MIDCALL_ZERO = (0, 0, 0, 0)
+_MIDCALL_TASK = "made-up task text"
+_MIDCALL_REPLY = "made-up final reply"
+
+
+def _midcall_usage(counters):
+    ordinary, output, cache_creation, cache_read = counters
+    return {
+        "input_tokens": ordinary,
+        "output_tokens": output,
+        "cache_creation_input_tokens": cache_creation,
+        "cache_read_input_tokens": cache_read,
+    }
+
+
+def _midcall_cost(counters):
+    from crucible.backends.pricing import compute_cost
+
+    ordinary, output, cache_creation, cache_read = counters
+    return compute_cost(
+        _MIDCALL_MODEL,
+        input_tokens=ordinary + cache_creation + cache_read,
+        output_tokens=output,
+        cache_creation_tokens=cache_creation,
+        cache_read_tokens=cache_read,
+    )
+
+
+def _midcall_model_usage(counters, cost, **kwargs):
+    ordinary, output, cache_creation, cache_read = counters
+    return _terminal_model_usage(
+        input_tokens=ordinary,
+        output_tokens=output,
+        cache_creation_tokens=cache_creation,
+        cache_read_tokens=cache_read,
+        cost=cost,
+        **kwargs,
+    )
+
+
+def _midcall_block(message_id, counters, text="made-up block"):
+    from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+    return AssistantMessage(
+        content=[TextBlock(text=text)],
+        model=_MIDCALL_MODEL,
+        usage=_midcall_usage(counters),
+        message_id=message_id,
+    )
+
+
+def _midcall_marker(category="server_error", counters=_MIDCALL_ZERO):
+    from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+    return AssistantMessage(
+        content=[TextBlock(text="made-up provider error")],
+        model="<synthetic>",
+        error=category,
+        usage=_midcall_usage(counters),
+    )
+
+
+def _midcall_terminal(
+    counters,
+    *,
+    api_error_status=529,
+    cost=None,
+    model_usage=_DEFAULT_RESULT_MODEL_USAGE,
+):
+    ordinary, output, cache_creation, cache_read = counters
+    cost = _midcall_cost(counters) if cost is None else cost
+    return _result_message(
+        input_tokens=ordinary,
+        output_tokens=output,
+        cache_creation_tokens=cache_creation,
+        cache_read_tokens=cache_read,
+        cost=cost,
+        result="made-up terminal error detail",
+        structured_output={"made_up": "must not be admitted"},
+        is_error=True,
+        api_error_status=api_error_status,
+        model_usage=(
+            _midcall_model_usage(counters, cost)
+            if model_usage is _DEFAULT_RESULT_MODEL_USAGE
+            else model_usage
+        ),
+    )
+
+
+def _midcall_error_stream(
+    blocks,
+    terminal,
+    *,
+    category="server_error",
+    **terminal_kwargs,
+):
+    return [
+        *(_midcall_block(message_id, counters) for message_id, counters in blocks),
+        _midcall_marker(category),
+        _midcall_terminal(terminal, **terminal_kwargs),
+    ]
+
+
+def _first_request_error_stream(api_error_status=529, category="rate_limit"):
+    """The error came on the first request: placeholder terminal ledger."""
+
+    return [
+        _midcall_marker(category),
+        _result_message(
+            input_tokens=0,
+            output_tokens=0,
+            cost=0.0,
+            result="made-up terminal error detail",
+            is_error=True,
+            api_error_status=api_error_status,
+            model_usage={"<synthetic>": {}},
+        ),
+    ]
+
+
+def _clean_stream(counters):
+    cost = _midcall_cost(counters)
+    ordinary, output, cache_creation, cache_read = counters
+    return [
+        _midcall_block("msg-clean", counters, text=_MIDCALL_REPLY),
+        _result_message(
+            input_tokens=ordinary,
+            output_tokens=output,
+            cache_creation_tokens=cache_creation,
+            cache_read_tokens=cache_read,
+            cost=cost,
+            result=_MIDCALL_REPLY,
+            model_usage=_midcall_model_usage(counters, cost),
+        ),
+    ]
+
+
+def _midcall_invocation(
+    *,
+    retry_budget=3,
+    budget_usd=None,
+    max_turns=8,
+    timeout_seconds=600.0,
+    conversation=None,
+):
+    return Invocation(
+        system="s",
+        user=_MIDCALL_TASK,
+        tools=None,
+        max_turns=max_turns,
+        budget_usd=budget_usd,
+        conversation=conversation,
+        policy=BackendPolicy(
+            retry_budget=retry_budget,
+            timeout_seconds=timeout_seconds,
+            on_cancellation="raise",
+            on_max_turns="raise",
+        ),
+    )
+
+
+def _fake_midcall_provider(monkeypatch, streams, *, fake_sleep=True):
+    """Serve one stream per physical query; record queries and waits."""
+
+    import claude_agent_sdk
+    from crucible.backends import claude as claude_mod
+
+    queries = []
+    sleeps = []
+
+    def fake_query(*, prompt, options, transport=None):  # noqa: ARG001
+        queries.append(SimpleNamespace(
+            prompt=prompt,
+            resume=getattr(options, "resume", None),
+            max_budget_usd=getattr(options, "max_budget_usd", None),
+            max_turns=getattr(options, "max_turns", None),
+        ))
+        stream = streams[len(queries) - 1]
+
+        async def messages():
+            for message in stream:
+                yield message
+
+        return messages()
+
+    async def recorded_sleep(seconds, *_args, **_kwargs):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(claude_agent_sdk, "query", fake_query)
+    monkeypatch.setattr(
+        claude_mod,
+        "_query_claude_session_with_model_preflight",
+        fake_query,
+    )
+    if fake_sleep:
+        monkeypatch.setattr(claude_mod.asyncio, "sleep", recorded_sleep)
+    return queries, sleeps
+
+
+def _invoke_midcall(monkeypatch, streams, *, backend=None, **invocation_kwargs):
+    queries, sleeps = _fake_midcall_provider(monkeypatch, streams)
+    backend = backend or ClaudeBackend(model=_MIDCALL_MODEL)
+    result = backend.invoke(_midcall_invocation(**invocation_kwargs))
+    return result, queries, sleeps
+
+
+def _invoke_midcall_core(monkeypatch, streams, *, backend, mutation_host):
+    """Drive the retry core with a given hosted mutation host."""
+
+    queries, sleeps = _fake_midcall_provider(monkeypatch, streams)
+    invocation = _midcall_invocation()
+    result = asyncio.run(
+        backend._invoke_with_retries_core(  # noqa: SLF001
+            invocation,
+            policy=invocation.policy,
+            timeout_seconds=None,
+            deadline=None,
+            mcp_attachment=None,
+            mutation_host=mutation_host,
+        )
+    )
+    return result, queries, sleeps
+
+
+def _api_error_waits(sleeps):
+    return [seconds for seconds in sleeps if seconds >= 1]
+
+
+def _assert_complete_accounting(result):
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is True
+    assert result.pricing_evidence.reconciles(result.usage)
+
+
+def _assert_usage_is(result, *aggregates):
+    assert result.usage.input_tokens == sum(
+        ordinary + cache_creation + cache_read
+        for ordinary, _output, cache_creation, cache_read in aggregates
+    )
+    assert result.usage.output_tokens == sum(
+        aggregate[1] for aggregate in aggregates
+    )
+    assert result.usage.cache_creation_tokens == sum(
+        aggregate[2] for aggregate in aggregates
+    )
+    assert result.usage.cache_read_tokens == sum(
+        aggregate[3] for aggregate in aggregates
+    )
+    assert result.usage.cost_usd == pytest.approx(
+        sum(_midcall_cost(aggregate) for aggregate in aggregates),
+        rel=1e-12,
+    )
+
+
+# One served response split into three blocks, then a transient error.
+_RESPONSE = (2, 1, 0, 6_000)
+_RESPONSE_TERMINAL = (2, 120, 0, 6_000)
+_MULTIBLOCK = [("msg-a", _RESPONSE)] * 3
+_CLEAN = (4, 90, 300, 6_100)
+
+
+def test_api_error_after_multiblock_response_reconciles_by_message_id(
+    monkeypatch,
+    tmp_path,
+):
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [_midcall_error_stream(_MULTIBLOCK, _RESPONSE_TERMINAL)],
+        backend=_q8_claude_session_backend(tmp_path),
+        retry_budget=1,
+    )
+
+    assert len(queries) == 1
+    assert result.error is not None
+    assert result.error.kind == "transport"
+    assert result.error.http_status == 529
+    assert "confirmed provider API error 'server_error'" in result.error.message
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.completeness.terminal_complete is True
+    assert result.completeness.trace_complete is True
+    _assert_complete_accounting(result)
+    assert len(result.pricing_evidence.segments) == 1
+    # The terminal is the ledger; the repeated block usage is not added up.
+    _assert_usage_is(result, _RESPONSE_TERMINAL)
+    assert result.final_message == ""
+    assert result.transcript == ()
+    assert result.execution_trace is not None
+    assert result.execution_trace.served_model is None
+
+
+def test_api_error_after_two_requests_reconciles(monkeypatch):
+    first = (3, 1, 0, 4_000)
+    second = (5, 1, 200, 4_100)
+    terminal = (8, 150, 200, 8_100)
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [_midcall_error_stream(
+            [("msg-1", first), ("msg-1", first), ("msg-2", second)],
+            terminal,
+            api_error_status=400,
+            category="invalid_request",
+        )],
+    )
+
+    assert len(queries) == 1
+    assert result.error.http_status == 400
+    assert result.error.retriable is False
+    assert result.completeness.terminal_complete is True
+    _assert_complete_accounting(result)
+    _assert_usage_is(result, terminal)
+
+
+def test_api_error_single_block_output_below_terminal_reconciles(monkeypatch):
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [_midcall_error_stream(
+            [(None, _RESPONSE)],
+            _RESPONSE_TERMINAL,
+            api_error_status=401,
+            category="authentication_failed",
+        )],
+    )
+
+    assert len(queries) == 1
+    assert result.error.http_status == 401
+    assert result.error.retriable is False
+    assert result.completeness.terminal_complete is True
+    _assert_complete_accounting(result)
+    _assert_usage_is(result, _RESPONSE_TERMINAL)
+
+
+def _rejection_stream(case):
+    response = (3, 1, 0, 4_000)
+    terminal = (3, 150, 0, 4_000)
+    cost = _midcall_cost(terminal)
+    blocks = [("msg-a", response), ("msg-a", response)]
+    kwargs = {}
+    if case == "same_id_differing_input":
+        blocks = [("msg-a", response), ("msg-a", (4, 1, 0, 4_000))]
+    elif case == "same_id_differing_cache_read":
+        blocks = [("msg-a", response), ("msg-a", (3, 1, 0, 4_001))]
+    elif case == "second_message_without_id":
+        blocks = [("msg-a", (3, 1, 0, 2_000)), (None, (2, 1, 0, 2_000))]
+        terminal = (5, 150, 0, 4_000)
+    elif case == "output_above_terminal":
+        blocks = [("msg-a", (3, 151, 0, 4_000))]
+    elif case == "input_below_terminal":
+        terminal = (4, 150, 0, 4_000)
+    elif case == "input_above_terminal":
+        terminal = (2, 150, 0, 4_000)
+    elif case == "local_price_mismatch":
+        kwargs["cost"] = cost + 0.01
+    elif case == "nonzero_marker_usage":
+        return [
+            *(_midcall_block(mid, counters) for mid, counters in blocks),
+            _midcall_marker(counters=(0, 1, 0, 0)),
+            _midcall_terminal(terminal),
+        ]
+    elif case == "duplicate_marker":
+        return [
+            *(_midcall_block(mid, counters) for mid, counters in blocks),
+            _midcall_marker(),
+            _midcall_marker(),
+            _midcall_terminal(terminal),
+        ]
+    else:
+        kwargs["model_usage"] = {
+            "placeholder": {"<synthetic>": {}},
+            "empty": {},
+            "missing": None,
+            "multi_model": {
+                **_midcall_model_usage(terminal, cost),
+                **_midcall_model_usage(
+                    terminal,
+                    cost,
+                    model_key="claude-sonnet-4-6",
+                    canonicalModel="claude-sonnet-4-6",
+                ),
+            },
+            "foreign_model": _midcall_model_usage(
+                terminal,
+                cost,
+                model_key="claude-sonnet-4-6",
+                canonicalModel="claude-sonnet-4-6",
+            ),
+        }[case]
+    return _midcall_error_stream(blocks, terminal, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same_id_differing_input",
+        "same_id_differing_cache_read",
+        "second_message_without_id",
+        "output_above_terminal",
+        "input_below_terminal",
+        "input_above_terminal",
+        "placeholder",
+        "empty",
+        "missing",
+        "multi_model",
+        "foreign_model",
+        "local_price_mismatch",
+        "nonzero_marker_usage",
+        "duplicate_marker",
+    ],
+)
+def test_api_error_reconcile_rejections(monkeypatch, case):
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [_rejection_stream(case), _clean_stream(_CLEAN)],
+    )
+
+    assert len(queries) == 1
+    assert result.error is not None
+    assert result.error.kind == "transport"
+    assert result.error.http_status is None
+    assert result.error.retriable is False
+    assert "terminal model_usage contradicted" in result.error.message
+    assert result.completeness.token_usage_complete is False
+    assert result.completeness.cost_complete is False
+    assert result.completeness.terminal_complete is False
+    assert result.final_message == ""
+    assert result.transcript == ()
+
+
+def test_api_error_fresh_retry_readonly_midcall(monkeypatch, tmp_path):
+    budget = 1.0
+    result, queries, sleeps = _invoke_midcall(
+        monkeypatch,
+        [
+            _midcall_error_stream(_MULTIBLOCK, _RESPONSE_TERMINAL),
+            _clean_stream(_CLEAN),
+        ],
+        backend=_q8_claude_session_backend(tmp_path),
+        budget_usd=budget,
+    )
+
+    assert len(queries) == 2
+    assert [query.resume for query in queries] == [None, None]
+    assert queries[1].prompt == _MIDCALL_TASK
+    assert queries[1].max_budget_usd == pytest.approx(
+        budget - _midcall_cost(_RESPONSE_TERMINAL),
+        rel=1e-12,
+    )
+    assert result.error is None
+    assert result.final_message == _MIDCALL_REPLY
+    assert result.completeness.terminal_complete is True
+    assert result.completeness.trace_complete is True
+    _assert_complete_accounting(result)
+    assert len(result.pricing_evidence.segments) == 2
+    _assert_usage_is(result, _RESPONSE_TERMINAL, _CLEAN)
+    waits = _api_error_waits(sleeps)
+    assert len(waits) == 1
+    assert 30.0 <= waits[0] <= 37.5
+    assert [
+        event.name
+        for event in result.execution_trace.events
+        if event.kind == "retry"
+    ] == ["transport"]
+
+
+@pytest.mark.parametrize(
+    ("api_error_status", "input_tokens", "cost"),
+    [
+        pytest.param(None, 0, 0.0, id="no_status"),
+        pytest.param(401, 7, 0.0, id="nonzero_usage"),
+        pytest.param(401, 0, 0.25, id="nonzero_cost"),
+    ],
+)
+def test_api_error_first_request_zero_segment_needs_zero_and_status(
+    monkeypatch,
+    api_error_status,
+    input_tokens,
+    cost,
+):
+    result, calls = _invoke_agent_messages(
+        monkeypatch,
+        [
+            _midcall_marker("authentication_failed"),
+            _result_message(
+                input_tokens=input_tokens,
+                output_tokens=0,
+                cost=cost,
+                is_error=True,
+                api_error_status=api_error_status,
+                model_usage={"<synthetic>": {}},
+            ),
+        ],
+    )
+
+    assert calls == 1
+    assert result.error is not None
+    assert result.error.retriable is False
+    assert result.final_message == ""
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is False
+
+
+def _contradicted_zero_stream(shape):
+    """A first-request error whose zero terminal the stream contradicts."""
+
+    marker_counters = (900, 0, 0, 0) if shape == "marker_usage" else _MIDCALL_ZERO
+    markers = [_midcall_marker("rate_limit", marker_counters)]
+    if shape == "two_markers":
+        markers.append(_midcall_marker("rate_limit"))
+    placeholder = {}
+    if shape == "placeholder_spend":
+        placeholder = {
+            "inputTokens": 900,
+            "outputTokens": 0,
+            "cacheReadInputTokens": 0,
+            "cacheCreationInputTokens": 0,
+            "costUSD": 0.4,
+        }
+    return [
+        *markers,
+        _result_message(
+            input_tokens=0,
+            output_tokens=0,
+            cost=0.0,
+            result="made-up terminal error detail",
+            is_error=True,
+            api_error_status=529,
+            model_usage={"<synthetic>": placeholder},
+        ),
+    ]
+
+
+_CONTRADICTED_ZERO_SHAPES = [
+    pytest.param("placeholder_spend", id="placeholder_spend"),
+    pytest.param("marker_usage", id="marker_usage"),
+    pytest.param("two_markers", id="two_markers"),
+]
+
+
+@pytest.mark.parametrize("shape", _CONTRADICTED_ZERO_SHAPES)
+def test_api_error_first_request_zero_segment_needs_uncontradicted_zero(
+    monkeypatch,
+    shape,
+):
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [_contradicted_zero_stream(shape)],
+        retry_budget=1,
+    )
+
+    assert len(queries) == 1
+    assert result.error is not None
+    assert result.final_message == ""
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is False
+
+
+@pytest.mark.parametrize("shape", _CONTRADICTED_ZERO_SHAPES)
+def test_api_error_contradicted_zero_never_gives_complete_combined_evidence(
+    monkeypatch,
+    shape,
+):
+    result, _queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [_contradicted_zero_stream(shape), _clean_stream(_CLEAN)],
+    )
+
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is False
+
+
+def test_api_error_first_request_zero_segment_accepts_zeroed_placeholder(
+    monkeypatch,
+):
+    stream = _first_request_error_stream()
+    stream[-1] = _result_message(
+        input_tokens=0,
+        output_tokens=0,
+        cost=0.0,
+        result="made-up terminal error detail",
+        is_error=True,
+        api_error_status=529,
+        model_usage={
+            "<synthetic>": {
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+                "costUSD": 0.0,
+            },
+        },
+    )
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [stream],
+        retry_budget=1,
+    )
+
+    assert len(queries) == 1
+    assert result.error is not None
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is True
+    assert result.pricing_evidence.segments == (
+        UsagePricingSegment(
+            input_tokens=0,
+            output_tokens=0,
+            cache_creation_tokens=0,
+            cache_read_tokens=0,
+            cost_usd=0.0,
+        ),
+    )
+
+
+def test_api_error_fresh_retry_first_request_native_shell(monkeypatch):
+    backend = ClaudeBackend(model=_MIDCALL_MODEL, capability="workspace_write")
+    assert backend._native_shell is True  # noqa: SLF001
+    result, queries, sleeps = _invoke_midcall(
+        monkeypatch,
+        [_first_request_error_stream(), _clean_stream(_CLEAN)],
+        backend=backend,
+    )
+
+    assert len(queries) == 2
+    assert [query.resume for query in queries] == [None, None]
+    assert queries[1].prompt == _MIDCALL_TASK
+    assert result.error is None
+    assert result.final_message == _MIDCALL_REPLY
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.completeness.terminal_complete is True
+    # The first attempt billed nothing and carries one complete zero segment,
+    # so the combined evidence of both attempts is complete.
+    _assert_complete_accounting(result)
+    assert len(result.pricing_evidence.segments) == 2
+    assert result.pricing_evidence.segments[0] == UsagePricingSegment(
+        input_tokens=0,
+        output_tokens=0,
+        cache_creation_tokens=0,
+        cache_read_tokens=0,
+        cost_usd=0.0,
+    )
+    _assert_usage_is(result, _CLEAN)
+    assert len(_api_error_waits(sleeps)) == 1
+
+
+def test_api_error_no_retry_native_shell_after_served_response(monkeypatch):
+    backend = ClaudeBackend(model=_MIDCALL_MODEL, capability="workspace_write")
+    result, queries, sleeps = _invoke_midcall(
+        monkeypatch,
+        [
+            _midcall_error_stream(_MULTIBLOCK, _RESPONSE_TERMINAL),
+            _clean_stream(_CLEAN),
+        ],
+        backend=backend,
+    )
+
+    assert len(queries) == 1
+    assert result.error is not None
+    assert result.error.http_status == 529
+    assert result.error.retriable is False
+    assert result.error.message.endswith(
+        "automatic retry suppressed: the attempt may have changed files"
+    )
+    assert result.completeness.terminal_complete is True
+    _assert_complete_accounting(result)
+    _assert_usage_is(result, _RESPONSE_TERMINAL)
+    assert _api_error_waits(sleeps) == []
+
+
+def test_api_error_hosted_write_started_suppressed_complete(monkeypatch):
+    backend = ClaudeBackend(
+        model=_MIDCALL_MODEL,
+        capability="workspace_write",
+        native_shell=False,
+    )
+    result, queries, _sleeps = _invoke_midcall_core(
+        monkeypatch,
+        [
+            _midcall_error_stream(_MULTIBLOCK, _RESPONSE_TERMINAL),
+            _clean_stream(_CLEAN),
+        ],
+        backend=backend,
+        mutation_host=SimpleNamespace(ever_started_write=True),
+    )
+
+    assert len(queries) == 1
+    assert result.error.retriable is False
+    assert "suppressed after a mutating tool call" in result.error.message
+    assert "may have changed files" not in result.error.message
+    _assert_complete_accounting(result)
+    _assert_usage_is(result, _RESPONSE_TERMINAL)
+
+
+def test_api_error_fresh_retry_hosted_no_write(monkeypatch):
+    backend = ClaudeBackend(
+        model=_MIDCALL_MODEL,
+        capability="workspace_write",
+        native_shell=False,
+    )
+    result, queries, _sleeps = _invoke_midcall_core(
+        monkeypatch,
+        [
+            _midcall_error_stream(_MULTIBLOCK, _RESPONSE_TERMINAL),
+            _clean_stream(_CLEAN),
+        ],
+        backend=backend,
+        mutation_host=SimpleNamespace(ever_started_write=False),
+    )
+
+    assert len(queries) == 2
+    assert [query.resume for query in queries] == [None, None]
+    assert queries[1].prompt == _MIDCALL_TASK
+    assert result.error is None
+    _assert_complete_accounting(result)
+    _assert_usage_is(result, _RESPONSE_TERMINAL, _CLEAN)
+
+
+def test_api_error_fresh_retry_bound(monkeypatch):
+    error_stream = _midcall_error_stream(_MULTIBLOCK, _RESPONSE_TERMINAL)
+    result, queries, sleeps = _invoke_midcall(
+        monkeypatch,
+        [error_stream, error_stream, error_stream, _clean_stream(_CLEAN)],
+        retry_budget=3,
+    )
+
+    assert len(queries) == 3
+    assert [query.resume for query in queries] == [None, None, None]
+    waits = _api_error_waits(sleeps)
+    assert len(waits) == 2
+    assert 30.0 <= waits[0] <= 37.5
+    assert 60.0 <= waits[1] <= 75.0
+    assert result.error is not None
+    assert result.error.http_status == 529
+    assert result.error.retriable is True
+    assert result.completeness.terminal_complete is True
+    _assert_complete_accounting(result)
+    assert len(result.pricing_evidence.segments) == 3
+    _assert_usage_is(result, *([_RESPONSE_TERMINAL] * 3))
+
+
+def test_api_error_retry_backoff_is_jittered_and_capped(monkeypatch):
+    from crucible.backends import claude as claude_mod
+
+    monkeypatch.setattr(claude_mod.random, "random", lambda: 1.0)
+    assert claude_mod._api_error_retry_backoff(0) == 37.5  # noqa: SLF001
+    assert claude_mod._api_error_retry_backoff(1) == 75.0  # noqa: SLF001
+    assert claude_mod._api_error_retry_backoff(5) == 75.0  # noqa: SLF001
+    monkeypatch.setattr(claude_mod, "_API_ERROR_RETRY_BACKOFF_S", (30.0, 200.0))
+    assert claude_mod._api_error_retry_backoff(1) == 120.0  # noqa: SLF001
+    monkeypatch.setattr(claude_mod.random, "random", lambda: 0.0)
+    assert claude_mod._api_error_retry_backoff(0) == 30.0  # noqa: SLF001
+
+
+def test_api_error_fresh_retry_wait_cannot_pass_the_deadline(monkeypatch):
+    error_stream = _midcall_error_stream(_MULTIBLOCK, _RESPONSE_TERMINAL)
+    queries, _sleeps = _fake_midcall_provider(
+        monkeypatch,
+        [error_stream, _clean_stream(_CLEAN)],
+        fake_sleep=False,
+    )
+    result = ClaudeBackend(model=_MIDCALL_MODEL).invoke(
+        _midcall_invocation(timeout_seconds=0.5)
+    )
+
+    assert len(queries) == 1
+    assert result.stop_reason == "timeout"
+    assert result.execution_trace is not None
+    events = [
+        (event.kind, event.name) for event in result.execution_trace.events
+    ]
+    assert ("retry", "transport") in events
+    assert events[-2] == ("limit", "deadline")
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.completeness.terminal_complete is False
+
+
+def test_api_error_no_status_server_error_retried(monkeypatch):
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [
+            _midcall_error_stream(
+                _MULTIBLOCK,
+                _RESPONSE_TERMINAL,
+                api_error_status=None,
+            ),
+            _clean_stream(_CLEAN),
+        ],
+    )
+
+    assert len(queries) == 2
+    assert [query.resume for query in queries] == [None, None]
+    assert result.error is None
+    assert result.completeness.terminal_complete is True
+    _assert_complete_accounting(result)
+    _assert_usage_is(result, _RESPONSE_TERMINAL, _CLEAN)
+    # The failed attempt stays visible in the merged trace.
+    kinds = [event.kind for event in result.execution_trace.events]
+    assert kinds.count("request") == 2
+    assert kinds.count("retry") == 1
+
+
+def test_api_error_no_status_invalid_request_not_retried(monkeypatch):
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [
+            _midcall_error_stream(
+                _MULTIBLOCK,
+                _RESPONSE_TERMINAL,
+                api_error_status=None,
+                category="invalid_request",
+            ),
+            _clean_stream(_CLEAN),
+        ],
+    )
+
+    assert len(queries) == 1
+    assert result.error.http_status is None
+    assert result.error.retriable is False
+    assert "lacked an exact integer api_error_status" in result.error.message
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.completeness.terminal_complete is False
+
+
+def test_api_error_no_status_bound_reached(monkeypatch):
+    error_stream = _midcall_error_stream(
+        _MULTIBLOCK,
+        _RESPONSE_TERMINAL,
+        api_error_status=None,
+    )
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [error_stream, error_stream, _clean_stream(_CLEAN)],
+        retry_budget=2,
+    )
+
+    assert len(queries) == 2
+    assert result.error is not None
+    assert result.error.retriable is False
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.completeness.terminal_complete is False
+
+
+def test_api_error_external_session_no_fresh_retry(monkeypatch):
+    result, queries, _sleeps = _invoke_midcall(
+        monkeypatch,
+        [_first_request_error_stream(), _clean_stream(_CLEAN)],
+        conversation=_conversation_request(
+            action="reuse",
+            opaque_id="session-existing",
+        ),
+    )
+
+    assert len(queries) == 1
+    assert queries[0].resume == "session-existing"
+    assert result.error is not None
+    assert result.error.retriable is False
+    assert result.completeness.cost_complete is False
 
 
 @pytest.mark.parametrize(

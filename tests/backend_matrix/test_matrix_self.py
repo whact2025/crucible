@@ -3106,7 +3106,6 @@ def test_h03_refuses_a_ruling_on_a_record_that_withdraws_no_cell() -> None:
         "R09",
         "R10",
         "R11",
-        "R12",
         "R13",
         "R14",
         "R15",

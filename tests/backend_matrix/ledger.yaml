@@ -3894,7 +3894,6 @@ known_gaps:
     observed_under: {}
     codes:
       "kind:transport!=content_rejected": R11
-      "pricing:unreconciled": R12
     ruling: >-
       Decision panel, 2026-11-24, acting under a standing instruction the
       release owner gave on 2026-11-21; not the owner's own answer, and the
@@ -4030,7 +4029,6 @@ known_gaps:
     observed_under: {}
     codes:
       "kind:transport!=content_rejected": R11
-      "pricing:unreconciled": R12
     ruling: >-
       Decision panel, 2026-11-24, acting under a standing instruction the
       release owner gave on 2026-11-21; not the owner's own answer, and the
