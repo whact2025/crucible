@@ -2707,6 +2707,200 @@ def test_nested_breach_defers_landed_lifecycle_to_parent(
             assert parent.restore()
 
 
+def _quiesced_parent_transaction(tmp_path: Path, corpus, label: str):
+    """Begin a parent journal whose family already holds a quiesced generation."""
+
+    from crucible.workflows import _build_verify
+    from crucible.workflows._mutation_journal import (
+        MutationTransaction,
+        live_writer_epoch_family,
+    )
+    from crucible.workflows._writer_epoch import inspect_writer_epoch_family
+
+    parent = MutationTransaction.begin(
+        cwd=tmp_path,
+        journal_root=tmp_path.parent / f"{tmp_path.name}-{label}",
+        slice_id=label,
+        scope=("file", "tests/test_breach.py"),
+        sequence=1,
+        spec=corpus.latest_spec(),
+    )
+    _build_verify._settle_no_process_writer_epoch(
+        live_writer_epoch_family(parent),
+        phase="test_parent_writer",
+        succeeded=True,
+    )
+    inspection = inspect_writer_epoch_family(live_writer_epoch_family(parent))
+    assert inspection.state == "quiesced"
+    return parent
+
+
+@pytest.mark.parametrize("settle_on_admission", [True, False])
+def test_nested_breach_settles_mixed_family_under_quiesced_parent(
+    tmp_path: Path,
+    monkeypatch,
+    settle_on_admission: bool,
+):
+    """A pristine Breach member under a quiesced root must not block cleanup.
+
+    The deferred-slice shape: the parent root already carries a quiesced
+    generation, Breach begins a never-armed child, and no gate runs before
+    the late scope-escape check. Without the admission settlement the family
+    stays partial, the check refuses, and the journal is retained.
+    """
+
+    from crucible.workflows import breach as breach_mod
+    from crucible.workflows._provider_settlement import (
+        ProviderSettlementCleanupError,
+    )
+
+    corpus, diff = _setup_corpus(tmp_path)
+    _patch_backend(monkeypatch, ScriptedBackend([_breaker_clean()]))
+    _patch_successful_shipping_gate(monkeypatch)
+    settle = breach_mod._settle_admitted_writer_epoch_family
+    if not settle_on_admission:
+        monkeypatch.setattr(
+            breach_mod,
+            "_settle_admitted_writer_epoch_family",
+            lambda _transaction: None,
+        )
+    monkeypatch.chdir(tmp_path)
+    parent = _quiesced_parent_transaction(tmp_path, corpus, "deferred-parent")
+    try:
+        argv = [
+            "--spec", str(corpus.spec_dir),
+            "--diff", str(diff),
+            "--max-rounds", "1",
+            "--parent-mutation-transaction-id", parent.transaction_id,
+        ]
+        if not settle_on_admission:
+            with pytest.raises(ProviderSettlementCleanupError) as refused:
+                breach_mod.main(argv)
+            assert "journal retained" in str(refused.value)
+            # The retained child is still live; settling the family lets the
+            # exact retained cleanup owner finish its rollback.
+            settle(parent)
+            refused.value.retry_cleanup()
+        else:
+            assert breach_mod.main(argv) == 0
+            run_dir = sorted((corpus.spec_dir / "runs").glob("*breach*"))[-1]
+            summary = json.loads((run_dir / "summary.json").read_text())
+            assert summary["status"] == "no_attacks"
+            assert summary["lifecycle_deferred_to_parent"] is True
+            assert not any((run_dir / "mutations").glob("*/manifest.json"))
+        assert parent.active
+    finally:
+        # The parent's own restore crosses the same writer-epoch frontier.
+        if parent.active:
+            assert parent.restore()
+
+
+def test_breach_admission_settlement_refuses_armed_root(
+    tmp_path: Path,
+) -> None:
+    """An interrupted root-first arm may have a live writer: never settle it."""
+
+    from crucible.workflows._mutation_journal import (
+        MutationJournalError,
+        MutationTransaction,
+        live_writer_epoch_family,
+    )
+    from crucible.workflows._writer_epoch import (
+        WriterEpochBlockedError,
+        inspect_writer_epoch_family,
+        prepare_writer_epoch_arm,
+    )
+    from crucible.workflows.breach import _settle_admitted_writer_epoch_family
+    from tests.test_mutation_journal_writer_epoch_integration import _unregister
+    from tests.test_writer_epoch import _owner_boundary
+
+    corpus, _diff = _setup_corpus(tmp_path)
+    root = MutationTransaction.begin(
+        cwd=tmp_path,
+        journal_root=tmp_path.parent / f"{tmp_path.name}-armed-root",
+        slice_id="armed-root",
+        scope=("file",),
+        sequence=1,
+        spec=corpus.latest_spec(),
+    )
+    child = MutationTransaction.begin(
+        cwd=tmp_path,
+        journal_root=tmp_path.parent / f"{tmp_path.name}-armed-child",
+        slice_id="armed-child",
+        scope=("file",),
+        sequence=2,
+        spec=corpus.latest_spec(),
+        parent_transaction_id=root.transaction_id,
+    )
+    try:
+        members = live_writer_epoch_family(child)
+        assert members[0] is root
+        owner, boundary = _owner_boundary()
+        lease = prepare_writer_epoch_arm(
+            members,
+            owner=owner,
+            boundary=boundary,
+        )
+        # Root-first arm interrupted after the root record: a writer may be
+        # live, so the family must stay blocked.
+        root.compare_and_write_writer_epoch_record(
+            root.read_writer_epoch_record(),
+            lease.armed_record(),
+        )
+        before = [member.read_writer_epoch_record() for member in members]
+        assert inspect_writer_epoch_family(members).state == "partial"
+        with pytest.raises(WriterEpochBlockedError):
+            _settle_admitted_writer_epoch_family(child)
+        assert [
+            member.read_writer_epoch_record() for member in members
+        ] == before
+        with pytest.raises(MutationJournalError, match="state=partial"):
+            child.detected_scope_escapes()
+    finally:
+        _unregister(root, child)
+
+
+def test_breach_admission_settlement_leaves_never_armed_family(
+    tmp_path: Path,
+) -> None:
+    from crucible.workflows._mutation_journal import (
+        MutationTransaction,
+        live_writer_epoch_family,
+    )
+    from crucible.workflows._writer_epoch import inspect_writer_epoch_family
+    from crucible.workflows.breach import _settle_admitted_writer_epoch_family
+
+    corpus, _diff = _setup_corpus(tmp_path)
+    root = MutationTransaction.begin(
+        cwd=tmp_path,
+        journal_root=tmp_path.parent / f"{tmp_path.name}-pristine-root",
+        slice_id="pristine-root",
+        scope=("file",),
+        sequence=1,
+        spec=corpus.latest_spec(),
+    )
+    child = MutationTransaction.begin(
+        cwd=tmp_path,
+        journal_root=tmp_path.parent / f"{tmp_path.name}-pristine-child",
+        slice_id="pristine-child",
+        scope=("file",),
+        sequence=2,
+        spec=corpus.latest_spec(),
+        parent_transaction_id=root.transaction_id,
+    )
+    try:
+        members = live_writer_epoch_family(child)
+        before = [member.read_writer_epoch_record() for member in members]
+        _settle_admitted_writer_epoch_family(child)
+        assert [member.read_writer_epoch_record() for member in members] == before
+        assert inspect_writer_epoch_family(members).state == "never_armed"
+    finally:
+        if child.active:
+            assert child.restore()
+        if root.active:
+            assert root.restore()
+
+
 def test_breach_rejects_non_live_parent_before_backend(
     tmp_path: Path,
     monkeypatch,
