@@ -520,6 +520,10 @@ class DeepSWEVerifierStatus(StrEnum):
     NOT_RUN = "not_run"
     RESOLVED = "resolved"
     UNRESOLVED = "unresolved"
+    # A grade whose verifier command exited with code 1; see
+    # ``_nonzero_exit_grade`` for the conditions that admit it.
+    RESOLVED_NONZERO_EXIT = "resolved_nonzero_exit"
+    UNRESOLVED_NONZERO_EXIT = "unresolved_nonzero_exit"
     TIMEOUT = "timeout"
     COMMAND_FAILED = "command_failed"
     REWARD_MISSING = "reward_missing"
@@ -1281,7 +1285,10 @@ def _dataset_verifier_status(
     if command_rc == 124:
         return DeepSWEVerifierStatus.TIMEOUT
     if command_rc != 0:
-        return DeepSWEVerifierStatus.COMMAND_FAILED
+        if float(command_returncode) != command_rc:
+            # A fractional code is not an exit code; never round it to one.
+            return DeepSWEVerifierStatus.COMMAND_FAILED
+        return _nonzero_exit_grade(verdict, command_rc)
     reward_valid = verdict.get(
         "reward_valid",
         verdict.get("reward") in (0, 0.0, 1, 1.0),
@@ -1302,11 +1309,64 @@ def _dataset_verifier_status(
     return DeepSWEVerifierStatus.COMMAND_FAILED
 
 
+def _nonzero_exit_grade(
+    verdict: dict[str, Any],
+    command_rc: int,
+) -> DeepSWEVerifierStatus:
+    """Classify a verifier command that exited non-zero, not by timeout.
+
+    Such a run is a grade only when every one of these holds: the command
+    exited with exactly 1 and the runner reports the same code; the reward is
+    a valid ``reward.json`` bound to the whitelist, so it carries counts; the
+    grader applied the candidate patch; the reward agrees with ``resolved``
+    and with the reward its counts earn; and the workflow proved no reward
+    artifact existed before it started the verifier. The grade keeps its own
+    verifier status so the non-zero exit stays visible. Every other non-zero
+    exit is ``command_failed``.
+    """
+
+    failed = DeepSWEVerifierStatus.COMMAND_FAILED
+    if command_rc != 1:
+        return failed
+    try:
+        runner_rc = int(verdict.get("rc"))
+    except (TypeError, ValueError):
+        return failed
+    if runner_rc != command_rc:
+        return failed
+    if (
+        verdict.get("reward_state") != "valid"
+        or verdict.get("reward_valid") is not True
+        or verdict.get("reward_absent_before_invocation") is not True
+    ):
+        return failed
+    reward_counts = verdict.get("reward_counts")
+    if reward_counts is None:
+        return failed
+    try:
+        counts = RewardCounts.from_payload(reward_counts)
+    except (TypeError, ValueError):
+        return failed
+    if counts.apply_failed:
+        return failed
+    reward = verdict.get("reward")
+    if (
+        reward not in (0.0, 1.0)
+        or verdict.get("resolved") != reward
+        or counts.earned_reward != reward
+    ):
+        return failed
+    if reward == 1.0:
+        return DeepSWEVerifierStatus.RESOLVED_NONZERO_EXIT
+    return DeepSWEVerifierStatus.UNRESOLVED_NONZERO_EXIT
+
+
 def _validate_stopped_verifier_reward(
     verdict: dict[str, Any],
     *,
     instance_log_dir: Path,
     test_inventory: RewardTestInventory | None,
+    reward_absent_before_invocation: bool = False,
 ) -> dict[str, Any]:
     """Re-read reward evidence after strict verifier quiescence.
 
@@ -1319,6 +1379,11 @@ def _validate_stopped_verifier_reward(
     snapshot's grader writes: a ``reward.json`` whose totals are the whitelist
     sizes when one is declared, a count-less ``reward.txt`` token otherwise.
     Any other artifact is a ``mismatch`` and carries no reward.
+
+    ``reward_absent_before_invocation`` is true only when the workflow removed
+    any earlier reward artifact and proved none existed before it started the
+    verifier. It is stored on the verdict as a bool; a non-zero verifier exit
+    can be a grade only with it.
     """
 
     validated = dict(verdict)
@@ -1353,6 +1418,11 @@ def _validate_stopped_verifier_reward(
     )
     validated["reward_state"] = reward_state
     validated["reward_valid"] = reward_valid
+    # Only the workflow's own pre-invocation removal and absence proof sets
+    # this; a reward it cannot prove fresh is never a grade of a non-zero exit.
+    validated["reward_absent_before_invocation"] = (
+        reward_absent_before_invocation is True
+    )
     validated["verifier_status"] = _dataset_verifier_status(validated).value
     return validated
 
@@ -1360,11 +1430,53 @@ def _validate_stopped_verifier_reward(
 def _dataset_verdict_status(verdict: dict[str, Any]) -> str:
     """Map the hidden verifier result to the authoritative task status."""
     verifier_status = _dataset_verifier_status(verdict)
-    if verifier_status == DeepSWEVerifierStatus.RESOLVED:
+    if verifier_status in {
+        DeepSWEVerifierStatus.RESOLVED,
+        DeepSWEVerifierStatus.RESOLVED_NONZERO_EXIT,
+    }:
         return "resolved"
-    if verifier_status == DeepSWEVerifierStatus.UNRESOLVED:
+    if verifier_status in {
+        DeepSWEVerifierStatus.UNRESOLVED,
+        DeepSWEVerifierStatus.UNRESOLVED_NONZERO_EXIT,
+    }:
         return "unresolved"
     return "verification_failed"
+
+
+_NONZERO_EXIT_GRADE_STATUSES = frozenset({
+    DeepSWEVerifierStatus.RESOLVED_NONZERO_EXIT.value,
+    DeepSWEVerifierStatus.UNRESOLVED_NONZERO_EXIT.value,
+})
+
+
+def _remove_stale_reward_artifacts(instance_log_dir: Path) -> None:
+    """Remove and prove absent any reward artifact before the verifier runs.
+
+    A grade of a verifier that exits non-zero needs proof that its reward was
+    written during this invocation. Raises before the invocation marker when
+    an artifact cannot be removed, so the one-shot verifier is not consumed.
+    """
+
+    verifier_dir = instance_log_dir / "verifier"
+    for name in ("reward.txt", "reward.json"):
+        path = verifier_dir / name
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError(
+                f"hidden verifier reward artifact {name} could not be removed"
+            ) from exc
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise RuntimeError(
+                f"hidden verifier reward artifact {name} absence is unproven"
+            ) from exc
+        raise RuntimeError(
+            f"hidden verifier reward artifact {name} is still present"
+        )
 
 
 def _persist_candidate_blob(corpus: Corpus, candidate: DeepSWECandidate) -> str:
@@ -4157,6 +4269,9 @@ def _run_task_cascade(
             raise RuntimeError(
                 "hidden verifier candidate patch preload is not exact"
             )
+        # A reward artifact left from before this invocation must never be
+        # read as its grade. Refuse before the marker if it cannot be removed.
+        _remove_stale_reward_artifacts(instance_log_dir)
         # Consume one-shot authority durably before any process receives the
         # private /tests mount. Even image startup must not precede this marker.
         invocation_summary = {
@@ -4216,6 +4331,7 @@ def _run_task_cascade(
             verdict,
             instance_log_dir=instance_log_dir,
             test_inventory=test_inventory,
+            reward_absent_before_invocation=True,
         )
         summary["reward"] = verdict["reward"]
         summary["resolved"] = verdict["resolved"]
@@ -4227,6 +4343,9 @@ def _run_task_cascade(
         summary["verification_rc"] = verdict["rc"]
         summary["reward_valid"] = verdict.get("reward_valid")
         summary["reward_state"] = verdict.get("reward_state")
+        summary["reward_absent_before_invocation"] = verdict.get(
+            "reward_absent_before_invocation"
+        )
         verifier_status = _dataset_verifier_status(verdict)
         verifier_patch = verify_hidden_model_patch(
             verifier_patch_path,
@@ -4507,6 +4626,20 @@ def _emit_summary(
         if summary["status"] in _GRADED_TASK_STATUSES
         and summary.get("reward_counts") is not None
     ]
+    # Grades whose verifier command exited with code 1. They count in the
+    # headline like any grade; this list keeps each one visible with its
+    # exit code. Resumed rows carry both fields in their lifecycle record.
+    graded_nonzero_exit = [
+        {
+            "task_id": s.get("task_id"),
+            "status": s.get("status"),
+            "verifier_status": s.get("verifier_status"),
+            "command_returncode": s.get("command_returncode"),
+        }
+        for s in task_summaries
+        if s["status"] in _GRADED_TASK_STATUSES
+        and s.get("verifier_status") in _NONZERO_EXIT_GRADE_STATUSES
+    ]
     include_breach = not args.no_include_breach
     setup_refusals = [
         {
@@ -4548,6 +4681,8 @@ def _emit_summary(
             1 for s in task_summaries if s.get("cleanup_status") == "failed"
         ),
         "tasks_graded": tasks_graded,
+        "tasks_graded_nonzero_exit": len(graded_nonzero_exit),
+        "graded_nonzero_exit": graded_nonzero_exit,
         "tasks_unresolved": tasks_unresolved,
         "tasks_ungraded": (
             len(task_summaries) - tasks_graded - tasks_lease_busy
