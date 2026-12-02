@@ -179,6 +179,9 @@ pristine replay, actual cost/completeness, verifier result, and cleanup status.
 | DeepSWE | Each task's status, exact candidate/verifier binding, binary reward, verification completeness, and cleanup. Aggregate success requires every selected task to resolve. `--lifecycle-out` is an optional durable task report (required with `--single-call`), not a predictions file. |
 
 A DeepSWE task is resolved when the hidden verifier grades its candidate 1. A
+grade whose verifier exited with code 1 counts the same way and is listed in
+`graded_nonzero_exit` in `summary.json` with its exit code; report
+`tasks_graded_nonzero_exit` beside the headline. A
 resolved candidate may have been rejected by a tier, never judged by the
 adversarial phase, or cut by budget; `graded_by_architect_outcome` in
 `summary.json` counts graded tasks by the Architect outcome they recorded, with
