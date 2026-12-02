@@ -253,6 +253,16 @@ def _assay_response_repair_policy(
         and rollout == "anchors_only"
         and not chunk_protocol
     )
+    # Required-anchor reviews copy many opaque ids. Assay may drop an
+    # unresolved one only from a finding or criterion result that keeps a
+    # catalog-bound item; a container without one still fails closed. The
+    # field is passed only to an Assay that defines it and only when it is
+    # on, so an older Assay builds the same policy as before and fails closed.
+    later_fields: dict[str, bool] = {}
+    if anchor_only and "drop_unresolved_source_anchor_evidence" in {
+        item.name for item in dataclasses.fields(ReviewResponseRepairPolicy)
+    }:
+        later_fields["drop_unresolved_source_anchor_evidence"] = True
     return ReviewResponseRepairPolicy(
         repair_unique_exact_excerpt_char_spans=True,
         # Optional-anchor reviews may deterministically recover a mistyped
@@ -287,6 +297,7 @@ def _assay_response_repair_policy(
         require_source_anchors=anchor_only,
         derive_decision_from_criterion_results=anchor_policy_enabled,
         source_anchor_chars=512,
+        **later_fields,
     )
 
 

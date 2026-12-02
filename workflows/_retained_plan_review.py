@@ -56,6 +56,30 @@ def _ref(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+# Repair-policy fields added after reviews were retained, each with the only
+# value a record written before the field existed can stand for.
+_POLICY_FIELDS_ADDED_AFTER_RETENTION = {
+    "drop_unresolved_source_anchor_evidence": False,
+}
+
+
+def _same_repair_policy(recorded, policy):
+    """Match a recorded policy, allowing a closed set of later fields at default."""
+
+    expected = asdict(policy)
+    if not isinstance(recorded, dict) or not set(recorded) <= set(expected):
+        return False
+    return all(
+        recorded[key] == value
+        if key in recorded
+        else (
+            key in _POLICY_FIELDS_ADDED_AFTER_RETENTION
+            and value is _POLICY_FIELDS_ADDED_AFTER_RETENTION[key]
+        )
+        for key, value in expected.items()
+    )
+
+
 def _json(raw):
     def unique(pairs):
         value = dict(pairs)
@@ -335,14 +359,18 @@ def _parse_role(corpus, record, role, context, response, stub):
     degradation = prompt["response_repair_degradation"]
     capabilities = {"source_anchor_catalog_available": False, "source_anchor_count": 0}
     _require(
-        stored["response_repair_policy"] == asdict(policy)
+        _same_repair_policy(stored["response_repair_policy"], policy)
         and prompt["response_repair_capabilities"]
         == stored["response_repair_capabilities"]
         == capabilities
         and degradation == stored["response_repair_degradation"]
         and degradation["reason"] == "anchor_render_limit_exceeded"
-        and degradation["requested_response_repair_policy"] == asdict(requested)
-        and degradation["effective_response_repair_policy"] == asdict(policy)
+        and _same_repair_policy(
+            degradation["requested_response_repair_policy"], requested
+        )
+        and _same_repair_policy(
+            degradation["effective_response_repair_policy"], policy
+        )
         and degradation["effective_rendered_chars"]
         == len(expected_user) + len(expected_system)
         and degradation["anchor_render_limit_chars"] == _MAX_ARTIFACT_CHARS

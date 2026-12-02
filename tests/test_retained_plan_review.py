@@ -544,3 +544,35 @@ def test_ineligible_retained_pair_is_refused(
     )
     with pytest.raises(ValueError, match=message):
         verify(accepted)
+
+
+def test_retained_policy_record_tolerates_only_later_fields_at_default():
+    requested = _assay_response_repair_policy(
+        backend=None, rollout="anchors", chunk_protocol=False
+    )
+    policy = replace(requested, materialize_source_anchors=False)
+    current = asdict(policy)
+    before_field = {
+        key: value
+        for key, value in current.items()
+        if key != "drop_unresolved_source_anchor_evidence"
+    }
+
+    assert retained._same_repair_policy(current, policy)
+    assert retained._same_repair_policy(before_field, policy)
+    assert not retained._same_repair_policy(
+        before_field, replace(policy, drop_unresolved_source_anchor_evidence=True)
+    )
+    assert not retained._same_repair_policy(
+        {**current, "drop_unresolved_source_anchor_evidence": True}, policy
+    )
+    assert not retained._same_repair_policy(
+        {
+            key: value
+            for key, value in current.items()
+            if key != "require_source_anchors"
+        },
+        policy,
+    )
+    assert not retained._same_repair_policy({**current, "unknown": False}, policy)
+    assert not retained._same_repair_policy(None, policy)
