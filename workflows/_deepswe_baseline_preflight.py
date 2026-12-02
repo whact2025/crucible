@@ -139,7 +139,9 @@ class DevelopmentPreflightWorkspaceRestoration:
     and the restoration removed again, limited to what a later slice gate
     would charge to its slice: untracked files Git does not ignore, and new
     directories inside the mutation journal's directory authority (not
-    ignored, or ignored below a directory that existed before the gate run).
+    ignored, ignored below a directory that existed before the gate run, or
+    added below an existing ignored directory root that holds a path the
+    journal always snapshots, such as an untracked attribute-policy file).
     The entries are checkout-relative roots, sorted, none below another.  A
     new top-level directory whose whole content Git ignores, and an ignored
     file, are not recorded: a slice gate accepts them.
@@ -811,15 +813,29 @@ def _preflight_untracked_roots(worktree: Path) -> tuple[str, ...]:
     )
 
 
-def _preflight_gate_residue(
-    worktree: Path,
-) -> tuple[frozenset[str], frozenset[str]]:
+_PreflightGateResidue = tuple[
+    frozenset[str],
+    frozenset[str],
+    frozenset[str],
+    frozenset[str],
+]
+
+
+def _preflight_gate_residue(worktree: Path) -> _PreflightGateResidue:
     """List what the two slice-gate checks treat as untracked in a checkout.
 
     Returns the collapsed roots Git reports as untracked and not ignored
     (files, and directories however empty), and the collapsed ignored
     directory roots from which the mutation journal derives its directory
     authority.  Neither listing descends into a collapsed directory.
+
+    The journal keeps an ignored directory root inside its directory
+    authority when the root holds, equals or lies below a path it snapshots
+    in every transaction (an attribute-policy file, or a path with an
+    external filter attribute).  For those guarded ignored roots the result
+    also names the roots themselves and every real directory below them,
+    without following symbolic links, as the journal's directory inventory
+    sees them.
     """
 
     from crucible.workflows import _mutation_journal  # noqa: PLC0415
@@ -832,19 +848,52 @@ def _preflight_gate_residue(
         "--exclude-standard",
         "--directory",
     )
+    ignored = _mutation_journal._ignored_directory_roots(worktree)
+    _transforming, external_filter_paths = (
+        _mutation_journal._reject_transforming_checkout(worktree)
+    )
+    opaque = frozenset(
+        _mutation_journal._ignored_directory_roots_outside_authority(
+            worktree,
+            protected_paths=(
+                *_mutation_journal._attribute_policy_paths(worktree),
+                *external_filter_paths,
+            ),
+        )
+    )
+    guarded_roots = frozenset(root for root in ignored if root not in opaque)
+    guarded_directories: set[str] = set()
+    for root in sorted(guarded_roots):
+        path = worktree / root
+        if path.is_symlink() or not path.is_dir():
+            continue
+        for current, dirs, _files in _mutation_journal._walk_complete_real_tree(
+            path,
+            tree_label="guarded ignored directory",
+        ):
+            relative = current.relative_to(worktree).as_posix()
+            retained: list[str] = []
+            for name in dirs:
+                if (current / name).is_symlink():
+                    continue
+                guarded_directories.add(f"{relative}/{name}")
+                retained.append(name)
+            dirs[:] = retained
     return (
         frozenset(
             os.fsdecode(encoded).rstrip("/")
             for encoded in raw.split(b"\0")
             if encoded
         ),
-        frozenset(_mutation_journal._ignored_directory_roots(worktree)),
+        frozenset(ignored),
+        guarded_roots,
+        frozenset(guarded_directories),
     )
 
 
 def _preflight_gate_created_roots(
-    before: tuple[frozenset[str], frozenset[str]],
-    after: tuple[frozenset[str], frozenset[str]],
+    before: _PreflightGateResidue,
+    after: _PreflightGateResidue,
     *,
     namespace: frozenset[str],
     split_namespaces: tuple[tuple[str, frozenset[str], int, int], ...],
@@ -856,25 +905,33 @@ def _preflight_gate_created_roots(
     for a new directory inside the mutation journal's directory authority.
     The journal keeps an ignored directory root opaque only when it is
     disjoint from every directory that existed before: a new ignored root at
-    the top level is, one below an existing directory is not.  So the record
-    is every new untracked root Git does not ignore, without the new
+    the top level is, one below an existing directory is not.  It also keeps
+    an ignored root inside its authority when the root holds a path every
+    transaction snapshots, such as an untracked attribute-policy file, so a
+    new directory below such a root is a changed topology too.  So the
+    record is every new untracked root Git does not ignore, without the new
     top-level directories the journal treats as ignored roots, plus every
-    new ignored directory root below the top level.
+    new ignored directory root below the top level, plus the topmost new
+    directory below an ignored root the journal guarded before the gate ran.
 
     Names that existed before the gate ran are left out where the preflight
     knows them (the top level and each split ancestor): a tracked path the
     gate run merely stopped tracking was not created by it.
 
-    Both listings are collapsed, so the record is a difference of roots.  A
-    directory that was untracked before the gate ran is the same one root
-    afterwards: what the gate run added below it is not in the record, and
-    a slice gate, which lists every untracked file, still charges it.
+    The first two listings are collapsed, so their part of the record is a
+    difference of roots.  A directory that was untracked before the gate
+    ran is the same one root afterwards: what the gate run added below it
+    is not in the record, and a slice gate, which lists every untracked
+    file, still charges it.  Below a guarded ignored root every directory
+    is listed, and the topmost one the gate run added there is recorded.
     """
 
     from crucible.workflows import _mutation_journal  # noqa: PLC0415
 
-    visible_before, ignored_before = before
-    visible_after, ignored_after = after
+    visible_before, ignored_before, guarded_before, below_guarded_before = (
+        before
+    )
+    visible_after, ignored_after, _guarded_after, below_guarded_after = after
     created = {
         root
         for root in visible_after - visible_before
@@ -882,6 +939,14 @@ def _preflight_gate_created_roots(
     }
     created.update(
         root for root in ignored_after - ignored_before if "/" in root
+    )
+    # Only below roots the journal guarded before the gate ran: a root that
+    # the gate run itself brought into the journal's authority was not one
+    # a slice journal captured as guarded when its slice began.
+    created.update(
+        directory
+        for directory in below_guarded_after - below_guarded_before
+        if any(directory.startswith(root + "/") for root in guarded_before)
     )
     existing_names = {
         "": namespace,
@@ -1116,7 +1181,7 @@ def run_development_verifier_preflight(
     ] = []
     # The record of gate-created paths travels in the restoration receipt, so
     # the checkouts are listed only when a caller consumes that receipt.
-    residue_before: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+    residue_before: dict[str, _PreflightGateResidue] = {}
     gate_created: dict[str, tuple[str, ...]] = {}
     record_errors: list[BaseException] = []
     preflight_ready = False
