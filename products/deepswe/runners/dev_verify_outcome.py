@@ -95,7 +95,8 @@ _VITEST_TESTS_RE = re.compile(
     re.IGNORECASE,
 )
 _VITEST_FAILURE_RE = re.compile(r"^\s*FAIL\s{1,}(.+?)\s*$")
-_MOCHA_DURATION = r"\d+(?:\.\d+)?(?:ms|s|m|h|d|w|y)"
+# Mocha prints a wall-clock difference, negative when the clock steps back.
+_MOCHA_DURATION = r"-?\d+(?:\.\d+)?(?:ms|s|m|h|d|w|y)"
 _MOCHA_PASSING_RE = re.compile(
     rf"^ {{2}}(?P<count>\d{{1,9}}) passing \({_MOCHA_DURATION}\)$"
 )
