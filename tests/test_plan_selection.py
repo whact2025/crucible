@@ -403,6 +403,133 @@ def test_missing_or_mismatched_current_review_evidence_blocks_paid_selection(tmp
     assert corpus.get_artifact(result.selection_ref)
 
 
+def _later_verdict(
+    corpus: Corpus, candidate: PlanSelectionCandidate, role: str, **changes: Any,
+) -> PlanSelectionCandidate:
+    """The candidate with a later verdict of ``role``, changed from its first."""
+    index = ("critic", "judge").index(role)
+    verdict = corpus.get_record(candidate.verdict_refs[index], as_type=Verdict)
+    ref = corpus.put_record(replace(verdict, **changes), kind="verdicts")
+    return replace(candidate, verdict_refs=(*candidate.verdict_refs, ref))
+
+
+def _reviews(corpus: Corpus, candidate: PlanSelectionCandidate) -> list[tuple[str, Verdict]]:
+    return [
+        (ref, corpus.get_record(ref, as_type=Verdict)) for ref in candidate.verdict_refs
+    ]
+
+
+def _control(category: str) -> dict[str, Any]:
+    """The changes that make a verdict a review control-plane failure."""
+    from assay import Evidence, Finding
+
+    return {
+        "decision": "inconclusive",
+        "findings": (
+            Finding(
+                id=f"fixture_{category}", severity="High", category=category,
+                evidence=(Evidence(
+                    kind="source_quote", location="review", excerpt="no verdict",
+                ),),
+                suggested_action="retry the review", source="deterministic",
+            ),
+        ),
+    }
+
+
+_INCOMPLETE = {
+    "coverage": ReviewCoverage(
+        complete=False, sources_reviewed=("artifact",), omissions=("context",),
+    ),
+}
+_LOST_REVIEWS = {
+    "protocol": _control("reviewer_output"),
+    "infrastructure": _control("backend_error"),
+    "budget_stop": _control("budget_exhausted"),
+    "incomplete_coverage": {**_INCOMPLETE, "decision": "reject"},
+    "protocol_and_incomplete": {**_control("reviewer_output"), **_INCOMPLETE},
+}
+
+
+def test_review_without_ruling_reads_the_latest_critic_then_the_judge(tmp_path) -> None:
+    corpus = Corpus(tmp_path)
+    rule = _plan_selection.review_without_ruling
+    candidate = _candidate(corpus, "a")
+    critic_ref, judge_ref, validate_ref = candidate.verdict_refs
+
+    assert rule(_reviews(corpus, candidate), stopped=False) is None
+    for name, changes in _LOST_REVIEWS.items():
+        for role in ("critic", "judge"):
+            lost = _later_verdict(corpus, candidate, role, **changes)
+            found = rule(_reviews(corpus, lost), stopped=False)
+            assert found is not None, (name, role)
+            assert found[:2] == (role, lost.verdict_refs[-1]), (name, role)
+    # The Critic is named before the Judge when both gave no ruling.
+    both = _later_verdict(
+        corpus, _later_verdict(corpus, candidate, "judge", **_control("backend_error")),
+        "critic", **_control("backend_error"),
+    )
+    assert rule(_reviews(corpus, both), stopped=True)[0] == "critic"
+    # Latest of its kind: a complete verdict after a failed one is a ruling.
+    failed = _later_verdict(corpus, candidate, "judge", **_control("reviewer_output"))
+    recovered = replace(failed, verdict_refs=(*failed.verdict_refs, judge_ref))
+    assert rule(_reviews(corpus, recovered), stopped=False) is None
+    # A role never asked: no ruling when the review stopped, a ruling by the
+    # other reviewer otherwise.
+    critic_only = replace(candidate, verdict_refs=(critic_ref, validate_ref))
+    assert rule(_reviews(corpus, critic_only), stopped=True) == ("judge", None, None)
+    assert rule(_reviews(corpus, critic_only), stopped=False) is None
+    # No reviewer answered at all: refused before review, never left out.
+    gate_only = replace(candidate, verdict_refs=(validate_ref,))
+    assert rule(_reviews(corpus, gate_only), stopped=True) is None
+
+
+@pytest.mark.parametrize("problem", sorted(_LOST_REVIEWS))
+@pytest.mark.parametrize("role", ["critic", "judge"])
+def test_review_without_ruling_agrees_with_the_bundle_on_a_lost_review(
+    tmp_path, role, problem,
+) -> None:
+    corpus = Corpus(tmp_path)
+    candidate = _later_verdict(
+        corpus, _candidate(corpus, "a", accepted=False), role, **_LOST_REVIEWS[problem],
+    )
+
+    assert _plan_selection.review_without_ruling(
+        _reviews(corpus, candidate), stopped=False,
+    )[0] == role
+    with pytest.raises(
+        ValueError, match=f"has (incomplete|failed) {role} evidence",
+    ):
+        _plan_selection._review_evidence(candidate, corpus)
+
+
+@pytest.mark.parametrize("problem", ["accounting_debt", "another_dag"])
+def test_other_evidence_faults_still_void_the_bundle_and_are_no_lost_ruling(
+    tmp_path, problem,
+) -> None:
+    corpus = Corpus(tmp_path)
+    candidate = _candidate(corpus, "a")
+    if problem == "accounting_debt":
+        candidate = _later_verdict(
+            corpus, candidate, "judge",
+            execution_completeness=ExecutionCompleteness(
+                token_usage_complete=True, cost_complete=False,
+                terminal_complete=True, trace_complete=False,
+            ),
+        )
+    else:
+        candidate = replace(candidate, dag=_dag("another"))
+
+    assert _plan_selection.review_without_ruling(
+        _reviews(corpus, candidate), stopped=True,
+    ) is None
+    with pytest.raises(ValueError):
+        _plan_selection._review_evidence(candidate, corpus)
+    backend = _Backend()
+    result = select_plan_candidate(_spec(), (candidate,), backend=backend, corpus=corpus)
+    assert result.error is not None and not backend.invocations
+
+
 def _rubric_skeleton() -> str:
     """Return the selection skeleton the rubric shows, decoded from its string."""
 

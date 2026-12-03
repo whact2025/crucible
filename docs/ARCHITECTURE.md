@@ -67,8 +67,9 @@ Plan, Architect, SWE-bench, and DeepSWE default to three independently generated
 complete proposals. Each draft has a fresh backend/session and reads the same
 source snapshot, excluding Corpus and control outputs. Planners cannot inspect
 sibling drafts. Deterministic checks and independent Critic/Judge reviews run
-against the actual target. Comparison can select an eligible proposal or
-propose a complete synthesis; synthesis always receives fresh acceptance gates.
+against the actual target. Comparison, over the proposals whose Critic and
+Judge both gave rulings, can select an accepted proposal or propose a complete
+synthesis; synthesis always receives fresh acceptance gates.
 Only the owning workflow publishes the final executable DAG.
 
 ```mermaid

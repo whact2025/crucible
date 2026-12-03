@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
@@ -181,6 +182,41 @@ def _review_evidence(
             f"candidate {candidate.id!r} is marked accepted without current pass gates"
         )
     return evidence
+
+
+def review_without_ruling(
+    reviews: Sequence[tuple[str, Verdict]], *, stopped: bool,
+) -> tuple[str, str | None, Verdict | None] | None:
+    """Name the role of a draft's review that ended without a ruling.
+
+    ``reviews`` are the draft's own ``(ref, verdict)`` pairs in record order;
+    the latest verdict of each role counts, as in ``_review_evidence``. That
+    verdict is no ruling when it is a review control-plane failure (protocol,
+    infrastructure or the review's budget stop) or its coverage is
+    incomplete: the two refusals of a lost review in ``_review_evidence``,
+    whose other refusals still void a bundle. A role without a verdict is no
+    ruling only when ``stopped`` (the review stopped before that role
+    answered and nothing ruled against the draft); otherwise the other
+    reviewer ruled first. Returns ``(role, ref, verdict)``, the Critic before
+    the Judge, or ``None``; also ``None`` for a draft no reviewer answered.
+    """
+
+    latest: dict[str, tuple[str, Verdict]] = {}
+    for ref, verdict in reviews:
+        if verdict.kind in {"critic", "judge"}:
+            latest[verdict.kind] = (ref, verdict)
+    if not latest:
+        return None
+    for role in ("critic", "judge"):
+        found = latest.get(role)
+        if found is None:
+            if stopped:
+                return role, None, None
+            continue
+        ref, verdict = found
+        if not verdict.coverage.complete or is_review_infrastructure_failure(verdict):
+            return role, ref, verdict
+    return None
 
 
 def _unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:

@@ -75,7 +75,29 @@ unchanged, unless it was corrected (see below).
 
 The separate comparison reviewer can choose an accepted candidate by exact
 id/digest, abstain, or propose a full synthesis. A synthesis must pass fresh
-Critic, Judge, and deterministic gates. The source Spec is unchanged; only the
+Critic, Judge, and deterministic gates. Only a draft whose latest Critic and
+latest Judge verdicts (after its correction, when it had one) are both
+rulings enters the comparison: complete coverage, and not a review
+infrastructure, protocol or budget failure. A draft whose Critic or Judge gave
+no ruling, or was never asked after its review stopped while nothing had
+ruled against it, is left out: its row keeps its status and records
+`excluded_from_comparison` (`reason` `no_ruling`, the `role`, the `loss`,
+`ruled_against`, and the `verdict_ref` when a verdict exists), the report
+lists it under `left_out`, and so does `comparison.left_out` when the
+comparison ran. Both lists are written only when a draft was left out; on a
+report written before this rule their absence proves nothing, since a draft
+whose Critic was lost was left out without a record then. A left-out draft is
+never selected or merged into a synthesis, and never corrected or revised
+after it is left out (a corrected draft is left out when its corrected review
+gave no ruling); the comparison
+is asked over the other drafts, and a plan published beside a left-out draft
+stands on its own complete Critic and Judge reviews and the comparison's
+verdict. A draft that a reviewer ruled against before the other was asked
+(also when the review's budget then stopped it), and a draft no reviewer
+answered, are not compared and not marked. Every
+other fault of a compared draft's review evidence (a review of another plan,
+accounting debt, incomplete execution, acceptance without current pass gates,
+a missing record) still refuses the whole comparison. The source Spec is unchanged; only the
 publication owner advances it after checking the original source identity
 under the Corpus lock. A source or concurrent Spec change blocks publication.
 
@@ -253,8 +275,10 @@ of the plan policy's Judge veto severity weights over the findings of its last
 Critic and Judge verdicts, a severity the policy does not weigh counting 1.0;
 a tie keeps the order of the requests. No revision
 runs for a sent-back draft beside an accepted one, after a typed stop, or when
-a lost call names the run, and a merged plan whose revision fails does not
-pass on to the drafts. A revision is one call without tools on a fresh
+a lost call names the run (the comparison's), and a merged plan whose revision
+fails does not pass on to the drafts. A draft left out of the comparison
+without a review ruling does not stop the revision of the drafts that were
+compared, and is never revised itself. A revision is one call without tools on a fresh
 exclusive text lease of the planner route, labelled `<id>_revision`
 (`synthesis_revision`, `plan_<n>_revision`). Through the same prompt renderer
 as a correction it is sent the canonical plan the reviewers saw and every
@@ -281,8 +305,10 @@ passed all gates"; a revised draft is published as the selected candidate
 without a second comparison. A revised merged plan that its reviewers or a
 gate refuse again gives the run its own status, with "(after the synthesis's
 one revision)" appended to its reason. When no revised draft is accepted, the
-run keeps the status it had, and "; revisions ended: " with how each draft's
-revision ended is appended to its reason. A revision that ends with no review
+run keeps the status it had, unless a draft left out of the comparison
+without a review ruling, and with no ruling against it, names the run (below),
+and "; revisions ended: " with how each draft's revision ended is appended to
+its reason. A revision that ends with no review
 (no finding to send, no budget left, a missing, unreadable or unchanged reply,
 or a typed budget denial) keeps the sent-back plan's ruling and names how it
 ended in the reason. Three rules differ from the synthesis correction. A typed
@@ -322,7 +348,8 @@ and single-track planning and `--review-candidate` never revise.
 
 A competition that ends without a plan reports why.
 `plan_competition_inconclusive` is kept when a ruling ended the run: the
-comparison reviewer selected nothing, or every draft that came back was
+comparison reviewer selected nothing and every draft left out of the
+comparison had a ruling against it, or every draft that came back was
 refused by the decoder, a deterministic gate, or its own reviewers (after its
 revision, when it had one). A Critic
 `reject` is such a refusal even when that draft's Judge gave no verdict. The
@@ -338,7 +365,21 @@ ruling against it; `budget_exhausted` when such a call stopped on its budget
 instead; and `cancelled` when a cancel request arrived before the comparison
 or before the review of a proposed synthesis; a cancel request seen around a
 plan revision, from its lease to the end of its review, also ends the
-competition `cancelled` (see the plan revision above). A lost draft is not
+competition `cancelled` (see the plan revision above). A draft left out of the
+comparison without a review ruling, and with no ruling against it, names the
+run with its loss in the same way when the comparison over the other drafts,
+and any revision after it, produced no plan and no typed stop or lost
+comparison call named the run; its reason is kept. Only a loss the outcome
+table files as unjudged or as a budget stop names the run (a ruling with
+incomplete coverage is recorded as `<role>_review_incomplete` and does not),
+and none does while another draft's end is not proven by the records. When no draft was left to
+compare, the run is named as before, by the first draft that was not
+reviewed. Whenever a run without a plan left a draft out, its reason ends
+"; left out of the comparison without a review ruling: " with each such draft
+in request order and its loss, followed by "; ruled against by its Critic"
+(or its Judge, or a deterministic gate) inside the parentheses when that is
+so; this holds also when the comparison was not asked, after a typed stop and
+on cancellation. An accepted plan's reason does not change. A lost draft is not
 retried, and no plan is published in any of these cases. A synthesis rejected
 by a deterministic gate before any reviewer call keeps that rejection's status
 (`candidate_validation_rejected`, or `validate_blocked`), not

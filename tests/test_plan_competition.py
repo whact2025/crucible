@@ -3333,10 +3333,13 @@ def _send_back(monkeypatch, labels, *, decision="revise", action="fixture ruling
         label = getattr(kwargs.get("backend"), "label", None)
         if label not in rulings:
             return verdict
+        # A ruling covers its sources: a Judge's reply that missed an
+        # adjudication would otherwise leave its draft out of the comparison.
         return replace(
             verdict,
             decision=decision,
             reasoning=f"{label} asks for a revision",
+            coverage=replace(verdict.coverage, complete=True, omissions=()),
             findings=tuple(
                 Finding(
                     id=f"{label}_{index}",
@@ -3663,7 +3666,6 @@ def test_a_merged_plan_ended_by_a_gate_leads_to_draft_revisions(
         "budget_stop_before_comparison",
         "cancelled_before_comparison",
         "comparison_cap_zero",
-        "lost_judge_names_the_run",
         "merged_plan_review_inconclusive",
         "merged_plan_review_overrun",
         "merged_plan_review_unaccounted",
@@ -3684,10 +3686,6 @@ def test_no_revision_when_a_draft_was_accepted_or_a_typed_stop_or_lost_call_ende
         _send_back(monkeypatch, _DRAFT_JUDGES)
         _send_back(monkeypatch, ["synthesis_judge"], decision="inconclusive")
         kwargs = {"synthesis": True}
-    elif case == "lost_judge_names_the_run":
-        # Two drafts are sent back while the third's Judge gives no verdict.
-        _send_back(monkeypatch, ["plan_1_judge", "plan_2_judge"])
-        _fault(monkeypatch, {"plan_3_judge": _lost})
     else:
         _send_back(monkeypatch, _DRAFT_JUDGES)
     if case == "budget_stop_before_comparison":
@@ -3719,9 +3717,6 @@ def test_no_revision_when_a_draft_was_accepted_or_a_typed_stop_or_lost_call_ende
         assert outcome.status == "budget_exhausted"
     elif case == "cancelled_before_comparison":
         assert outcome.status == "cancelled"
-    elif case == "lost_judge_names_the_run":
-        assert outcome.status.startswith("judge_"), (outcome.status, outcome.reason)
-        assert "plan_3" in outcome.reason
     elif case == "merged_plan_review_inconclusive":
         status = report["synthesis"]["status"]
         assert status == "candidate_review_inconclusive", status
@@ -3731,6 +3726,117 @@ def test_no_revision_when_a_draft_was_accepted_or_a_typed_stop_or_lost_call_ende
             "budget_exhausted",
             _SYNTHESIS_BUDGET_REASON,
         )
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "sent_back_again"])
+def test_a_left_out_draft_is_never_revised_and_its_loss_outlasts_the_revisions(
+    tmp_path, monkeypatch, accepted
+):
+    # Two drafts are sent back while the third's Judge gives no verdict: the
+    # third is left out, and the two compared drafts are revised.
+    _abstain(monkeypatch)
+    revised_judges = [] if accepted else ["plan_1_revised_judge", "plan_2_revised_judge"]
+    _send_back(monkeypatch, ["plan_1_judge", "plan_2_judge", *revised_judges])
+    _fault(monkeypatch, {"plan_3_judge": _lost})
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        revise={
+            "plan_1": _reply(_split("plan_1")),
+            "plan_2": _reply(_split("plan_2")),
+            "plan_3": lambda _invocation: pytest.fail("a left-out draft is never revised"),
+        },
+    )
+
+    rows = _rows(report)
+    assert [entry["id"] for entry in report["revision"]["order"]] == ["plan_1", "plan_2"]
+    assert "revision" not in rows["plan_3"]
+    assert rows["plan_3"]["status"] == "judge_infrastructure_failure"
+    assert rows["plan_3"]["excluded_from_comparison"]["role"] == "judge"
+    assert report["left_out"] == report["comparison"]["left_out"] == ["plan_3"]
+    if accepted:
+        assert outcome.accepted, (outcome.status, outcome.reason, report)
+        assert report["revision"]["accepted_id"] == "plan_1"
+        assert outcome.spec.tier_dag == _dag_of(_split("plan_1"))
+        assert outcome.reason == (
+            "independent plans compared; a revised candidate passed all gates"
+        )
+        assert [backend.label for backend in _labels(pool, "_revision")] == [
+            "plan_1_revision"
+        ]
+        return
+    # Nothing ruled against plan_3: its loss names the run after the round.
+    assert not outcome.accepted
+    assert (outcome.status, outcome.reason) == (
+        "judge_infrastructure_failure",
+        "comparison selected no acceptable plan; revisions ended: "
+        "plan_1 candidate_revision_required, plan_2 candidate_revision_required; "
+        "left out of the comparison without a review ruling: "
+        "plan_3 (judge_infrastructure_failure)",
+    )
+    assert (report["status"], report["reason"]) == (outcome.status, outcome.reason)
+    assert [backend.label for backend in _labels(pool, "_revision")] == [
+        "plan_1_revision",
+        "plan_2_revision",
+    ]
+
+
+def test_a_corrected_draft_whose_review_lost_its_judge_is_left_out(
+    tmp_path, monkeypatch
+):
+    _fault(monkeypatch, {"plan_2_corrected_judge": _lost})
+    pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        files=_OTHER_FILE,
+        draft_edit={"plan_2": lambda p: (_cite_own_file(p), _name_other_file(p))},
+        correct={"plan_2": _reply(_payload("plan_2"))},
+    )
+
+    # The corrected draft's own review decides; it is never counted as reviewed.
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert report["selected_id"] == "plan_1"
+    row = _rows(report)["plan_2"]
+    assert row["correction"]["status"] == "corrected"
+    marker = row["excluded_from_comparison"]
+    assert (marker["role"], marker["loss"], marker["ruled_against"]) == (
+        "judge",
+        "judge_infrastructure_failure",
+        False,
+    )
+    assert marker["verdict_ref"] in row["verdict_refs"]
+    assert marker["verdict_ref"] not in row["correction"]["pre_correction_verdict_refs"]
+    assert report["left_out"] == ["plan_2"]
+    assert not _labels(pool, "_revision")
+
+
+def test_the_workflow_page_states_which_drafts_enter_the_comparison():
+    page = " ".join(
+        (Path(plan.__file__).resolve().parents[1] / "docs/workflows/plan.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    for words in (
+        "Only a draft whose latest Critic and latest Judge verdicts (after its "
+        "correction, when it had one) are both rulings enters the comparison",
+        "`excluded_from_comparison`",
+        "the report lists it under `left_out`, and so does `comparison.left_out` "
+        "when the comparison ran",
+        "on a report written before this rule their absence proves nothing",
+        "A left-out draft is never selected or merged into a synthesis, and never "
+        "corrected or revised after it is left out",
+        "Only a loss the outcome table files as unjudged or as a budget stop "
+        "names the run",
+        "a plan published beside a left-out draft stands on its own complete "
+        "Critic and Judge reviews",
+        "still refuses the whole comparison",
+        "A draft left out of the comparison without a review ruling does not "
+        "stop the revision of the drafts that were compared",
+        "unless a draft left out of the comparison without a review ruling, and "
+        "with no ruling against it, names the run",
+        "the comparison reviewer selected nothing and every draft left out of the "
+        "comparison had a ruling against it",
+        '"; left out of the comparison without a review ruling: "',
+    ):
+        assert words in page, words
 
 
 @pytest.mark.parametrize("shape", ["merged_plan", "drafts"])

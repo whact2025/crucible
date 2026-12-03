@@ -420,3 +420,44 @@ def test_competition_binding_takes_a_revised_merged_plan_from_the_synthesis_row(
     with pytest.raises(ValueError, match="winner did not pass"):
         planning.bind_benchmark_planning_policy(corpus, staged, policy)
     assert corpus.latest_spec() == base
+
+
+_LEFT_OUT = {
+    "reason": "no_ruling", "role": "judge", "loss": "judge_protocol_failure",
+    "ruled_against": False,
+}
+
+
+@pytest.mark.parametrize("mode", ["select", "revised"])
+def test_competition_binding_refuses_a_winner_left_out_of_the_comparison(tmp_path, mode):
+    corpus, base = _corpus(tmp_path)
+    policy = planning.BenchmarkPlanningPolicy()
+
+    def change(report):
+        if mode == "revised":
+            _revised_draft(report)
+        winner = report["candidates"][1 if mode == "revised" else 0]
+        winner["excluded_from_comparison"] = dict(_LEFT_OUT)
+
+    staged = _competition(corpus, base, _stage(corpus, base), policy, change=change)
+    with pytest.raises(ValueError, match="left out of the comparison"):
+        planning.bind_benchmark_planning_policy(corpus, staged, policy)
+    assert corpus.latest_spec() == base
+
+
+def test_competition_binding_accepts_a_winner_beside_a_left_out_draft(tmp_path):
+    # A report written before the marker existed carries none: it verifies as
+    # it did (see the fresh-acceptance test); a marked sibling changes nothing.
+    corpus, base = _corpus(tmp_path)
+    policy = planning.BenchmarkPlanningPolicy()
+
+    def change(report):
+        report["candidates"][2].update(
+            accepted=False, status="judge_protocol_failure",
+            excluded_from_comparison=dict(_LEFT_OUT),
+        )
+        report["left_out"] = report["comparison"]["left_out"] = ["planner-2"]
+
+    staged = _competition(corpus, base, _stage(corpus, base), policy, change=change)
+    bound = planning.bind_benchmark_planning_policy(corpus, staged, policy)
+    assert planning.benchmark_plan_matches_policy(corpus, bound, policy)

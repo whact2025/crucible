@@ -160,12 +160,16 @@ same status when no Planner backend returned a reply: by the end of the round
 budget with one planner, when no independent draft came back with several. It
 reports `critic_`/`judge_infrastructure_failure` or
 `critic_`/`judge_protocol_failure` when a draft reviewer or the comparison
-reviewer gave no verdict while a candidate had no ruling against it;
-`outcome.json` files these as `inconclusive`. When such a call stopped on its
-budget instead, the status is `budget_exhausted` under exit `1`.
+reviewer gave no verdict while a candidate had no ruling against it (also when
+that draft was left out of the comparison and the comparison over the other
+drafts, and any revision, produced no plan); `outcome.json` files these as
+`inconclusive`. When such a call stopped on its budget instead, the status is
+`budget_exhausted` under exit `1`. A draft whose Critic or Judge gave no
+ruling is left out of the comparison and the others are compared, so a plan
+can be published beside it on its own complete reviews.
 `plan_competition_inconclusive` under exit `2` is kept when a ruling ended the
-run (the comparison selected nothing, or every candidate was refused, after
-any revision) and when
+run (the comparison selected nothing and every left-out draft had a ruling
+against it, or every candidate was refused, after any revision) and when
 the records do not prove that a lost call ended it, for example when every
 planner stopped on its turn limit or a content rejection, or a draft's
 deterministic gate could not run. A planner that stopped on its budget does
