@@ -591,6 +591,27 @@ def _draft_note_checks(
     return notes
 
 
+def _ruled_by(outcome: PlanOutcome) -> str | None:
+    """Who ruled against a reviewed draft, or ``None`` when nothing did.
+
+    A Critic ``reject`` is a ruling whatever became of the Judge; any other
+    rejection is the Judge's, or else a deterministic gate's (the rule-set
+    recheck may reject a draft whose Judge was lost).
+    """
+
+    if outcome.final_critic_decision == "reject":
+        return "its Critic"
+    if outcome.decision != "rejected":
+        return None
+    if outcome.final_judge_decision in ("reject", "revise"):
+        return "its Judge"
+    return "a deterministic gate"
+
+
+def _ruled_against(outcome: PlanOutcome) -> bool:
+    return _ruled_by(outcome) is not None
+
+
 def _draft_ends(
     children: Any,
     rows: list[dict[str, Any]],
@@ -631,8 +652,11 @@ def _draft_ends(
             continue
         loss = None
         if child.child_id in compared:
-            # Read the verdicts, not the review status: the rule-set recheck
-            # may have overwritten the status of a draft whose Judge was lost.
+            # A compared draft's reviews are rulings (a draft without one is
+            # left out at admission); this read stays as the fail-closed
+            # guard. Read the verdicts, not the review status: the rule-set
+            # recheck may have overwritten the status of a draft whose Judge
+            # was lost.
             lost = next(
                 (
                     verdict
@@ -649,7 +673,7 @@ def _draft_ends(
                 loss = review_status(lost.kind, lost, corpus)
         elif outcome.decision == "inconclusive":
             loss = outcome.status
-        if outcome.decision == "rejected" or outcome.final_critic_decision == "reject":
+        if _ruled_against(outcome):
             ends.append((child.child_id, "refused", loss))
         elif outcome.decision in ("accepted", "inconclusive"):
             ends.append((child.child_id, "open", loss))
@@ -703,6 +727,9 @@ def _terminal_without_ruling(
     cancelled: bool,
     corpus: Any,
     review_status: Callable[[str, Any, Any], str],
+    left_out: Mapping[str, str] | None = None,
+    reason: str = "",
+    revised: bool = False,
 ) -> tuple[str, str] | None:
     """Name a run that ended without a plan and without a ruling against it.
 
@@ -710,13 +737,34 @@ def _terminal_without_ruling(
     every candidate that existed was ruled against) and when the records do
     not prove lost work; the caller then keeps its status. Otherwise returns
     ``(status, reason)`` with the status single-track planning gives the loss.
+
+    ``left_out`` maps each draft left out of the comparison without a review
+    ruling to its loss. Where the run would keep its status, a left-out draft
+    that nothing ruled against was never judged: the first of those losses
+    names the run, with ``reason`` kept, also after an answered comparison
+    and, when ``revised``, after a revision round, whose drafts' lost calls
+    never rename the run.
     """
 
     if any(kind == "unknown" for _name, kind, _loss in ends):
         return None
+
+    def kept() -> tuple[str, str] | None:
+        named = _first_loss(
+            [
+                (name, (left_out or {})[name])
+                for name, kind, _loss in ends
+                if kind == "open" and name in (left_out or {})
+            ]
+        )
+        return None if named is None else (named[1], reason)
+
+    if revised:
+        # A revision round ran only because a ruling ended the run.
+        return kept()
     if selection is None and compared:
         # Reviewed drafts were waiting and the comparison was never asked.
-        return ("cancelled", "cancelled before comparison") if cancelled else None
+        return ("cancelled", "cancelled before comparison") if cancelled else kept()
     if selection is not None and selection.error is None:
         if (
             cancelled
@@ -724,11 +772,12 @@ def _terminal_without_ruling(
             and selection.candidate_dag is not None
         ):
             return "cancelled", "cancelled before synthesis review"
-        return None
+        return kept()
     candidates = [end for end in ends if end[1] != "no_reply"]
     if candidates and all(kind == "refused" for _name, kind, _loss in candidates):
         return None
     if selection is not None:
+        # A compared draft has rulings; this stays as the fail-closed guard.
         waiting = _first_loss(
             [(name, loss) for name, _kind, loss in ends if name in compared]
         )
@@ -748,14 +797,14 @@ def _terminal_without_ruling(
                     answer[1],
                     f"the comparison gave no answer ({answer[1]}); {selection.error}",
                 )
-        return None
+        return kept()
     named = _first_loss(
         [(name, loss) for name, kind, loss in ends if kind == "open"]
         if candidates
         else [(name, loss) for name, _kind, loss in ends]
     )
     if named is None:
-        return None
+        return kept()
     name, status = named
     if candidates:
         return (
@@ -819,11 +868,22 @@ def run_plan_competition(
     records; ``reference_repair_count`` totals them, and ``reference_repairs``
     (when given) receives every record entry.
 
+    Only a draft whose latest Critic and latest Judge verdicts are rulings
+    (complete coverage, not a review protocol, infrastructure or budget
+    failure) is compared. A draft whose review ended without one is left out:
+    its row keeps its status and records ``excluded_from_comparison``, the
+    report lists it under ``left_out`` (only when one was), and it is never
+    selected, merged into a synthesis, corrected or revised. The other drafts
+    are compared as if it had not been drafted.
+
     A run that ends without a plan and without a typed stop keeps
     ``plan_competition_inconclusive`` when a ruling ended it, and when the
     records do not prove that a lost call ended it. When a call was lost while
     a candidate had no ruling against it, or no planner returned a draft, it
-    returns the status single-track planning gives that loss.
+    returns the status single-track planning gives that loss; a draft left out
+    without a ruling against it names the run so also after the comparison
+    over the others and any revision. The reason of every run without a plan
+    that left a draft out ends with those drafts and their losses.
 
     ``max_draft_corrections`` (0 or 1) allows one guarded correction per
     planner draft whose every blocking finding comes from the candidate
@@ -870,6 +930,7 @@ def run_plan_competition(
     from ._plan_selection import (
         PlanSelectionCandidate,
         _decode_authored_dag,
+        review_without_ruling,
         select_plan_candidate,
     )
     from ._plan_source_snapshot import create_plan_source_snapshot
@@ -991,6 +1052,9 @@ def run_plan_competition(
     verdict_refs: list[Any] = list(spec.verdict_refs)
     outcomes: dict[str, PlanOutcome] = {}
     eligible = []
+    # Drafts left out of the comparison without a review ruling, by id, with
+    # the loss that names them.
+    left_out: dict[str, str] = {}
     diagnostic_dag = None
     diagnostic_ref = None
     winner: PlanOutcome | None = None
@@ -1003,6 +1067,24 @@ def run_plan_competition(
         for ref in refs:
             if ref not in verdict_refs:
                 verdict_refs.append(ref)
+
+    def left_out_suffix() -> str:
+        # Appended to the reason of every run without a plan that left a draft
+        # out, so no lost ruling hides behind an ordinary "no plan".
+        entries = []
+        for name in left_out:
+            ruled_by = _ruled_by(outcomes[name])
+            entries.append(
+                f"{name} ({left_out[name]}"
+                + (f"; ruled against by {ruled_by}" if ruled_by else "")
+                + ")"
+            )
+        return (
+            "; left out of the comparison without a review ruling: "
+            + ", ".join(entries)
+            if entries
+            else ""
+        )
 
     def remaining(share: float) -> float:
         spent = math.fsum(call[0].cost_usd for call in calls)
@@ -1408,10 +1490,10 @@ def run_plan_competition(
                     )
                 # The record holds what the prompt carries: Assay's renderer
                 # merges findings that repeat one semantic key.
-                sent, left_out = _findings_in_prompt(prompt.user, findings)
+                sent, unsent = _findings_in_prompt(prompt.user, findings)
                 entry["findings_sent"] = listed(sent)
-                if left_out:
-                    entry["findings_left_out"] = listed(left_out)
+                if unsent:
+                    entry["findings_left_out"] = listed(unsent)
                 try:
                     # Counted once the call is entered, never at a lease that
                     # cancellation refused.
@@ -1803,10 +1885,10 @@ def run_plan_competition(
                     )
                 # The record holds what the prompt carries: Assay's renderer
                 # drops inactive findings and merges repeats of one key.
-                sent, left_out = _findings_in_prompt(prompt.user, findings)
+                sent, unsent = _findings_in_prompt(prompt.user, findings)
                 entry["findings_sent"] = listed(sent)
-                if left_out:
-                    entry["findings_left_out"] = listed(left_out)
+                if unsent:
+                    entry["findings_left_out"] = listed(unsent)
                 if not sent:
                     entry["status"] = "no_findings"
                     return None, None
@@ -2461,10 +2543,48 @@ def run_plan_competition(
                 if stopped:
                     break
                 if outcome.candidate_dag is not None:
-                    kinds = {
-                        corpus.get_record(ref, as_type=Verdict).kind for ref in refs
-                    }
-                    if {"critic", "judge"} <= kinds:
+                    reviews = [
+                        (str(ref), corpus.get_record(ref, as_type=Verdict))
+                        for ref in refs
+                    ]
+                    kinds = {verdict.kind for _ref, verdict in reviews}
+                    # The latest review, after any correction, decides. A
+                    # review stopped after a reviewer ruled against the draft
+                    # lost nothing: the missing role is not a lost ruling.
+                    lost = review_without_ruling(
+                        reviews,
+                        stopped=outcome.decision == "inconclusive"
+                        and not _ruled_against(outcome),
+                    )
+                    if lost is not None:
+                        # No ruling: the others are compared without this
+                        # draft, which is never selected, merged or revised.
+                        role, lost_ref, lost_verdict = lost
+                        if lost_verdict is not None and (
+                            is_review_infrastructure_failure(lost_verdict)
+                        ):
+                            loss = plan_workflow._review_control_failure_status(
+                                role, lost_verdict, corpus
+                            )
+                        elif outcome.decision == "inconclusive":
+                            loss = outcome.status
+                        else:
+                            loss = f"{role}_review_incomplete"
+                        row["excluded_from_comparison"] = {
+                            "reason": "no_ruling",
+                            "role": role,
+                            "loss": loss,
+                            "ruled_against": _ruled_against(outcome),
+                            **(
+                                {"verdict_ref": lost_ref}
+                                if lost_ref is not None
+                                else {}
+                            ),
+                        }
+                        left_out[child.child_id] = loss
+                        report["left_out"] = list(left_out)
+                        save_progress()
+                    elif {"critic", "judge"} <= kinds:
                         eligible.append(
                             PlanSelectionCandidate(
                                 id=child.child_id,
@@ -2517,6 +2637,7 @@ def run_plan_competition(
                             "selection_ref": str(selection.selection_ref),
                             "bundle_ref": str(selection.bundle_ref),
                             "error": selection.error,
+                            **({"left_out": list(left_out)} if left_out else {}),
                         }
                         if cancelled():
                             status, reason = "cancelled", "cancelled during comparison"
@@ -2665,16 +2786,12 @@ def run_plan_competition(
             status, reason = winner.status, winner.reason
             diagnostic_dag, diagnostic_ref = winner.candidate_dag, winner.candidate_ref
             winner = None
-        if (
-            winner is None
-            and status == "plan_competition_inconclusive"
-            and "revision" not in report
-        ):
+        if winner is None and status == "plan_competition_inconclusive":
             # No typed stop fired and nothing was selected: name the lost call
             # when the records prove that one ended the run without a ruling,
             # else keep the status. A revision round already found that a
             # ruling ended the run; a revised review's lost call never renames
-            # it.
+            # it, while a draft left out without a ruling still does.
             compared = {candidate.id for candidate in eligible}
             named = _terminal_without_ruling(
                 _draft_ends(
@@ -2690,6 +2807,9 @@ def run_plan_competition(
                 cancelled(),
                 corpus,
                 plan_workflow._review_control_failure_status,
+                left_out=left_out,
+                reason=reason,
+                revised="revision" in report,
             )
             if named is not None:
                 status, reason = named
@@ -2702,6 +2822,8 @@ def run_plan_competition(
         )
         raise
     finally:
+        if status != "accepted":
+            reason += left_out_suffix()
         report.update(status=status, reason=reason)
         save_progress()
 
@@ -2761,7 +2883,8 @@ def run_plan_competition(
         winner = None
         status, reason = (
             "budget_accounting_incomplete",
-            "physical-call receipts do not establish complete competition accounting",
+            "physical-call receipts do not establish complete competition accounting"
+            + left_out_suffix(),
         )
     report.update(status=status, reason=reason)
     report["cost_usd"] = fields["cost_usd"]

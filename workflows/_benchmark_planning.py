@@ -333,6 +333,10 @@ def _competition_proof(
             raise ValueError("competition did not select or synthesize a plan")
         if winner["accepted"] is not True or winner["status"] != "accepted":
             raise ValueError("competition winner did not pass review and validation")
+        # A draft left out of the comparison without a review ruling can never
+        # win; a report written before that marker existed carries none.
+        if winner.get("excluded_from_comparison") is not None:
+            raise ValueError("competition winner was left out of the comparison")
         # The serialized final candidate is authority, including synthesized
         # winners whose report intentionally carries no separate DAG digest.
         from .plan import _decode_review_candidate  # noqa: PLC0415

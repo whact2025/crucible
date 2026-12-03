@@ -9,7 +9,9 @@ limit, the decoder, a deterministic gate or its reviewers. It is also kept
 when the records do not prove that a lost call ended the run. A run that lost
 a call while a candidate had no ruling against it, or in which no planner
 returned a draft, reports the status single-track planning gives that loss.
-Each test shows both sides of one such line: the kept status first, the named
+A draft whose review ended without a ruling is left out of the comparison and
+the others are compared; when no plan results and nothing ruled against that
+draft, its loss names the run. Each test shows both sides of one such line: the kept status first, the named
 loss last.
 """
 
@@ -64,6 +66,7 @@ ABSTAINED = "comparison selected no acceptable plan"
 SELECTOR_LOST = "selector review failed"
 SELECTOR_UNACCOUNTED = "selector accounting is incomplete"
 BUNDLE_REFUSED = "candidate evidence is invalid: "
+LEFT_OUT = "; left out of the comparison without a review ruling: "
 
 DRAFTS = ("plan_1", "plan_2", "plan_3")
 CRITICS = tuple(f"{name}_critic" for name in DRAFTS)
@@ -537,84 +540,142 @@ def test_drafts_that_all_lost_their_critic_name_the_run(
 # --- a draft lost its Judge -------------------------------------------------------
 
 
+def _left_out(*entries):
+    """The reason suffix naming each ``(id, loss)`` left out of the comparison."""
+    return LEFT_OUT + ", ".join(f"{name} ({loss})" for name, loss in entries)
+
+
+def _is_left_out(run, name, role, loss, *, ruled_against=False, compared=True):
+    """The draft's row keeps its status and is marked; both lists name it."""
+    row = next(row for row in run.report["candidates"] if row["id"] == name)
+    marker = row["excluded_from_comparison"]
+    assert {key: marker[key] for key in ("reason", "role", "loss", "ruled_against")} == {
+        "reason": "no_ruling",
+        "role": role,
+        "loss": loss,
+        "ruled_against": ruled_against,
+    }
+    assert marker.get("verdict_ref") is None or marker["verdict_ref"] in row["verdict_refs"]
+    assert name in run.report["left_out"]
+    if compared:
+        assert run.report["comparison"]["left_out"] == run.report["left_out"]
+    else:
+        assert "comparison" not in run.report
+
+
+def _is_accepted(run, selected, calls):
+    """The comparison was asked over the others and published one of them."""
+    assert run.outcome.accepted and run.status == "accepted", run.reason
+    assert run.reason == "independent plans compared; selected candidate passed all gates"
+    assert run.outcome.spec.tier_dag == harness._dag(selected)
+    assert run.report["comparison"]["selected_id"] == selected
+    assert run.calls == calls
+
+
 @pytest.mark.parametrize(
-    ("faults", "status", "terminal_class", "named", "judge_calls"),
+    ("fault", "status", "terminal_class", "judge_calls"),
     [
-        (
-            {"plan_2_judge": _lost()},
-            "judge_infrastructure_failure",
-            "inconclusive",
-            "plan_2",
-            1,
-        ),
-        (
-            _each(JUDGES, _lost()),
-            "judge_infrastructure_failure",
-            "inconclusive",
-            "plan_1",
-            1,
-        ),
-        (
-            {"plan_2_judge": _lost(BUDGET)},
-            "budget_exhausted",
-            "budget_exhausted",
-            "plan_2",
-            1,
-        ),
-        (
-            {"plan_2_judge": _says("not a review")},
-            "judge_protocol_failure",
-            "inconclusive",
-            "plan_2",
-            3,
-        ),
+        (_lost(), "judge_infrastructure_failure", "inconclusive", 1),
+        (_lost(BUDGET), "budget_exhausted", "budget_exhausted", 1),
+        (_says("not a review"), "judge_protocol_failure", "inconclusive", 3),
     ],
-    ids=["one_lost", "all_lost", "budget_stop", "outside_the_protocol"],
+    ids=["one_lost", "budget_stop", "outside_the_protocol"],
 )
 @pytest.mark.parametrize("corrections", [0, 1], ids=["no_corrections", "default_allowance"])
-def test_a_lost_judge_beside_open_candidates_names_the_run(
-    tmp_path, monkeypatch, faults, status, terminal_class, named, judge_calls,
-    corrections,
+def test_a_lost_judge_is_left_out_and_the_others_are_compared(
+    tmp_path, monkeypatch, fault, status, terminal_class, judge_calls, corrections
 ):
-    """The run still ends there; the comparison is not asked."""
-    run = _compete(tmp_path, monkeypatch, faults=faults, corrections=corrections)
-
-    assert ("correction_count" in run.report) is bool(corrections)
+    """The draft is left out; the comparison is asked over the others."""
+    faults = {"plan_2_judge": fault}
     calls = [
-        label
-        for label in REVIEW_CALLS
-        for _ in range(judge_calls if label in faults else 1)
+        *DRAFT_CALLS,
+        *(
+            label
+            for label in REVIEW_CALLS
+            for _ in range(judge_calls if label in faults else 1)
+        ),
+        "comparison",
     ]
+
+    selected = _compete(
+        tmp_path / "selected", monkeypatch, faults=faults, corrections=corrections
+    )
+
+    assert ("correction_count" in selected.report) is bool(corrections)
+    _is_accepted(selected, "plan_1", calls)
+    assert selected.rows["plan_2"] == status
+    _is_left_out(selected, "plan_2", "judge", status)
+
+    abstained = _compete(
+        tmp_path / "abstained",
+        monkeypatch,
+        faults=faults,
+        comparison=ABSTAIN,
+        corrections=corrections,
+    )
+
+    # Nothing ruled against plan_2: its loss names the run, as before.
     _is_named(
-        run,
+        abstained,
         status,
         terminal_class,
-        f"the comparison was not asked: a reviewer of candidate {named!r} gave no "
-        f"verdict ({status}); {BUNDLE_REFUSED}",
-        [*DRAFT_CALLS, *calls],
+        ABSTAINED + _left_out(("plan_2", status)),
+        calls,
     )
+    assert abstained.reason == ABSTAINED + _left_out(("plan_2", status))
+    _is_left_out(abstained, "plan_2", "judge", status)
+
+
+@pytest.mark.parametrize("corrections", [0, 1], ids=["no_corrections", "default_allowance"])
+def test_drafts_that_all_lost_their_judge_name_the_run_without_a_comparison(
+    tmp_path, monkeypatch, corrections
+):
+    run = _compete(
+        tmp_path, monkeypatch, faults=_each(JUDGES, _lost()), corrections=corrections
+    )
+
+    loss = "judge_infrastructure_failure"
+    _is_named(
+        run,
+        loss,
+        "inconclusive",
+        f"candidate 'plan_1' was not reviewed ({loss}) and no candidate reached "
+        "the comparison" + _left_out(*((name, loss) for name in DRAFTS)),
+        [*DRAFT_CALLS, *REVIEW_CALLS],
+    )
+    assert run.report["left_out"] == list(DRAFTS)
+    assert "comparison" not in run.report
+    for name in DRAFTS:
+        _is_left_out(run, name, "judge", loss, compared=False)
 
 
 def test_lost_judge_beside_refused_siblings_follows_the_critic(tmp_path, monkeypatch):
     """A Critic ``reject`` is a ruling whatever the Judge would have answered."""
     siblings = {"plan_1_judge": "reject", "plan_3_judge": "reject"}
     lost_judge = {"plan_2_judge": _lost()}
-    calls = [*DRAFT_CALLS, *REVIEW_CALLS]
+    calls = [*DRAFT_CALLS, *REVIEW_CALLS, "comparison"]
+    loss = "judge_infrastructure_failure"
 
     critic_rejected = _compete(
         tmp_path / "critic_rejected",
         monkeypatch,
         faults=lost_judge,
         rulings={**siblings, "plan_2_critic": "reject"},
+        comparison=ABSTAIN,
     )
 
     # Every candidate was ruled against: the judged refusal it was before.
-    _is_kept(critic_rejected, BUNDLE_REFUSED, calls)
+    _is_kept(
+        critic_rejected,
+        ABSTAINED + _left_out(("plan_2", f"{loss}; ruled against by its Critic")),
+        calls,
+    )
     assert critic_rejected.rows == {
         "plan_1": "candidate_rejected",
-        "plan_2": "judge_infrastructure_failure",
+        "plan_2": loss,
         "plan_3": "candidate_rejected",
     }
+    _is_left_out(critic_rejected, "plan_2", "judge", loss, ruled_against=True)
 
     for critic_decision in ("pass", "revise"):
         open_candidate = _compete(
@@ -626,17 +687,19 @@ def test_lost_judge_beside_refused_siblings_follows_the_critic(tmp_path, monkeyp
                 if critic_decision == "pass"
                 else {**siblings, "plan_2_critic": critic_decision}
             ),
+            comparison=ABSTAIN,
         )
 
-        # Nothing ruled against plan_2, and its Judge gave no verdict.
+        # Nothing ruled against plan_2, its Judge gave no verdict, and the
+        # comparison over the rest selected nothing.
         _is_named(
             open_candidate,
-            "judge_infrastructure_failure",
+            loss,
             "inconclusive",
-            "the comparison was not asked: a reviewer of candidate 'plan_2' gave no "
-            "verdict (judge_infrastructure_failure); ",
+            ABSTAINED + _left_out(("plan_2", loss)),
             calls,
         )
+        _is_left_out(open_candidate, "plan_2", "judge", loss)
 
     beside_accepted = _compete(
         tmp_path / "critic_rejected_beside_accepted",
@@ -645,13 +708,22 @@ def test_lost_judge_beside_refused_siblings_follows_the_critic(tmp_path, monkeyp
         rulings={"plan_2_critic": "reject"},
     )
 
-    # Accepted candidates were waiting for a comparison that was not asked.
-    _is_named(
-        beside_accepted,
-        "judge_infrastructure_failure",
-        "inconclusive",
-        "the comparison was not asked: a reviewer of candidate 'plan_2' gave no "
-        "verdict (judge_infrastructure_failure); ",
+    # Accepted candidates are compared; the refused draft without a Judge
+    # verdict is left out.
+    _is_accepted(beside_accepted, "plan_1", calls)
+    _is_left_out(beside_accepted, "plan_2", "judge", loss, ruled_against=True)
+
+    abstained = _compete(
+        tmp_path / "critic_rejected_beside_accepted_abstained",
+        monkeypatch,
+        faults=lost_judge,
+        rulings={"plan_2_critic": "reject"},
+        comparison=ABSTAIN,
+    )
+
+    _is_kept(
+        abstained,
+        ABSTAINED + _left_out(("plan_2", f"{loss}; ruled against by its Critic")),
         calls,
     )
 
@@ -659,8 +731,14 @@ def test_lost_judge_beside_refused_siblings_follows_the_critic(tmp_path, monkeyp
 def test_rule_set_refusal_after_a_lost_judge_is_read_from_the_verdicts(
     tmp_path, monkeypatch
 ):
-    """The recheck overwrites that draft's status with a permanent one."""
-    calls = [*DRAFT_CALLS, *REVIEW_CALLS]
+    """The recheck overwrites that draft's status with a permanent one.
+
+    The refusal is a ruling against the draft, so it never names the run; the
+    loss is still read from the Judge's verdict.
+    """
+    calls = [*DRAFT_CALLS, *REVIEW_CALLS, "comparison"]
+    loss = "judge_infrastructure_failure"
+    refused = _left_out(("plan_2", f"{loss}; ruled against by a deterministic gate"))
 
     judged = _compete(
         tmp_path / "siblings_rejected",
@@ -668,44 +746,410 @@ def test_rule_set_refusal_after_a_lost_judge_is_read_from_the_verdicts(
         faults={"plan_2_judge": _lost()},
         rulings={"plan_1_judge": "reject", "plan_3_judge": "reject"},
         rule_set_refuses="plan_2",
+        comparison=ABSTAIN,
     )
 
     assert judged.rows["plan_2"] == "validate_blocked"
-    _is_kept(judged, BUNDLE_REFUSED, calls)
+    _is_kept(judged, ABSTAINED + refused, calls)
+    _is_left_out(judged, "plan_2", "judge", loss, ruled_against=True)
 
-    open_candidates = _compete(
+    accepted = _compete(
         tmp_path / "siblings_accepted",
         monkeypatch,
         faults={"plan_2_judge": _lost()},
         rule_set_refuses="plan_2",
     )
 
-    assert open_candidates.rows["plan_2"] == "validate_blocked"
-    _is_named(
-        open_candidates,
-        "judge_infrastructure_failure",
-        "inconclusive",
-        "the comparison was not asked: a reviewer of candidate 'plan_2' gave no "
-        "verdict (judge_infrastructure_failure); ",
-        calls,
+    assert accepted.rows["plan_2"] == "validate_blocked"
+    _is_accepted(accepted, "plan_1", calls)
+    _is_left_out(accepted, "plan_2", "judge", loss, ruled_against=True)
+
+    abstained = _compete(
+        tmp_path / "siblings_accepted_abstained",
+        monkeypatch,
+        faults={"plan_2_judge": _lost()},
+        rule_set_refuses="plan_2",
+        comparison=ABSTAIN,
     )
+
+    # Named before this rule; kept now: the refusal ruled against plan_2.
+    _is_kept(abstained, ABSTAINED + refused, calls)
+
+
+# --- a draft left out of the comparison ---------------------------------------------
+
+
+def _bundle(run):
+    """The comparison's stored candidate bundle."""
+    return json.loads(run.corpus.get_artifact(run.report["comparison"]["bundle_ref"]))
+
+
+def _compared(run):
+    return [candidate["id"] for candidate in _bundle(run)["candidates"]]
+
+
+def test_two_accepted_drafts_are_compared_when_the_third_lost_its_judge(
+    tmp_path, monkeypatch
+):
+    """Two drafts accepted; the third's Critic sent it back and its Judge
+    answered outside the review protocol on every attempt."""
+    from crucible.workflows import _benchmark_planning as planning
+
+    run = _compete(
+        tmp_path,
+        monkeypatch,
+        faults={"plan_3_judge": _says("not a review")},
+        rulings={"plan_3_critic": "revise"},
+    )
+
+    loss = "judge_protocol_failure"
+    _is_accepted(
+        run,
+        "plan_1",
+        [*DRAFT_CALLS, *REVIEW_CALLS, "plan_3_judge", "plan_3_judge", "comparison"],
+    )
+    assert run.rows == {"plan_1": "accepted", "plan_2": "accepted", "plan_3": loss}
+    _is_left_out(run, "plan_3", "judge", loss)
+    assert run.report["left_out"] == run.report["comparison"]["left_out"] == ["plan_3"]
+    assert "excluded_from_comparison" not in run.report["candidates"][0]
+    assert _compared(run) == ["plan_1", "plan_2"]
+    # The published plan stands on its own reviews; the stamp proof agrees.
+    bound = planning.bind_benchmark_planning_policy(
+        run.corpus, run.outcome.spec, planning.BenchmarkPlanningPolicy()
+    )
+    assert planning.benchmark_plan_matches_policy(
+        run.corpus, bound, planning.BenchmarkPlanningPolicy()
+    )
+
+
+def test_a_left_out_draft_is_not_in_the_comparison_bundle(tmp_path, monkeypatch):
+    run = _compete(tmp_path, monkeypatch, faults={"plan_2_judge": _lost()})
+
+    assert run.outcome.accepted, run.reason
+    bundle = _bundle(run)
+    rows = {row["id"]: row for row in run.report["candidates"]}
+    assert [candidate["id"] for candidate in bundle["candidates"]] == ["plan_1", "plan_3"]
+    assert [candidate["digest"] for candidate in bundle["candidates"]] == [
+        rows["plan_1"]["digest"],
+        rows["plan_3"]["digest"],
+    ]
+    # Neither its plan nor its verdicts reach the selector.
+    packet = run.corpus.get_artifact(run.report["comparison"]["bundle_ref"]).decode()
+    assert rows["plan_2"]["digest"] not in packet
+    assert all(ref not in packet for ref in rows["plan_2"]["verdict_refs"])
+    # The bundle schema is unchanged: it does not name the left-out draft.
+    assert "left_out" not in bundle and "plan_2" not in packet
+
+
+def test_a_selection_naming_a_left_out_draft_is_refused(tmp_path, monkeypatch):
+    from assay.canonical import hash_record
+
+    run = _compete(
+        tmp_path,
+        monkeypatch,
+        faults={"plan_2_judge": _lost()},
+        comparison={
+            "selected_id": "plan_2",
+            "selected_digest": hash_record(harness._dag("plan_2")),
+        },
+    )
+
+    comparison_calls = [label for label in run.calls if label == "comparison"]
+    loss = "judge_infrastructure_failure"
+    _is_named(
+        run,
+        "judge_protocol_failure",
+        "inconclusive",
+        f"the comparison gave no answer (judge_protocol_failure); {SELECTOR_LOST}"
+        + _left_out(("plan_2", loss)),
+        [*DRAFT_CALLS, *REVIEW_CALLS, *comparison_calls],
+    )
+    assert len(comparison_calls) > 1
+    selector = run.corpus.get_record(
+        run.report["comparison"]["verdict_ref"], as_type=Verdict
+    )
+    manifest = json.loads(
+        run.corpus.get_artifact(selector.artifacts["review_retry_manifest"])
+    )
+    assert all(
+        "selection names an unknown candidate" in attempt["validation_error"]
+        for attempt in manifest["attempts"]
+    )
+    assert run.report["selected_id"] is None
+
+
+def test_a_synthesis_never_takes_a_left_out_draft_as_a_source(tmp_path, monkeypatch):
+    pool = harness.Pool(synthesis=True)
+    run = _compete(tmp_path, monkeypatch, faults={"plan_2_judge": _lost()}, pool=pool)
+
+    assert run.outcome.accepted, run.reason
+    assert run.outcome.spec.tier_dag == harness._dag("combined")
+    assert run.calls[-3:] == ["comparison", "synthesis_critic", "synthesis_judge"]
+    assert _compared(run) == ["plan_1", "plan_3"]
+    left_out_digest = next(
+        row["digest"] for row in run.report["candidates"] if row["id"] == "plan_2"
+    )
+    (selector,) = [backend for backend in pool.backends if backend.label == "comparison"]
+    assert all(
+        left_out_digest not in invocation.user and "plan_2" not in invocation.user
+        for invocation in selector.invocations
+    )
+    # The synthesis is a fresh candidate with its own reviews, never marked.
+    assert run.report["synthesis"]["status"] == "accepted"
+    assert "excluded_from_comparison" not in run.report["synthesis"]
+    _is_left_out(run, "plan_2", "judge", "judge_infrastructure_failure")
+
+
+@pytest.mark.parametrize(
+    ("fault", "status"),
+    [
+        (_lost(), "{role}_infrastructure_failure"),
+        (_says("not a review"), "{role}_protocol_failure"),
+        (_lost(BUDGET), "budget_exhausted"),
+    ],
+    ids=["lost", "outside_the_protocol", "budget_stop"],
+)
+@pytest.mark.parametrize("role", ["critic", "judge"])
+def test_a_critic_and_a_judge_without_a_ruling_are_left_out_alike(
+    tmp_path, monkeypatch, role, fault, status
+):
+    status = status.format(role=role)
+    faults = {f"plan_2_{role}": fault}
+
+    selected = _compete(tmp_path / "selected", monkeypatch, faults=faults)
+
+    assert selected.outcome.accepted and selected.status == "accepted"
+    assert selected.calls[-1] == "comparison"
+    # A lost Critic is never followed by its Judge.
+    assert ("plan_2_judge" in selected.calls) is (role == "judge")
+    assert selected.rows["plan_2"] == status
+    _is_left_out(selected, "plan_2", role, status)
+    assert _compared(selected) == ["plan_1", "plan_3"]
+
+    abstained = _compete(
+        tmp_path / "abstained", monkeypatch, faults=faults, comparison=ABSTAIN
+    )
+
+    assert (abstained.status, abstained.reason) == (
+        status,
+        ABSTAINED + _left_out(("plan_2", status)),
+    )
+    _nothing_landed(abstained)
+
+
+def _review_stopped_before_the_judge(patch, label, *, critic_rejected):
+    """A review budget stop ends the draft's review before its Judge's call,
+    after a Critic ``pass`` or ``reject``; the stopped review keeps the
+    Critic's decision and stays inconclusive."""
+    run_plan = plan.run_plan
+
+    def reviewed(spec, **kwargs):
+        outcome = run_plan(spec, **kwargs)
+        if kwargs.get("candidate_label") != label:
+            return outcome
+        corpus = kwargs["corpus"]
+        refs = tuple(
+            ref
+            for ref in outcome.spec.verdict_refs[len(spec.verdict_refs) :]
+            if corpus.get_record(ref, as_type=Verdict).kind != "judge"
+        )
+        return replace(
+            outcome,
+            spec=replace(outcome.spec, verdict_refs=(*spec.verdict_refs, *refs)),
+            decision="inconclusive",
+            status="budget_exhausted",
+            final_critic_decision="reject" if critic_rejected else "pass",
+            final_judge_decision=None,
+        )
+
+    patch.setattr(plan, "run_plan", reviewed)
+
+
+def test_a_judge_never_asked_after_a_stop_is_left_out_and_after_a_reject_is_not(
+    tmp_path, monkeypatch
+):
+    with monkeypatch.context() as patch:
+        _review_stopped_before_the_judge(patch, "plan_2", critic_rejected=False)
+        stopped = _compete(tmp_path / "stopped", monkeypatch, comparison=ABSTAIN)
+
+    # Nothing ruled against plan_2 and no Judge answered: its stop names the
+    # run, and its row has no verdict to point to.
+    assert (stopped.status, stopped.reason) == (
+        "budget_exhausted",
+        ABSTAINED + _left_out(("plan_2", "budget_exhausted")),
+    )
+    _is_left_out(stopped, "plan_2", "judge", "budget_exhausted")
+    assert "verdict_ref" not in stopped.report["candidates"][1]["excluded_from_comparison"]
+    assert _compared(stopped) == ["plan_1", "plan_3"]
+
+    with monkeypatch.context() as patch:
+        _review_stopped_before_the_judge(patch, "plan_2", critic_rejected=True)
+        rejected = _compete(
+            tmp_path / "rejected", monkeypatch, rulings={"plan_2_critic": "reject"}
+        )
+
+    # A Critic ``reject`` ruled before the stop kept the Judge from being
+    # asked: not compared, and nothing was lost.
+    assert rejected.outcome.accepted, rejected.reason
+    assert rejected.rows["plan_2"] == "budget_exhausted"
+    assert "left_out" not in rejected.report
+    assert "left_out" not in rejected.report["comparison"]
+    assert "excluded_from_comparison" not in rejected.report["candidates"][1]
+    assert _compared(rejected) == ["plan_1", "plan_3"]
+
+    with monkeypatch.context() as patch:
+        _review_stopped_before_the_judge(patch, "plan_2", critic_rejected=True)
+        abstained = _compete(
+            tmp_path / "rejected_abstained",
+            monkeypatch,
+            rulings={"plan_2_critic": "reject"},
+            comparison=ABSTAIN,
+        )
+
+    # The ruling against plan_2 keeps the comparison's answer, unsuffixed.
+    assert (abstained.status, abstained.reason) == (KEPT, ABSTAINED)
+    assert "left_out" not in abstained.report
+    assert "excluded_from_comparison" not in abstained.report["candidates"][1]
+
+
+def test_a_judge_ruling_with_incomplete_coverage_is_left_out(tmp_path, monkeypatch):
+    """A model ruling that did not cover its sources is no control failure."""
+    from assay import ReviewCoverage
+
+    review = plan.strict_review
+
+    def uncovered(artifact, *args, **kwargs):
+        verdict = review(artifact, *args, **kwargs)
+        if getattr(kwargs.get("backend"), "label", None) != "plan_2_judge":
+            return verdict
+        return replace(
+            verdict,
+            coverage=ReviewCoverage(
+                complete=False,
+                sources_reviewed=("artifact",),
+                omissions=("context:spec_intent",),
+            ),
+        )
+
+    monkeypatch.setattr(plan, "strict_review", uncovered)
+    run = _compete(
+        tmp_path, monkeypatch, rulings={"plan_2_judge": "revise"}
+    )
+
+    assert run.outcome.accepted, run.reason
+    row = next(row for row in run.report["candidates"] if row["id"] == "plan_2")
+    marker = row["excluded_from_comparison"]
+    # The Judge sent it back, so a ruling stands against it; the incomplete
+    # coverage is its loss.
+    assert (marker["role"], marker["loss"], marker["ruled_against"]) == (
+        "judge",
+        "judge_review_incomplete",
+        True,
+    )
+    assert row["status"] != "accepted"
+    verdict = run.corpus.get_record(marker["verdict_ref"], as_type=Verdict)
+    assert (verdict.decision, verdict.coverage.complete) == ("revise", False)
+    assert not competition.is_review_infrastructure_failure(verdict)
+    assert _compared(run) == ["plan_1", "plan_3"]
+
+
+def test_a_comparison_of_one_after_two_drafts_are_left_out(tmp_path, monkeypatch):
+    run = _compete(
+        tmp_path, monkeypatch, faults=_each(JUDGES[:2], _lost())
+    )
+
+    _is_accepted(run, "plan_3", [*DRAFT_CALLS, *REVIEW_CALLS, "comparison"])
+    assert _compared(run) == ["plan_3"]
+    assert run.report["left_out"] == ["plan_1", "plan_2"]
+
+
+def test_a_comparison_not_asked_beside_a_left_out_draft_names_its_loss(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(competition, "_SELECTION_SHARE", 0.0)
+    run = _compete(tmp_path, monkeypatch, faults={"plan_2_judge": _lost()})
+
+    loss = "judge_infrastructure_failure"
+    _is_named(
+        run,
+        loss,
+        "inconclusive",
+        NO_CANDIDATE + _left_out(("plan_2", loss)),
+        [*DRAFT_CALLS, *REVIEW_CALLS],
+    )
+    assert run.reason == NO_CANDIDATE + _left_out(("plan_2", loss))
+    _is_left_out(run, "plan_2", "judge", loss, compared=False)
+
+
+def test_a_cancelled_competition_names_its_left_out_draft(tmp_path, monkeypatch):
+    pool = harness.Pool(cancel_event=threading.Event(), cancel_at="plan_3_judge")
+    run = _compete(tmp_path, monkeypatch, faults={"plan_2_judge": _lost()}, pool=pool)
+
+    assert run.status == "cancelled", run.reason
+    assert run.reason.endswith(_left_out(("plan_2", "judge_infrastructure_failure")))
+    assert run.reason.startswith("cancelled")
+    _nothing_landed(run)
+
+
+@pytest.mark.parametrize("corrections", [0, 1], ids=["no_corrections", "default_allowance"])
+def test_a_left_out_draft_changes_no_share_and_stays_in_the_ledger(
+    tmp_path, monkeypatch, corrections
+):
+    pool = harness.Pool()
+    run = _compete(
+        tmp_path,
+        monkeypatch,
+        faults={"plan_2_judge": _says("not a review")},
+        pool=pool,
+        corrections=corrections,
+    )
+
+    assert run.outcome.accepted, run.reason
+    shares = competition._competition_shares(3, corrections)
+    assert run.report["budget_shares"] == shares
+    comparison = run.corpus.get_record(
+        run.report["comparison"]["verdict_ref"], as_type=Verdict
+    )
+    assert comparison.cost_usd <= 10 * shares["comparison"]
+    # Every call is paid and counted, the left-out draft's three Judge calls
+    # among them.
+    assert run.calls.count("plan_2_judge") == 3
+    assert run.outcome.cost_usd == pytest.approx(
+        sum(result.usage.cost_usd for _label, result in pool.order)
+    )
+    assert run.report["cost_usd"] == pytest.approx(run.outcome.cost_usd)
+
+
+def test_a_competition_without_a_lost_ruling_keeps_its_report_shape(
+    tmp_path, monkeypatch
+):
+    run = _compete(tmp_path, monkeypatch)
+
+    assert run.outcome.accepted, run.reason
+    assert "left_out" not in run.report
+    assert set(run.report["comparison"]) == {
+        "mode", "selected_id", "verdict_ref", "selection_ref", "bundle_ref", "error",
+    }
+    assert all("excluded_from_comparison" not in row for row in run.report["candidates"])
 
 
 # --- the comparison ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("faults", "rulings", "review_calls"),
+    ("faults", "rulings", "review_calls", "left_out"),
     [
-        ({}, {}, REVIEW_CALLS),
-        ({}, {"plan_2_judge": "reject", "plan_3_judge": "reject"}, REVIEW_CALLS),
+        ({}, {}, REVIEW_CALLS, None),
+        ({}, {"plan_2_judge": "reject", "plan_3_judge": "reject"}, REVIEW_CALLS, None),
         (
-            # A lost planner, and a lost Critic on a draft outside the bundle.
+            # A lost planner, and a lost Critic on a draft left out of the
+            # comparison.
             {"plan_1": _lost(), "plan_2_critic": _lost()},
             {"plan_3_judge": "reject"},
             ["plan_2_critic", "plan_3_critic", "plan_3_judge"],
+            ("plan_2", "critic_infrastructure_failure"),
         ),
-        ({}, _each(JUDGES, "inconclusive"), REVIEW_CALLS),
+        ({}, _each(JUDGES, "inconclusive"), REVIEW_CALLS, None),
     ],
     ids=[
         "accepted",
@@ -715,7 +1159,7 @@ def test_rule_set_refusal_after_a_lost_judge_is_read_from_the_verdicts(
     ],
 )
 def test_an_abstaining_comparison_is_a_ruling_and_a_lost_one_is_not(
-    tmp_path, monkeypatch, faults, rulings, review_calls
+    tmp_path, monkeypatch, faults, rulings, review_calls, left_out
 ):
     calls = [*DRAFT_CALLS, *review_calls, "comparison"]
 
@@ -727,7 +1171,16 @@ def test_an_abstaining_comparison_is_a_ruling_and_a_lost_one_is_not(
         comparison=ABSTAIN,
     )
 
-    _is_kept(abstained, ABSTAINED, calls)
+    if left_out is None:
+        _is_kept(abstained, ABSTAINED, calls)
+        assert "left_out" not in abstained.report
+    else:
+        # The comparison ruled over the others; nothing ruled against the
+        # left-out draft, whose loss names the run.
+        name, loss = left_out
+        _is_named(abstained, loss, "inconclusive", ABSTAINED + _left_out(left_out), calls)
+        assert abstained.reason == ABSTAINED + _left_out(left_out)
+        _is_left_out(abstained, name, "critic", loss)
 
     lost = _compete(
         tmp_path / "lost",
@@ -964,7 +1417,7 @@ def _rule_is_never_asked(monkeypatch):
         patch.setattr(
             competition,
             "_terminal_without_ruling",
-            lambda *args: asked.append(args) or rule(*args),
+            lambda *args, **kwargs: asked.append(args) or rule(*args, **kwargs),
         )
         yield
     assert asked == []
@@ -1053,13 +1506,15 @@ def test_statuses_after_an_answered_comparison_are_decided_before_the_rule(
                 faults={"plan_2_critic": _raises},
             )
 
-    # One lost Critic drops its draft; the comparison selects among the others.
+    # One lost Critic leaves its draft out; the comparison selects among the
+    # others, and the row says why the draft was not compared.
     assert selected.outcome.accepted and selected.status == "accepted"
     assert selected.calls == [
         *DRAFT_CALLS,
         *(label for label in REVIEW_CALLS if label != "plan_2_judge"),
         "comparison",
     ]
+    _is_left_out(selected, "plan_2", "critic", "critic_infrastructure_failure")
     # A synthesis the deterministic gate refuses before any reviewer call
     # keeps that refusal's status: no review evidence was missing.
     assert (gate_refused.status, gate_refused.calls) == ("validate_blocked", reviewed)
@@ -1150,17 +1605,28 @@ def test_a_lost_reviewer_has_one_status_at_one_and_three_planners(
     tmp_path, monkeypatch, role, fault, status
 ):
     single = _plan_once(tmp_path / "one", monkeypatch, faults={f"single_{role}": fault})
-    # One lost Critic only drops its draft, so every Critic is lost here; one
-    # lost Judge ends the run.
+    # One lost Critic or Judge only leaves its draft out of the comparison, so
+    # every reviewer of that role is lost here.
     three = _compete(
         tmp_path / "three",
         monkeypatch,
-        faults=_each(CRITICS, fault) if role == "critic" else {"plan_2_judge": fault},
+        faults=_each(CRITICS if role == "critic" else JUDGES, fault),
     )
 
     assert single.status == status
     assert (three.status, three.terminal_class) == (status, single.terminal_class)
     _nothing_landed(three)
+    assert three.report["left_out"] == list(DRAFTS)
+    # The same loss beside an abstaining comparison over the other drafts.
+    beside = _compete(
+        tmp_path / "beside",
+        monkeypatch,
+        faults={f"plan_2_{role}": fault},
+        comparison=ABSTAIN,
+    )
+
+    assert (beside.status, beside.terminal_class) == (status, single.terminal_class)
+    _nothing_landed(beside)
 
 
 def test_where_one_planner_and_three_planners_still_differ(tmp_path, monkeypatch):
@@ -1474,11 +1940,34 @@ def test_rule_names_a_run_only_with_a_status_that_is_not_a_ruling():
         candidates = frozenset(
             name for name, kind, _loss in ends if kind in ("refused", "open")
         )
-        for compared in {frozenset(), candidates}:
+        # Any candidate may have been left out without a review ruling: every
+        # subset of the candidates is a compared set, the rest left out.
+        subsets = {
+            frozenset(chosen)
+            for size in range(len(candidates) + 1)
+            for chosen in itertools.combinations(sorted(candidates), size)
+        }
+        for compared in subsets:
+            left_out = {
+                name: loss or "judge_review_incomplete"
+                for name, kind, loss in ends
+                if name in candidates - compared
+            }
+            # Only a left-out draft nothing ruled against may name a run
+            # after a ruling, with the reason it was given.
+            open_losses = {
+                left_out[name]
+                for name, kind, _loss in ends
+                if name in left_out and kind == "open"
+            }
             for answer, selection in _SELECTIONS.items():
                 if selection is not None and not compared:
                     continue
-                for cancelled in (False, True):
+                for cancelled, revised in itertools.product((False, True), repeat=2):
+                    if revised and answer not in ("abstained", "bundle_refused"):
+                        # A revision round runs only after an answered
+                        # comparison, or one over drafts all refused.
+                        continue
                     named = rule(
                         ends,
                         compared,
@@ -1486,22 +1975,29 @@ def test_rule_names_a_run_only_with_a_status_that_is_not_a_ruling():
                         cancelled,
                         None,
                         lambda role, verdict, corpus: f"{role}_infrastructure_failure",
+                        left_out=left_out,
+                        reason="kept",
+                        revised=revised,
                     )
                     if named is None:
                         continue
                     status, reason = named
-                    case = (ends, answer, cancelled, named)
+                    case = (ends, sorted(compared), answer, cancelled, revised, named)
                     assert reason, case
                     assert _outcome.classify_terminal_status(status) in not_a_ruling, case
                     assert "unknown" not in kinds, case
                     if status == "cancelled":
-                        assert cancelled and answer in ("not_asked", "synthesis_proposed")
+                        assert cancelled and not revised, case
+                        assert answer in ("not_asked", "synthesis_proposed"), case
                         continue
-                    # Never after an answered comparison, and never when every
-                    # candidate that existed was ruled against.
-                    assert answer not in ("abstained", "synthesis_proposed"), case
+                    # Never when every candidate that existed was ruled
+                    # against.
                     assert not candidates or "open" in kinds, case
                     returned.add(status)
+                    if revised or answer in ("abstained", "synthesis_proposed"):
+                        # After an answered comparison or a revision round,
+                        # only a left-out draft's loss, with the kept reason.
+                        assert status in open_losses and reason == "kept", case
 
     assert returned == {
         "planner_infrastructure_failure",
@@ -1547,6 +2043,7 @@ def _architect(repo, monkeypatch, *, faults=None, rulings=None, comparison=None)
         status=outcome["detail_status"],
         terminal_class=outcome["terminal_class"],
         failure=(summary["failure_phase"], summary["failure_kind"], summary["decision"]),
+        reason=summary.get("reason"),
         calls=[label for label, _ in pool.order],
         published=corpus.latest_spec().tier_dag,
     )
@@ -1570,8 +2067,9 @@ def _is_planning_stop(run, exit_code, status, terminal_class):
         # Every planner stopped on its budget: exit 1, as with one planner.
         (_each(DRAFTS, _lost(BUDGET)), 1, "budget_exhausted", "budget_exhausted"),
         (_each(CRITICS, _lost()), 2, "critic_infrastructure_failure", "inconclusive"),
-        ({"plan_2_judge": _lost()}, 2, "judge_infrastructure_failure", "inconclusive"),
-        ({"plan_2_judge": _lost(BUDGET)}, 1, "budget_exhausted", "budget_exhausted"),
+        # One lost Judge leaves its draft out; every Judge is lost here.
+        (_each(JUDGES, _lost()), 2, "judge_infrastructure_failure", "inconclusive"),
+        (_each(JUDGES, _lost(BUDGET)), 1, "budget_exhausted", "budget_exhausted"),
         ({"comparison": _lost()}, 2, "judge_infrastructure_failure", "inconclusive"),
         (
             {"comparison": _says("not a review")},
@@ -1597,6 +2095,30 @@ def test_architect_files_a_three_planner_planning_stop(
     run = _architect(harness._repo(tmp_path), monkeypatch, faults=faults)
 
     _is_planning_stop(run, exit_code, status, terminal_class)
+
+
+@pytest.mark.parametrize(
+    ("fault", "exit_code", "status", "terminal_class"),
+    [
+        (_lost(), 2, "judge_infrastructure_failure", "inconclusive"),
+        (_lost(BUDGET), 1, "budget_exhausted", "budget_exhausted"),
+    ],
+    ids=["judge_lost", "judge_budget_stop"],
+)
+def test_architect_files_a_left_out_judge_beside_an_abstaining_comparison(
+    tmp_path, monkeypatch, fault, exit_code, status, terminal_class
+):
+    """Exit code and class of the lost Judge, as before the comparison went ahead."""
+    run = _architect(
+        harness._repo(tmp_path),
+        monkeypatch,
+        faults={"plan_2_judge": fault},
+        comparison=ABSTAIN,
+    )
+
+    _is_planning_stop(run, exit_code, status, terminal_class)
+    assert run.calls == [*DRAFT_CALLS, *REVIEW_CALLS, "comparison"]
+    assert run.reason == ABSTAINED + _left_out(("plan_2", status))
 
 
 def test_architect_keeps_a_judged_refusal_and_plans_again_after_a_lost_run(
