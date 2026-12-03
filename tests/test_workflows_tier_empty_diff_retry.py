@@ -2906,7 +2906,7 @@ def test_declared_test_mutation_gets_one_focused_alternative_recovery(
 
     assert rc == 0
     assert len(backend.invocations) == 2
-    assert backend.invocations[1].max_turns == 8
+    assert backend.invocations[1].max_turns == 24
     assert "DECLARED TEST-MUTATION RECOVERY" in backend.invocations[1].user
     assert "at least ONE" in backend.invocations[1].user
     assert "- tests/test_primary.py" in backend.invocations[1].user
@@ -2923,6 +2923,55 @@ def test_declared_test_mutation_gets_one_focused_alternative_recovery(
     assert repo.joinpath("tests/test_primary.py").read_text() == (
         "def test_inherited():\n    assert True\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("run_max_turns", "expected_recovery_max_turns"),
+    [(90, 24), (12, 12)],
+)
+def test_declared_test_mutation_recovery_gets_the_incomplete_terminal_turns(
+    tmp_path,
+    monkeypatch,
+    run_max_turns,
+    expected_recovery_max_turns,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    # The focused test-evidence recovery may have to write a whole test, so
+    # it gets the same turn limit as the incomplete-terminal recovery, never
+    # more than the run's own limit.
+    assert (
+        tier_workflow._DECLARED_TEST_MUTATION_RETRY_MAX_TURNS
+        == tier_workflow._INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS
+    )
+    backend = _DeclaredTestMutationBackend(
+        recovery_test_path="tests/test_alternative.py",
+    )
+
+    rc, summary, _repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        files_in_scope=(
+            "target.py",
+            "tests/test_primary.py",
+            "tests/test_alternative.py",
+        ),
+        committed_files={
+            "tests/test_primary.py": "def test_primary():\n    assert True\n",
+            "tests/test_alternative.py": (
+                "def test_alternative():\n    assert True\n"
+            ),
+        },
+        max_turns=run_max_turns,
+    )
+
+    assert rc == 0
+    assert len(backend.invocations) == 2
+    assert backend.invocations[0].max_turns == run_max_turns
+    assert "DECLARED TEST-MUTATION RECOVERY" in backend.invocations[1].user
+    assert backend.invocations[1].max_turns == expected_recovery_max_turns
+    assert summary["phase_1_slices"][0]["classification"] == "success"
 
 
 def test_one_initial_declared_test_mutation_satisfies_alternatives(
