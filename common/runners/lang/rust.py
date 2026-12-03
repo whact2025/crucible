@@ -15,7 +15,8 @@ Subprocess contract (per ``assay.bench``):
 Recognized ``parameters``:
 
 - ``crate``: str — when present, runs ``cargo test -p <crate>``
-  instead of ``cargo test --workspace``.
+  instead of ``cargo test --workspace``. The breach several-package keys are
+  refused.
 - ``cargo_features``: ``list[str]`` — feature selection shared by the
   build and test roles, emitted as ``--features <comma-separated-list>``.
 - ``cargo_test_args``: ``list[str]`` — arguments appended only to
@@ -67,6 +68,12 @@ from crucible.common.runners.parameters import (
     resolve_project_working_dir,
 )
 
+
+_BREACH_SEVERAL_PACKAGE_KEYS = frozenset({
+    "breach_rust_isolate_discovery",
+    "breach_rust_packages",
+    "breach_rust_targets",
+})
 
 _CARGO_RESULT_RE = re.compile(
     r"test result:\s+(?:ok|FAILED)\.\s+"
@@ -283,6 +290,14 @@ def _build_cmd(parameters: dict) -> list[str]:
     # on the full workspace test suite (compile + run every test in
     # every crate) instead of just compile-checking.
     mode = _command_mode(parameters)
+    # Several-package breach selection exists only for the DeepSWE runner;
+    # here the ``--workspace`` default would silently drop that scope.
+    several = sorted(_BREACH_SEVERAL_PACKAGE_KEYS.intersection(parameters))
+    if several:
+        raise ValueError(
+            "Rust runner does not accept breach several-package keys: "
+            f"{several!r}"
+        )
     crate = parameters.get("crate")
     if crate is not None and (not isinstance(crate, str) or not crate):
         raise ValueError("Rust runner parameter 'crate' must be a non-empty string")

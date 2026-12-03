@@ -19359,6 +19359,37 @@ class WorkspaceMutationJournal:
                 )
         return frozenset(normalized)
 
+    def paths_without_captured_parent_chain(
+        self,
+        paths: Iterable[str],
+    ) -> tuple[str, ...]:
+        """Return the paths a parent postimage handoff could not carry.
+
+        The handoff needs the root and every prefix directory of a path in
+        the directory inventory this journal captured when it began; that
+        inventory leaves out ignored directories, so a directory that exists
+        on disk is not enough.
+        """
+
+        directory_modes, _directory_xattrs = (
+            _validated_workspace_directory_baseline(
+                self._manifest.get("directory_modes"),
+                self._manifest.get("directory_xattrs"),
+            )
+        )
+        directory_identities = self._effective_workspace_directory_identities(
+            directory_modes,
+        )
+        return tuple(
+            relative
+            for relative in paths
+            if "." not in directory_identities
+            or any(
+                prefix not in directory_identities
+                for prefix in _workspace_restore_parent_prefixes(relative)
+            )
+        )
+
     def capture_active_parent_postimage_handoff(
         self,
         paths: Iterable[str],
