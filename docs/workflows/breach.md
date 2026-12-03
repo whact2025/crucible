@@ -20,6 +20,10 @@ production scope, then deterministic code reruns named observations. The Judge
 adjudicates evidence and target closure. Success additionally requires final
 shipping build/verification. Missing observations, schema failures, persistent
 blocking attacks, or non-pass adjudication cannot count as success.
+The Defender's pre-fix results, and its no-progress repair feedback, list the
+failing test ids the gate runner parsed (bounded as for Tier's build-feedback
+retries) under `failing_tests`, ahead of the runner records. The Judge's
+evidence does not change.
 
 A mutation journal encloses repair. Failure restores the workspace only after
 writer settlement is proven; unresolved cleanup remains an exact blocking

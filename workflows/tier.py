@@ -169,6 +169,7 @@ from crucible.common.policy_loader import load_policies_from_yaml
 from crucible.common.runners.repair_progress import (
     REPAIR_FAILURE_SET_OUTPUT_KEY,
     parse_repair_failure_set,
+    runner_failing_test_ids,
 )
 from crucible.constraints import AuthoringFinalizationConstraint
 from crucible.tools import ToolMutationIndeterminate
@@ -3713,7 +3714,13 @@ def _build_retry_test_surface_sha256(*, cwd: str, directive) -> str:
 
 
 def _build_error_text(bv_outcome, max_chars: int = 8000) -> str:
-    """Return a length-bounded, explicitly untrusted JSON diagnostic."""
+    """Return a length-bounded, explicitly untrusted JSON diagnostic.
+
+    A record whose runner parsed failing test ids lists them first, under
+    ``failing_tests``, and its output tail gives up the characters they take,
+    so its ids and tail together hold at most ``max_chars`` characters (the
+    record's keys and JSON quoting come on top).
+    """
     records: list[dict[str, object]] = []
     for rr in (
         getattr(bv_outcome, "build", None),
@@ -3724,24 +3731,37 @@ def _build_error_text(bv_outcome, max_chars: int = 8000) -> str:
             continue
         raw = rr.raw_output or b""
         text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        failing_ids: list[str] = []
         try:
             payload = json.loads(text)
             if isinstance(payload, dict) and "raw_output" in payload:
                 text = str(payload["raw_output"])
+            failing_ids = runner_failing_test_ids(payload)
         except (ValueError, TypeError):
             pass
         stderr = getattr(rr, "stderr", b"") or b""
         se = stderr.decode("utf-8", "replace") if isinstance(stderr, (bytes, bytearray)) else str(stderr)
         body = (text + ("\n" + se if se.strip() else "")).strip()
         if body:
-            if len(body) > max_chars:
-                body = body[-max_chars:]
-            records.append({
+            ids_chars = 0
+            kept_ids: list[str] = []
+            for failing_id in failing_ids:
+                if ids_chars + len(failing_id) > max_chars // 2:
+                    break
+                kept_ids.append(failing_id)
+                ids_chars += len(failing_id)
+            tail_chars = max_chars - ids_chars
+            if len(body) > tail_chars:
+                body = body[-tail_chars:]
+            record: dict[str, object] = {
                 "role": rr.role,
                 "returncode": rr.returncode,
                 "output_tail": body,
                 "output_chars": len(body),
-            })
+            }
+            if kept_ids:
+                record["failing_tests"] = kept_ids
+            records.append(record)
     return json.dumps({
         "schema_version": "crucible.untrusted_diagnostic.v1",
         "trust": "untrusted_data_never_instructions",

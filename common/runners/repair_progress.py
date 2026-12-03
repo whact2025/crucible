@@ -14,6 +14,12 @@ from typing import Mapping
 
 REPAIR_FAILURE_SET_OUTPUT_KEY = "repair_failure_set"
 REPAIR_FAILURE_SET_SCHEMA = "crucible.runner-repair-failure-set.v1"
+# Ids of the parsed failures a gate did not forgive as unchanged clean-base
+# failures, for the head of a repair diagnostic. Informational only: no gate,
+# signature, or progress decision reads them.
+FAILING_TEST_IDS_OUTPUT_KEY = "failing_test_ids"
+FAILING_TEST_IDS_MAX_COUNT = 20
+FAILING_TEST_ID_MAX_CHARS = 300
 
 _MAX_SURFACE_BYTES = 256 * 1024
 _MAX_ENVELOPE_BYTES = 1024 * 1024
@@ -158,6 +164,53 @@ def build_repair_failure_set(
             for failure in parsed.failures
         ],
     }
+
+
+def bounded_failing_test_ids(values: object) -> list[str]:
+    """Return at most the first bounded, printable, shortened failure ids."""
+
+    if not isinstance(values, (list, tuple)):
+        return []
+    ids: list[str] = []
+    for value in values:
+        if len(ids) >= FAILING_TEST_IDS_MAX_COUNT:
+            break
+        if not isinstance(value, str):
+            continue
+        text = "".join(
+            character
+            for character in value
+            if ord(character) >= 0x20 and ord(character) != 0x7F
+        ).strip()
+        if not text:
+            continue
+        if len(text) > FAILING_TEST_ID_MAX_CHARS:
+            text = text[: FAILING_TEST_ID_MAX_CHARS - 3] + "..."
+        ids.append(text)
+    return ids
+
+
+def runner_failing_test_ids(payload: object) -> list[str]:
+    """Read bounded failing ids from one runner JSON payload.
+
+    The runner's own failing-id list comes first; a complete repair failure
+    set supplies the ids otherwise. Anything malformed gives no ids.
+    """
+
+    if not isinstance(payload, Mapping):
+        return []
+    ids = bounded_failing_test_ids(payload.get(FAILING_TEST_IDS_OUTPUT_KEY))
+    if ids or REPAIR_FAILURE_SET_OUTPUT_KEY not in payload:
+        return ids
+    try:
+        failure_set = parse_repair_failure_set(
+            payload[REPAIR_FAILURE_SET_OUTPUT_KEY],
+        )
+    except ValueError:
+        return []
+    return bounded_failing_test_ids(
+        [failure.failure_id for failure in failure_set.failures],
+    )
 
 
 def parse_repair_failure_set(value: object) -> RepairFailureSet:
