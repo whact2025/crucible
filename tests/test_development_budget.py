@@ -1119,6 +1119,44 @@ def test_deepswe_q6_shape_retains_a_production_defender_dispatch() -> None:
     )
 
 
+def test_deepswe_largest_plan_admits_every_tier_review_then_stops_on_calls():
+    """A fourth reviewed tier is no longer refused before transport."""
+
+    from crucible.products.deepswe.spec_synthesis import (
+        resolve_deepswe_plan_policy,
+    )
+    from crucible.workflows.deepswe import _deepswe_development_budget_policy
+
+    policy = _deepswe_development_budget_policy(100.0)
+    tiers = resolve_deepswe_plan_policy(100.0).max_total_tiers
+    ledger = DevelopmentBudgetLedger(policy)
+    assert ledger.admit_implementation_phase() == (True, None)
+    reviews = ("diff_scope", "tier_completeness", "api_contract_fidelity")
+    wrapped = {
+        role: ledger.wrap(
+            role,
+            _Backend([_result(cost=0.001) for _ in range(tiers + 40)]),
+        )
+        for role in reviews
+    }
+    for _tier in range(tiers):
+        for role in reviews:
+            observed = wrapped[role].invoke(_invocation(budget_usd=100.0))
+            assert observed.error is None
+
+    ceiling = {item.role: item.max_calls for item in policy.roles}["diff_scope"]
+    for _ in range(ceiling - tiers):
+        assert wrapped["diff_scope"].invoke(
+            _invocation(budget_usd=100.0)
+        ).error is None
+    refused = wrapped["diff_scope"].invoke(_invocation(budget_usd=100.0))
+    assert refused.stop_reason == "budget_exhausted"
+    assert "call_count" in str(refused.error)
+    summary = ledger.to_summary()["roles"]["diff_scope"]
+    assert summary["usage"]["calls"] == ceiling
+    assert summary["exhausted_by"] == "call_count"
+
+
 def test_deepswe_larger_budget_retains_terminal_reviewer_tails() -> None:
     """The compact repair experiment does not weaken larger-task reviews."""
 

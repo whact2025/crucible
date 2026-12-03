@@ -33,6 +33,14 @@ contingency retained. A stricter remaining ledger allowance further limits
 planning. Competing plans require a positive finite effective task cap before
 container or provider setup.
 
+The development roles' call, output-token and wall-second ceilings are
+task-wide: one ledger serves every tier. Above the compact budget of 12 USD,
+each role's call ceiling is what one tier can schedule (its review passes, its
+breach rounds) times the plan policy's tier bound, or, for the implementer, its
+per-slice figure times the slice bound. The output-token and wall-second
+ceilings scale by the same tier or slice count. These ceilings change no USD
+share, reserve or protected tail.
+
 The serial task loop does not serialize the active task's draft requests: up
 to three can run concurrently. `--planner-count 1` explicitly selects the
 single-track path and is required for `--diagnostic-cost-policy`; the same task

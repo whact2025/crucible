@@ -11145,6 +11145,231 @@ def test_cascade_policy_digest_is_pinned_per_planner_count(
     ).digest == digest
 
 
+_DEVELOPMENT_ROLES = (
+    "implementer",
+    "impl_breaker",
+    "breach_defender",
+    "breach_judge",
+    "diff_scope",
+    "tier_completeness",
+    "api_contract_fidelity",
+    "review_conflict_authority",
+)
+
+
+def _development_limits(budget: float, planner_count: int = 3) -> dict:
+    policy = wf._deepswe_development_budget_policy(
+        budget, planner_count=planner_count,
+    )
+    return {
+        role.role: (role.max_calls, role.max_output_tokens, role.max_wall_seconds)
+        for role in policy.roles
+        if role.group == "implementation_verifier"
+    }
+
+
+@pytest.mark.parametrize("planner_count", (1, 3))
+@pytest.mark.parametrize("budget", (20.0, 100.0))
+def test_development_role_ceilings_cover_the_largest_plan(budget, planner_count):
+    assert _development_limits(budget, planner_count) == {
+        "implementer": (192, 2_560_000, 172_800.0),
+        "impl_breaker": (120, 1_152_000, 86_400.0),
+        "breach_defender": (720, 1_536_000, 129_600.0),
+        "breach_judge": (360, 1_152_000, 86_400.0),
+        "diff_scope": (48, 1_572_864, 21_600.0),
+        "tier_completeness": (48, 1_572_864, 21_600.0),
+        "api_contract_fidelity": (36, 1_179_648, 21_600.0),
+        "review_conflict_authority": (36, 1_179_648, 21_600.0),
+    }
+
+
+def _breach_call_sites(name: str) -> int:
+    from crucible.workflows import breach
+
+    tree = ast.parse(Path(breach.__file__).read_text(encoding="utf-8"))
+    return sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == name
+    )
+
+
+@pytest.mark.parametrize("budget", (12.01, 20.0, 100.0))
+def test_development_role_ceilings_fit_every_unit_of_the_plan_policy(budget):
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+        DEEPSWE_REVIEW_POLICY,
+        resolve_deepswe_plan_policy,
+    )
+
+    plan_policy = resolve_deepswe_plan_policy(budget)
+    tiers = plan_policy.max_total_tiers
+    slices = plan_policy.max_total_slices
+    retries = DEEPSWE_REVIEW_POLICY.retry_budget
+    rounds = DEEPSWE_BREACH_POLICY.max_rounds
+    limits = _development_limits(budget)
+    compact = _development_limits(12.0)
+    calls = {role: limits[role][0] for role in _DEVELOPMENT_ROLES}
+
+    # First pass, every feedback retry, and the conflict or fallback pass.
+    for role in ("diff_scope", "tier_completeness"):
+        assert calls[role] >= tiers * (1 + retries + 1)
+    assert calls["api_contract_fidelity"] >= tiers * (1 + retries)
+    judge_reviews_per_round = _breach_call_sites("_active_judge_backend")
+    assert calls["breach_judge"] >= tiers * rounds * judge_reviews_per_round
+    assert calls["impl_breaker"] >= tiers * rounds * _breach_call_sites(
+        "_active_breaker_backend"
+    )
+    assert calls["implementer"] >= slices * compact["implementer"][0]
+    for role in _DEVELOPMENT_ROLES:
+        units = slices if role == "implementer" else tiers
+        assert limits[role][0] % units == 0
+        for index in range(3):
+            assert limits[role][index] / units >= compact[role][index]
+
+
+def test_development_per_unit_literals_mirror_their_workflow_sources():
+    import inspect
+
+    from crucible.products.deepswe.spec_synthesis import DEEPSWE_REVIEW_POLICY
+    from crucible.workflows import breach, tier
+    from crucible.workflows.architect import run_architect
+
+    assert wf._BREACH_BREAKER_REVIEWS_PER_ROUND == _breach_call_sites(
+        "_active_breaker_backend"
+    )
+    # Attack authority, attack entailment and the final Judge.
+    assert wf._BREACH_JUDGE_REVIEWS_PER_ROUND == _breach_call_sites(
+        "_active_judge_backend"
+    )
+    # The Test Author helper and the production Defender with its empty and
+    # no-progress recoveries are the Defender route's dispatch sites; the
+    # helper is called first, for completion, and in the repair loop.
+    assert _breach_call_sites("_active_defender_backend") == 4
+    assert _breach_call_sites("_run_test_author") == 3
+    assert wf._BREACH_DEFENDER_CALLS_PER_ROUND == (
+        1
+        + breach._BREACH_TEST_AUTHOR_COMPLETION_BUDGET
+        + breach._BREACH_TEST_AUTHOR_REPAIR_BUDGET
+        + breach._BREACH_TEST_AUTHOR_MISSING_NODE_COMPLETION_BUDGET
+        + 1
+        + breach._BREACH_DEFENDER_RECOVERY_BUDGET
+    )
+    tier_source = Path(tier.__file__).read_text(encoding="utf-8")
+    # The reconciliation pass runs once and excludes the fallback pass.
+    assert tier_source.count("review_conflict_attempted = True") == 1
+    assert "and not review_conflict_attempted\n" in tier_source
+    assert wf._GATING_REVIEW_PASSES_PER_TIER == (
+        1 + DEEPSWE_REVIEW_POLICY.retry_budget + 1
+    )
+    build_retries = (
+        inspect.signature(run_architect).parameters["build_retries"].default
+    )
+    assert "build_retries" not in inspect.getsource(wf._build_run_architect_kwargs)
+    phase_one = (
+        1  # first call
+        + 1  # incomplete-terminal recovery
+        + build_retries  # scope-escape retries
+        + tier._EMPTY_IMPLEMENTATION_RETRIES
+        + tier._DECLARED_TEST_MUTATION_RETRIES
+        + build_retries  # build-feedback retries
+        + tier._BUILD_PROGRESS_EXTENSION_RETRIES
+    )
+    # Review-feedback retries and the conflict reconciliation.
+    phase_four = DEEPSWE_REVIEW_POLICY.retry_budget + 1
+    assert wf._IMPLEMENTER_ROLE_LIMITS[0] == phase_one + phase_four
+
+
+def test_breach_dispatch_sites_run_at_most_once_per_bounded_round_pass():
+    from crucible.workflows import breach
+
+    # A call-site count bounds the per-round literals only while no other loop
+    # repeats a site: each one sits in the round loop and, at most, in one
+    # while loop that a per-round breach budget closes.
+    tree = ast.parse(Path(breach.__file__).read_text(encoding="utf-8"))
+    parents = {
+        child: node
+        for node in ast.walk(tree)
+        for child in ast.iter_child_nodes(node)
+    }
+    dispatch = {
+        "_active_breaker_backend",
+        "_active_judge_backend",
+        "_active_defender_backend",
+        "_run_test_author",
+    }
+    bounds = (
+        "_BREACH_TEST_AUTHOR_COMPLETION_BUDGET",
+        "_BREACH_TEST_AUTHOR_REPAIR_BUDGET",
+        "_BREACH_DEFENDER_RECOVERY_BUDGET",
+        "_defender_recovery_open",
+    )
+    loop_types = (
+        ast.For, ast.AsyncFor, ast.While,
+        ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+    )
+    round_loops = set()
+    while_loops = set()
+    sites = 0
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in dispatch
+        ):
+            continue
+        sites += 1
+        loops = []
+        parent = parents.get(node)
+        while parent is not None:
+            if isinstance(parent, loop_types):
+                loops.append(parent)
+            parent = parents.get(parent)
+        rounds = [
+            loop for loop in loops
+            if isinstance(loop, ast.For)
+            and ast.unparse(loop.iter) == "range(args.max_rounds)"
+        ]
+        assert len(rounds) == 1, node.lineno
+        round_loops.add(rounds[0])
+        inner = [loop for loop in loops if loop is not rounds[0]]
+        assert len(inner) <= 1, node.lineno
+        for loop in inner:
+            assert isinstance(loop, ast.While), node.lineno
+            source = ast.unparse(loop)
+            assert any(bound in source for bound in bounds), loop.lineno
+            while_loops.add(loop)
+    assert sites == 11
+    assert len(round_loops) == 1
+    # Missing-file completion, the repair loop, and the two recovery loops.
+    assert len(while_loops) == 4
+
+
+@pytest.mark.parametrize(
+    ("budget", "planner_count", "digest"),
+    (
+        (
+            100.0, 3,
+            "sha256:46c92e533dbb9018132875d5a71b3c3302b4df507110b85f9c6f56acbea8a978",
+        ),
+        (
+            100.0, 1,
+            "sha256:e4bd4eb8007fb2f04d8e5da20301e50c735ed78ac0d684b379d19b3a67ecc144",
+        ),
+    ),
+)
+def test_cascade_policy_digest_is_pinned_above_the_compact_bound(
+    budget, planner_count, digest,
+):
+    # Recorded when the development ceilings began to scale with the plan
+    # policy's tier and slice bounds.
+    assert wf._deepswe_development_budget_policy(
+        budget, planner_count=planner_count,
+    ).digest == digest
+
+
 def _checkpoint_payload(monkeypatch, inst, args, budget: float) -> tuple[str, dict]:
     captured: dict = {}
     real = wf.canonical_fingerprint
