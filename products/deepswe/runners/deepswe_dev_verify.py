@@ -77,7 +77,10 @@ Recognized ``parameters``:
   several ``-p``; ``breach_rust_targets`` selects per-target exact
   observation; ``breach_rust_isolate_discovery`` (pre-fix only) records a
   target that does not compile as ``runner_error`` for its unplaced attacks
-  instead of failing the observation.
+  instead of failing the observation. Without ``breach_rust_targets`` (one
+  package) it requires ``breach_test_file`` and records every attack as
+  ``runner_error`` only when the failed package listing exited with Cargo's
+  build-failure status and every compiler error is located in that file.
 
 KPI shape emitted::
 
@@ -2133,6 +2136,77 @@ def _errors_first_output(combined: str, limit: int) -> str:
     return errors + marker + combined[-rest:]
 
 
+# Cargo's own status for a build that failed; every status the exec
+# supervisor reports is another value, so no infrastructure end matches it.
+_CARGO_BUILD_FAILED_RC = 101
+_RUSTC_PRIMARY_LOCATION_RE = re.compile(r"^\s*--> (?P<path>.+?):\d+:\d+\s*$")
+_CARGO_TRAILER_RE = re.compile(
+    r"^error: could not compile `[^`]+`(?: \((?P<target>[^)]*)\))?"
+)
+_RUSTC_MACRO_ORIGIN_RE = re.compile(
+    r"originates in the (?:derive |attribute )?macro `(?P<name>[^`]+)`"
+)
+# Standard macros only: a macro of the candidate or of a dependency puts its
+# own broken expansion at the attack file's call site.
+_RUST_STD_MACROS = frozenset({
+    "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq",
+    "debug_assert_ne", "vec", "format", "format_args", "print", "println",
+    "eprint", "eprintln", "write", "writeln", "panic", "matches", "dbg",
+    "todo", "unimplemented", "unreachable",
+})
+_RUST_ATTACK_COMPILE_EXCERPT = 1_000
+
+
+def _rust_listing_failed_only_in(output: str, test_file: str) -> bool:
+    """Whether a failed Cargo listing failed only on ``test_file``.
+
+    Every ``error[``/``error:`` line must be a Cargo trailer for no target or
+    for ``test_file``'s own test target, an ``aborting due to`` line, or a
+    header whose very next line is its primary location in ``test_file``;
+    at least one located header must exist. A macro-origin note for a
+    non-standard macro, a compiler crash, coloured or empty output refuses:
+    anything unusual is not proof, and the caller fails the observation.
+    """
+
+    if not output.strip() or "\x1b" in output:
+        return False
+    if (
+        "internal compiler error" in output
+        or "thread 'rustc' panicked" in output
+    ):
+        return False
+    accepted = {test_file, f"/app/{test_file}"}
+    own_target = f'test "{PurePosixPath(test_file).stem}"'
+    lines = output.splitlines()
+    located = 0
+    in_error_block = False
+    for index, line in enumerate(lines):
+        if not line.startswith(_COMPILER_ERROR_HEADERS):
+            if not line.strip() or line.startswith("warning"):
+                in_error_block = False
+            elif in_error_block and (
+                origin := _RUSTC_MACRO_ORIGIN_RE.search(line)
+            ):
+                if origin.group("name") not in _RUST_STD_MACROS:
+                    return False
+            continue
+        in_error_block = False
+        if trailer := _CARGO_TRAILER_RE.match(line):
+            target = trailer.group("target")
+            if target is not None and target != own_target:
+                return False
+            continue
+        if line.startswith("error: aborting due to"):
+            continue
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        location = _RUSTC_PRIMARY_LOCATION_RE.match(following)
+        if location is None or location.group("path") not in accepted:
+            return False
+        located += 1
+        in_error_block = True
+    return located > 0
+
+
 def _parse_counts(language: str, text: str) -> dict[str, float]:
     """Parse passed/failed/skipped counts from test output where the
     framework summary is stable (python, rust). Other languages return
@@ -2232,7 +2306,17 @@ def _rust_exact_observations(
     parameters: dict[str, Any],
     *,
     deadline: _RunnerDeadline | None = None,
+    compile_failures: list[str] | None = None,
 ) -> list[dict[str, str]]:
+    """Observe each attack exactly in one package, or per generated target.
+
+    Before the Defender (``breach_rust_isolate_discovery``) a package
+    listing that failed only on the generated file ``breach_test_file``
+    becomes one ``runner_error`` record per attack, and its compiler output
+    is appended to ``compile_failures``; every other failed listing fails
+    the observation.
+    """
+
     from crucible.common.runners.lang.rust import _parse_libtest_observations
     from crucible.common.runners.observations import canonical_attack_test_ids
 
@@ -2240,10 +2324,24 @@ def _rust_exact_observations(
         return _rust_exact_observations_by_target(
             container_id, parameters, deadline=deadline,
         )
-    if "breach_rust_isolate_discovery" in parameters:
-        raise ValueError(
-            "breach_rust_isolate_discovery requires breach_rust_targets"
+    isolate = "breach_rust_isolate_discovery" in parameters
+    attack_file = parameters.get("breach_test_file")
+    if isolate:
+        attack_path = PurePosixPath(
+            attack_file if isinstance(attack_file, str) else ""
         )
+        if (
+            parameters["breach_rust_isolate_discovery"] is not True
+            or not isinstance(attack_file, str)
+            or not attack_file
+            or attack_path.is_absolute()
+            or ".." in attack_path.parts
+            or attack_path.suffix != ".rs"
+        ):
+            raise ValueError(
+                "breach_rust_isolate_discovery requires breach_rust_targets "
+                "or a relative .rs breach_test_file"
+            )
     attack_ids = parameters.get("breach_attack_ids")
     identities = canonical_attack_test_ids(attack_ids, "rust")
     crate = parameters.get("crate")
@@ -2263,10 +2361,39 @@ def _rust_exact_observations(
         deadline=deadline,
     )
     if rc != 0:
-        raise ValueError(
-            "cargo test discovery failed: "
-            + (listed_stderr or listed_stdout)[-1000:]
-        )
+        listed = listed_stderr or listed_stdout
+        if not (
+            isolate
+            and identities
+            and rc == _CARGO_BUILD_FAILED_RC
+            and _rust_listing_failed_only_in(listed, str(attack_file))
+        ):
+            raise ValueError("cargo test discovery failed: " + listed[-1000:])
+        # Only the Test Author's file failed to build, so its attacks are
+        # repairable records, as over several packages; the compiler output
+        # is carried once, by the first record.
+        if compile_failures is not None:
+            compile_failures.append(listed)
+        excerpt = _errors_first_output(listed, _RUST_ATTACK_COMPILE_EXCERPT)
+        first = identities[0][1]
+        return [
+            {
+                "language": "rust",
+                "id": canonical_id,
+                "status": "runner_error",
+                "line": (
+                    f"{canonical_id} (canonical libtest node not discovered; "
+                    "generated breach test file that did not compile: "
+                    + (
+                        f"{attack_file}: {excerpt})"
+                        if canonical_id == first else
+                        f"{attack_file} (compiler output in the record of "
+                        f"{first}))"
+                    )
+                ),
+            }
+            for _attack_id, canonical_id in identities
+        ]
     discovered = {
         line[:-6]
         for line in listed_stdout.splitlines()
@@ -4437,6 +4564,10 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
     observations = None
     observation_error: str | None = None
     observation_failure_payload: dict[str, str] | None = None
+    # A one-package attack file that did not compile gives repairable
+    # records, not an observation failure; its gate output is still kept
+    # compiler errors first for the repair turn.
+    rust_compile_failures: list[str] = []
     if breach_observations:
         from crucible.common.runners.observations import filter_test_observations
 
@@ -4448,6 +4579,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             elif language == "rust":
                 raw_observations = _rust_exact_observations(
                     str(container_id), parameters, deadline=deadline,
+                    compile_failures=rust_compile_failures,
                 )
             elif language == "go":
                 raw_observations = _go_exact_observations(
@@ -4534,13 +4666,18 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             values["dev_verify_gate_created_paths_removed"] = float(
                 removed_paths
             )
-    if observation_error and not candidate.structurally_valid:
+    if (
+        observation_error or rust_compile_failures
+    ) and not candidate.structurally_valid:
         # The candidate's own gate command did not produce a parseable run
         # (a compile error, typically), so the observer's failure is a
         # consequence of it.  Keep the gate's output ahead of the observer
         # line, its compiler errors first: a breach repair turn needs every
         # error, not only the observer's capped tail.
-        observer_part = "\n[crucible exact observer]\n" + observation_error
+        observer_part = (
+            "\n[crucible exact observer]\n" + observation_error
+            if observation_error else ""
+        )
         note_part = _diagnostic_output("", candidate, comparison)
         gate_part = _errors_first_output(
             combined,

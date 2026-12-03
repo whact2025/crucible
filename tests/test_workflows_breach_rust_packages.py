@@ -1173,3 +1173,283 @@ def test_multi_package_missing_file_completion_declares_the_set(
     )
     for target in targets:
         assert not target.test_file.exists()
+
+
+_DEEPSWE_GATE = "crucible.products.deepswe.runners.deepswe_dev_verify"
+_ONE_FILE = "crates/alpha/tests/breach_round.rs"
+_BROKEN_ALPHA_FILE = (
+    "#[test]\nfn test_race_a() {\n    let rows = alpha::Rows;\n"
+    "    rows.rank_by(1);\n}\n"
+)
+_NOT_COMPILED = {
+    "language": "rust",
+    "id": "test_race_a",
+    "status": "runner_error",
+    "line": (
+        "test_race_a (canonical libtest node not discovered; generated breach "
+        f"test file that did not compile: {_ONE_FILE}: error[E0599]: no "
+        "method named `rank_by` found for struct `Rows`)"
+    ),
+}
+_ONE_PACKAGE_RESULT = {
+    "language": "rust",
+    "id": "test_race_a",
+    "status": "failed",
+    "line": "test test_race_a ... FAILED",
+}
+
+
+def _one_package_round(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    dev_verify_runner: str = _DEEPSWE_GATE,
+    in_container: bool = True,
+):
+    corpus, diff = _setup_corpus(tmp_path, runners={
+        "build": "crucible.common.runners.polyglot",
+        "verify": "crucible.common.runners.polyglot",
+        "dev_verify": dev_verify_runner,
+    })
+    _patch_rust_preflight(monkeypatch, _targets(tmp_path, ("alpha",)))
+    if in_container:
+        _in_container(monkeypatch)
+    return corpus, diff, _record_tool_contexts(monkeypatch)
+
+
+def test_single_package_deepswe_attack_file_that_does_not_compile_gets_one_repair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    corpus, diff, contexts = _one_package_round(tmp_path, monkeypatch)
+    scripted = _RustAuthorBackend(
+        [
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_dismisses("race_a", ledger_excerpt=True),
+        ],
+        author_writes=[
+            {_ONE_FILE: _BROKEN_ALPHA_FILE},
+            {_ONE_FILE: _ALPHA_FILE},
+        ],
+        contexts=contexts,
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+    gates = _patch_gates(monkeypatch, [
+        # The runner's records for a file that alone did not compile: no
+        # observation-failure envelope.
+        _dev_verify(
+            _NOT_COMPILED,
+            valid=False,
+            returncode=101,
+            classification="dev_verify_failed",
+        ),
+        _dev_verify(
+            _ONE_PACKAGE_RESULT,
+            returncode=1,
+            classification="dev_verify_failed",
+        ),
+        _dev_verify({
+            **_ONE_PACKAGE_RESULT,
+            "status": "passed",
+            "line": "test test_race_a ... ok",
+        }),
+        _dev_verify(),
+    ])
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(corpus, diff) == 0
+
+    repair = [
+        call.user for call in scripted.calls
+        if "# BREACH TEST AUTHOR — bounded repair" in call.user
+    ]
+    assert len(repair) == 1
+    assert "generated breach test file that did not compile" in repair[0]
+    assert any(
+        "# BREACH DEFENDER — production fix" in call.user
+        for call in scripted.calls
+    )
+    assert len(scripted.calls) == 5
+    # The pre-fix gate and its re-gate after the repair carry the key on a
+    # copy; no gate after the Defender does.
+    for call in gates[:2]:
+        assert call["extra"]["breach_rust_isolate_discovery"] is True
+        assert call["extra"]["breach_test_file"] == _ONE_FILE
+        assert "breach_rust_targets" not in call["extra"]
+    for call in gates[2:]:
+        assert "breach_rust_isolate_discovery" not in call["extra"]
+    summary, _outcome, events = _breach_run_files(corpus)
+    assert summary["status"] == "proceed"
+    assert summary["rounds"][0]["test_author_repair_attempts"] == 1
+    statuses = [event.get("status") for event in events]
+    assert "test_author_repair" in statuses
+    assert "pre_fix_observation_failure" not in statuses
+
+
+def test_single_package_deepswe_attack_file_still_not_compiling_is_exhausted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    corpus, diff, contexts = _one_package_round(tmp_path, monkeypatch)
+    scripted = _RustAuthorBackend(
+        [
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+        ],
+        author_writes=[
+            {_ONE_FILE: _BROKEN_ALPHA_FILE},
+            {_ONE_FILE: _BROKEN_ALPHA_FILE},
+        ],
+        contexts=contexts,
+    )
+    _patch_backend(monkeypatch, scripted)
+
+    def _not_compiled():
+        return _dev_verify(
+            _NOT_COMPILED,
+            valid=False,
+            returncode=101,
+            classification="dev_verify_failed",
+        )
+
+    gates = _patch_gates(monkeypatch, [_not_compiled(), _not_compiled()])
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(corpus, diff) == 3
+
+    assert len([
+        call for call in scripted.calls
+        if "# BREACH TEST AUTHOR — bounded repair" in call.user
+    ]) == 1
+    assert not any(
+        "# BREACH DEFENDER — production fix" in call.user
+        for call in scripted.calls
+    )
+    assert [
+        call["extra"]["breach_rust_isolate_discovery"] for call in gates
+    ] == [True, True]
+    summary, _outcome, events = _breach_run_files(corpus)
+    assert summary["status"] == "incomplete"
+    assert summary["rounds"][0]["skip_reason"] == "test_author_repair_exhausted"
+    assert summary["rounds"][0]["defender_classification"] == (
+        "round_skipped_test_author_repair_exhausted"
+    )
+    assert "test_author_repair_exhausted" in [
+        event.get("status") for event in events
+    ]
+
+
+def test_single_package_deepswe_no_progress_post_fix_gate_has_no_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    corpus, diff, contexts = _one_package_round(tmp_path, monkeypatch)
+    scripted = _RustAuthorBackend(
+        [
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_dismisses("race_a", ledger_excerpt=True),
+        ],
+        author_writes=[{_ONE_FILE: _ALPHA_FILE}],
+        contexts=contexts,
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+
+    def _still_failing():
+        return _dev_verify(
+            _ONE_PACKAGE_RESULT,
+            returncode=1,
+            classification="dev_verify_failed",
+        )
+
+    gates = _patch_gates(monkeypatch, [
+        _still_failing(),
+        _still_failing(),
+        _dev_verify({
+            **_ONE_PACKAGE_RESULT,
+            "status": "passed",
+            "line": "test test_race_a ... ok",
+        }),
+        _dev_verify(),
+    ])
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(corpus, diff) == 0
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert "defender_no_progress_repair" in [
+        event.get("status") for event in events
+    ]
+    assert gates[2]["slice_id"].endswith("_post_fix_no_progress_1")
+    assert gates[0]["extra"]["breach_rust_isolate_discovery"] is True
+    for call in gates[1:]:
+        assert "breach_rust_isolate_discovery" not in call["extra"]
+    for call in gates[1:3]:
+        assert call["extra"]["breach_test_file"] == _ONE_FILE
+
+
+@pytest.mark.parametrize(
+    ("dev_verify_runner", "in_container", "operator_path"),
+    [
+        ("crucible.common.runners.lang.rust", True, False),
+        (_DEEPSWE_GATE, False, False),
+        (_DEEPSWE_GATE, True, True),
+    ],
+    ids=["native_runner", "no_container", "operator_breach_tests"],
+)
+def test_single_package_round_without_the_deepswe_container_gate_gets_no_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_verify_runner: str,
+    in_container: bool,
+    operator_path: bool,
+):
+    corpus, diff, contexts = _one_package_round(
+        tmp_path,
+        monkeypatch,
+        dev_verify_runner=dev_verify_runner,
+        in_container=in_container,
+    )
+    scripted = _RustAuthorBackend(
+        [
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+        ],
+        author_writes=[{_ONE_FILE: _ALPHA_FILE}],
+        contexts=contexts,
+    )
+    _patch_backend(monkeypatch, scripted)
+    # Whatever the gate returns, only its extras matter here: the pre-fix
+    # observation fails and the round ends before the Defender.
+    gates = _patch_gates(monkeypatch, [
+        _dev_verify(
+            valid=False,
+            returncode=101,
+            classification="dev_verify_failed",
+            observation_failure=_build_break_envelope(
+                "cargo test discovery failed: error[E0599]: no method named"
+            ),
+        ),
+    ])
+    monkeypatch.chdir(tmp_path)
+    argv = [
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ]
+    if operator_path:
+        argv.append(f"--breach-tests={_ONE_FILE}")
+
+    assert breach_mod.main(argv) == 3
+
+    assert len(gates) == 1
+    assert gates[0]["extra"]["breach_test_file"] == _ONE_FILE
+    assert "breach_rust_isolate_discovery" not in gates[0]["extra"]

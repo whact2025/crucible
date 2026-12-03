@@ -11867,6 +11867,20 @@ def _main(
             # test-only role one bounded repair turn with exact diagnostics,
             # then fail closed if canonical observations remain unavailable.
             abort_round = False
+            # One generated Rust file under the DeepSWE runner: before the
+            # Defender, a package listing that failed only on that file gives
+            # repairable records. The extras stay a copy, so no later gate
+            # (post-fix, shipping) ever carries the key.
+            pre_fix_isolate = (
+                breach_language == "rust"
+                and not multi
+                and args.breach_tests is None
+                and isinstance(deepswe_metadata, dict)
+                and bool(deepswe_metadata.get("container_id"))
+                and dict(getattr(spec.project_context, "runners", {}) or {}).get(
+                    "dev_verify"
+                ) == "crucible.products.deepswe.runners.deepswe_dev_verify"
+            )
             while True:
                 repair_attempt = state.test_author_repair_attempts
                 pre_fix_slice = (
@@ -11880,7 +11894,11 @@ def _main(
                     current_spec=spec,
                     current_slice=pre_fix_slice,
                     current_extra=_rust_gate_extra(
-                        bv_extra, rust_targets, cwd, pre_fix=True,
+                        (
+                            {**bv_extra, "breach_rust_isolate_discovery": True}
+                            if pre_fix_isolate else bv_extra
+                        ),
+                        rust_targets, cwd, pre_fix=True,
                     ),
                     current_kwargs=bv_kwargs: _build_verify.build_and_verify(
                         current_spec,

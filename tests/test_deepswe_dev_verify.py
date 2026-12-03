@@ -2909,6 +2909,416 @@ def test_observation_failure_after_a_valid_gate_keeps_todays_raw_output(
     )
 
 
+# One package, before the Defender: a package listing that failed only on the
+# generated attack file becomes repairable records; anything else fails the
+# observation as it did without the key.
+_ATTACK_FILE = "crates/alpha/tests/breach_round.rs"
+_LISTING = "cd /app && cargo test -p alpha-pkg -- --list"
+_OWN_TRAILER = (
+    'error: could not compile `alpha-pkg` (test "breach_round") due to 2 '
+    "previous errors; 1 warning emitted\n"
+)
+
+
+def _located(header: str, path: str = _ATTACK_FILE, line: int = 4) -> str:
+    return (
+        f"{header}\n"
+        f"  --> {path}:{line}:10\n"
+        "   |\n"
+        f"{line} |     rows.rank_by(1);\n"
+        "   |          ^^^^^^^ method not found in `Rows`\n"
+        "\n"
+    )
+
+
+_ATTACK_FILE_ERRORS = (
+    "   Compiling alpha-pkg v0.1.0 (/app/crates/alpha)\n"
+    "warning: unused import: `std::fmt`\n"
+    " --> crates/alpha/src/lib.rs:1:5\n"
+    "  |\n"
+    "\n"
+    "error[E0599]: no method named `rank_by` found for struct `Rows`\n"
+    "  --> crates/alpha/tests/breach_round.rs:4:10\n"
+    "   |\n"
+    "4  |     rows.rank_by(1);\n"
+    "   |          ^^^^^^^\n"
+    "   |\n"
+    "  ::: crates/alpha/src/lib.rs:3:1\n"
+    "   |\n"
+    "3  | pub struct Rows;\n"
+    "   | --------------- method `rank_by` not found for this struct\n"
+    "\n"
+    + _located("error[E0425]: cannot find value `slot` in this scope", line=9)
+    + "For more information about an error, try `rustc --explain E0425`.\n"
+    + _OWN_TRAILER
+)
+
+
+def _one_package_listing(
+    monkeypatch, rc: int, stderr: str,
+) -> list[str]:
+    calls: list[str] = []
+
+    def fake_exec(_container_id, command, **_kwargs):
+        calls.append(command)
+        if command == _LISTING:
+            return rc, "", stderr
+        raise AssertionError(f"unexpected contained command: {command}")
+
+    monkeypatch.setattr(dv, "_run_docker_exec", fake_exec)
+    return calls
+
+
+def _one_package_parameters(**changes: Any) -> dict:
+    parameters: dict = {
+        "crate": "alpha-pkg",
+        "breach_attack_ids": ["race_a", "race_b"],
+        "breach_test_file": _ATTACK_FILE,
+        "breach_rust_isolate_discovery": True,
+    }
+    parameters.update(changes)
+    return {
+        key: value for key, value in parameters.items() if value is not None
+    }
+
+
+def test_one_package_isolate_turns_an_attack_file_compile_failure_into_records(
+    monkeypatch,
+) -> None:
+    calls = _one_package_listing(monkeypatch, 101, _ATTACK_FILE_ERRORS)
+    failures: list[str] = []
+
+    observations = dv._rust_exact_observations(
+        "candidate", _one_package_parameters(), compile_failures=failures,
+    )
+
+    # Only the listing ran: nothing is observed exactly.
+    assert calls == [_LISTING]
+    assert failures == [_ATTACK_FILE_ERRORS]
+    assert [record["status"] for record in observations] == [
+        "runner_error", "runner_error",
+    ]
+    first, second = (record["line"] for record in observations)
+    assert first.startswith(
+        "test_race_a (canonical libtest node not discovered; generated "
+        f"breach test file that did not compile: {_ATTACK_FILE}: "
+    )
+    assert "error[E0599]: no method named `rank_by`" in first
+    assert "error[E0425]: cannot find value `slot`" in first
+    assert second == (
+        "test_race_b (canonical libtest node not discovered; generated "
+        f"breach test file that did not compile: {_ATTACK_FILE} "
+        "(compiler output in the record of test_race_a))"
+    )
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        pytest.param(
+            _located("error[E0599]: no method named `rank_by`")
+            + "error: could not compile `alpha-pkg` due to 1 previous error\n",
+            id="trailer_without_target",
+        ),
+        pytest.param(
+            _located(
+                "error[E0599]: no method named `rank_by`",
+                path=f"/app/{_ATTACK_FILE}",
+            )
+            + _OWN_TRAILER,
+            id="app_path",
+        ),
+        pytest.param(
+            _located("error[E0277]: can't compare `Rows` with `u8`").replace(
+                "\n\n",
+                "\n   = note: this error originates in the macro `assert_eq` "
+                "(in Nightly builds, run with -Z macro-backtrace for more "
+                "info)\n\n",
+            )
+            + _OWN_TRAILER,
+            id="standard_macro",
+        ),
+        pytest.param(
+            _located("error: expected one of `.`, `;`, or `}`")
+            + "error: aborting due to 1 previous error\n"
+            + _OWN_TRAILER,
+            id="aborting_line",
+        ),
+    ],
+)
+def test_one_package_isolate_accepts_the_attack_file_forms(
+    monkeypatch, stderr: str,
+) -> None:
+    calls = _one_package_listing(monkeypatch, 101, stderr)
+
+    observations = dv._rust_exact_observations(
+        "candidate", _one_package_parameters(),
+    )
+
+    assert calls == [_LISTING]
+    assert [record["status"] for record in observations] == [
+        "runner_error", "runner_error",
+    ]
+
+
+def _status(name: str) -> int:
+    from crucible.common.runners.container_exec import CONTAINMENT_UNUSABLE_RC
+
+    return CONTAINMENT_UNUSABLE_RC if name == "containment" else int(name)
+
+
+@pytest.mark.parametrize(
+    ("rc", "stderr", "changes"),
+    [
+        pytest.param(
+            "101",
+            _located("error[E0308]: mismatched types", "crates/alpha/src/lib.rs")
+            + "error: could not compile `alpha-pkg` (lib) due to 1 previous "
+            "error\n",
+            {},
+            id="product_location",
+        ),
+        pytest.param(
+            "101",
+            _located("error[E0599]: no method named `rank_by`")
+            + _located(
+                "error[E0308]: mismatched types", "crates/alpha/src/lib.rs",
+            )
+            + _OWN_TRAILER,
+            {},
+            id="file_and_product",
+        ),
+        pytest.param(
+            "101",
+            _located("error[E0599]: no method named `rank_by`")
+            + "error: could not compile `alpha-pkg` (lib test) due to 1 "
+            "previous error\n",
+            {},
+            id="lib_test_trailer",
+        ),
+        pytest.param(
+            "101",
+            _located("error[E0599]: no method named `rank_by`")
+            + 'error: could not compile `alpha-pkg` (test "existing") due to '
+            "1 previous error\n",
+            {},
+            id="other_test_trailer",
+        ),
+        pytest.param(
+            "101",
+            "error: failed to load manifest for workspace member "
+            "`/app/crates/alpha`\n\nCaused by:\n  failed to parse manifest\n",
+            {},
+            id="manifest_error",
+        ),
+        pytest.param(
+            "101",
+            _located("error[E0599]: no method named `rank_by`")
+            + "error: linking with `cc` failed: exit status: 1\n"
+            "  |\n  = note: collect2: error: ld returned 1 exit status\n\n"
+            + _OWN_TRAILER,
+            {},
+            id="linker_error",
+        ),
+        pytest.param(
+            "101",
+            _located(
+                "error[E0433]: failed to resolve",
+                "/root/.cargo/registry/src/index-0/rowkit-1.0.0/src/lib.rs",
+            )
+            + "error: could not compile `rowkit` (lib) due to 1 previous "
+            "error\n",
+            {},
+            id="registry_path",
+        ),
+        pytest.param(
+            "101",
+            "error[E0599]: no method named `rank_by`\n\n"
+            f"  --> {_ATTACK_FILE}:4:10\n\n"
+            + _OWN_TRAILER,
+            {},
+            id="blank_after_header",
+        ),
+        pytest.param(
+            "101",
+            "error[E0599]: no method named `rank_by`\n"
+            "   = note: x\n"
+            f"  --> {_ATTACK_FILE}:4:10\n\n"
+            + _OWN_TRAILER,
+            {},
+            id="location_not_next_line",
+        ),
+        pytest.param(
+            "101",
+            "\x1b[0m\x1b[1m\x1b[38;5;9merror[E0599]\x1b[0m: no method named "
+            "`rank_by`\n"
+            f"  --> {_ATTACK_FILE}:4:10\n\n"
+            + _OWN_TRAILER,
+            {},
+            id="ansi_header",
+        ),
+        pytest.param(
+            "101",
+            _located("error[E0308]: mismatched types").replace(
+                "\n\n",
+                "\n   = note: this error originates in the macro `rows_of` "
+                "(in Nightly builds, run with -Z macro-backtrace for more "
+                "info)\n\n",
+            )
+            + _OWN_TRAILER,
+            {},
+            id="product_macro",
+        ),
+        pytest.param(
+            "101",
+            _located("error[E0277]: the trait bound is not satisfied").replace(
+                "\n\n",
+                "\n   = note: this error originates in the derive macro "
+                "`RowKey` (in Nightly builds, run with -Z macro-backtrace "
+                "for more info)\n\n",
+            )
+            + _OWN_TRAILER,
+            {},
+            id="product_derive_macro",
+        ),
+        pytest.param(
+            "101",
+            _located("error[E0599]: no method named `rank_by`")
+            + "thread 'rustc' panicked at compiler/rustc_middle/src/ty.rs\n"
+            + _OWN_TRAILER,
+            {},
+            id="compiler_panic",
+        ),
+        pytest.param(
+            "101",
+            _located("error: internal compiler error: unexpected type")
+            + _OWN_TRAILER,
+            {},
+            id="internal_compiler_error",
+        ),
+        pytest.param("1", _ATTACK_FILE_ERRORS, {}, id="status_1"),
+        pytest.param("124", _ATTACK_FILE_ERRORS, {}, id="status_124"),
+        pytest.param("125", _ATTACK_FILE_ERRORS, {}, id="status_125"),
+        pytest.param(
+            "containment", _ATTACK_FILE_ERRORS, {}, id="status_containment",
+        ),
+        pytest.param("101", "", {}, id="empty_output"),
+        pytest.param(
+            "101",
+            _ATTACK_FILE_ERRORS,
+            {"breach_rust_isolate_discovery": None},
+            id="key_absent",
+        ),
+    ],
+)
+def test_one_package_isolate_stays_fail_closed(
+    monkeypatch, rc: str, stderr: str, changes: dict,
+) -> None:
+    calls = _one_package_listing(monkeypatch, _status(rc), stderr)
+    failures: list[str] = []
+
+    with pytest.raises(ValueError) as refused:
+        dv._rust_exact_observations(
+            "candidate",
+            _one_package_parameters(**changes),
+            compile_failures=failures,
+        )
+
+    assert str(refused.value).startswith("cargo test discovery failed: ")
+    assert calls == [_LISTING]
+    assert failures == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"breach_rust_isolate_discovery": "yes"},
+        {"breach_rust_isolate_discovery": False},
+        {"breach_test_file": None},
+        {"breach_test_file": f"/app/{_ATTACK_FILE}"},
+        {"breach_test_file": "../alpha/tests/breach_round.rs"},
+        {"breach_test_file": "crates/alpha/tests/breach_round.py"},
+        {"breach_attack_ids": []},
+    ],
+    ids=[
+        "key_not_true", "key_false", "no_test_file", "absolute_test_file",
+        "escaping_test_file", "not_rust_test_file", "no_attack_identity",
+    ],
+)
+def test_one_package_isolate_refuses_bad_parameters_before_any_exec(
+    monkeypatch, changes: dict,
+) -> None:
+    calls = _one_package_listing(monkeypatch, 101, _ATTACK_FILE_ERRORS)
+
+    with pytest.raises(ValueError):
+        dv._rust_exact_observations(
+            "candidate", _one_package_parameters(**changes),
+        )
+    assert calls == []
+
+
+def test_one_package_isolate_through_main_gives_records_and_errors_first(
+    monkeypatch,
+) -> None:
+    from crucible.common.runners.breach_observation import (
+        BREACH_OBSERVATION_FAILURE_KEY,
+    )
+
+    errors = [
+        "error[E0599]: no method named `rank_by` found for struct `Rows`",
+        "error[E0425]: cannot find value `slot` in this scope",
+    ]
+    warnings = "".join(
+        f"warning: unused variable: `slot_{index}`\n"
+        f"  --> crates/alpha/src/lib.rs:{index + 100}:9\n"
+        "   = note: `#[warn(unused_variables)]` on by default\n\n"
+        for index in range(120)
+    )
+    gate_output = (
+        "".join(
+            _located(header, line=index + 4)
+            for index, header in enumerate(errors)
+        )
+        + warnings
+        + _OWN_TRAILER
+    )
+    assert len(gate_output) > dv._RAW_OUTPUT_LIMIT
+    calls: list[str] = []
+
+    def fake_exec(_container_id, command, **_kwargs):
+        calls.append(command)
+        if "-- --list" in command:
+            return 101, "", _ATTACK_FILE_ERRORS
+        return 101, "", gate_output
+
+    monkeypatch.setattr(dv, "_run_docker_exec", fake_exec)
+    parameters = _params(language="rust")
+    parameters.update({
+        "breach_observations": True,
+        "breach_attack_ids": ["race_a", "race_b"],
+        "breach_test_file": _ATTACK_FILE,
+        "breach_rust_isolate_discovery": True,
+    })
+
+    rc, payload = _run(parameters)
+
+    assert rc != 0
+    assert payload["values"]["dev_verify_structurally_valid"] == 0.0
+    assert BREACH_OBSERVATION_FAILURE_KEY not in payload
+    assert [
+        (record["id"], record["status"])
+        for record in payload["test_observations"]
+    ] == [("test_race_a", "runner_error"), ("test_race_b", "runner_error")]
+    raw_output = payload["raw_output"]
+    assert len(raw_output) <= dv._RAW_OUTPUT_LIMIT
+    # The gate's own errors come first, ahead of the warnings' tail.
+    assert raw_output.startswith("[crucible compiler errors]")
+    for header in errors:
+        assert header in raw_output
+    assert "[crucible exact observer]" not in raw_output
+    assert sum(command.endswith("-- --list") for command in calls) == 1
+
+
 @pytest.mark.parametrize(
     "evidence",
     [

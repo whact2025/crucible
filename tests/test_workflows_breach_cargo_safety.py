@@ -2164,7 +2164,7 @@ def test_deepswe_rust_observer_exec_supervisor_status_is_infrastructure_in_isola
         "five_targets", "absolute_file", "escaping_file", "not_rust_file",
         "bad_target_name", "empty_package", "duplicate_package",
         "not_a_list", "features", "isolate_not_true",
-        "isolate_without_targets",
+        "isolate_without_targets_or_test_file",
     ],
 )
 def test_deepswe_rust_observer_refuses_bad_targets(
