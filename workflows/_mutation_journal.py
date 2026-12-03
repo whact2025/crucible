@@ -136,6 +136,19 @@ _RESTORED_WORKSPACE_DIRECTORY_AUTHORITY_KEY = (
     "restored_workspace_directory_authority"
 )
 _RESTORED_TRACKED_ENTRY_AUTHORITY_KEY = "restored_tracked_entry_authority"
+# A tracked file or symlink that a task's own gate run rewrites with identical
+# content on the clean checkout.  The record is computed by host code before
+# any model call and bound into each journal at ``begin``; a later look
+# accepts only a rewrite whose kind, link count, mode, xattrs and content (or
+# symlink target) still equal that journal's baseline.
+GATE_REWRITTEN_PATHS_KEY = "dev_verify_gate_rewritten_paths"
+GATE_REWRITTEN_PATHS_SCHEMA = "crucible.deepswe-gate-rewritten-paths.v1"
+MAX_RECORDED_TRACKED_REWRITES = 256
+MAX_RECORDED_TRACKED_REWRITE_NAME_BYTES = 16_384
+# File bytes, both for the whole record and for the hashing of one look.
+MAX_RECORDED_TRACKED_REWRITE_BYTES = 16 * 1024 * 1024
+_RECORDED_TRACKED_REWRITES_MANIFEST_KEY = "recorded_tracked_rewrites"
+_RECORDED_TRACKED_REWRITES_MALFORMED = "recorded tracked rewrites are malformed"
 _PENDING_DELETE_QUARANTINES_MAX = 1
 _PENDING_DELETE_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _PENDING_DELETE_QUARANTINE_SUFFIX = ".quarantine"
@@ -7133,6 +7146,120 @@ def _tracked_path_metadata_for_path(
     return record
 
 
+def _changed_tracked_fields(
+    reference: Mapping[str, object],
+    current: Mapping[str, object],
+) -> list[str]:
+    """Name the record fields that differ, never their values."""
+
+    return sorted(
+        key for key in set(reference) | set(current)
+        if reference.get(key) != current.get(key)
+    )
+
+
+def _canonical_recorded_tracked_rewrites(raw: object) -> tuple[str, ...]:
+    """Return an exact record of same-content tracked rewrites or raise.
+
+    A record names tracked files and symlinks: sorted, unique, each a
+    canonical workspace-relative POSIX path whose name is valid UTF-8 without
+    control characters and never VCS metadata.  Anything else is refused as a
+    whole; the journals forgive exactly these paths, so no approximation is
+    bound.
+    """
+
+    if type(raw) not in (list, tuple):
+        raise ValueError("recorded tracked rewrites must be a list")
+    paths = tuple(cast(Sequence[object], raw))
+    if not paths:
+        raise ValueError("recorded tracked rewrites must not be empty")
+    if len(paths) > MAX_RECORDED_TRACKED_REWRITES:
+        raise ValueError(
+            "recorded tracked rewrites exceed "
+            f"{MAX_RECORDED_TRACKED_REWRITES} entries"
+        )
+    total_bytes = 0
+    for path in paths:
+        if type(path) is not str or not path:
+            raise ValueError("recorded tracked rewrite must be a non-empty string")
+        try:
+            total_bytes += len(path.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "recorded tracked rewrite name is not valid UTF-8"
+            ) from exc
+        if any(ord(char) < 0x20 or char == "\x7f" for char in path):
+            raise ValueError(
+                f"recorded tracked rewrite is not canonical: {path!r}"
+            )
+        try:
+            canonical = _settlement_relative_path(path)
+        except MutationJournalError as exc:
+            raise ValueError(
+                f"recorded tracked rewrite is not canonical: {path!r}"
+            ) from exc
+        if canonical != path or any(
+            part.casefold() == ".git" for part in PurePosixPath(path).parts
+        ):
+            raise ValueError(
+                f"recorded tracked rewrite is not canonical: {path!r}"
+            )
+    if total_bytes > MAX_RECORDED_TRACKED_REWRITE_NAME_BYTES:
+        raise ValueError(
+            "recorded tracked rewrites exceed "
+            f"{MAX_RECORDED_TRACKED_REWRITE_NAME_BYTES} bytes"
+        )
+    if paths != tuple(sorted(set(cast(tuple[str, ...], paths)))):
+        raise ValueError("recorded tracked rewrites must be sorted and unique")
+    return cast(tuple[str, ...], paths)
+
+
+def gate_rewritten_paths_evidence(
+    paths: Iterable[str],
+    *,
+    file_bytes: int,
+) -> dict[str, object] | None:
+    """Bind the tracked paths a gate run rewrites with identical content.
+
+    Returns the evidence a later tier accepts under
+    ``GATE_REWRITTEN_PATHS_KEY``, or ``None`` when there is nothing to bind or
+    the record cannot be bound exactly (too many paths, too many name or file
+    bytes, or a name that is not canonical).  It never raises.
+    """
+
+    if isinstance(paths, (str, bytes)):
+        # One name is not a record; its characters are not paths.
+        return None
+    if (
+        type(file_bytes) is not int
+        or not 0 <= file_bytes <= MAX_RECORDED_TRACKED_REWRITE_BYTES
+    ):
+        return None
+    try:
+        canonical = _canonical_recorded_tracked_rewrites(sorted(set(paths)))
+    except (TypeError, ValueError):
+        return None
+    return {
+        "schema_version": GATE_REWRITTEN_PATHS_SCHEMA,
+        "paths": list(canonical),
+    }
+
+
+def recorded_tracked_rewrites_from_metadata(metadata: object) -> tuple[str, ...]:
+    """Return the bound same-content rewrite record, ``()`` when unbound."""
+
+    if not isinstance(metadata, dict) or GATE_REWRITTEN_PATHS_KEY not in metadata:
+        return ()
+    raw = metadata[GATE_REWRITTEN_PATHS_KEY]
+    if (
+        type(raw) is not dict
+        or set(raw) != {"schema_version", "paths"}
+        or raw["schema_version"] != GATE_REWRITTEN_PATHS_SCHEMA
+    ):
+        raise ValueError("gate-rewritten path evidence is malformed")
+    return _canonical_recorded_tracked_rewrites(raw["paths"])
+
+
 def _xattr_inventory(path: Path) -> dict[str, str]:
     """Capture bounded no-follow xattrs, including POSIX ACL xattrs."""
 
@@ -10623,6 +10750,8 @@ def _current_postimage_state(
     root_fd: int,
     relative: str,
     budget: _SettlementCaptureBudget,
+    *,
+    max_file_bytes: int | None = None,
 ) -> dict[str, object]:
     """Capture one exact node through the held root without following aliases."""
 
@@ -10720,13 +10849,35 @@ def _current_postimage_state(
                     raise MutationJournalError(
                         f"settlement file changed while opening: {relative!r}"
                     )
+                if (
+                    max_file_bytes is not None
+                    and opened.st_size > max_file_bytes
+                ):
+                    raise MutationJournalError(
+                        "settlement file exceeds its byte ceiling: "
+                        f"{relative!r}"
+                    )
                 digest = hashlib.sha256()
                 observed = 0
                 while True:
-                    chunk = os.read(opened_fd, 1024 * 1024)
+                    chunk = os.read(
+                        opened_fd,
+                        1024 * 1024 if max_file_bytes is None
+                        # A bounded read never pulls more than one byte past
+                        # its ceiling, however large the file has grown.
+                        else min(1024 * 1024, max_file_bytes - observed + 1),
+                    )
                     if not chunk:
                         break
                     observed += len(chunk)
+                    if (
+                        max_file_bytes is not None
+                        and observed > max_file_bytes
+                    ):
+                        raise MutationJournalError(
+                            "settlement file exceeds its byte ceiling: "
+                            f"{relative!r}"
+                        )
                     budget.add_hashed_bytes(len(chunk))
                     digest.update(chunk)
                 state.update({
@@ -14586,6 +14737,27 @@ class WorkspaceMutationJournal:
                 parent_metadata.st_ino,
             )
         self._manifest = manifest
+        # Writer-epoch proofs reload the durable manifest before every
+        # mutation frontier.  Read the same-content rewrite record exactly
+        # once, here, so a reloaded manifest can never widen or replace what
+        # this journal forgives.  A malformed record does not stop a load;
+        # every look refuses instead, including the guards around a restore,
+        # so such a journal is retained for manual recovery.
+        self._recorded_tracked_rewrites: frozenset[str] | None = frozenset()
+        self._recorded_tracked_rewrites_error = ""
+        if _RECORDED_TRACKED_REWRITES_MANIFEST_KEY in manifest:
+            raw_recorded = manifest[_RECORDED_TRACKED_REWRITES_MANIFEST_KEY]
+            try:
+                if type(raw_recorded) is not list:
+                    raise ValueError("recorded tracked rewrites must be a list")
+                self._recorded_tracked_rewrites = frozenset(
+                    _canonical_recorded_tracked_rewrites(raw_recorded)
+                )
+            except (TypeError, ValueError):
+                self._recorded_tracked_rewrites = None
+                self._recorded_tracked_rewrites_error = (
+                    _RECORDED_TRACKED_REWRITES_MALFORMED
+                )
         self._manifest_lock = threading.RLock()
         # Admin-tree validation may inspect thousands of entries.  Its
         # full Git-discovery proof is batchable, but the capability must stay
@@ -14606,6 +14778,13 @@ class WorkspaceMutationJournal:
         self._restored_tracked_metadata_observations: dict[
             str, dict[str, object]
         ] = {}
+        # Restored observations whose bytes (or target) this journal itself
+        # proved equal to its baseline; only these may stand in for the
+        # baseline when a recorded same-content rewrite is judged.
+        self._recorded_baseline_observations: set[str] = set()
+        # Baseline digests taken when the journal begins; live bytes are
+        # rehashed at every look and never cached.
+        self._recorded_rewrite_baseline_digests: dict[str, str] = {}
         self._selectively_restored_attribute_policy: set[str] = set()
         self._active_parent_postimage_handoffs: dict[
             object, _ActiveParentPostimageHandoff
@@ -17423,6 +17602,7 @@ class WorkspaceMutationJournal:
         _suppress_peer_guards: bool = False,
         _opaque_gitlink_roots: Iterable[str] = (),
         _suppress_superproject_guard: bool = False,
+        _recorded_tracked_rewrites: Iterable[str] = (),
     ) -> "WorkspaceMutationJournal":
         """Begin a journal and remove unregistered partial artifacts on error."""
 
@@ -17443,6 +17623,7 @@ class WorkspaceMutationJournal:
                 _suppress_peer_guards=_suppress_peer_guards,
                 _opaque_gitlink_roots=_opaque_gitlink_roots,
                 _suppress_superproject_guard=_suppress_superproject_guard,
+                _recorded_tracked_rewrites=_recorded_tracked_rewrites,
             )
         except BaseException as error:
             retained_owner_dir = (
@@ -17501,6 +17682,7 @@ class WorkspaceMutationJournal:
         _opaque_gitlink_roots: Iterable[str] = (),
         _suppress_superproject_guard: bool = False,
         _registry_binding: tuple[Path, int, os.stat_result] | None = None,
+        _recorded_tracked_rewrites: Iterable[str] = (),
     ) -> "WorkspaceMutationJournal":
         _reject_git_redirect_env()
         if _active_workspace_mutation_authority(cwd) is not None:
@@ -17512,13 +17694,14 @@ class WorkspaceMutationJournal:
             raise MutationJournalError(
                 f"journal cwd is not the exact Git worktree root: {root}"
             )
+        live_parent: WorkspaceMutationJournal | None = None
         if parent_transaction_id is not None:
             # A caller cannot create a child lineage by asserting an opaque
             # string. Internal gitlink/peer guards may target related
             # worktrees, so exact-cwd validation remains the responsibility
             # of nested workflow entry points; every child still requires a
             # process-owned active parent here.
-            _require_live_parent_transaction(parent_transaction_id)
+            live_parent = _require_live_parent_transaction(parent_transaction_id)
         _reject_git_config_includes(root)
         _reject_repository_filter_config(root)
         core_worktree_config = _git_config(root, "core.worktree")
@@ -17573,6 +17756,7 @@ class WorkspaceMutationJournal:
                             registry_fd,
                             registry_metadata,
                         ),
+                        _recorded_tracked_rewrites=_recorded_tracked_rewrites,
                     )
                 return created_journal
             except BaseException as error:
@@ -17838,6 +18022,36 @@ class WorkspaceMutationJournal:
                 "opaque ancestor-guard roots are not Git links: "
                 f"{invalid_opaque_roots!r}"
             )
+        if isinstance(_recorded_tracked_rewrites, (str, bytes)):
+            # One name is not a record; its characters are not paths.
+            raise MutationJournalError(_RECORDED_TRACKED_REWRITES_MALFORMED)
+        explicit_recorded_rewrites = tuple(_recorded_tracked_rewrites)
+        if explicit_recorded_rewrites:
+            try:
+                canonical_recorded_rewrites = (
+                    _canonical_recorded_tracked_rewrites(
+                        explicit_recorded_rewrites
+                    )
+                )
+            except ValueError as exc:
+                raise MutationJournalError(
+                    _RECORDED_TRACKED_REWRITES_MALFORMED
+                ) from exc
+            if canonical_recorded_rewrites != explicit_recorded_rewrites or any(
+                path == gitlink or path.startswith(gitlink + "/")
+                for path in explicit_recorded_rewrites
+                for gitlink in gitlinks
+            ):
+                raise MutationJournalError(_RECORDED_TRACKED_REWRITES_MALFORMED)
+        # A same-checkout child always holds exactly its parent's record and
+        # can never widen or replace it; a journal on another checkout (a
+        # nested Git-link or peer guard) holds none unless given one.
+        recorded_tracked_rewrites: tuple[str, ...] = (
+            tuple(sorted(live_parent._recorded_tracked_rewrite_set()))
+            if live_parent is not None
+            and Path(live_parent._manifest["cwd"]) == root
+            else explicit_recorded_rewrites
+        )
         nested_scope = sorted({
             path
             for path in normalized_scope
@@ -18420,6 +18634,12 @@ class WorkspaceMutationJournal:
             "registry_directory_inode": registry_metadata.st_ino,
             "registry_baseline_entries": list(registry_baseline_entries),
         }
+        if recorded_tracked_rewrites:
+            # Written once, with the manifest; without a record the manifest
+            # carries no key at all.
+            manifest[_RECORDED_TRACKED_REWRITES_MANIFEST_KEY] = list(
+                recorded_tracked_rewrites
+            )
         write_atomic_json(journal_dir / _MANIFEST, manifest)
         registry_payload = {
             "schema": _SCHEMA,
@@ -18525,6 +18745,10 @@ class WorkspaceMutationJournal:
                     _external_worktree_guard=True,
                     _opaque_gitlink_roots=(opaque_child,),
                 )
+            # Inside the try: the journal is already published and
+            # registered, so an interrupt while priming must restore and
+            # clean it up like any other failure after publication.
+            journal._prime_recorded_rewrite_baseline_digests()
         except BaseException as primary_error:
             if not registration_complete:
                 journal._setup_registration_pending = True
@@ -19055,15 +19279,50 @@ class WorkspaceMutationJournal:
                 for root in scope
             )
 
+        recorded = self._recorded_tracked_rewrite_set()
+        budget = [MAX_RECORDED_TRACKED_REWRITE_BYTES]
+        accepted = 0
         changes: list[str] = []
+        fields: dict[str, list[str]] = {}
+
+        def charge(
+            relative: str,
+            reference: Mapping[str, object],
+            current: Mapping[str, object],
+            verdict: str | None,
+        ) -> None:
+            changes.append(relative)
+            fields[relative] = _changed_tracked_fields(reference, current) + (
+                ["content"] if verdict == "content" else []
+            )
+
         for relative, baseline in expected.items():
             current = _tracked_path_metadata_for_path(cwd, relative)
             restored_observation = (
                 self._restored_tracked_metadata_observations.get(relative)
             )
+            verdict: str | None = None
             if restored_observation is not None:
                 if current != restored_observation:
-                    changes.append(relative)
+                    # A recorded path the entry check saw its gate rewrite
+                    # with identical content is accepted when kind, link
+                    # count, mode, xattrs and the live bytes (or target)
+                    # still equal this journal's baseline.
+                    if (
+                        relative in recorded
+                        and relative in self._recorded_baseline_observations
+                    ):
+                        verdict = self._recorded_rewrite_verdict(
+                            cwd,
+                            relative,
+                            restored_observation,
+                            current,
+                            budget,
+                        )
+                        if verdict == "accepted":
+                            accepted += 1
+                            continue
+                    charge(relative, restored_observation, current, verdict)
                 continue
             if self.state == "rolled_back":
                 # A completed rollback may have installed a fresh inode.  A
@@ -19093,8 +19352,21 @@ class WorkspaceMutationJournal:
                     continue
             if current == baseline:
                 continue
+            if relative in recorded:
+                # Same rule as above, against the capture baseline.  Any
+                # other verdict falls through to the checks below unchanged.
+                verdict = self._recorded_rewrite_verdict(
+                    cwd,
+                    relative,
+                    baseline,
+                    current,
+                    budget,
+                )
+                if verdict == "accepted":
+                    accepted += 1
+                    continue
             if current.get("kind") != "missing" and current.get("nlink") != 1:
-                changes.append(relative)
+                charge(relative, baseline, current, verdict)
                 continue
             # A scoped cleanup can intentionally turn a baseline-dirty path
             # back into its HEAD image. Such a path disappears from current
@@ -19110,7 +19382,7 @@ class WorkspaceMutationJournal:
                     # Git and remain within the declared write surface.
                     continue
                 if baseline.get("xattrs", {}) != current.get("xattrs", {}):
-                    changes.append(relative)
+                    charge(relative, baseline, current, verdict)
                     continue
                 if baseline_kind == "file":
                     baseline_mode = int(baseline["mode"])
@@ -19122,11 +19394,23 @@ class WorkspaceMutationJournal:
                     # portably mutable on supported POSIX checkouts.
                     if baseline.get("mode") == current.get("mode"):
                         continue
-            changes.append(relative)
+            charge(relative, baseline, current, verdict)
+        if accepted:
+            logger.info(
+                "mutation journal %s: accepted %d recorded same-content "
+                "tracked rewrite(s)",
+                self.slice_id,
+                accepted,
+            )
         if changes:
+            shown = sorted(changes)[:10]
+            # Field names only: values (xattrs, targets) are never printed.
             raise MutationJournalError(
                 f"slice {self.slice_id} changed tracked path type, link count, "
-                f"or Git-invisible mode: {sorted(changes)[:10]!r}"
+                f"or Git-invisible mode: {shown!r}; changed fields: "
+                + "; ".join(
+                    f"{path!r}: {','.join(fields[path])}" for path in shown
+                )
             )
 
     def _assert_cached_module_controls_unchanged(self) -> None:
@@ -19789,6 +20073,10 @@ class WorkspaceMutationJournal:
             expected = {}
         if not isinstance(expected, dict):
             raise MutationJournalError("tracked metadata baseline is malformed")
+        # A malformed record forgives nothing here: the rebind behaves as
+        # without a record, and the guards around the restore refuse, so the
+        # journal is retained.
+        recorded = self._recorded_tracked_rewrites or frozenset()
         postimages = dict(active_parent_postimages or {})
         paths: dict[str, Mapping[str, object] | None] = dict(expected)
         for relative in postimages:
@@ -19864,6 +20152,9 @@ class WorkspaceMutationJournal:
                     self._restored_tracked_metadata_observations[relative] = (
                         _active_parent_postimage_observation(state)
                     )
+                    # A parent's postimage may hold other bytes; it never
+                    # stands in for this journal's baseline.
+                    self._recorded_baseline_observations.discard(relative)
                     verified_postimages.add(relative)
                     continue
                 if baseline is None:
@@ -19909,6 +20200,7 @@ class WorkspaceMutationJournal:
                     self._restored_tracked_metadata_observations[relative] = {
                         "kind": "missing"
                     }
+                    self._recorded_baseline_observations.discard(relative)
                     continue
                 expected_chain = _workspace_directory_parent_chain(
                     relative,
@@ -19925,6 +20217,9 @@ class WorkspaceMutationJournal:
                             self._restored_tracked_metadata_observations[
                                 relative
                             ] = {"kind": "missing"}
+                            self._recorded_baseline_observations.discard(
+                                relative
+                            )
                             continue
                         raise MutationJournalError(
                             f"tracked path parent was not restored: {relative}"
@@ -19951,6 +20246,9 @@ class WorkspaceMutationJournal:
                             self._restored_tracked_metadata_observations[
                                 relative
                             ] = {"kind": "missing"}
+                            self._recorded_baseline_observations.discard(
+                                relative
+                            )
                             continue
                         raise MutationJournalError(
                             f"tracked path was not restored: {relative}"
@@ -19968,11 +20266,24 @@ class WorkspaceMutationJournal:
                     if observed_identity != expected_identity:
                         if allow_exact_baseline_rebind:
                             carried_authority = "exact_baseline_rebind"
+                        elif relative in recorded:
+                            # A recorded same-content rewrite installed a new
+                            # inode; rebind it only by proving its content
+                            # below, never by its pathname.
+                            carried_authority = "recorded_rewrite"
                         else:
                             raise MutationJournalError(
                                 f"tracked path authority changed: {relative}"
                             )
-                        if kind != "file" or not stat.S_ISREG(metadata.st_mode):
+                        if (
+                            carried_authority == "recorded_rewrite"
+                            and kind == "symlink"
+                            and stat.S_ISLNK(metadata.st_mode)
+                        ):
+                            # The symlink branch below proves the target and
+                            # that the baseline has no xattrs.
+                            pass
+                        elif kind != "file" or not stat.S_ISREG(metadata.st_mode):
                             raise MutationJournalError(
                                 "carried tracked path is not a regular file: "
                                 f"{relative}"
@@ -19992,6 +20303,10 @@ class WorkspaceMutationJournal:
                                 f"tracked symlink metadata is unsupported or "
                                 f"changed: {relative}"
                             )
+                        if carried_authority == "recorded_rewrite":
+                            self._restored_workspace_entry_authority[relative] = (
+                                expected_identity
+                            )
                         entry_authority[relative] = expected_identity
                         self._restored_tracked_metadata_observations[relative] = {
                             "kind": "symlink",
@@ -20005,6 +20320,10 @@ class WorkspaceMutationJournal:
                             "ctime_ns": metadata.st_ctime_ns,
                             "target": baseline.get("target"),
                         }
+                        if relative in recorded:
+                            # The target was just proven equal to the
+                            # baseline's.
+                            self._recorded_baseline_observations.add(relative)
                         continue
                     if kind != "file" or not stat.S_ISREG(metadata.st_mode):
                         raise MutationJournalError(
@@ -20074,6 +20393,16 @@ class WorkspaceMutationJournal:
                                 raise MutationJournalError(
                                     f"carried tracked path metadata changed: {relative}"
                                 )
+                            if carried_authority == "recorded_rewrite" and (
+                                opened.st_size != baseline.get("size")
+                                or opened.st_size
+                                > MAX_RECORDED_TRACKED_REWRITE_BYTES
+                            ):
+                                # A same-content rewrite keeps its size; never
+                                # hash more than the record's own bound.
+                                raise MutationJournalError(
+                                    f"carried tracked path metadata changed: {relative}"
+                                )
                             if opened.st_size > _LIFECYCLE_SETTLEMENT_MAX_HASHED_BYTES:
                                 raise MutationJournalError(
                                     "carried tracked path exceeds its byte "
@@ -20132,6 +20461,12 @@ class WorkspaceMutationJournal:
                                 "mtime_ns": finished.st_mtime_ns,
                                 "ctime_ns": finished.st_ctime_ns,
                             }
+                            if relative in recorded:
+                                # The bytes were just proven equal to the
+                                # baseline's.
+                                self._recorded_baseline_observations.add(
+                                    relative
+                                )
                             _assert_settlement_parent_binding(
                                 root_fd,
                                 relative,
@@ -20212,6 +20547,23 @@ class WorkspaceMutationJournal:
                             "mtime_ns": finished.st_mtime_ns,
                             "ctime_ns": finished.st_ctime_ns,
                         }
+                        if relative in recorded:
+                            # This inode may hold an in-scope edit.  Mark the
+                            # observation as the baseline only when its bytes
+                            # are proven equal to it; reading writes nothing.
+                            if self._open_file_holds_recorded_baseline(
+                                cwd,
+                                relative,
+                                file_fd,
+                                finished,
+                            ):
+                                self._recorded_baseline_observations.add(
+                                    relative
+                                )
+                            else:
+                                self._recorded_baseline_observations.discard(
+                                    relative
+                                )
                     finally:
                         if file_fd is not None:
                             os.close(file_fd)
@@ -20236,6 +20588,324 @@ class WorkspaceMutationJournal:
                 baseline,
             )
         }
+
+    def _recorded_tracked_rewrite_set(self) -> frozenset[str]:
+        """Return the record captured at construction, failing closed.
+
+        Never read from ``self._manifest``: that dictionary is replaced by
+        every durable reload, and the record must not follow it.
+        """
+
+        recorded = self._recorded_tracked_rewrites
+        if recorded is None:
+            raise MutationJournalError(self._recorded_tracked_rewrites_error)
+        return recorded
+
+    def _prime_recorded_rewrite_baseline_digests(self) -> None:
+        """Hash each recorded file's baseline once, when the journal begins.
+
+        A recorded path outside every scope has its baseline in the HEAD
+        tree, and that fallback authenticates the blob but not the commit
+        and tree objects naming it.  A digest read at a later look could
+        therefore come from an object store a gate run has rewritten since,
+        so only digests taken here are kept.  Bounded by the record's byte
+        ceiling; a path past it, or one whose baseline cannot be read now,
+        is read afresh at every look instead.
+        """
+
+        recorded = self._recorded_tracked_rewrites
+        tracked = self._manifest.get("tracked_path_metadata")
+        if not recorded or not isinstance(tracked, Mapping):
+            return
+        try:
+            cwd = self._bound_workspace_cwd()
+        except (MutationJournalError, OSError):
+            return
+        remaining = MAX_RECORDED_TRACKED_REWRITE_BYTES
+        for relative in sorted(recorded):
+            baseline = tracked.get(relative)
+            if (
+                not isinstance(baseline, Mapping)
+                or baseline.get("kind") != "file"
+            ):
+                continue
+            size = baseline.get("size")
+            if type(size) is not int or not 0 <= size <= remaining:
+                continue
+            remaining -= size
+            try:
+                self._recorded_rewrite_baseline_digests[relative] = (
+                    self._tracked_regular_baseline_sha256(cwd, relative)
+                )
+            except (MutationJournalError, OSError):
+                continue
+
+    def _recorded_rewrite_baseline_sha256(self, cwd: Path, relative: str) -> str:
+        cached = self._recorded_rewrite_baseline_digests.get(relative)
+        if cached is not None:
+            return cached
+        # Not taken at begin (a loaded journal, or past the ceiling): read
+        # afresh and never keep what a later object store answered.
+        return self._tracked_regular_baseline_sha256(cwd, relative)
+
+    def _open_file_holds_recorded_baseline(
+        self,
+        cwd: Path,
+        relative: str,
+        file_fd: int,
+        observed: os.stat_result,
+    ) -> bool:
+        """Prove an already open file's bytes equal this journal's baseline.
+
+        Reads with ``pread`` from offset 0, bounded by the record's byte
+        ceiling, and requires the stable stat fields to be unchanged across
+        the read.  Any failure proves nothing, so the marker is withheld.
+        """
+
+        if observed.st_size > MAX_RECORDED_TRACKED_REWRITE_BYTES:
+            return False
+        try:
+            digest = hashlib.sha256()
+            offset = 0
+            while True:
+                chunk = os.pread(
+                    file_fd,
+                    min(1024 * 1024, observed.st_size - offset + 1),
+                    offset,
+                )
+                if not chunk:
+                    break
+                offset += len(chunk)
+                if offset > observed.st_size:
+                    return False
+                digest.update(chunk)
+            finished = os.fstat(file_fd)
+            if offset != observed.st_size or any(
+                getattr(observed, field) != getattr(finished, field)
+                for field in _SETTLEMENT_STABLE_STAT_FIELDS
+            ):
+                return False
+            return digest.hexdigest() == self._recorded_rewrite_baseline_sha256(
+                cwd,
+                relative,
+            )
+        except (OSError, MutationJournalError):
+            return False
+
+    def _recorded_rewrite_stat_eligible(
+        self,
+        relative: str,
+        reference: Mapping[str, object],
+        current: Mapping[str, object],
+    ) -> bool:
+        """Apply the same-content rule's stat filter; it only ever refuses."""
+
+        external_filter_paths = self._manifest.get("external_filter_paths", [])
+        attribute_policy = self._manifest.get("attribute_policy", [])
+        if (
+            not isinstance(external_filter_paths, list)
+            or not isinstance(attribute_policy, list)
+            or relative in external_filter_paths
+            or any(
+                not isinstance(record, Mapping) or record.get("path") == relative
+                for record in attribute_policy
+            )
+        ):
+            # Externally filtered and attribute-policy paths are never
+            # forgiven.
+            return False
+        kind = reference.get("kind")
+        if kind not in {"file", "symlink"} or current.get("kind") != kind:
+            return False
+        if current.get("nlink") != 1 or reference.get("nlink") != 1:
+            return False
+        tracked = self._manifest.get("tracked_path_metadata")
+        baseline = tracked.get(relative) if isinstance(tracked, Mapping) else None
+        if not isinstance(baseline, Mapping):
+            return False
+        volatile = {"inode", "mtime_ns", "ctime_ns"}
+        for record in (reference, baseline):
+            if any(
+                record.get(key) != current.get(key)
+                for key in set(record) | set(current)
+                if key not in volatile
+            ):
+                return False
+        size = current.get("size")
+        return kind != "file" or (
+            isinstance(size, int) and not isinstance(size, bool) and size >= 0
+        )
+
+    def _recorded_rewrite_verdict(
+        self,
+        cwd: Path,
+        relative: str,
+        reference: Mapping[str, object],
+        current: Mapping[str, object],
+        budget: list[int],
+        *,
+        require_membership: bool = True,
+    ) -> Literal["accepted", "content", "refused"]:
+        """Judge one drifted tracked path against the same-content rule.
+
+        ``"accepted"`` only when every non-volatile lstat field equals both
+        ``reference`` and the capture baseline and the live bytes (or symlink
+        target), read through the held root, equal this journal's baseline.
+        ``"content"`` when the stat checks passed but the content was not
+        proven equal; ``"refused"`` otherwise.  Neither is ever acceptance.
+        """
+
+        if (
+            require_membership
+            and relative not in self._recorded_tracked_rewrite_set()
+        ):
+            return "refused"
+        if not self._recorded_rewrite_stat_eligible(relative, reference, current):
+            return "refused"
+        tracked = cast(Mapping[str, object], self._manifest["tracked_path_metadata"])
+        baseline = cast(Mapping[str, object], tracked[relative])
+        kind = reference.get("kind")
+        size = current.get("size")
+        max_file_bytes: int | None = None
+        if kind == "file":
+            # The stat filter proved ``size`` an exact non-negative int.
+            if cast(int, size) > budget[0]:
+                return "refused"
+            budget[0] -= cast(int, size)
+            max_file_bytes = cast(int, size)
+        try:
+            with _bound_workspace_restore_root(self) as root_fd:
+                state = _current_postimage_state(
+                    root_fd,
+                    relative,
+                    _SettlementCaptureBudget(),
+                    max_file_bytes=max_file_bytes,
+                )
+        except (MutationJournalError, OSError):
+            return "content"
+        # Bind the hashed node to the lstat record judged above, so a swap
+        # between the two cannot lend one node's bytes to another's metadata;
+        # xattrs read with the bytes must still be the ones judged.
+        if (
+            state.get("kind") != kind
+            or state.get("nlink") != 1
+            or any(
+                state.get(key) != current.get(key)
+                for key in (
+                    "device", "inode", "mode", "mtime_ns", "ctime_ns", "xattrs",
+                )
+            )
+            or (kind == "file" and state.get("size") != size)
+        ):
+            return "content"
+        if kind == "symlink":
+            return (
+                "accepted"
+                if state.get("target") == baseline.get("target")
+                else "content"
+            )
+        if state.get("sha256") == self._recorded_rewrite_baseline_sha256(
+            cwd,
+            relative,
+        ):
+            return "accepted"
+        return "content"
+
+    def _accepted_recorded_tracked_rewrites(
+        self,
+        cwd: Path,
+        paths: Iterable[str],
+    ) -> frozenset[str]:
+        """Return the drifted recorded paths the same-content rule accepts."""
+
+        recorded = self._recorded_tracked_rewrite_set()
+        if not recorded:
+            return frozenset()
+        tracked = self._manifest.get("tracked_path_metadata")
+        if not isinstance(tracked, Mapping):
+            return frozenset()
+        budget = [MAX_RECORDED_TRACKED_REWRITE_BYTES]
+        accepted: set[str] = set()
+        for relative in sorted(set(paths) & recorded):
+            observation = self._restored_tracked_metadata_observations.get(
+                relative
+            )
+            reference: object
+            if observation is not None:
+                # Same reference choice as the guard, so the two never
+                # disagree.
+                if relative not in self._recorded_baseline_observations:
+                    continue
+                reference = observation
+            else:
+                reference = tracked.get(relative)
+            if not isinstance(reference, Mapping):
+                continue
+            current = _tracked_path_metadata_for_path(cwd, relative)
+            if self._recorded_rewrite_verdict(
+                cwd,
+                relative,
+                reference,
+                current,
+                budget,
+            ) == "accepted":
+                accepted.add(relative)
+        return frozenset(accepted)
+
+    def same_content_tracked_rewrites(
+        self,
+    ) -> tuple[tuple[str, ...], int, int]:
+        """List tracked paths rewritten with identical content since capture.
+
+        Returns the sorted paths whose lstat record changed while kind, link
+        count, mode, xattrs, device, size and content (or symlink target)
+        still equal this journal's baseline; their file bytes; and how many
+        drifted tracked paths were not listed.  Above the record's limits
+        every stat-eligible path is returned unhashed with its total so that
+        the binding refuses the record.  Reads only.
+        """
+
+        cwd = self._bound_workspace_cwd()
+        tracked = self._manifest.get("tracked_path_metadata")
+        if not isinstance(tracked, Mapping):
+            return (), 0, 0
+        drift = sorted(self._tracked_metadata_drift_paths(cwd))
+        eligible: list[tuple[str, Mapping[str, object], dict[str, object]]] = []
+        file_bytes = 0
+        for relative in drift:
+            baseline = tracked.get(relative)
+            if not isinstance(baseline, Mapping):
+                continue
+            current = _tracked_path_metadata_for_path(cwd, relative)
+            if self._recorded_rewrite_stat_eligible(relative, baseline, current):
+                eligible.append((relative, baseline, current))
+                if current.get("kind") == "file":
+                    file_bytes += cast(int, current["size"])
+        if (
+            file_bytes > MAX_RECORDED_TRACKED_REWRITE_BYTES
+            or len(eligible) > MAX_RECORDED_TRACKED_REWRITES
+        ):
+            return (
+                tuple(relative for relative, _baseline, _current in eligible),
+                file_bytes,
+                len(drift) - len(eligible),
+            )
+        budget = [MAX_RECORDED_TRACKED_REWRITE_BYTES]
+        accepted: list[str] = []
+        accepted_bytes = 0
+        for relative, baseline, current in eligible:
+            if self._recorded_rewrite_verdict(
+                cwd,
+                relative,
+                baseline,
+                current,
+                budget,
+                require_membership=False,
+            ) == "accepted":
+                accepted.append(relative)
+                if current.get("kind") == "file":
+                    accepted_bytes += cast(int, current["size"])
+        return tuple(accepted), accepted_bytes, len(drift) - len(accepted)
 
     def _reprove_restored_tracked_path_authority(
         self,
@@ -26179,7 +26849,12 @@ class WorkspaceMutationJournal:
             )
         candidates = set(self._manifest["baseline_dirty"])
         candidates.update(changed_policy)
-        candidates.update(self._tracked_metadata_drift_paths(cwd))
+        # A recorded same-content rewrite is not an escape; its acceptance
+        # uses the guard's predicate and reference, so the two agree.
+        drift = self._tracked_metadata_drift_paths(cwd)
+        candidates.update(
+            drift - self._accepted_recorded_tracked_rewrites(cwd, drift)
+        )
         candidates.update(_git_status_paths(cwd))
         entries: dict[str, dict] = self._manifest["entries"]
         metadata_relatives = self._metadata_relative_roots(cwd)
@@ -27781,6 +28456,7 @@ class WorkspaceMutationJournal:
         # or fresh child baseline failed its proof above.
         for ancestor, relative in admitted:
             del ancestor._restored_tracked_metadata_observations[relative]
+            ancestor._recorded_baseline_observations.discard(relative)
 
     def restore_paths_from_snapshot(self, paths: Iterable[str]) -> None:
         """Restore selected role escapes to this journal's exact baseline.
@@ -28039,6 +28715,7 @@ class WorkspaceMutationJournal:
 
         self._restored_workspace_entry_authority = {}
         self._restored_tracked_metadata_observations = {}
+        self._recorded_baseline_observations = set()
         cwd = self._bound_workspace_cwd()
         try:
             self._prepare_workspace_root_access()
@@ -28382,6 +29059,7 @@ class WorkspaceMutationJournal:
             )
         self._restored_workspace_entry_authority = {}
         self._restored_tracked_metadata_observations = {}
+        self._recorded_baseline_observations = set()
         cwd = self._bound_workspace_cwd()
         retained_parent_postimages: dict[str, _ActiveParentPostimageRecord] = {}
         pending_attribute_changes = tuple(

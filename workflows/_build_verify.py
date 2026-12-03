@@ -3251,6 +3251,20 @@ def runner_parameters(
             )
     copied = for_slice(copied, slice_id)
     runtime = dict(extra_parameters or {})
+    deepswe_metadata = runtime.get("deepswe_metadata")
+    if isinstance(deepswe_metadata, dict):
+        from ._mutation_journal import (  # noqa: PLC0415
+            GATE_REWRITTEN_PATHS_KEY,
+        )
+
+        if GATE_REWRITTEN_PATHS_KEY in deepswe_metadata:
+            # The same-content rewrite record is journal authority only; the
+            # runner's input, and its baseline cache key, stay as they were.
+            runtime["deepswe_metadata"] = {
+                key: value
+                for key, value in deepswe_metadata.items()
+                if key != GATE_REWRITTEN_PATHS_KEY
+            }
     if not isinstance(extra_parameters, _TrustedRunnerOverrides):
         forbidden = sorted(set(runtime) - _RUNTIME_METADATA_KEYS)
         if forbidden:

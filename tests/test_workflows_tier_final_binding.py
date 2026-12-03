@@ -440,6 +440,7 @@ def _setup(
     extra_creates_paths: tuple[str, ...] = (),
     seed_files: dict[str, str] | None = None,
     runner_parameters: dict | None = None,
+    base_files: dict[str, bytes] | None = None,
 ) -> tuple[Path, Corpus, Tier, Slice]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -448,6 +449,10 @@ def _setup(
     _git(repo, "config", "user.name", "Tier Binding")
     (repo / "a.py").write_text("value = 'base'\n")
     _git(repo, "add", "a.py")
+    for relative, data in (base_files or {}).items():
+        (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relative).write_bytes(data)
+        _git(repo, "add", relative)
     _git(repo, "commit", "-qm", "base")
     base = _git(repo, "rev-parse", "HEAD")
 
@@ -4401,3 +4406,173 @@ def test_concurrent_spec_change_rejects_atomic_binding_and_restores_workspace(
     }
     assert "concurrent writer" in lifecycle_reasons
     assert "tier t0: complete" not in lifecycle_reasons
+
+
+def test_final_and_shipping_gates_accept_recorded_rewrites_after_breach(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import _mutation_journal as journals
+
+    fixture = "data/fixture.txt"
+    repo, corpus, tier, slice_ = _setup(
+        tmp_path,
+        base_files={fixture: b"fixture baseline\n"},
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+
+    def _rewrite_fixture() -> None:
+        # What a test suite that regenerates its fixtures does: the same
+        # bytes and mode on a new inode.
+        path = repo / fixture
+        stage = path.with_name(".fixture.txt.stage")
+        stage.write_bytes(path.read_bytes())
+        stage.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(stage, path)
+
+    def _breach_writes() -> None:
+        (repo / "a.py").write_text("value = 'defender final'\n")
+        _rewrite_fixture()
+
+    _install_accepted_breach(
+        monkeypatch,
+        repo,
+        corpus,
+        candidate_mutation=_breach_writes,
+    )
+    final_gate_calls = _install_successful_final_gate(
+        monkeypatch,
+        on_gate=lambda _call: _rewrite_fixture(),
+    )
+    begin = journals.WorkspaceMutationJournal.begin
+    records: list[tuple[str, frozenset[str]]] = []
+
+    def _spy(*args, **kwargs):
+        journal = begin(*args, **kwargs)
+        records.append(
+            (journal.slice_id, journal._recorded_tracked_rewrite_set())
+        )
+        return journal
+
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "begin",
+        staticmethod(_spy),
+    )
+
+    rc = _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        extra_parameters={
+            "deepswe_metadata": {
+                "language": "python",
+                journals.GATE_REWRITTEN_PATHS_KEY: (
+                    journals.gate_rewritten_paths_evidence(
+                        (fixture,),
+                        file_bytes=17,
+                    )
+                ),
+            },
+        },
+    )
+
+    tier_run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    summary = json.loads((tier_run / "summary.json").read_text())
+    assert rc == 0, summary
+    # The final gate and the shipping gate both rewrote the fixture.
+    assert [call["slice_id"] for call in final_gate_calls] == [
+        slice_.id,
+        slice_.id,
+    ]
+    slice_ids = [slice_id for slice_id, _record in records]
+    assert any(slice_id.endswith("__post_breach") for slice_id in slice_ids)
+    assert any(slice_id.endswith("__final_gate") for slice_id in slice_ids)
+    assert any(slice_id.endswith("__shipping_gate") for slice_id in slice_ids)
+    assert {record for _slice_id, record in records} == {frozenset({fixture})}
+    assert (repo / fixture).read_bytes() == b"fixture baseline\n"
+    assert (repo / "a.py").read_text() == "value = 'defender final'\n"
+    landed, pending = _partition.partition_for_resume(
+        corpus, tier, spec=corpus.latest_spec(),
+    )
+    assert pending == ()
+    assert landed[slice_.id].classification == "success"
+
+
+def test_cumulative_gate_accepts_recorded_rewrites(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import _mutation_journal as journals
+
+    fixture = "data/fixture.txt"
+    repo, corpus, tier, slice_ = _setup(
+        tmp_path,
+        verify_mode="tests",
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+        base_files={fixture: b"fixture baseline\n"},
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+
+    def _rewrite_fixture(_call) -> None:
+        path = repo / fixture
+        stage = path.with_name(".fixture.txt.stage")
+        stage.write_bytes(path.read_bytes())
+        stage.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(stage, path)
+
+    calls = _install_successful_final_gate(monkeypatch, on_gate=_rewrite_fixture)
+    begin = journals.WorkspaceMutationJournal.begin
+    records: list[tuple[str, frozenset[str]]] = []
+
+    def _spy(*args, **kwargs):
+        journal = begin(*args, **kwargs)
+        records.append(
+            (journal.slice_id, journal._recorded_tracked_rewrite_set())
+        )
+        return journal
+
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "begin",
+        staticmethod(_spy),
+    )
+
+    rc = _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=False,
+        breach_policy=BreachPolicy(enabled=False),
+        extra_parameters={
+            "deepswe_metadata": {
+                "container_id": "authoring-container",
+                "language": "python",
+                journals.GATE_REWRITTEN_PATHS_KEY: (
+                    journals.gate_rewritten_paths_evidence(
+                        (fixture,),
+                        file_bytes=17,
+                    )
+                ),
+            },
+        },
+    )
+
+    tier_run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    summary = json.loads((tier_run / "summary.json").read_text())
+    assert rc == 0, summary
+    assert [call["slice_id"] for call in calls] == [slice_.id]
+    assert summary["phase_5_cumulative_verification"]["status"] == "passed"
+    assert summary["phase_5_cumulative_verification"]["scope_escapes"] == []
+    assert any(
+        slice_id.endswith("__cumulative_gate") for slice_id, _record in records
+    )
+    assert {record for _slice_id, record in records} == {frozenset({fixture})}
+    assert (repo / fixture).read_bytes() == b"fixture baseline\n"

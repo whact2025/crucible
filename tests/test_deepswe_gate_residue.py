@@ -11,9 +11,12 @@ directory authority is a changed topology.
 
 The preflight therefore records exactly the paths a slice gate objects to,
 the task summary shows them, and the development verifier removes them again
-after each gate run in which they were new.  These tests pair every kind of
-path with the slice gate's verdict, run the two generated shell scripts on a
-real tree, and follow the record from the preflight to a cascade gate run.
+after each gate run in which they were new.  A tracked file or symlink the
+run rewrote with identical content is recorded too; it is not removed, and
+every journal of a later tier accepts such a rewrite of a recorded path after
+checking its content.  These tests pair every kind of path with the slice
+gate's verdict, run the two generated shell scripts on a real tree, and
+follow both records from the preflight to a cascade gate run.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import traceback
 from collections.abc import Callable
@@ -43,6 +47,10 @@ from crucible.workflows._provider_settlement import (
     ProviderSettlementCleanupError,
 )
 from tests import test_workflows_tier_empty_diff_retry as tier_harness
+from tests.test_mutation_journal_recorded_rewrites import (
+    _rewrite,
+    _xattrs_supported,
+)
 from tests.test_workflows_deepswe import (
     _build_corpus,
     _patch_container_lifecycle,
@@ -1278,8 +1286,17 @@ def test_slice_gate_through_the_verifier_below_a_guarded_ignored_root(
 def _receipt(
     tmp_path: Path,
     candidate_paths: tuple[str, ...],
+    *,
+    candidate_rewritten: tuple[str, ...] = (),
+    candidate_rewritten_bytes: int = 0,
 ) -> baseline_preflight.DevelopmentPreflightRestorationReceipt:
-    def _restoration(label: str, transaction: str, paths: tuple[str, ...]):
+    def _restoration(
+        label: str,
+        transaction: str,
+        paths: tuple[str, ...],
+        rewritten: tuple[str, ...] = (),
+        rewritten_bytes: int = 0,
+    ):
         root = tmp_path / "receipt" / label
         root.mkdir(parents=True)
         metadata = root.stat()
@@ -1294,11 +1311,19 @@ def _receipt(
             journal_transaction_id=transaction,
             journal_family=((transaction, None),),
             gate_created_paths=paths,
+            gate_rewritten_paths=rewritten,
+            gate_rewritten_file_bytes=rewritten_bytes,
         )
 
     return baseline_preflight.DevelopmentPreflightRestorationReceipt(
         workspaces=(
-            _restoration("candidate", "a" * 32, candidate_paths),
+            _restoration(
+                "candidate",
+                "a" * 32,
+                candidate_paths,
+                candidate_rewritten,
+                candidate_rewritten_bytes,
+            ),
             _restoration("baseline", "b" * 32, ()),
         )
     )
@@ -1457,3 +1482,1016 @@ def test_unbindable_gate_created_paths_stop_the_task_at_the_preflight(
     assert preflight["gate_created_path_count"] == len(paths)
     assert preflight["gate_created_paths_bound"] is False
     json.dumps(summary, ensure_ascii=False).encode("utf-8")
+
+
+# ---------- tracked paths a gate run rewrites with identical content ----------
+
+
+_REWRITE_FILES = (
+    "data/a.txt",
+    "data/b.txt",
+    "data/c.txt",
+    "data/d.txt",
+    "data/e.txt",
+)
+_REWRITE_LINKS = ("data/link-a", "data/link-b")
+
+
+def _commit_rewrite_fixtures(checkout: Path) -> None:
+    """Commit tracked files and symlinks a gate run may rewrite."""
+
+    data = checkout / "data"
+    data.mkdir()
+    for relative in _REWRITE_FILES:
+        (checkout / relative).write_bytes(
+            f"fixture {relative}\n".encode("utf-8")
+        )
+    os.symlink("a.txt", data / "link-a")
+    os.symlink("b.txt", data / "link-b")
+    subprocess.run(["git", "add", "data"], cwd=checkout, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Crucible Test",
+            "-c",
+            "user.email=t",
+            "commit",
+            "-qm",
+            "fixtures",
+        ],
+        cwd=checkout,
+        check=True,
+    )
+
+
+def _commit_text_auto_fixtures(checkout: Path) -> None:
+    (checkout / ".gitattributes").write_text("* text=auto\n", encoding="utf-8")
+    _commit_rewrite_fixtures(checkout)
+
+
+def test_preflight_records_tracked_files_and_symlinks_rewritten_with_identical_content(
+    tmp_path: Path,
+    monkeypatch,
+):
+    preflight = _Preflight(
+        tmp_path,
+        monkeypatch,
+        inherit=_commit_rewrite_fixtures,
+    )
+
+    def _gate(workspace: Path) -> None:
+        for relative, how in (
+            ("data/a.txt", "in_place"),
+            ("data/b.txt", "recreate"),
+            ("data/c.txt", "rename_over"),
+            ("data/d.txt", "touch"),
+            ("data/link-a", "recreate"),
+            ("data/link-b", "rename_over"),
+        ):
+            _rewrite(workspace / relative, how)
+
+    outcome = preflight.run(_gate)
+
+    assert outcome.classification == "success"
+    receipt = preflight.receipts[0]
+    recorded = (
+        "data/a.txt",
+        "data/b.txt",
+        "data/c.txt",
+        "data/d.txt",
+        "data/link-a",
+        "data/link-b",
+    )
+    file_bytes = sum(
+        len(f"fixture {relative}\n".encode("utf-8"))
+        for relative in recorded
+        if relative.endswith(".txt")
+    )
+    # Both checkouts, every way of rewriting; the untouched file is not
+    # listed, and nothing was created.
+    assert [item.gate_rewritten_paths for item in receipt.workspaces] == [
+        recorded,
+        recorded,
+    ]
+    assert [item.gate_rewritten_file_bytes for item in receipt.workspaces] == [
+        file_bytes,
+        file_bytes,
+    ]
+    assert [item.gate_created_paths for item in receipt.workspaces] == [(), ()]
+    payload = receipt.to_payload()
+    assert payload["workspaces"][0]["gate_rewritten_paths"] == list(recorded)
+    assert payload["workspaces"][0]["gate_rewritten_file_bytes"] == file_bytes
+    restored = baseline_preflight.DevelopmentPreflightRestorationReceipt
+    assert restored.from_payload(json.loads(json.dumps(payload))) == receipt
+    preflight.assert_restored()
+
+
+def test_preflight_does_not_record_content_mode_xattr_link_or_kind_changes(
+    tmp_path: Path,
+    monkeypatch,
+):
+    preflight = _Preflight(
+        tmp_path,
+        monkeypatch,
+        inherit=_commit_rewrite_fixtures,
+    )
+    xattrs = _xattrs_supported(tmp_path)
+
+    def _gate(workspace: Path) -> None:
+        data = workspace / "data"
+        # Other bytes of the same size.
+        (data / "a.txt").write_bytes(
+            b"X" * len("fixture data/a.txt\n".encode("utf-8"))
+        )
+        # The same bytes with another mode.
+        (data / "b.txt").chmod(0o755)
+        # The same bytes behind a second link.
+        os.link(data / "c.txt", data / "c-alias.txt")
+        # Another kind under the same name.
+        (data / "d.txt").unlink()
+        os.symlink("a.txt", data / "d.txt")
+        if xattrs:
+            os.setxattr(data / "e.txt", "user.crucible_gate", b"1")
+        # Another symlink target of the same length.
+        (data / "link-a").unlink()
+        os.symlink("b.txt", data / "link-a")
+        # The one same-content rewrite in this run.
+        _rewrite(data / "link-b", "rename_over")
+
+    outcome = preflight.run(_gate)
+
+    assert outcome.classification == "success"
+    receipt = preflight.receipts[0]
+    assert [item.gate_rewritten_paths for item in receipt.workspaces] == [
+        ("data/link-b",),
+        ("data/link-b",),
+    ]
+    assert [item.gate_rewritten_file_bytes for item in receipt.workspaces] == [
+        0,
+        0,
+    ]
+    preflight.assert_restored()
+
+
+def test_preflight_rewrite_listing_failure_is_its_own_error_after_the_restore(
+    tmp_path: Path,
+    monkeypatch,
+):
+    preflight = _Preflight(
+        tmp_path,
+        monkeypatch,
+        inherit=_commit_rewrite_fixtures,
+    )
+
+    def _unavailable(_journal):
+        raise MutationJournalError("rewrite listing is unavailable")
+
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "same_content_tracked_rewrites",
+        _unavailable,
+    )
+
+    def _gate(workspace: Path) -> None:
+        _rewrite(workspace / "data/a.txt", "rename_over")
+
+    with pytest.raises(MutationJournalError) as caught:
+        preflight.run(_gate)
+
+    message = str(caught.value)
+    assert preflight.gate_ran
+    assert message.endswith("could not list the paths its gate run rewrote")
+    assert "did not exactly restore" not in message
+    assert "rewrite listing is unavailable" in str(caught.value.__cause__)
+    assert preflight.receipts == []
+    preflight.assert_restored()
+
+
+def test_preflight_listing_failure_of_both_records_names_both(
+    tmp_path: Path,
+    monkeypatch,
+):
+    preflight = _Preflight(
+        tmp_path,
+        monkeypatch,
+        inherit=_commit_rewrite_fixtures,
+    )
+    preflight.fail_listing_after(
+        2,
+        MutationJournalError("git ls-files is unavailable"),
+    )
+
+    def _unavailable(_journal):
+        raise MutationJournalError("rewrite listing is unavailable")
+
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "same_content_tracked_rewrites",
+        _unavailable,
+    )
+
+    with pytest.raises(MutationJournalError) as caught:
+        preflight.run(_RESIDUE["file"].create)
+
+    message = str(caught.value)
+    assert message.endswith(
+        "could not list the paths its gate run created or rewrote"
+    )
+    # The earlier wording is still a part of it.
+    assert "could not list the paths its gate run created" in message
+    assert preflight.receipts == []
+    preflight.assert_restored()
+
+
+def test_preflight_records_a_same_bytes_rewrite_under_text_auto(
+    tmp_path: Path,
+    monkeypatch,
+):
+    preflight = _Preflight(
+        tmp_path,
+        monkeypatch,
+        inherit=_commit_text_auto_fixtures,
+    )
+
+    def _gate(workspace: Path) -> None:
+        _rewrite(workspace / "data/a.txt", "rename_over")
+        # The attribute file itself is never recorded.
+        _rewrite(workspace / ".gitattributes", "rename_over")
+
+    outcome = preflight.run(_gate)
+
+    assert outcome.classification == "success"
+    assert [
+        item.gate_rewritten_paths for item in preflight.receipts[0].workspaces
+    ] == [("data/a.txt",), ("data/a.txt",)]
+    preflight.assert_restored()
+
+
+def test_gate_rewritten_paths_reach_the_task_summary_and_the_cascade_gate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    rewritten = ("data/a.txt", "data/link-a")
+
+    preflight, seen = _run_cascade(
+        tmp_path,
+        monkeypatch,
+        _receipt(
+            tmp_path,
+            (),
+            candidate_rewritten=rewritten,
+            candidate_rewritten_bytes=19,
+        ),
+    )
+
+    # The preflight runs unbound; every later journal is handed the record.
+    assert journals.GATE_REWRITTEN_PATHS_KEY not in (
+        seen["preflight"]["deepswe_metadata"]
+    )
+    metadata = seen["architect"]["deepswe_metadata"]
+    assert metadata[journals.GATE_REWRITTEN_PATHS_KEY] == {
+        "schema_version": journals.GATE_REWRITTEN_PATHS_SCHEMA,
+        "paths": list(rewritten),
+    }
+    assert journals.recorded_tracked_rewrites_from_metadata(metadata) == (
+        rewritten
+    )
+    assert preflight["gate_rewritten_paths"] == list(rewritten)
+    assert preflight["gate_rewritten_path_count"] == 2
+    assert preflight["gate_rewritten_paths_bound"] is True
+    # The created-path record is independent of it.
+    assert preflight["gate_created_paths_bound"] is False
+
+
+@pytest.mark.parametrize("receipt_emitted", [True, False])
+def test_no_gate_rewritten_paths_leave_parameters_and_summary_unchanged(
+    tmp_path: Path,
+    monkeypatch,
+    receipt_emitted: bool,
+):
+    preflight, seen = _run_cascade(
+        tmp_path,
+        monkeypatch,
+        _receipt(tmp_path, ()) if receipt_emitted else None,
+    )
+
+    assert seen["architect"] == seen["preflight"]
+    assert journals.GATE_REWRITTEN_PATHS_KEY not in (
+        seen["architect"]["deepswe_metadata"]
+    )
+    assert not {
+        "gate_rewritten_paths",
+        "gate_rewritten_path_count",
+        "gate_rewritten_paths_bound",
+    } & set(preflight)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["too_many", "too_many_name_bytes", "too_many_file_bytes", "not_utf8"],
+)
+def test_unbindable_gate_rewritten_paths_stop_the_task_at_the_preflight(
+    tmp_path: Path,
+    monkeypatch,
+    case: str,
+):
+    file_bytes = 10
+    if case == "too_many":
+        paths: tuple[str, ...] = tuple(
+            f"r{index:03d}"
+            for index in range(journals.MAX_RECORDED_TRACKED_REWRITES + 1)
+        )
+    elif case == "too_many_name_bytes":
+        paths = tuple(
+            sorted(f"{index:02d}" + "n" * 248 for index in range(70))
+        )
+        assert sum(len(path) for path in paths) > (
+            journals.MAX_RECORDED_TRACKED_REWRITE_NAME_BYTES
+        )
+    elif case == "too_many_file_bytes":
+        paths = ("data/a.txt",)
+        file_bytes = journals.MAX_RECORDED_TRACKED_REWRITE_BYTES + 1
+    else:
+        paths = ("data/a.txt", os.fsdecode(b"data/\xff.txt"))
+
+    summary, seen = _run_cascade_summary(
+        tmp_path,
+        monkeypatch,
+        _receipt(
+            tmp_path,
+            (),
+            candidate_rewritten=tuple(sorted(paths)),
+            candidate_rewritten_bytes=file_bytes,
+        ),
+    )
+
+    assert "architect" not in seen
+    assert "architect_operation_id" not in summary
+    assert summary["status"] == "setup_failed"
+    assert summary["failure_phase"] == "dev_verify_preflight"
+    assert summary["failure_kind"] == "gate_rewritten_paths_unbindable"
+    assert summary["rc"] == 2
+    assert summary["cascade_status"] == "failed"
+    assert summary["authoring_status"] == "failed"
+    assert summary["cost_usd"] == 0.0
+    # The error names the limits, never a recorded name.
+    assert f"{len(paths)} tracked path(s)" in summary["error"]
+    assert f"{journals.MAX_RECORDED_TRACKED_REWRITES} paths" in summary["error"]
+    assert "data/" not in summary["error"]
+    # A typed refusal, out of the headline denominator.
+    assert wf._is_typed_setup_refusal(summary) is True
+    preflight = summary["dev_verify_preflight"]
+    assert preflight["gate_rewritten_path_count"] == len(paths)
+    assert preflight["gate_rewritten_paths_bound"] is False
+    assert len(preflight["gate_rewritten_paths"]) == min(
+        len(paths),
+        journals.MAX_RECORDED_TRACKED_REWRITES,
+    )
+    json.dumps(summary, ensure_ascii=False).encode("utf-8")
+
+
+# ---------- the record through a tier's journals ----------
+
+
+_TIER_FIXTURE = "data/fixture.txt"
+_TIER_LINK = "data/link"
+_TIER_RECORD = (_TIER_FIXTURE, _TIER_LINK)
+
+
+def _with_tier_fixtures(monkeypatch, *, sibling: bool = False) -> None:
+    """Commit a tracked fixture file and symlink outside every slice scope."""
+
+    init_repo = tier_harness._init_repo
+
+    def _init_repo(repo: Path) -> str:
+        init_repo(repo)
+        data = repo / "data"
+        data.mkdir()
+        (data / "fixture.txt").write_bytes(b"fixture baseline\n")
+        os.symlink("fixture.txt", data / "link")
+        if sibling:
+            (repo / "sibling.py").write_text("sibling = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "fixtures"], cwd=repo, check=True)
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    monkeypatch.setattr(tier_harness, "_init_repo", _init_repo)
+
+
+def _record_parameters(record: tuple[str, ...] | None) -> dict[str, object]:
+    metadata: dict[str, object] = {}
+    if record:
+        metadata[journals.GATE_REWRITTEN_PATHS_KEY] = (
+            journals.gate_rewritten_paths_evidence(record, file_bytes=17)
+        )
+    return {"deepswe_metadata": metadata}
+
+
+def _rewrite_tier_fixtures(repo: Path) -> None:
+    _rewrite(repo / _TIER_FIXTURE, "rename_over")
+    _rewrite(repo / _TIER_LINK, "recreate")
+
+
+def _spy_journal_records(monkeypatch) -> list[tuple[str, frozenset[str]]]:
+    """Record each begun journal's slice id and the record it holds."""
+
+    begin = journals.WorkspaceMutationJournal.begin
+    begun: list[tuple[str, frozenset[str]]] = []
+
+    def _begin(*args, **kwargs):
+        journal = begin(*args, **kwargs)
+        begun.append((journal.slice_id, journal._recorded_tracked_rewrite_set()))
+        return journal
+
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "begin",
+        staticmethod(_begin),
+    )
+    return begun
+
+
+def _recorded_slice(
+    tmp_path: Path,
+    monkeypatch,
+    gate,
+    *,
+    record: tuple[str, ...] | None = _TIER_RECORD,
+    backend=None,
+    **kwargs,
+):
+    """Run one slice over the committed fixtures with ``gate(repo)``."""
+
+    from crucible.workflows import tier as tier_workflow
+
+    gate_slices: list[str] = []
+
+    def _gate(*_args, **gate_kwargs):
+        gate_slices.append(gate_kwargs.get("slice_id"))
+        outcome = gate(tmp_path / "repo")
+        return outcome if outcome is not None else _successful_gate_outcome()
+
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(_gate),
+    )
+    _with_tier_fixtures(monkeypatch)
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend if backend is not None else _WriteTargetBackend(),
+        skip_build_verify=False,
+        extra_parameters=_record_parameters(record),
+        **kwargs,
+    )
+    return rc, summary, repo, gate_slices
+
+
+def test_slice_gate_accepts_recorded_tracked_rewrites(
+    tmp_path: Path,
+    monkeypatch,
+):
+    begun = _spy_journal_records(monkeypatch)
+
+    rc, summary, repo, gate_slices = _recorded_slice(
+        tmp_path,
+        monkeypatch,
+        _rewrite_tier_fixtures,
+    )
+
+    assert gate_slices == ["s0"]
+    assert rc == 0
+    assert summary["phase_1_slices"][0]["classification"] == "success"
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == "value = 2\n"
+    assert repo.joinpath(_TIER_FIXTURE).read_bytes() == b"fixture baseline\n"
+    assert os.readlink(repo / _TIER_LINK) == "fixture.txt"
+    # Every journal this tier began holds exactly the record.
+    assert begun
+    assert {record for _slice_id, record in begun} == {frozenset(_TIER_RECORD)}
+
+
+@pytest.mark.parametrize("case", ["unrecorded", "other_bytes", "mode"])
+def test_slice_gate_still_charges_unrecorded_or_changed_tracked_rewrites(
+    tmp_path: Path,
+    monkeypatch,
+    case: str,
+):
+    def _gate(repo: Path) -> None:
+        fixture = repo / _TIER_FIXTURE
+        if case == "unrecorded":
+            _rewrite(fixture, "rename_over")
+        elif case == "other_bytes":
+            _rewrite(fixture, "rename_over", b"fixture changed!\n")
+        else:
+            # The same bytes with a permission change Git cannot see: only
+            # the journal's mode check can refuse it.
+            mode = stat.S_IMODE(fixture.stat().st_mode)
+            _rewrite(fixture, "rename_over")
+            fixture.chmod(mode ^ 0o004)
+
+    record = None if case == "unrecorded" else _TIER_RECORD
+    if case == "other_bytes":
+        # Git sees other bytes, so they are a scope escape.  A benchmark tier
+        # defers the halt to its adversarial phase, which is off here; the
+        # slice is charged and rolled back all the same.
+        _rc, summary, repo, _gates = _recorded_slice(
+            tmp_path,
+            monkeypatch,
+            _gate,
+            record=record,
+        )
+        assert summary["phase_1_slices"][0]["classification"] == (
+            "hard_fail_scope_escape"
+        )
+        assert _retained_scope_escapes(tmp_path) == (_TIER_FIXTURE,)
+    else:
+        with pytest.raises(MutationJournalError) as caught:
+            _recorded_slice(tmp_path, monkeypatch, _gate, record=record)
+        chain = _exception_chain(caught.value)
+        prefix = (
+            "changed tracked path type, link count, or Git-invisible mode: "
+            f"[{_TIER_FIXTURE!r}]; changed fields: {_TIER_FIXTURE!r}: "
+        )
+        assert prefix in chain
+        fields = chain.split(prefix, 1)[1].split(";", 1)[0].split()[0]
+        assert ("mode" in fields.split(",")) is (case == "mode")
+        repo = tmp_path / "repo"
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == "value = 1\n"
+    assert repo.joinpath(_TIER_FIXTURE).read_bytes() == b"fixture baseline\n"
+
+
+def test_build_feedback_retry_accepts_recorded_tracked_rewrites(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from tests.test_workflows_tier_empty_diff_retry import _failed_gate_outcome
+
+    runs: list[int] = []
+    begun = _spy_journal_records(monkeypatch)
+
+    def _gate(repo: Path):
+        _rewrite_tier_fixtures(repo)
+        runs.append(1)
+        if len(runs) == 1:
+            return _failed_gate_outcome("verify_failed")
+        return None
+
+    rc, summary, repo, gate_slices = _recorded_slice(
+        tmp_path,
+        monkeypatch,
+        _gate,
+        backend=_CountingWriteBackend(),
+        build_retries=1,
+    )
+
+    # The first gate run failed and fed a retry; both rewrote the fixtures.
+    assert len(gate_slices) == 2
+    assert rc == 0
+    assert summary["phase_1_slices"][0]["classification"] == "success"
+    assert repo.joinpath(_TIER_FIXTURE).read_bytes() == b"fixture baseline\n"
+    assert len(begun) > 2
+    assert {record for _slice_id, record in begun} == {frozenset(_TIER_RECORD)}
+
+
+class _CountingWriteBackend(_WriteTargetBackend):
+    """Write a new target value on every call, so each retry has a diff."""
+
+    def invoke(self, invocation):
+        self.invocations.append(invocation)
+        self.repo.joinpath("target.py").write_text(
+            f"value = {len(self.invocations) + 1}\n",
+            encoding="utf-8",
+        )
+        return tier_harness.InvocationResult(
+            final_message="DONE",
+            transcript=(),
+            usage=tier_harness.Usage(
+                input_tokens=5,
+                output_tokens=1,
+                cost_usd=0.0,
+            ),
+            stop_reason="end_turn",
+            completeness=tier_harness._COMPLETE_EXECUTION,
+            execution_trace=tier_harness._COMPLETE_TRACE,
+        )
+
+
+class _EscapeThenWriteBackend(_CountingWriteBackend):
+    """Write the target and change a fixture first, then only the target."""
+
+    def invoke(self, invocation):
+        if not self.invocations:
+            self.repo.joinpath(_TIER_FIXTURE).write_bytes(b"escaped bytes\n")
+        return super().invoke(invocation)
+
+
+def test_scope_escape_recovery_then_recorded_rewrite_passes_the_slice_gate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    backend = _EscapeThenWriteBackend()
+
+    rc, summary, repo, gate_slices = _recorded_slice(
+        tmp_path,
+        monkeypatch,
+        _rewrite_tier_fixtures,
+        backend=backend,
+        build_retries=1,
+    )
+
+    # The escape was restored from the slice's snapshot, the implementer
+    # ran again, and the gate's same-content rewrite then passed.
+    assert len(backend.invocations) == 2
+    assert gate_slices == ["s0"]
+    assert rc == 0
+    assert summary["phase_1_slices"][0]["classification"] == "success"
+    assert repo.joinpath(_TIER_FIXTURE).read_bytes() == b"fixture baseline\n"
+
+
+class _TwoSliceWriteBackend(_WriteTargetBackend):
+    """Write the target for the first slice and the sibling for the second."""
+
+    def invoke(self, invocation):
+        if not self.invocations:
+            return super().invoke(invocation)
+        self.invocations.append(invocation)
+        self.repo.joinpath("sibling.py").write_text(
+            "sibling = 2\n",
+            encoding="utf-8",
+        )
+        return tier_harness.InvocationResult(
+            final_message="DONE",
+            transcript=(),
+            usage=tier_harness.Usage(
+                input_tokens=5,
+                output_tokens=1,
+                cost_usd=0.0,
+            ),
+            stop_reason="end_turn",
+            completeness=tier_harness._COMPLETE_EXECUTION,
+            execution_trace=tier_harness._COMPLETE_TRACE,
+        )
+
+
+def test_multi_slice_tier_accepts_recorded_rewrites_at_every_gate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import tier as tier_workflow
+    from crucible.workflows.tier import run_tier
+
+    begun = _spy_journal_records(monkeypatch)
+    gate_slices: list[str] = []
+
+    def _gate(*_args, **kwargs):
+        gate_slices.append(kwargs.get("slice_id"))
+        _rewrite_tier_fixtures(tmp_path / "repo")
+        return _successful_gate_outcome()
+
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(_gate),
+    )
+    _with_tier_fixtures(monkeypatch, sibling=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = tier_harness._init_repo(repo)
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    Corpus(corpus_dir).put_spec(tier_harness._two_slice_spec(base))
+    backend = _TwoSliceWriteBackend()
+    backend.repo = repo
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: backend,
+    )
+
+    rc = run_tier(
+        spec=corpus_dir,
+        tier_id="t0",
+        cwd=str(repo),
+        max_turns=24,
+        skip_build_verify=False,
+        skip_smoke_check=True,
+        skip_mutation_scope=True,
+        skip_smoke_bench=True,
+        skip_review=True,
+        extra_parameters=_record_parameters(_TIER_RECORD),
+    )
+
+    run_dir = next(
+        path for path in (corpus_dir / "runs").iterdir() if "tier" in path.name
+    )
+    summary = json.loads(run_dir.joinpath("summary.json").read_text())
+    assert rc == 0, summary
+    assert [row["classification"] for row in summary["phase_1_slices"]] == [
+        "success",
+        "success",
+    ]
+    # Each slice gate rewrote the fixtures; the second slice's journals
+    # began after the first rewrite and accept the next one the same way.
+    assert gate_slices == ["s0", "s1"]
+    assert {record for _slice_id, record in begun} == {frozenset(_TIER_RECORD)}
+    assert repo.joinpath("sibling.py").read_text(encoding="utf-8") == (
+        "sibling = 2\n"
+    )
+    assert repo.joinpath(_TIER_FIXTURE).read_bytes() == b"fixture baseline\n"
+
+
+def _bind_record_into_every_tier_run(monkeypatch) -> None:
+    """Hand the record to each tier run an existing scenario starts."""
+
+    from crucible.workflows import tier as tier_workflow
+
+    run_tier = tier_workflow.run_tier
+
+    def _run_tier(*args, **kwargs):
+        parameters = dict(kwargs.get("extra_parameters") or {})
+        metadata = dict(parameters.get("deepswe_metadata") or {})
+        metadata.update(_record_parameters(_TIER_RECORD)["deepswe_metadata"])
+        parameters["deepswe_metadata"] = metadata
+        kwargs["extra_parameters"] = parameters
+        return run_tier(*args, **kwargs)
+
+    monkeypatch.setattr(tier_workflow, "run_tier", _run_tier)
+
+
+def _review_retry_without_breach(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_workflows_tier_review_retry import (
+        test_review_retry_recovers_to_rc0,
+    )
+
+    test_review_retry_recovers_to_rc0(tmp_path, monkeypatch)
+
+
+def _review_conflict_reconciliation(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_workflows_tier_review_retry import (
+        test_public_export_conflict_reconciles_and_lands_with_verdict_provenance,
+    )
+
+    test_public_export_conflict_reconciles_and_lands_with_verdict_provenance(
+        tmp_path,
+        monkeypatch,
+    )
+
+
+def _pre_breach_fallback(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_workflows_tier_final_binding import (
+        test_rejected_post_breach_retry_can_land_exact_reviewed_preimage,
+    )
+
+    test_rejected_post_breach_retry_can_land_exact_reviewed_preimage(
+        tmp_path,
+        monkeypatch,
+    )
+
+
+def _authoring_finalization(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_workflows_tier_mutation_transaction import (
+        test_authoring_finalizer_runs_after_durable_result_checkpoint,
+    )
+
+    test_authoring_finalizer_runs_after_durable_result_checkpoint(
+        tmp_path,
+        monkeypatch,
+    )
+
+
+def _generated_tests_over_several_packages(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    # The nested journal for the generated attack files no plan slice owns
+    # is begun over several paths here, one per touched package.
+    from tests.test_workflows_tier_rust_packages import (
+        test_deepswe_multi_package_tier_reaches_the_breach_phase_and_cleans_up,
+    )
+
+    test_deepswe_multi_package_tier_reaches_the_breach_phase_and_cleans_up(
+        tmp_path,
+        monkeypatch,
+        ("alpha", "beta"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        (
+            _review_retry_without_breach,
+            ("t0__post_review", "__review_retry_1"),
+        ),
+        (
+            _review_conflict_reconciliation,
+            ("t0__post_review", "__review_conflict_reconciliation"),
+        ),
+        (
+            _pre_breach_fallback,
+            ("t0__post_breach", "t0__pre_breach_fallback"),
+        ),
+        (_authoring_finalization, ("__authoring_finalization_",)),
+        (
+            _generated_tests_over_several_packages,
+            ("__post_breach", "__breach_test"),
+        ),
+    ],
+    ids=[
+        "review_retry",
+        "reconciliation",
+        "pre_breach_fallback",
+        "authoring_finalization",
+        "generated_tests_over_several_packages",
+    ],
+)
+def test_every_tier_journal_holds_the_record(
+    tmp_path: Path,
+    monkeypatch,
+    scenario,
+    expected: tuple[str, ...],
+):
+    """Each begin site reached by an existing tier scenario holds the record.
+
+    The scenario runs unchanged, with its own assertions, while the record is
+    bound into its tier parameters.
+    """
+
+    begun = _spy_journal_records(monkeypatch)
+    _bind_record_into_every_tier_run(monkeypatch)
+
+    scenario(tmp_path, monkeypatch)
+
+    slice_ids = [slice_id for slice_id, _record in begun]
+    for fragment in expected:
+        assert any(fragment in slice_id for slice_id in slice_ids), slice_ids
+    assert {record for _slice_id, record in begun} == {frozenset(_TIER_RECORD)}
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_slice_gate_through_the_verifier_accepts_recorded_tracked_rewrites(
+    tmp_path: Path,
+    monkeypatch,
+    recorded: bool,
+):
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(dv, "run_contained_docker_exec", _bash_on(repo))
+    metadata = {
+        "container_id": "candidate-container",
+        "language": "python",
+        "dev_verify_command": (
+            f"cd /app && cp {_TIER_FIXTURE} {_TIER_FIXTURE}.tmp "
+            f"&& mv {_TIER_FIXTURE}.tmp {_TIER_FIXTURE} "
+            "&& printf '1 passed in 0.01s\\n'"
+        ),
+    }
+    gate_runs: list[int] = []
+
+    def _gate(_repo: Path) -> None:
+        stdout = io.StringIO()
+        gate_runs.append(
+            dv.main(
+                stdin=io.StringIO(
+                    json.dumps(
+                        {
+                            "parameters": {
+                                "role": "dev_verify",
+                                "deepswe_metadata": metadata,
+                            },
+                        }
+                    )
+                ),
+                stdout=stdout,
+            )
+        )
+
+    if recorded:
+        rc, summary, repo, _gates = _recorded_slice(
+            tmp_path,
+            monkeypatch,
+            _gate,
+            record=(_TIER_FIXTURE,),
+        )
+        assert gate_runs == [0]
+        assert rc == 0
+        assert summary["phase_1_slices"][0]["classification"] == "success"
+        assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+            "value = 2\n"
+        )
+        return
+    with pytest.raises(MutationJournalError) as caught:
+        _recorded_slice(tmp_path, monkeypatch, _gate, record=None)
+    assert gate_runs == [0]
+    assert (
+        "changed tracked path type, link count, or Git-invisible mode: "
+        f"[{_TIER_FIXTURE!r}]"
+    ) in _exception_chain(caught.value)
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == "value = 1\n"
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"schema_version": "another.v1", "paths": [_TIER_FIXTURE]},
+        {"schema_version": journals.GATE_REWRITTEN_PATHS_SCHEMA, "paths": []},
+        {
+            "schema_version": journals.GATE_REWRITTEN_PATHS_SCHEMA,
+            "paths": ["data/../escape.txt"],
+        },
+        ["not", "an", "object"],
+    ],
+)
+def test_malformed_record_stops_the_tier_before_any_journal(
+    tmp_path: Path,
+    monkeypatch,
+    evidence: object,
+):
+    begun = _spy_journal_records(monkeypatch)
+    _with_tier_fixtures(monkeypatch)
+    backend = _WriteTargetBackend()
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        extra_parameters={
+            "deepswe_metadata": {journals.GATE_REWRITTEN_PATHS_KEY: evidence},
+        },
+    )
+
+    assert rc == 2
+    assert summary["status"] == "setup_error"
+    assert summary["setup_stage"] == "gate_rewrite_record"
+    assert begun == []
+    assert backend.invocations == []
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == "value = 1\n"
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_runner_never_sees_the_rewrite_record(
+    tmp_path: Path,
+    monkeypatch,
+    recorded: bool,
+):
+    import dataclasses
+
+    from crucible.workflows import _build_verify
+
+    base = tier_harness._spec("0" * 40)
+    spec = dataclasses.replace(
+        base,
+        project_context=dataclasses.replace(
+            base.project_context,
+            runners={"dev_verify": "crucible.products.deepswe.runners.deepswe_dev_verify"},
+        ),
+    )
+    payloads: list[dict] = []
+
+    def _capture(role, runner, payload, **_kwargs):
+        payloads.append(copy.deepcopy(payload))
+        return RunnerResult(
+            role=role,
+            runner=runner,
+            returncode=0,
+            values={},
+            raw_output=b"{}",
+            stderr=b"",
+            duration_s=0.0,
+        )
+
+    monkeypatch.setattr(_build_verify, "_run_runner", _capture)
+    metadata: dict[str, object] = {
+        "container_id": "candidate-container",
+        "language": "python",
+    }
+    if recorded:
+        metadata[journals.GATE_REWRITTEN_PATHS_KEY] = (
+            journals.gate_rewritten_paths_evidence(_TIER_RECORD, file_bytes=17)
+        )
+    extra_parameters = {"deepswe_metadata": metadata}
+    before = copy.deepcopy(extra_parameters)
+
+    _build_verify.dev_verify(
+        spec,
+        slice_id="s0",
+        cwd=str(tmp_path),
+        extra_parameters=extra_parameters,
+    )
+
+    assert len(payloads) == 1
+    seen = payloads[0]["parameters"]["deepswe_metadata"]
+    # The runner receives every other key and never the record; the
+    # caller's own parameters are not changed.
+    assert seen == {
+        "container_id": "candidate-container",
+        "language": "python",
+    }
+    assert extra_parameters == before

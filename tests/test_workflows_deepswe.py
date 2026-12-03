@@ -1271,6 +1271,30 @@ def test_development_preflight_restoration_receipt_round_trips_without_fs(
         _ReceiptSubclass(workspaces=decoded.workspaces)
 
 
+def test_development_preflight_restoration_receipt_round_trips_rewritten_paths(
+    tmp_path: Path,
+):
+    payload = _restoration_receipt_payload(tmp_path)
+    payload["workspaces"][0]["gate_rewritten_paths"] = [
+        "data/a.txt",
+        "data/link",
+    ]
+    payload["workspaces"][0]["gate_rewritten_file_bytes"] = 17
+
+    decoded = baseline_preflight.DevelopmentPreflightRestorationReceipt.from_payload(
+        json.loads(json.dumps(payload))
+    )
+
+    candidate, baseline = decoded.workspaces
+    assert candidate.gate_rewritten_paths == ("data/a.txt", "data/link")
+    assert candidate.gate_rewritten_file_bytes == 17
+    # Without a record a checkout carries neither key.
+    assert baseline.gate_rewritten_paths == ()
+    assert baseline.gate_rewritten_file_bytes == 0
+    assert decoded.to_payload() == payload
+    assert "gate_rewritten_paths" not in payload["workspaces"][1]
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -1300,6 +1324,14 @@ def test_development_preflight_restoration_receipt_round_trips_without_fs(
         "gate_created_path_below_gitlink",
         "gate_created_path_in_namespace",
         "gate_created_path_in_split_namespace",
+        "gate_rewritten_paths_empty_present",
+        "gate_rewritten_paths_unsorted",
+        "gate_rewritten_paths_duplicate",
+        "gate_rewritten_paths_below_gitlink",
+        "gate_rewritten_paths_overlaps_created",
+        "gate_rewritten_file_bytes_without_paths",
+        "gate_rewritten_file_bytes_negative",
+        "gate_rewritten_file_bytes_bool",
     ],
 )
 def test_development_preflight_restoration_receipt_rejects_tamper(
@@ -1384,6 +1416,21 @@ def test_development_preflight_restoration_receipt_rejects_tamper(
         candidate["gate_created_paths"] = ["nested"]
     elif case == "gate_created_path_in_split_namespace":
         candidate["gate_created_paths"] = ["nested/keep.txt"]
+    elif case.startswith("gate_rewritten_"):
+        rewritten, file_bytes = {
+            # An empty record is carried by omitting both keys.
+            "gate_rewritten_paths_empty_present": ([], 0),
+            "gate_rewritten_paths_unsorted": (["data/b.txt", "data/a.txt"], 4),
+            "gate_rewritten_paths_duplicate": (["data/a.txt", "data/a.txt"], 4),
+            "gate_rewritten_paths_below_gitlink": (["nested/repo/data.txt"], 4),
+            "gate_rewritten_paths_overlaps_created": (["gate-report"], 4),
+            "gate_rewritten_file_bytes_without_paths": (None, 4),
+            "gate_rewritten_file_bytes_negative": (["data/a.txt"], -1),
+            "gate_rewritten_file_bytes_bool": (["data/a.txt"], True),
+        }[case]
+        if rewritten is not None:
+            candidate["gate_rewritten_paths"] = rewritten
+        candidate["gate_rewritten_file_bytes"] = file_bytes
     else:  # pragma: no cover - parameter inventory is closed above
         raise AssertionError(case)
 
@@ -8269,6 +8316,10 @@ def test_unjudged_task_projection_accepts_only_unjudged_failures(override):
         pytest.param(
             {"failure_kind": "gate_created_paths_unbindable", "rc": 2},
             id="preflight-gate-created-paths-unbindable",
+        ),
+        pytest.param(
+            {"failure_kind": "gate_rewritten_paths_unbindable", "rc": 2},
+            id="preflight-gate-rewritten-paths-unbindable",
         ),
         pytest.param(
             {

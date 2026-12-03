@@ -205,7 +205,10 @@ continues the run, retries, or lands anything:
   it) and `inconclusive_workspace_mismatch` (the candidate was absent from
   the workspace). A gate that changed source or Git state or wrote outside
   the transaction scope ends with one of these two statuses whether or not
-  it could run. Any other failed breach child keeps `breach_failed` as well
+  it could run. A rewrite of a tracked path the entry check recorded, with
+  the same bytes or symlink target, kind, permission bits, xattrs and a
+  single link, is not a write outside the scope (see
+  [deepswe.md](deepswe.md)). Any other failed breach child keeps `breach_failed` as well
   (`breach_reject` for `reject`); `outcome.json` classifies both as
   `permanent_failure`. A benchmark Rust tier, one with an authoring
   container, also ends `breach_inconclusive`, before
@@ -257,7 +260,9 @@ continues the run, retries, or lands anything:
 A cancelled implementer ends the tier `cancelled` (`outcome.json` class
 `cancelled`) when the slice transaction was restored and the cancelled call
 wrote nothing outside the slice scope; otherwise the tier reports
-`slice_failed`. Later slices are not attempted. All four statuses apply when
+`slice_failed`. A same-content rewrite of a tracked path the entry check
+recorded, which the slice journal accepts, does not count as a write outside
+the slice scope. Later slices are not attempted. All four statuses apply when
 accounting is complete: unknown usage on the failed call ends the tier
 `incomplete_accounting` first, and spend over the budget ends it
 `budget_exhausted`.
