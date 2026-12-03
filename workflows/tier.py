@@ -7712,6 +7712,33 @@ def _run_tier_locked_body(
                     error_kind=type(exc).__name__,
                     error_message=str(exc)[:2000],
                 )
+        # The tracked paths the task's entry check saw its own gate rewrite
+        # with identical content.  Validated once, before any journal of this
+        # run begins, and handed to every journal the tier begins; a journal
+        # under a live parent on the same checkout takes its parent's record
+        # instead, so no child can widen it.
+        try:
+            recorded_tracked_rewrites = (
+                _mutation_journal.recorded_tracked_rewrites_from_metadata(
+                    extra_parameters.get("deepswe_metadata")
+                    if isinstance(extra_parameters, dict)
+                    else None
+                )
+            )
+        except ValueError as exc:
+            summary["setup_stage"] = "gate_rewrite_record"
+            return _finalize_tier_failure(
+                handle,
+                run_dir,
+                summary,
+                corpus,
+                spec,
+                STATUS_SETUP_ERROR,
+                return_code=2,
+                costs=costs,
+                error_kind=type(exc).__name__,
+                error_message=str(exc)[:2000],
+            )
         cur_spec = spec
         cur_spec_digest = spec_digest
         initial_implementation_refs = tuple(spec.implementation_refs)
@@ -8168,6 +8195,7 @@ def _run_tier_locked_body(
                 sequence=journal_sequence,
                 spec=cur_spec,
                 parent_transaction_id=parent_transaction_id,
+                _recorded_tracked_rewrites=recorded_tracked_rewrites,
             )
             _register_writer_epoch_journal(journal)
             all_phase1_journals.append(journal)
@@ -12428,6 +12456,7 @@ def _run_tier_locked_body(
                     scope=post_breach_scope,
                     sequence=journal_sequence,
                     spec=cur_spec,
+                    _recorded_tracked_rewrites=recorded_tracked_rewrites,
                     parent_transaction_id=(
                         deferred_journal.transaction_id
                         if (
@@ -12465,6 +12494,7 @@ def _run_tier_locked_body(
                         scope=unowned_breach_tests,
                         sequence=journal_sequence,
                         spec=cur_spec,
+                        _recorded_tracked_rewrites=recorded_tracked_rewrites,
                         parent_transaction_id=(
                             post_breach_journal.transaction_id
                             if post_breach_journal is not None else None
@@ -13663,6 +13693,7 @@ def _run_tier_locked_body(
                             scope=post_breach_scope,
                             sequence=journal_sequence,
                             spec=cur_spec,
+                            _recorded_tracked_rewrites=recorded_tracked_rewrites,
                             parent_transaction_id=(
                                 deferred_journal.transaction_id
                                 if (
@@ -15100,6 +15131,7 @@ def _run_tier_locked_body(
                         scope=post_breach_scope,
                         sequence=journal_sequence,
                         spec=cur_spec,
+                        _recorded_tracked_rewrites=recorded_tracked_rewrites,
                     )
                 )
                 _register_writer_epoch_journal(post_breach_journal)
@@ -15422,6 +15454,7 @@ def _run_tier_locked_body(
                     scope=clean_final_scope,
                     sequence=journal_sequence,
                     spec=cur_spec,
+                    _recorded_tracked_rewrites=recorded_tracked_rewrites,
                 )
             )
             _register_writer_epoch_journal(clean_final_gate_journal)
@@ -15614,6 +15647,7 @@ def _run_tier_locked_body(
                     scope=post_breach_scope,
                     sequence=journal_sequence,
                     spec=cur_spec,
+                    _recorded_tracked_rewrites=recorded_tracked_rewrites,
                     parent_transaction_id=(
                         breach_test_journal.transaction_id
                         if (
@@ -15980,6 +16014,7 @@ def _run_tier_locked_body(
                         scope=post_breach_scope,
                         sequence=journal_sequence,
                         spec=cur_spec,
+                        _recorded_tracked_rewrites=recorded_tracked_rewrites,
                         parent_transaction_id=(
                             post_breach_journal.transaction_id
                             if post_breach_journal is not None else None

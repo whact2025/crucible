@@ -75,11 +75,16 @@ created are recorded where a later slice gate would charge them to its slice:
 an untracked file Git does not ignore, and a new directory that Git does not
 ignore or that is ignored below a directory the checkout already had. A new
 top-level directory Git ignores as a whole, such as a cache that ignores
-itself, and an ignored file are not recorded; a slice gate accepts them. Two
-effects of that run are restored without being recorded, and fail a slice
-whose gate repeats them: a path added below a directory that was already
-untracked in the checkout, even an empty one, and a changed or deleted file
-the checkout already had, tracked or untracked. The
+itself, and an ignored file are not recorded; a slice gate accepts them. A
+tracked file or symlink that run rewrote with identical bytes (or symlink
+target), kind, permission bits, xattrs and a single link is recorded too, and
+every later gate accepts such a rewrite of a recorded path after checking its
+content against its own baseline; an externally filtered path and a
+`.gitattributes` file are never recorded. Two effects of that run are
+restored without being recorded, and fail a slice whose gate repeats them: a
+path added below a directory that was already untracked in the checkout, even
+an empty one, and a changed, deleted, re-moded or hard-linked file the
+checkout already had, tracked or untracked. The
 task summary lists the candidate's record in
 `dev_verify_preflight.gate_created_paths` (at most 256 of
 `gate_created_path_count` paths). When `gate_created_paths_bound` is true,
@@ -90,8 +95,23 @@ name that is not a canonical UTF-8 path) is listed unbound, and the task stops
 at the preflight before any model call: status `setup_failed`, `failure_phase`
 `dev_verify_preflight`, `failure_kind` `gate_created_paths_unbindable`. The
 cause is deterministic for the task, so a later run of the task repeats the
-preflight and stops again. Any other path a gate run leaves outside the
-slice's scope still fails the slice.
+preflight and stops again. The same-content rewrites are listed in
+`dev_verify_preflight.gate_rewritten_paths` (at most 256 of
+`gate_rewritten_path_count` paths; the three fields appear only when the
+candidate's record is not empty). Within the limits below every listed path
+passed the content check; over them, the listing names every path whose
+metadata alone qualified, unhashed, and the task stops. When
+`gate_rewritten_paths_bound` is true, the record is bound into the task's
+tier parameters, and the journals a later tier begins on the task's checkout
+for its slices, gates, retries and adversarial phase hold it; the guards it
+begins on other checkouts (initialized Git links, linked worktrees) and the
+writer-frontier landing journals hold none. A record of more
+than 256 paths, more than 16,384 bytes of names, more than 16 MiB of file
+bytes, or a name that is not a canonical UTF-8 path stops the task the same
+way with `failure_kind` `gate_rewritten_paths_unbindable`. Any other path a
+gate run leaves outside the slice's scope, and a recorded path whose bytes,
+target, kind, mode, xattrs or link count differ from the baseline, still
+fails the slice.
 
 With the adversarial phase on, the tier's breach admission runs once more
 after the preflight and before Architect, with the parameters and checkout
@@ -220,8 +240,9 @@ transient. `tasks_by_status` lists every task status.
 The headline is `tasks_resolved` over `headline_denominator`: `tasks_selected`
 less `tasks_setup_refused`, the typed refusals raised before Architect started,
 which `setup_refusals` lists: status `setup_failed` with `failure_kind`
-`unsafe_breach_runner_parameters` (breach admission) or
-`gate_created_paths_unbindable` (preflight). A gate or toolchain that could not
+`unsafe_breach_runner_parameters` (breach admission),
+`gate_created_paths_unbindable` or `gate_rewritten_paths_unbindable`
+(preflight). A gate or toolchain that could not
 run or failed is not a refusal. Every other selected task stays in the
 denominator, and each one that is not resolved counts as not resolved:
 unresolved, ungraded, lease-busy, unrecorded and not-started tasks alike. The

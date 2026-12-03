@@ -1139,6 +1139,34 @@ def _gate_created_paths_summary(
     }
 
 
+def _gate_rewritten_paths_summary(
+    restorations: list[DevelopmentPreflightRestorationReceipt],
+) -> tuple[tuple[str, ...], int, dict[str, object]]:
+    """Return the candidate's same-content rewrites, their bytes and summary.
+
+    The summary is bounded and JSON-safe like the created-path summary and
+    names paths only, never content; ``gate_rewritten_path_count`` is the
+    full count.
+    """
+
+    from crucible.workflows import _mutation_journal  # noqa: PLC0415
+
+    # The candidate checkout is the first workspace of a receipt.
+    candidate = restorations[-1].workspaces[0] if restorations else None
+    paths = candidate.gate_rewritten_paths if candidate is not None else ()
+    file_bytes = (
+        candidate.gate_rewritten_file_bytes if candidate is not None else 0
+    )
+    return paths, file_bytes, {
+        "gate_rewritten_paths": [
+            path.encode("utf-8", "backslashreplace").decode("utf-8")
+            for path in paths[: _mutation_journal.MAX_RECORDED_TRACKED_REWRITES]
+        ],
+        "gate_rewritten_path_count": len(paths),
+        "gate_rewritten_paths_bound": False,
+    }
+
+
 def _clean_infrastructure_provenance_from_runner(
     runner: Any,
 ) -> dict[str, object] | None:
@@ -3715,6 +3743,11 @@ def _run_task_cascade(
         gate_created_paths, gate_created_summary = _gate_created_paths_summary(
             preflight_restorations
         )
+        (
+            gate_rewritten_paths,
+            gate_rewritten_file_bytes,
+            gate_rewritten_summary,
+        ) = _gate_rewritten_paths_summary(preflight_restorations)
         summary["dev_verify_preflight"] = {
             "classification": preflight.classification,
             "returncode": (
@@ -3731,6 +3764,8 @@ def _run_task_cascade(
                 clean_infrastructure_provenance is not None
             ),
             **gate_created_summary,
+            # Without a record the summary keeps its earlier fields exactly.
+            **(gate_rewritten_summary if gate_rewritten_paths else {}),
         }
         if (
             not preflight.classification.startswith("success")
@@ -3830,6 +3865,65 @@ def _run_task_cascade(
             architect_parameters["deepswe_metadata"] = architect_metadata
             kwargs["extra_parameters"] = architect_parameters
             summary["dev_verify_preflight"]["gate_created_paths_bound"] = True
+        if gate_rewritten_paths:
+            from crucible.workflows import _mutation_journal  # noqa: PLC0415
+
+            # Bound, every journal a later tier begins on this checkout for
+            # its slices, gates, retries and Breach accepts a rewrite of
+            # exactly these tracked paths whose kind, link count, mode, xattrs
+            # and content still equal its own baseline; guards on other
+            # checkouts and the writer-frontier landing journals hold no
+            # record.  A record that
+            # cannot be bound exactly stops the task here, like the
+            # created-path record: before the Architect operation id is
+            # recorded and before any provider invocation.
+            gate_rewritten_evidence = (
+                _mutation_journal.gate_rewritten_paths_evidence(
+                    gate_rewritten_paths,
+                    file_bytes=gate_rewritten_file_bytes,
+                )
+            )
+            if gate_rewritten_evidence is None:
+                summary.update({
+                    "rc": 2,
+                    "cascade_status": "failed",
+                    "authoring_status": "failed",
+                    "status": "setup_failed",
+                    "failure_phase": "dev_verify_preflight",
+                    "failure_kind": "gate_rewritten_paths_unbindable",
+                    "error": (
+                        "clean development-verifier preflight recorded "
+                        f"{len(gate_rewritten_paths)} tracked path(s) its gate "
+                        "run rewrote with unchanged metadata (and, within the "
+                        "limits, identical content) that cannot be "
+                        "bound exactly before provider invocation; a bound "
+                        "record holds at most "
+                        f"{_mutation_journal.MAX_RECORDED_TRACKED_REWRITES} "
+                        "paths, "
+                        f"{_mutation_journal.MAX_RECORDED_TRACKED_REWRITE_NAME_BYTES} "
+                        "bytes of canonical UTF-8 names and "
+                        f"{_mutation_journal.MAX_RECORDED_TRACKED_REWRITE_BYTES} "
+                        "bytes of file content"
+                    ),
+                })
+                logger.warning(
+                    "deepswe: task %s development-verifier preflight "
+                    "listed %d rewritten tracked path(s) that cannot "
+                    "be bound exactly; skipping Architect",
+                    inst.task_id,
+                    len(gate_rewritten_paths),
+                )
+                return summary
+            architect_parameters = dict(kwargs["extra_parameters"])
+            architect_metadata = dict(
+                architect_parameters["deepswe_metadata"]
+            )
+            architect_metadata[
+                _mutation_journal.GATE_REWRITTEN_PATHS_KEY
+            ] = gate_rewritten_evidence
+            architect_parameters["deepswe_metadata"] = architect_metadata
+            kwargs["extra_parameters"] = architect_parameters
+            summary["dev_verify_preflight"]["gate_rewritten_paths_bound"] = True
         from crucible.workflows import breach as breach_workflow  # noqa: PLC0415
 
         clean_parser_kind = _clean_parser_kind_from_runner(preflight_runner)
@@ -4899,6 +4993,7 @@ _HIDDEN_VERIFIER_FAILURE_STATUSES = frozenset({
 _TYPED_SETUP_REFUSALS = frozenset({
     ("breach_admission", "unsafe_breach_runner_parameters"),
     ("dev_verify_preflight", "gate_created_paths_unbindable"),
+    ("dev_verify_preflight", "gate_rewritten_paths_unbindable"),
 })
 
 

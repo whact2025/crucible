@@ -51,6 +51,10 @@ _WORKSPACE_RESTORATION_KEYS = frozenset({
     "journal_cleanup_pending",
     "gate_created_paths",
 })
+_GATE_REWRITTEN_RESTORATION_KEYS = (
+    "gate_rewritten_paths",
+    "gate_rewritten_file_bytes",
+)
 _SPLIT_NAMESPACE_KEYS = frozenset({
     "relative",
     "namespace",
@@ -146,11 +150,22 @@ class DevelopmentPreflightWorkspaceRestoration:
     new top-level directory whose whole content Git ignores, and an ignored
     file, are not recorded: a slice gate accepts them.
 
+    ``gate_rewritten_paths`` names the tracked files and symlinks the gate
+    run rewrote in this checkout with identical bytes (or symlink target),
+    kind, permission bits, xattrs and a single link: sorted, unique, none in
+    an initialized Git link or among the created paths.  A slice gate accepts
+    such a rewrite of a recorded path after a content check, so the record
+    is kept rather than removed.  Over the record's limits the listing is not
+    hashed: it names every path whose metadata alone qualified, which may
+    include a changed file, so that binding refuses it.
+    ``gate_rewritten_file_bytes`` is the total size of the listed files
+    (symlinks count nothing), and is zero when nothing is listed.
+
     Two effects of a gate run are restored here without being recorded,
     although a slice gate charges them: a path added below a directory that
     was already untracked before the gate run (Git lists such a directory as
-    one root, however empty), and a changed or deleted file the checkout
-    already had, tracked or untracked.
+    one root, however empty), and a changed, deleted, re-moded or hard-linked
+    file the checkout already had, tracked or untracked.
     """
 
     label: str
@@ -163,6 +178,8 @@ class DevelopmentPreflightWorkspaceRestoration:
     journal_transaction_id: str
     journal_family: tuple[tuple[str, str | None], ...]
     gate_created_paths: tuple[str, ...]
+    gate_rewritten_paths: tuple[str, ...] = ()
+    gate_rewritten_file_bytes: int = 0
 
     def __post_init__(self) -> None:
         if type(self) is not DevelopmentPreflightWorkspaceRestoration:
@@ -300,6 +317,43 @@ class DevelopmentPreflightWorkspaceRestoration:
                     "development preflight gate-created path existed before "
                     "the gate run"
                 )
+        if type(self.gate_rewritten_paths) is not tuple:
+            raise ValueError("development preflight gate-rewritten paths are invalid")
+        for rewritten in self.gate_rewritten_paths:
+            _exact_relative_path(rewritten, field="gate-rewritten path")
+        if tuple(sorted(set(self.gate_rewritten_paths))) != (
+            self.gate_rewritten_paths
+        ):
+            raise ValueError(
+                "development preflight gate-rewritten paths are not canonical"
+            )
+        for rewritten in self.gate_rewritten_paths:
+            if any(
+                rewritten == gitlink_path
+                or rewritten.startswith(gitlink_path + "/")
+                for gitlink_path in gitlink_paths
+            ):
+                raise ValueError(
+                    "development preflight gate-rewritten path lies in an "
+                    "initialized Git link"
+                )
+        if gate_created.intersection(self.gate_rewritten_paths):
+            # A path the run created did not exist before it, so it cannot
+            # also be one it rewrote.
+            raise ValueError(
+                "development preflight gate-rewritten path was also created"
+            )
+        if (
+            type(self.gate_rewritten_file_bytes) is not int
+            or self.gate_rewritten_file_bytes < 0
+            or (
+                not self.gate_rewritten_paths
+                and self.gate_rewritten_file_bytes != 0
+            )
+        ):
+            raise ValueError(
+                "development preflight gate-rewritten file bytes are invalid"
+            )
         identities = [
             (self.workspace_device, self.workspace_inode),
             *(
@@ -419,7 +473,13 @@ class DevelopmentPreflightWorkspaceRestoration:
         if cls is not DevelopmentPreflightWorkspaceRestoration:
             raise ValueError("development preflight workspace subclasses are invalid")
         record = _exact_dict(payload, field="workspace restoration")
-        if set(record) != _WORKSPACE_RESTORATION_KEYS:
+        # The rewrite record is carried only when non-empty, so a checkout
+        # without one keeps the earlier payload byte for byte.
+        optional_keys = set(record) - _WORKSPACE_RESTORATION_KEYS
+        if not _WORKSPACE_RESTORATION_KEYS.issubset(record) or optional_keys not in (
+            set(),
+            set(_GATE_REWRITTEN_RESTORATION_KEYS),
+        ):
             raise ValueError("development preflight workspace fields are invalid")
         if type(record["journal_state"]) is not str or record["journal_state"] != (
             "rolled_back"
@@ -521,6 +581,25 @@ class DevelopmentPreflightWorkspaceRestoration:
                 field="gate-created paths",
             )
         )
+        gate_rewritten_paths: tuple[str, ...] = ()
+        gate_rewritten_file_bytes = 0
+        if "gate_rewritten_paths" in record:
+            gate_rewritten_paths = tuple(
+                _exact_relative_path(item, field="gate-rewritten path")
+                for item in _exact_list(
+                    record["gate_rewritten_paths"],
+                    field="gate-rewritten paths",
+                )
+            )
+            if not gate_rewritten_paths:
+                # An empty record is carried by omitting both keys.
+                raise ValueError(
+                    "development preflight gate-rewritten paths are not canonical"
+                )
+            gate_rewritten_file_bytes = _exact_nonnegative_int(
+                record["gate_rewritten_file_bytes"],
+                field="gate-rewritten file bytes",
+            )
 
         result = DevelopmentPreflightWorkspaceRestoration(
             label=cast(str, record["label"]),
@@ -539,13 +618,15 @@ class DevelopmentPreflightWorkspaceRestoration:
             journal_transaction_id=cast(str, record["journal_transaction_id"]),
             journal_family=tuple(journal_family),
             gate_created_paths=gate_created_paths,
+            gate_rewritten_paths=gate_rewritten_paths,
+            gate_rewritten_file_bytes=gate_rewritten_file_bytes,
         )
         if result.to_payload() != record:
             raise ValueError("development preflight workspace payload is not canonical")
         return result
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "label": self.label,
             "workspace": self.workspace,
             "workspace_device": self.workspace_device,
@@ -588,6 +669,10 @@ class DevelopmentPreflightWorkspaceRestoration:
             "journal_cleanup_pending": False,
             "gate_created_paths": list(self.gate_created_paths),
         }
+        if self.gate_rewritten_paths:
+            payload["gate_rewritten_paths"] = list(self.gate_rewritten_paths)
+            payload["gate_rewritten_file_bytes"] = self.gate_rewritten_file_bytes
+        return payload
 
 
 @dataclass(frozen=True)
@@ -1183,6 +1268,11 @@ def run_development_verifier_preflight(
     # the checkouts are listed only when a caller consumes that receipt.
     residue_before: dict[str, _PreflightGateResidue] = {}
     gate_created: dict[str, tuple[str, ...]] = {}
+    # Tracked files and symlinks the gate run rewrote with identical content,
+    # listed against the journal's clean baseline before the rollback.
+    gate_rewritten: dict[str, tuple[str, ...]] = {}
+    gate_rewritten_bytes: dict[str, int] = {}
+    created_listing_failed = rewrite_listing_failed = False
     record_errors: list[BaseException] = []
     preflight_ready = False
     with ExitStack() as locks:
@@ -1321,6 +1411,16 @@ def run_development_verifier_preflight(
                         )
                     except BaseException as exc:
                         record_errors.append(exc)
+                        created_listing_failed = True
+                    try:
+                        (
+                            gate_rewritten[label],
+                            gate_rewritten_bytes[label],
+                            _unrecorded,
+                        ) = journal.same_content_tracked_rewrites()
+                    except BaseException as exc:
+                        record_errors.append(exc)
+                        rewrite_listing_failed = True
                 try:
                     workspace_metadata = workspace.lstat()
                     if (
@@ -1546,10 +1646,19 @@ def run_development_verifier_preflight(
             if restoration_callback is not None and preflight_ready:
                 try:
                     if record_errors:
+                        # Name the record that could not be listed; a
+                        # created-path failure alone keeps its earlier text.
+                        listed = (
+                            "created or rewrote"
+                            if created_listing_failed and rewrite_listing_failed
+                            else "rewrote"
+                            if rewrite_listing_failed
+                            else "created"
+                        )
                         raise _mutation_journal.MutationJournalError(
                             "development-verifier preflight restored both "
                             "writable checkouts but could not list the paths "
-                            "its gate run created"
+                            f"its gate run {listed}"
                         ) from record_errors[0]
                     restored = []
                     for (
@@ -1611,6 +1720,10 @@ def run_development_verifier_preflight(
                                     )
                                 ),
                                 gate_created_paths=gate_created[label],
+                                gate_rewritten_paths=gate_rewritten[label],
+                                gate_rewritten_file_bytes=(
+                                    gate_rewritten_bytes[label]
+                                ),
                             )
                         )
                     by_label = {item.label: item for item in restored}

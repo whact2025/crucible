@@ -13,6 +13,7 @@ review, pre/post execution ledger, and exact rollback semantics.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -16440,3 +16441,228 @@ def test_lib0_dismissed_attack_export_is_stripped():
     assert "testBreachArrayRace" not in stripped
     assert "export async function testBreachKeep (tc) {" in stripped
     assert stripped.startswith("import * as t from 'lib0/testing'")
+
+
+# ----------------------------------------------------------------------
+# Recorded same-content rewrites through a live parent journal
+# ----------------------------------------------------------------------
+
+
+_RECORDED_FIXTURE = "data/fixture.txt"
+
+
+def _setup_recorded_fixture_corpus(tmp_path: Path) -> tuple[Corpus, Path]:
+    """The breach corpus over a checkout that also tracks one fixture."""
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "data").mkdir()
+    (tmp_path / _RECORDED_FIXTURE).write_bytes(b"fixture baseline\n")
+    subprocess.run(["git", "add", "data"], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Breach Tests",
+            "-c",
+            "user.email=t",
+            "commit",
+            "-qm",
+            "fixtures",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    return _setup_corpus(tmp_path)
+
+
+def _recorded_parent(tmp_path: Path, corpus, *, recorded: bool):
+    from crucible.workflows._mutation_journal import MutationTransaction
+
+    return MutationTransaction.begin(
+        cwd=tmp_path,
+        journal_root=tmp_path.parent / f"{tmp_path.name}-parent-mutations",
+        slice_id="parent",
+        scope=("file", "tests/test_breach.py"),
+        sequence=1,
+        spec=corpus.latest_spec(),
+        _recorded_tracked_rewrites=(_RECORDED_FIXTURE,) if recorded else (),
+    )
+
+
+def _rewriting_gate(monkeypatch, tmp_path: Path, payload: bytes | None, outcome):
+    """Patch every Breach gate to rewrite the fixture, then return ``outcome``."""
+
+    from crucible.workflows import breach as breach_mod
+
+    gate_calls: list[str] = []
+
+    def _gate(*_args, **kwargs):
+        gate_calls.append(kwargs["slice_id"])
+        fixture = tmp_path / _RECORDED_FIXTURE
+        stage = fixture.with_name(".fixture.txt.stage")
+        stage.write_bytes(
+            fixture.read_bytes() if payload is None else payload
+        )
+        os.replace(stage, fixture)
+        return outcome()
+
+    monkeypatch.setattr(
+        breach_mod._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(_gate),
+    )
+    return gate_calls
+
+
+def _successful_breach_gate():
+    from crucible.workflows._build_verify import BuildVerifyOutcome
+
+    return BuildVerifyOutcome("success", build=None, verify=_runner_result())
+
+
+def test_guarded_gate_accepts_a_recorded_rewrite_and_commits(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The shipping gate's checkpoint and the late checks of the Breach
+    transaction take the record from the tier's live parent journal."""
+
+    from crucible.workflows import breach as breach_mod
+    from crucible.workflows import _mutation_journal as journals
+
+    corpus, diff = _setup_recorded_fixture_corpus(tmp_path)
+    _patch_backend(monkeypatch, ScriptedBackend([_breaker_clean()]))
+    gate_calls = _rewriting_gate(
+        monkeypatch,
+        tmp_path,
+        None,
+        _successful_breach_gate,
+    )
+    begin = journals.WorkspaceMutationJournal.begin
+    records: list[tuple[str, frozenset[str]]] = []
+
+    def _spy(*args, **kwargs):
+        journal = begin(*args, **kwargs)
+        records.append(
+            (journal.slice_id, journal._recorded_tracked_rewrite_set())
+        )
+        return journal
+
+    monkeypatch.chdir(tmp_path)
+    parent = _recorded_parent(tmp_path, corpus, recorded=True)
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "begin",
+        staticmethod(_spy),
+    )
+    try:
+        assert breach_mod.main([
+            "--spec", str(corpus.spec_dir),
+            "--diff", str(diff),
+            "--max-rounds", "1",
+            "--parent-mutation-transaction-id", parent.transaction_id,
+        ]) == 0
+        run_dir = sorted((corpus.spec_dir / "runs").glob("*breach*"))[-1]
+        summary = json.loads((run_dir / "summary.json").read_text())
+        assert summary["status"] == "no_attacks"
+        assert gate_calls
+        # The transaction and every gate checkpoint inherited the record.
+        assert records
+        assert {record for _slice_id, record in records} == {
+            frozenset({_RECORDED_FIXTURE})
+        }
+        assert parent.active
+        assert (tmp_path / _RECORDED_FIXTURE).read_bytes() == (
+            b"fixture baseline\n"
+        )
+        assert (tmp_path / "file").read_text(encoding="utf-8") == "new\n"
+    finally:
+        if parent.active:
+            assert parent.restore()
+
+
+def test_breach_without_a_recorded_parent_refuses_as_today(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+):
+    from crucible.workflows import breach as breach_mod
+
+    caplog.set_level(logging.ERROR)
+    corpus, diff = _setup_recorded_fixture_corpus(tmp_path)
+    _patch_backend(monkeypatch, ScriptedBackend([_breaker_clean()]))
+    gate_calls = _rewriting_gate(
+        monkeypatch,
+        tmp_path,
+        None,
+        _successful_breach_gate,
+    )
+    monkeypatch.chdir(tmp_path)
+    parent = _recorded_parent(tmp_path, corpus, recorded=False)
+    try:
+        rc = breach_mod.main([
+            "--spec", str(corpus.spec_dir),
+            "--diff", str(diff),
+            "--max-rounds", "1",
+            "--parent-mutation-transaction-id", parent.transaction_id,
+        ])
+        run_dir = sorted((corpus.spec_dir / "runs").glob("*breach*"))[-1]
+        summary = json.loads((run_dir / "summary.json").read_text())
+        # The shipping gate's checkpoint holds no record, so the same-bytes
+        # rewrite is a scope escape there, as it is without this rule.
+        assert gate_calls == ["breach_final_shipping"]
+        assert rc == 3
+        assert summary["status"] == "inconclusive_post_strip_verify"
+        assert f"scope escapes: [{_RECORDED_FIXTURE!r}]" in caplog.text
+        assert (tmp_path / _RECORDED_FIXTURE).read_bytes() == (
+            b"fixture baseline\n"
+        )
+    finally:
+        if parent.active:
+            assert parent.restore()
+
+
+def test_guarded_gate_refuses_a_recorded_path_with_changed_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import breach as breach_mod
+
+    corpus, diff = _setup_recorded_fixture_corpus(tmp_path)
+    scripted = ScriptedBackend(
+        [
+            _breaker_with_attacks("race_a"),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_reject(),
+        ],
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+    gate_calls = _rewriting_gate(
+        monkeypatch,
+        tmp_path,
+        b"fixture changed!\n",
+        _unavailable_round_gate,
+    )
+    monkeypatch.chdir(tmp_path)
+    parent = _recorded_parent(tmp_path, corpus, recorded=True)
+    try:
+        assert breach_mod.main([
+            "--spec", str(corpus.spec_dir),
+            "--diff", str(diff),
+            "--max-rounds", "1",
+            "--parent-mutation-transaction-id", parent.transaction_id,
+        ]) == 3
+        assert gate_calls == ["breach_r0_pre_fix"]
+        run_dir = sorted((corpus.spec_dir / "runs").glob("*breach*"))[-1]
+        summary = json.loads((run_dir / "summary.json").read_text())
+        # The record forgives identical content only.
+        assert summary["status"] == "inconclusive_workspace_mismatch"
+        assert (tmp_path / _RECORDED_FIXTURE).read_bytes() == (
+            b"fixture baseline\n"
+        )
+        assert (tmp_path / "file").read_text(encoding="utf-8") == "new\n"
+    finally:
+        if parent.active:
+            assert parent.restore()
