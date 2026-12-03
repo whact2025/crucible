@@ -2940,6 +2940,7 @@ def _final_binding_runner_parameters(
     breach_test_file: str | None = None,
     breach_attack_ids: tuple[str, ...] = (),
     tier=None,
+    proven_rust_crate: str | None = None,
 ) -> dict | None:
     """Seal final-gate selection and optional exact breach observations."""
 
@@ -2947,8 +2948,20 @@ def _final_binding_runner_parameters(
     trusted = False
     if breach_executed and breach_language == "rust":
         selection = _tier_rust_selection(spec, tier, extra_parameters)
+        crate = selection.crate
+        if (
+            crate is None
+            and _authoring_container_id(extra_parameters) is not None
+        ):
+            # Sealing drops the task's own gate command; when the Spec
+            # names no crate, without the package the tier's crate proof
+            # returned, the gate would build the whole workspace.
+            # The adversarial phase's own gates run with this package.
+            # A Spec crate already equals it; a native tier keeps its
+            # Spec-bound selection.
+            crate = proven_rust_crate
         sealed_selection = breach_workflow._RustRunnerSelection(
-            crate=selection.crate,
+            crate=crate,
             features=selection.features,
             test_args=breach_workflow.safe_breach_cargo_test_args(
                 selection.test_args
@@ -8037,6 +8050,7 @@ def _run_tier_locked_body(
         post_breach_journal = None
         breach_test_journal = None
         breach_test_relative: str | None = None
+        proven_rust_crate: str | None = None
         post_breach_scope: tuple[str, ...] = ()
         pre_breach_diff: bytes | None = None
         pre_breach_diff_sha256: str | None = None
@@ -12152,7 +12166,8 @@ def _run_tier_locked_body(
                     ),
                 )
                 if breach_language == "rust":
-                    breach_workflow._resolve_rust_breach_crate(
+                    # Kept for the final binding's sealed Rust selection.
+                    proven_rust_crate = breach_workflow._resolve_rust_breach_crate(
                         cwd=cwd,
                         diff_files=breach_diff_files,
                         test_file=predicted_breach_test,
@@ -15402,6 +15417,7 @@ def _run_tier_locked_body(
                 breach_language=breach_language,
                 breach_executed=breach_test_relative is not None,
                 tier=tier,
+                proven_rust_crate=proven_rust_crate,
                 breach_test_file=breach_test_relative,
                 breach_attack_ids=(
                     admitted_breach_attack_ids
@@ -15885,6 +15901,7 @@ def _run_tier_locked_body(
                         breach_language=breach_language,
                         breach_executed=breach_test_relative is not None,
                         tier=tier,
+                        proven_rust_crate=proven_rust_crate,
                     ),
                     gate=bv_gate,
                     writer_epoch_members=_writer_epoch_family(

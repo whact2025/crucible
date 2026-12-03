@@ -215,7 +215,11 @@ continues the run, retries, or lands anything:
   locked workspace, or the `cargo metadata` query fails or times out. Then
   `phase_3_breach` is `{status: not_started, reason: crate_unprovable,
   message}`, the message carries the exact refusal, and the slices' bytes
-  stay in the checkout. A refusal of the package's test target, of the
+  stay in the checkout. When the proof succeeds and the Spec names no
+  crate, the tier's final and shipping gates after the adversarial phase
+  run with `-p` and the proven package, the scope of the breach child's own
+  gates, so no tier gate after that phase rebuilds the package's workspace
+  dependents. A refusal of the package's test target, of the
   Spec's `crate` or of an operator's `--breach-tests` path is not that proof
   and still raises out of the tier; so does the crate proof's own refusal in
   a tier without an authoring container. A DeepSWE JavaScript tier whose
