@@ -280,6 +280,23 @@ _REVIEW_CUMULATIVE_OUTPUT_TOKENS = (
 # role. The single-call mode reuses the token and wall caps for its one call.
 _IMPLEMENTER_ROLE_LIMITS = (12, 160_000, 10_800.0)
 
+# Development calls one plan unit can schedule. The ledger is shared by every
+# tier of a task, so above the compact bound each role's ceiling is this
+# allowance times the plan policy's largest tier (or slice) count. A gating
+# review runs the first pass, its feedback retries, and one tier.py
+# review-conflict reconciliation or pre-breach fallback pass (never both); the
+# advisory review runs only in the first pass and the retries.
+_GATING_REVIEW_PASSES_PER_TIER = 1 + DEEPSWE_REVIEW_POLICY.retry_budget + 1
+_ADVISORY_REVIEW_PASSES_PER_TIER = 1 + DEEPSWE_REVIEW_POLICY.retry_budget
+# breach.py's round loop: one Breaker review per round; three Judge-backend
+# reviews (attack authority, attack entailment, final Judge); and on the
+# Defender route the Test Author's first call, missing-file completion, repair
+# and missing-node completion, then the production Defender and its one
+# recovery shared by the empty and no-progress paths.
+_BREACH_BREAKER_REVIEWS_PER_ROUND = 1
+_BREACH_JUDGE_REVIEWS_PER_ROUND = 3
+_BREACH_DEFENDER_CALLS_PER_ROUND = 6
+
 # ``--single-call``: one implementer invocation per task, captured, replayed
 # and graded by the cascade's own code.
 SINGLE_CALL_MODE = "single_call"
@@ -345,6 +362,56 @@ def _single_call_development_budget_policy(
     )
 
 
+def _deepswe_development_role_limits(
+    task_budget_usd: float,
+) -> dict[str, tuple[int, int, float]]:
+    """Return each development role's task-wide calls, tokens and wall."""
+
+    compact = {
+        "implementer": _IMPLEMENTER_ROLE_LIMITS,
+        "impl_breaker": (10, 96_000, 7_200.0),
+        "breach_defender": (10, 128_000, 10_800.0),
+        "breach_judge": (10, 96_000, 7_200.0),
+        "diff_scope": (3, 32_000, 1_800.0),
+        "tier_completeness": (3, 32_000, 1_800.0),
+        "api_contract_fidelity": (3, 32_000, 1_800.0),
+        "review_conflict_authority": (3, 32_000, 1_800.0),
+    }
+    if uses_deepswe_compact_plan_policy(task_budget_usd):
+        return compact
+    # The figures above are kept as each unit's floor. The plan is not known
+    # before planning, so each call ceiling covers what the largest plan the
+    # policy accepts can schedule, and tokens and wall scale by the same unit
+    # count; the USD caps and protected tails stay the binding authority.
+    plan_policy = resolve_deepswe_plan_policy(task_budget_usd)
+    tiers = plan_policy.max_total_tiers
+    rounds = DEEPSWE_BREACH_POLICY.max_rounds
+    per_unit = {
+        "implementer": (
+            _IMPLEMENTER_ROLE_LIMITS[0], plan_policy.max_total_slices,
+        ),
+        "impl_breaker": (_BREACH_BREAKER_REVIEWS_PER_ROUND * rounds, tiers),
+        "breach_defender": (_BREACH_DEFENDER_CALLS_PER_ROUND * rounds, tiers),
+        "breach_judge": (_BREACH_JUDGE_REVIEWS_PER_ROUND * rounds, tiers),
+        "diff_scope": (_GATING_REVIEW_PASSES_PER_TIER, tiers),
+        "tier_completeness": (_GATING_REVIEW_PASSES_PER_TIER, tiers),
+        "api_contract_fidelity": (_ADVISORY_REVIEW_PASSES_PER_TIER, tiers),
+        "review_conflict_authority": (compact["review_conflict_authority"][0], tiers),
+    }
+    review_roles = {*DEEPSWE_REVIEW_POLICY.rubrics, "review_conflict_authority"}
+    limits: dict[str, tuple[int, int, float]] = {}
+    for role, (calls_now, tokens_now, wall_now) in compact.items():
+        unit_calls, units = per_unit[role]
+        calls = max(unit_calls, calls_now) * units
+        tokens = tokens_now * units
+        if role in review_roles:
+            # Like the planning reviews: a full-size response on every call
+            # must not exhaust tokens before calls.
+            tokens = max(tokens, calls * _KIMI_REVIEW_RESPONSE_MAX_TOKENS)
+        limits[role] = (calls, tokens, wall_now * units)
+    return limits
+
+
 def _deepswe_development_budget_policy(
     task_budget_usd: float,
     *,
@@ -407,16 +474,7 @@ def _deepswe_development_budget_policy(
             3_600.0 if planner_count > 1 else 1_800.0,
         ),
     }
-    development_roles = {
-        "implementer": _IMPLEMENTER_ROLE_LIMITS,
-        "impl_breaker": (10, 96_000, 7_200.0),
-        "breach_defender": (10, 128_000, 10_800.0),
-        "breach_judge": (10, 96_000, 7_200.0),
-        "diff_scope": (3, 32_000, 1_800.0),
-        "tier_completeness": (3, 32_000, 1_800.0),
-        "api_contract_fidelity": (3, 32_000, 1_800.0),
-        "review_conflict_authority": (3, 32_000, 1_800.0),
-    }
+    development_roles = _deepswe_development_role_limits(task_budget_usd)
     planning_cap = float(task_budget_usd) * BENCHMARK_PLANNING_BUDGET_SHARE
     development_reserve = float(task_budget_usd) * 0.50
     contingency = float(task_budget_usd) * 0.10
