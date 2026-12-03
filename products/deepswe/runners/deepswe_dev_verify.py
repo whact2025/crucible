@@ -61,8 +61,13 @@ Recognized ``parameters``:
 - ``role``: injected by ``_build_verify``; only ``"dev_verify"`` (or
   the unset default) is honored. Other roles are a routing bug.
 - ``declared_verification_surface``: workflow-owned, normalized slice paths.
-  Strong native test-path matches are executed candidate-only, one file at a
-  time, and each file must produce a strict non-vacuous result. The primary
+  Strong native test-path matches are executed one file at a time, each file
+  must produce a strict non-vacuous result, and it is compared with the
+  accepted predecessor's or the clean base's outcome for that file when one
+  exists. A Rust file matches only as ``tests/<name>.rs`` with no ``src``
+  directory above it; a ``tests/<name>.rs`` file below a ``src`` directory
+  is left to the full suite and reported as not selected, never as passed.
+  Other in-crate test files are neither selected nor reported. The primary
   suite and its clean-base cache identity remain unchanged.
 - ``crate`` / ``cargo_features`` / ``cargo_test_args``: sealed Rust breach
   selection. The bundled Rust command applies these to the in-container Cargo
@@ -957,6 +962,35 @@ def _parse_declared_probe_outcome(
     )
 
 
+def _is_rust_tests_dir_file(parsed: PurePosixPath) -> bool:
+    return (
+        len(parsed.parts) >= 2
+        and parsed.parts[-2] == "tests"
+        and parsed.suffix == ".rs"
+    )
+
+
+def _rust_test_modules_not_selected(raw_surface: object) -> tuple[str, ...]:
+    """Name the in-crate Rust test modules the selector leaves to the suite.
+
+    They are reported, never counted, so that a declared file the gate does
+    not probe is visible in its output rather than silently dropped.
+    """
+
+    if raw_surface is None:
+        return ()
+    paths = (
+        path
+        for item in parse_declared_verification_surface(raw_surface)
+        for path in (*item.files_in_scope, *item.creates_paths)
+    )
+    return tuple(dict.fromkeys(
+        path for path in paths
+        if _is_rust_tests_dir_file(PurePosixPath(path))
+        and not _is_declared_native_test_path(path, "rust")
+    ))
+
+
 def _is_declared_native_test_path(path: str, language: str) -> bool:
     """Recognize only strong, language-native test path conventions.
 
@@ -1002,10 +1036,12 @@ def _is_declared_native_test_path(path: str, language: str) -> bool:
             and (javascript_suffix or typescript_suffix)
         )
     if language == "rust":
+        # Only a ``tests/<name>.rs`` file outside any ``src`` tree can be a
+        # Cargo integration target, the one shape the probe runs; an in-crate
+        # test module has no target of its own and is left to the full suite.
         return (
-            len(parsed.parts) >= 2
-            and parsed.parts[-2] == "tests"
-            and parsed.suffix == ".rs"
+            _is_rust_tests_dir_file(parsed)
+            and "src" not in parsed.parts[:-2]
         )
     # Go's package runner cannot prove that one file, rather than a sibling,
     # contributed a non-vacuous test without a separate AST authority.  The
@@ -3182,6 +3218,16 @@ def _run_declared_test_probes(
         cumulative_test_files=test_files,
     )
     reference_entries: list[tuple[str, str, dict[str, object]]] = []
+    not_selected = [
+        f"path={path} status=not_selected "
+        "reason=an in-crate Rust test module is verified by the full suite only"
+        for path in (
+            _rust_test_modules_not_selected(
+                parameters.get(DECLARED_VERIFICATION_SURFACE_KEY)
+            )
+            if language == "rust" else ()
+        )
+    ]
     if not test_files:
         reference = accepted_verification_reference_payload(
             predecessor_surface=parameters[DECLARED_VERIFICATION_SURFACE_KEY],
@@ -3200,7 +3246,10 @@ def _run_declared_test_probes(
             "dev_verify_declared_test_baseline_cache_hits": 0.0,
             "dev_verify_declared_test_preexisting_failures": 0.0,
             "dev_verify_declared_test_accepted_files_compared": 0.0,
-        }, "", 0.0, reference
+        }, (
+            "\n".join(["[crucible declared-test verification]", *not_selected])
+            if not_selected else ""
+        ), 0.0, reference
 
     metadata = parameters.get("deepswe_metadata") or {}
     required = len(test_files)
@@ -3210,7 +3259,7 @@ def _run_declared_test_probes(
     accepted_compared = 0
     effective_rc = 0
     wall_seconds = 0.0
-    diagnostics = ["[crucible declared-test verification]"]
+    diagnostics = ["[crucible declared-test verification]", *not_selected]
     baseline_residue_errors: list[str] = []
     if baseline is not None:
         probe_error = _probe_clean_baseline_container(
