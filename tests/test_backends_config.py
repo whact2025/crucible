@@ -794,6 +794,120 @@ def test_openai_compatible_routes_accept_expected_served_model(
     assert routing.default.extra["expected_served_model"] == "served-model"
 
 
+def _schema_omission_doc(backend: str, value: object) -> dict:
+    return {
+        "default": {
+            "backend": backend,
+            "model": "model",
+            "extra": {"provider_schema_omit_keywords": value},
+        },
+    }
+
+
+@pytest.mark.parametrize("backend", ["local", "openai_compat"])
+def test_openai_compatible_routes_accept_schema_keyword_omissions(
+    tmp_path,
+    monkeypatch,
+    backend,
+):
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    path = tmp_path / f"{backend}-schema-omissions.yaml"
+    _write_yaml(path, _schema_omission_doc(backend, ["uniqueItems", "minLength"]))
+
+    routing = load_routing(config_path=path)
+    linted = lint_routing_config(path)
+    built = resolve_for_role("implementer", config_path=path)
+
+    assert routing.default.extra["provider_schema_omit_keywords"] == [
+        "uniqueItems",
+        "minLength",
+    ]
+    assert linted.default.extra == routing.default.extra
+    assert built._provider_schema_omissions == frozenset(
+        {"uniqueItems", "minLength"}
+    )
+
+
+def test_route_without_schema_keyword_omissions_builds_an_unchanged_backend(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    path = tmp_path / "no-omissions.yaml"
+    _write_yaml(
+        path,
+        {"default": {"backend": "openai_compat", "model": "model"}},
+    )
+
+    built = resolve_for_role("implementer", config_path=path)
+
+    assert built._provider_schema_omissions == frozenset()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [],
+        "uniqueItems",
+        {"uniqueItems": True},
+        ["type"],
+        ["properties"],
+        ["required"],
+        ["items"],
+        ["enum"],
+        ["const"],
+        ["anyOf"],
+        ["oneOf"],
+        ["allOf"],
+        ["$ref"],
+        ["$defs"],
+        ["additionalProperties"],
+        ["uniqueItems", "uniqueItems"],
+        ["unknownKeyword"],
+        [7],
+        [None],
+    ],
+)
+def test_schema_keyword_omissions_refuse_all_but_validation_keywords(
+    tmp_path,
+    monkeypatch,
+    value,
+):
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    path = tmp_path / "invalid-schema-omissions.yaml"
+    _write_yaml(path, _schema_omission_doc("openai_compat", value))
+
+    with pytest.raises(ValueError, match="provider_schema_omit_keywords"):
+        load_routing(config_path=path)
+    with pytest.raises(ValueError, match="provider_schema_omit_keywords"):
+        lint_routing_config(path)
+
+
+def test_schema_keyword_omissions_are_refused_on_other_backends(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
+    path = tmp_path / "codex-schema-omissions.yaml"
+    _write_yaml(path, _schema_omission_doc("codex", ["uniqueItems"]))
+
+    with pytest.raises(ValueError, match="unsupported 'codex' extra fields"):
+        load_routing(config_path=path)
+
+
+def test_schema_keyword_omissions_change_the_routing_identity(tmp_path):
+    plain = tmp_path / "plain.yaml"
+    omitting = tmp_path / "omitting.yaml"
+    _write_yaml(plain, {"default": {"backend": "openai_compat", "model": "model"}})
+    _write_yaml(omitting, _schema_omission_doc("openai_compat", ["uniqueItems"]))
+
+    left = lint_routing_config(plain)
+    right = lint_routing_config(omitting)
+
+    assert routing_fingerprint(left) != routing_fingerprint(right)
+    assert routing_source_fingerprint(left) != routing_source_fingerprint(right)
+
+
 @pytest.mark.parametrize(
     "credential_source",
     [None, "", "session", "claude-session", True],

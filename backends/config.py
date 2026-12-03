@@ -97,6 +97,7 @@ from .limits import (
     resolve_invocation_limits,
 )
 from .evidence import bind_result_evidence_admission
+from .openai_compat import validate_provider_schema_omissions
 from .roles import (
     role_feature_requirements,
     role_spec,
@@ -178,6 +179,7 @@ _ALLOWED_EXTRA_FIELDS = {
             "reasoning_effort",
             "max_tokens",
             "expected_served_model",
+            "provider_schema_omit_keywords",
             "timeout_seconds",
         }
     ),
@@ -186,6 +188,7 @@ _ALLOWED_EXTRA_FIELDS = {
             "reasoning_effort",
             "max_tokens",
             "expected_served_model",
+            "provider_schema_omit_keywords",
             "timeout_seconds",
         }
     ),
@@ -934,6 +937,13 @@ def _validate_routing(routing: BackendRouting) -> None:
             raise ValueError(
                 f"{name}.extra.expected_served_model must be an exact "
                 "non-empty string"
+            )
+        if "provider_schema_omit_keywords" in config.extra:
+            # Validation keywords only, from a fixed allowlist; the extra block
+            # is part of the routing fingerprint, so the setting is too.
+            validate_provider_schema_omissions(
+                config.extra["provider_schema_omit_keywords"],
+                field=f"{name}.extra.provider_schema_omit_keywords",
             )
         if config.backend in {"local", "openai_compat"}:
             timeout_seconds = config.extra.get("timeout_seconds")

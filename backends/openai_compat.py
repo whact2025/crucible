@@ -121,6 +121,136 @@ _DEFAULT_POLICY = BackendPolicy(
     on_max_turns="raise",
 )
 
+# A route may name JSON Schema keywords to leave out of the response schema
+# it SENDS (``extra.provider_schema_omit_keywords``), for a provider whose
+# constrained decoder refuses a request that carries one of them. Only
+# validation keywords qualify, and they are removed only where removal widens
+# what the provider's decoder admits: never under ``not`` (where removal
+# narrows) or ``if`` (where it changes which branch applies). The schema the
+# caller holds is untouched and the caller's own reply checks run unchanged,
+# so an omitted keyword is enforced only where those checks enforce it. A
+# structural keyword (type, properties, required, items, enum, const, the
+# combinators, $ref, $defs, additionalProperties, ...) can never be named.
+PROVIDER_SCHEMA_OMITTABLE_KEYWORDS = frozenset(
+    {
+        "exclusiveMaximum",
+        "exclusiveMinimum",
+        "format",
+        "maxItems",
+        "maxLength",
+        "maxProperties",
+        "maximum",
+        "minItems",
+        "minLength",
+        "minProperties",
+        "minimum",
+        "multipleOf",
+        "pattern",
+        "uniqueItems",
+    }
+)
+# The trace event that says a request's response schema left keywords out.
+PROVIDER_SCHEMA_OMISSION_EVENT_PREFIX = "provider_response_schema_omitted_keywords:"
+# Positions whose value is a subschema, a list of subschemas, or a map from a
+# name (data, never a keyword) to a subschema. Every other value, such as the
+# literals under enum, const, default or examples, is copied as data, and the
+# ``not`` and ``if`` subtrees are copied unchanged (see above).
+_SCHEMA_DIRECT_SUBSCHEMA_KEYS = (
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "items",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+_SCHEMA_SUBSCHEMA_ARRAY_KEYS = ("allOf", "anyOf", "oneOf", "prefixItems")
+_SCHEMA_NAMED_SUBSCHEMA_MAP_KEYS = (
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+)
+
+
+def validate_provider_schema_omissions(
+    value: object,
+    *,
+    field: str,
+) -> tuple[str, ...]:
+    """Return the validated keyword names a route leaves out, in given order."""
+
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError(
+            f"{field} must be a non-empty list of JSON Schema keyword names"
+        )
+    names: list[str] = []
+    for item in value:
+        if type(item) is not str or item not in PROVIDER_SCHEMA_OMITTABLE_KEYWORDS:
+            raise ValueError(
+                f"{field} names {item!r}; a route may leave out only the "
+                "validation keywords "
+                f"{sorted(PROVIDER_SCHEMA_OMITTABLE_KEYWORDS)}"
+            )
+        if item in names:
+            raise ValueError(f"{field} names {item!r} twice")
+        names.append(item)
+    return tuple(names)
+
+
+def _schema_without_keywords(
+    schema: Any,
+    keywords: frozenset[str],
+) -> tuple[Any, tuple[str, ...]]:
+    """Copy ``schema`` with ``keywords`` removed at every widening position.
+
+    Subschemas under ``not`` and ``if`` are copied unchanged, since removal
+    there would narrow the schema or change which branch applies. Only
+    keyword positions are touched: a property named like a keyword is
+    a name under ``properties`` and stays, and literal values (enum, const,
+    default, examples) are copied unchanged. The input is never mutated.
+    Returns the copy and the sorted names actually removed.
+    """
+
+    copied = deepcopy(schema)
+    removed: set[str] = set()
+
+    def strip(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        for keyword in keywords:
+            if keyword in node:
+                del node[keyword]
+                removed.add(keyword)
+        for key in _SCHEMA_DIRECT_SUBSCHEMA_KEYS:
+            child = node.get(key)
+            if isinstance(child, dict):
+                strip(child)
+            elif key == "items" and isinstance(child, list):
+                for item in child:
+                    strip(item)
+        for key in _SCHEMA_SUBSCHEMA_ARRAY_KEYS:
+            children = node.get(key)
+            if isinstance(children, list):
+                for item in children:
+                    strip(item)
+        for key in _SCHEMA_NAMED_SUBSCHEMA_MAP_KEYS:
+            children = node.get(key)
+            if isinstance(children, dict):
+                for item in children.values():
+                    strip(item)
+        dependencies = node.get("dependencies")
+        if isinstance(dependencies, dict):
+            for item in dependencies.values():
+                strip(item)
+
+    strip(copied)
+    return copied, tuple(sorted(removed))
+
 
 @dataclass(frozen=True)
 class _ForcedFinalOutcome:
@@ -519,6 +649,7 @@ class OpenAIBackend:
         reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         expected_served_model: str | None = None,
+        provider_schema_omit_keywords: list[str] | tuple[str, ...] | None = None,
         capability: str = "text",
         timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
@@ -559,6 +690,17 @@ class OpenAIBackend:
                 "non-empty string"
             )
         self._expected_served_model = expected_served_model
+        # Opt-in per route; empty sends the response schema as it is.
+        self._provider_schema_omissions: frozenset[str] = (
+            frozenset()
+            if provider_schema_omit_keywords is None
+            else frozenset(
+                validate_provider_schema_omissions(
+                    provider_schema_omit_keywords,
+                    field="OpenAIBackend provider_schema_omit_keywords",
+                )
+            )
+        )
         # ``INFER_BASE_URL`` / ``INFER_AUTH_TOKEN`` are the workspace's
         # neutral NVIDIA-gateway vars (~/.config/crucible/env), shared with
         # the claude backend. They sit below explicit kwargs and the
@@ -1084,15 +1226,19 @@ class OpenAIBackend:
             {"role": "system", "content": invocation.system},
             {"role": "user", "content": invocation.user},
         ]
+        structured_kwargs, omitted_keywords = self._structured_output_request(
+            invocation.response_schema
+        )
         create_kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "max_tokens": self._max_tokens,
             "timeout": control.request_timeout(),
             **self._reasoning_kwargs(),
-            **self._structured_output_kwargs(invocation.response_schema),
+            **structured_kwargs,
         }
 
+        self._record_schema_omissions(control, omitted_keywords)
         control.record("request", name="single_shot")
         response = client.chat.completions.create(**create_kwargs)
         in_tokens, out_tokens = _usage_tokens(response)
@@ -1313,18 +1459,51 @@ class OpenAIBackend:
     def _structured_output_kwargs(self, response_schema: Any) -> dict[str, Any]:
         """Translate Assay's vendor-neutral schema to OpenAI strict JSON."""
 
+        return self._structured_output_request(response_schema)[0]
+
+    def _structured_output_request(
+        self,
+        response_schema: Any,
+    ) -> tuple[dict[str, Any], tuple[str, ...]]:
+        """Return the request kwargs and the keywords left out of the schema.
+
+        A route without ``provider_schema_omit_keywords`` sends an exact copy
+        of the schema. With it, the named keywords are left out of the copy
+        sent; the caller's schema and its own reply checks are untouched.
+        """
+
         if response_schema is None:
-            return {}
+            return {}, ()
+        if self._provider_schema_omissions:
+            schema, omitted = _schema_without_keywords(
+                response_schema,
+                self._provider_schema_omissions,
+            )
+        else:
+            schema, omitted = deepcopy(response_schema), ()
         return {
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "assay_structured_response",
                     "strict": True,
-                    "schema": deepcopy(response_schema),
+                    "schema": schema,
                 },
             }
-        }
+        }, omitted
+
+    @staticmethod
+    def _record_schema_omissions(
+        control: _InvocationControl,
+        omitted: tuple[str, ...],
+    ) -> None:
+        """Say in the trace that the provider-side schema left keywords out."""
+
+        if omitted:
+            control.record(
+                "limit",
+                name=PROVIDER_SCHEMA_OMISSION_EVENT_PREFIX + ",".join(omitted),
+            )
 
     def _invoke_with_tools(
         self,
@@ -2353,6 +2532,9 @@ class OpenAIBackend:
         }]
         response = None
         retried = False
+        structured_kwargs, omitted_keywords = self._structured_output_request(
+            response_schema
+        )
         # As in the tool loop, an HTTP 429 refusal is waited on from its own
         # allowance and does not make the finalization's accounting partial.
         rate_limits = _RateLimitWaits(policy.retry_budget)
@@ -2364,6 +2546,7 @@ class OpenAIBackend:
                 error, _stop_reason = self._control_error(stopped, policy)
                 return None, error
             request_number += 1
+            self._record_schema_omissions(control, omitted_keywords)
             control.record(
                 "request",
                 name=f"forced_finalization_attempt_{request_number}",
@@ -2379,7 +2562,7 @@ class OpenAIBackend:
                     ),
                     timeout=control.request_timeout(),
                     **self._reasoning_kwargs(),
-                    **self._structured_output_kwargs(response_schema),
+                    **deepcopy(structured_kwargs),
                 )
                 break
             except BaseException as exc:  # noqa: BLE001

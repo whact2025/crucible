@@ -179,6 +179,50 @@ default:
 roles: {}
 ```
 
+A route's `extra` block carries adapter settings, and each backend accepts
+only its own fields. The `local` and `openai_compat` routes accept:
+
+| Field | Value |
+|---|---|
+| `reasoning_effort` | Non-empty string sent as `reasoning_effort` on every call. |
+| `max_tokens` | Positive integer output-token cap. |
+| `expected_served_model` | Exact model id the response must report; any other id is refused. |
+| `timeout_seconds` | Finite positive wall for one call. |
+| `provider_schema_omit_keywords` | Non-empty list of JSON Schema keywords left out of the response schema sent to the provider. |
+
+`provider_schema_omit_keywords` is for a provider whose constrained decoder
+refuses a schema keyword (for example one that answers HTTP 400 because its
+decoder would ignore `uniqueItems`). Only validation keywords may be named:
+`uniqueItems`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`,
+`format`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+`multipleOf`, `minProperties`, and `maxProperties`. Any other name, a structural
+keyword such as `type`, `properties`, `required`, `items`, `enum`, or `$ref`
+included, is refused when the routing file is loaded or linted. The keywords
+are removed at every depth of the copy sent, except under `not` and `if`,
+whose subschemas are sent unchanged; a property that has a keyword's name
+stays. The caller's schema is unchanged and the caller's own reply checks run
+as before, so an omitted keyword is enforced only where those checks enforce
+it. They are hand-written parsers, not a general JSON Schema validator:
+`uniqueItems` is checked for the review string lists and for a plan slice's
+`blast_radius.languages`, while other keywords such as `minLength` or
+`pattern` may go unchecked. Each request sent with a reduced schema, retries
+included, records a `limit` trace event named
+`provider_response_schema_omitted_keywords:` followed by the keywords removed,
+so one call can carry the event more than once. The setting is part of the
+routing fingerprint. A route without it sends the schema exactly as before.
+
+```yaml
+schema_version: crucible.backend-routing.v1
+default:
+  backend: openai_compat
+  model: deepseek-ai/DeepSeek-V4.1-Flash
+  base_url: ${OPENAI_COMPAT_BASE_URL}
+  api_key: ${OPENAI_COMPAT_API_KEY}
+  extra:
+    provider_schema_omit_keywords: [uniqueItems]
+roles: {}
+```
+
 Keep secrets in the runtime environment. Routing files can reference
 `${VARIABLE}` values; credentials do not belong in committed configuration or
 run provenance. Adapter, model, endpoint, runtime, prompt, policy, ToolSet, and
