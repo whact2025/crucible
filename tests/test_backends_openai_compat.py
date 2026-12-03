@@ -401,6 +401,312 @@ def test_unique_items_schema_reaches_every_route_unchanged(model, base_url):
     assert schema == original
 
 
+# ----------------------------------------------------------------------
+# Route-level keywords left out of the provider-side response schema
+# ----------------------------------------------------------------------
+
+
+def _capturing_client(calls, responses):
+    replies = iter(responses)
+
+    def _create(**kwargs):
+        calls.append(kwargs)
+        return next(replies)
+
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+
+
+_KEYWORD_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "tags": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+        },
+    },
+    "required": ["tags"],
+    "additionalProperties": False,
+}
+
+
+def test_route_without_omissions_sends_todays_request_byte_for_byte(monkeypatch):
+    """No setting: the exact kwargs of a structured single shot are pinned."""
+
+    monkeypatch.setattr(
+        "crucible.backends.openai_compat.time.monotonic", lambda: 100.0,
+    )
+    calls: list[dict] = []
+    backend = OpenAIBackend(model="x")
+    backend._client = _capturing_client(calls, [_stub_response('{"tags":[]}')])
+    schema = copy.deepcopy(_KEYWORD_SCHEMA)
+
+    result = backend.invoke(Invocation(
+        system="s", user="u", tools=None, max_turns=1, budget_usd=None,
+        response_schema=schema,
+    ))
+
+    assert result.error is None
+    expected = {
+        "model": "x",
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+        ],
+        "max_tokens": 16384,
+        "timeout": 2700.0,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "assay_structured_response",
+                "strict": True,
+                "schema": _KEYWORD_SCHEMA,
+            },
+        },
+    }
+    assert json.dumps(calls[0]) == json.dumps(expected)
+    assert calls[0]["response_format"]["json_schema"]["schema"] is not schema
+    assert [
+        (event.kind, event.name) for event in result.execution_trace.events
+    ] == [
+        ("request", "single_shot"),
+        ("usage", "complete"),
+        ("terminal", "end_turn"),
+    ]
+
+
+def test_omitted_keywords_leave_every_depth_and_nothing_else():
+    """Objects, arrays, $defs and combinators lose the keyword; data stays."""
+
+    schema = {
+        "type": "object",
+        "uniqueItems": True,
+        "properties": {
+            # Property NAMES spelled like keywords are data and stay.
+            "uniqueItems": {"type": "boolean"},
+            "minLength": {"type": "integer", "minimum": 0},
+            "list": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "uniqueItems": True,
+            },
+            "literal": {
+                "enum": [{"uniqueItems": True}],
+                "const": {"minLength": 3},
+                "default": {"uniqueItems": False},
+            },
+            "choice": {
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "array", "uniqueItems": True},
+                ],
+            },
+            "one": {"oneOf": [{"type": "array", "uniqueItems": True}]},
+            "all": {"allOf": [{"type": "string", "minLength": 2}]},
+            "tuple": {
+                "prefixItems": [{"type": "array", "uniqueItems": True}],
+                "items": [{"type": "array", "uniqueItems": True}],
+            },
+            "ref": {"$ref": "#/$defs/names"},
+        },
+        "patternProperties": {"^x": {"type": "array", "uniqueItems": True}},
+        "additionalProperties": {
+            "type": "array",
+            "uniqueItems": True,
+            # Removal under not would narrow, under if would switch branches:
+            # both subtrees are sent unchanged; then/else still lose it.
+            "not": {"type": "string", "minLength": 9},
+            "if": {"type": "array", "uniqueItems": True},
+            "then": {"type": "array", "minLength": 1, "uniqueItems": True},
+            "else": {"type": "array", "uniqueItems": True},
+        },
+        "required": ["uniqueItems", "minLength", "list"],
+        "$defs": {
+            "names": {
+                "type": "array",
+                "items": {"$ref": "#/$defs/name"},
+                "uniqueItems": True,
+            },
+            "name": {"type": "string", "minLength": 1, "maxLength": 64},
+        },
+    }
+    original = copy.deepcopy(schema)
+    expected = copy.deepcopy(schema)
+    del expected["uniqueItems"]
+    props = expected["properties"]
+    del props["list"]["items"]["minLength"]
+    del props["list"]["uniqueItems"]
+    del props["choice"]["anyOf"][1]["uniqueItems"]
+    del props["one"]["oneOf"][0]["uniqueItems"]
+    del props["all"]["allOf"][0]["minLength"]
+    del props["tuple"]["prefixItems"][0]["uniqueItems"]
+    del props["tuple"]["items"][0]["uniqueItems"]
+    del expected["patternProperties"]["^x"]["uniqueItems"]
+    del expected["additionalProperties"]["uniqueItems"]
+    del expected["additionalProperties"]["then"]["minLength"]
+    del expected["additionalProperties"]["then"]["uniqueItems"]
+    del expected["additionalProperties"]["else"]["uniqueItems"]
+    del expected["$defs"]["names"]["uniqueItems"]
+    del expected["$defs"]["name"]["minLength"]
+    backend = OpenAIBackend(
+        model="x",
+        provider_schema_omit_keywords=["uniqueItems", "minLength"],
+    )
+
+    kwargs, omitted = backend._structured_output_request(schema)
+
+    sent = kwargs["response_format"]["json_schema"]
+    assert sent["schema"] == expected
+    assert sent["name"] == "assay_structured_response"
+    assert sent["strict"] is True
+    assert omitted == ("minLength", "uniqueItems")
+    assert schema == original
+    assert sent["schema"]["properties"]["uniqueItems"] == {"type": "boolean"}
+    assert sent["schema"]["additionalProperties"]["not"] == {
+        "type": "string",
+        "minLength": 9,
+    }
+    assert sent["schema"]["additionalProperties"]["if"] == {
+        "type": "array",
+        "uniqueItems": True,
+    }
+    assert sent["schema"]["properties"]["minLength"] == {
+        "type": "integer",
+        "minimum": 0,
+    }
+    assert sent["schema"]["$defs"]["name"]["maxLength"] == 64
+
+
+def test_omissions_record_the_keywords_left_out_and_keep_the_full_schema():
+    """The trace names the keywords; the reply comes back as the provider sent it.
+
+    The backend never validates a reply. The caller keeps the full schema
+    on the Invocation and validates against it, so a reply that a full
+    provider-side schema would have refused (duplicate items) is returned
+    verbatim for that check.
+    """
+
+    calls: list[dict] = []
+    reply = '{"tags":["a","a"]}'
+    backend = OpenAIBackend(
+        model="x",
+        provider_schema_omit_keywords=["uniqueItems", "pattern"],
+    )
+    backend._client = _capturing_client(calls, [_stub_response(reply)])
+    schema = copy.deepcopy(_KEYWORD_SCHEMA)
+    invocation = Invocation(
+        system="s", user="u", tools=None, max_turns=1, budget_usd=None,
+        response_schema=schema,
+    )
+
+    result = backend.invoke(invocation)
+
+    assert result.error is None
+    assert result.final_message == reply
+    sent = calls[0]["response_format"]["json_schema"]["schema"]
+    assert "uniqueItems" not in sent["properties"]["tags"]
+    assert sent["properties"]["tags"]["items"] == {
+        "type": "string",
+        "minLength": 1,
+    }
+    assert invocation.response_schema == _KEYWORD_SCHEMA
+    assert invocation.response_schema["properties"]["tags"]["uniqueItems"] is True
+    assert [
+        (event.kind, event.name) for event in result.execution_trace.events
+    ] == [
+        (
+            "limit",
+            openai_compat.PROVIDER_SCHEMA_OMISSION_EVENT_PREFIX + "uniqueItems",
+        ),
+        ("request", "single_shot"),
+        ("usage", "complete"),
+        ("terminal", "end_turn"),
+    ]
+
+
+def test_omissions_with_no_matching_keyword_send_the_schema_unchanged():
+    calls: list[dict] = []
+    backend = OpenAIBackend(model="x", provider_schema_omit_keywords=["format"])
+    backend._client = _capturing_client(calls, [_stub_response('{"tags":[]}')])
+
+    result = backend.invoke(Invocation(
+        system="s", user="u", tools=None, max_turns=1, budget_usd=None,
+        response_schema=copy.deepcopy(_KEYWORD_SCHEMA),
+    ))
+
+    assert result.error is None
+    assert calls[0]["response_format"]["json_schema"]["schema"] == _KEYWORD_SCHEMA
+    assert all(event.kind != "limit" for event in result.execution_trace.events)
+
+
+def test_omissions_apply_to_the_no_tools_finalization():
+    ts = _StubToolSet(results={"lookup": "evidence"})
+    backend = OpenAIBackend(
+        model="x",
+        capability="read_only",
+        provider_schema_omit_keywords=["uniqueItems"],
+    )
+    backend.attach_toolset(ts)
+    calls: list[dict] = []
+    backend._client = _capturing_client(calls, [
+        _stub_response("", tool_calls=[_tool_call("c1", "lookup", "{}")]),
+        _stub_response("draft based on evidence"),
+        _stub_response('{"tags":["a"]}'),
+    ])
+    schema = copy.deepcopy(_KEYWORD_SCHEMA)
+
+    result = backend.invoke(Invocation(
+        system="s", user="u", tools=None, max_turns=5, budget_usd=None,
+        response_schema=schema,
+    ))
+
+    assert result.error is None
+    assert result.final_message == '{"tags":["a"]}'
+    assert len(calls) == 3
+    assert all("response_format" not in call for call in calls[:2])
+    sent = calls[2]["response_format"]["json_schema"]["schema"]
+    assert "uniqueItems" not in sent["properties"]["tags"]
+    assert schema == _KEYWORD_SCHEMA
+    events = [(event.kind, event.name) for event in result.execution_trace.events]
+    marker = (
+        "limit",
+        openai_compat.PROVIDER_SCHEMA_OMISSION_EVENT_PREFIX + "uniqueItems",
+    )
+    assert events.count(marker) == 1
+    assert events[events.index(marker) + 1] == (
+        "request",
+        "forced_finalization_attempt_1",
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [],
+        "uniqueItems",
+        ["type"],
+        ["properties"],
+        ["required"],
+        ["items"],
+        ["enum"],
+        ["const"],
+        ["anyOf"],
+        ["$ref"],
+        ["$defs"],
+        ["additionalProperties"],
+        ["uniqueItems", "uniqueItems"],
+        ["UniqueItems"],
+        [7],
+        [True],
+    ],
+)
+def test_openai_backend_rejects_invalid_schema_omissions(value):
+    with pytest.raises(ValueError, match="provider_schema_omit_keywords"):
+        OpenAIBackend(model="x", provider_schema_omit_keywords=value)
+
+
 @pytest.mark.parametrize(
     (
         "model",
