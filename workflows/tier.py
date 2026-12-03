@@ -3411,7 +3411,11 @@ _DECLARED_CREATE_ATTEMPTS_PER_PATH = 2
 _DECLARED_CREATE_RETRY_MAX_TURNS = 8
 _MISSING_CREATE_PATHS_CLASSIFICATION = "hard_fail_missing_create_paths"
 _DECLARED_TEST_MUTATION_RETRIES = 1
-_DECLARED_TEST_MUTATION_RETRY_MAX_TURNS = 8
+# The focused test-evidence recovery may have to write a whole test from the
+# slice's intent, which a short edit-now limit does not fit.  It gets the
+# incomplete-terminal recovery's limit; a limit or transport ending of this
+# recovery is still a hard failure whose bytes never reach a gate.
+_DECLARED_TEST_MUTATION_RETRY_MAX_TURNS = _INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS
 _MISSING_TEST_MUTATION_CLASSIFICATION = (
     "hard_fail_missing_declared_test_mutation"
 )
