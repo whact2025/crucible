@@ -753,6 +753,64 @@ def test_mocha_rejects_noncanonical_summary_kind_order():
     assert "result-kind order" in parsed.structural_error
 
 
+@pytest.mark.parametrize("duration", ["-3ms", "-999ms", "-2s", "-0.5s"])
+def test_mocha_accepts_negative_wall_clock_duration(duration):
+    # Mocha prints a wall-clock difference, which is negative when the
+    # clock steps back during the run; the counts stay authoritative.
+    parsed = _parse(
+        "javascript",
+        f"  12 passing ({duration})\n",
+        command="npx mocha",
+    )
+
+    assert parsed.structurally_valid
+    assert parsed.returncode == 0
+    assert dict(parsed.summary) == {
+        "tests_failed": 0,
+        "tests_passed": 12,
+        "tests_skipped": 0,
+    }
+
+
+def test_mocha_negative_duration_keeps_failure_counts():
+    parsed = _parse(
+        "javascript",
+        "  3 passing (-40ms)\n"
+        "  1 pending\n"
+        "  1 failing\n\n"
+        "  1) sample suite\n"
+        "       sample contract:\n"
+        "     AssertionError: expected true\n",
+        rc=1,
+        command="npx mocha",
+    )
+
+    assert parsed.structurally_valid
+    assert dict(parsed.summary) == {
+        "tests_failed": 1,
+        "tests_passed": 3,
+        "tests_skipped": 1,
+    }
+    assert [failure[0] for failure in parsed.failures] == [
+        "sample suite > sample contract"
+    ]
+
+
+@pytest.mark.parametrize(
+    "duration",
+    ["--3ms", "- 3ms", "-ms", "3ms-", "+3ms", "-3", "-3 ms", "-3xs"],
+)
+def test_mocha_still_rejects_malformed_signed_duration(duration):
+    parsed = _parse(
+        "javascript",
+        f"  12 passing ({duration})\n",
+        command="npx mocha",
+    )
+
+    assert not parsed.structurally_valid
+    assert parsed.returncode == 2
+
+
 def test_mocha_numbered_failure_diagnostic_is_not_a_reporter_header():
     parsed = _parse(
         "javascript",
