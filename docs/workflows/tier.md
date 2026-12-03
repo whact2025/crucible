@@ -17,6 +17,12 @@ Startup restores eligible settled journals and partitions resume state from
 attached records. Each slice receives a confined implementer, source scope,
 and read-progress ceiling. Deterministic code executes language smoke checks
 and configured build/verification, with bounded implementer retries for failures.
+A retry's diagnostic lists first the failing test ids the gate runner parsed
+(the DeepSWE runner's new and worsened failures against the clean base or,
+when the runner gives none, the ids of a valid repair failure set; at most
+20 ids of at most 300 characters), then the output tail, which gives up the
+characters the ids take so a record's ids and tail together stay within 8,000
+characters (the record's keys and JSON quoting come on top).
 Only verified, in-scope changes can enter the tier union diff.
 
 Breach and rubric review follow typed policy and explicit options. An optional

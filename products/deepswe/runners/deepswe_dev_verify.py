@@ -136,8 +136,10 @@ from crucible.common.runners.pytest_policy import (
     PYTEST_DEV_VERIFY_REPORT_ARG,
 )
 from crucible.common.runners.repair_progress import (
+    FAILING_TEST_IDS_OUTPUT_KEY,
     REPAIR_FAILURE_SET_OUTPUT_KEY,
     RepairFailure,
+    bounded_failing_test_ids,
     build_repair_failure_set,
 )
 from crucible.common.runners.container_exec import (
@@ -3912,12 +3914,16 @@ def _emit_kpi(
     repair_failure_set: dict[str, object] | None = None,
     clean_infrastructure_provenance: dict[str, object] | None = None,
     breach_observation_failure_payload: dict[str, str] | None = None,
+    failing_test_ids: tuple[str, ...] = (),
 ) -> None:
     payload = {
         "values": values,
         "wall_seconds": wall_seconds,
         "raw_output": raw_output,
     }
+    bounded_ids = bounded_failing_test_ids(failing_test_ids)
+    if bounded_ids:
+        payload[FAILING_TEST_IDS_OUTPUT_KEY] = bounded_ids
     if test_observations is not None:
         payload["test_observations"] = test_observations
     if declared_verification_reference is not None:
@@ -4734,6 +4740,11 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             else None
         ),
         breach_observation_failure_payload=observation_failure_payload,
+        failing_test_ids=(
+            comparison.regressed_failure_ids
+            if comparison is not None and comparison.mode == "regressed"
+            else ()
+        ),
     )
 
     return effective_rc

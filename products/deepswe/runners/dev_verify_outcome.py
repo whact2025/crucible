@@ -245,6 +245,8 @@ class BaselineComparison:
     preexisting_failures: int = 0
     new_failures: int = 0
     worsened_failures: int = 0
+    # Ids of the new and worsened failures, in the candidate's order.
+    regressed_failure_ids: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1686,6 +1688,9 @@ def compare_outcomes(
             1,
             "candidate introduced failures on a passing clean base",
             new_failures=candidate_total,
+            regressed_failure_ids=tuple(
+                node_id for node_id, _status, _reason in candidate.failures
+            ),
             **common,
         )
     if candidate_total != len(candidate.failures) or baseline_total != len(
@@ -1703,12 +1708,15 @@ def compare_outcomes(
     new_failures = 0
     worsened_failures = 0
     preexisting_failures = 0
+    regressed_failure_ids: list[str] = []
     for node_id, status, reason in candidate.failures:
         prior = baseline_failures.get(node_id)
         if prior is None:
             new_failures += 1
+            regressed_failure_ids.append(node_id)
         elif prior != (status, reason):
             worsened_failures += 1
+            regressed_failure_ids.append(node_id)
         else:
             preexisting_failures += 1
     if new_failures or worsened_failures or candidate_total > baseline_total:
@@ -1719,6 +1727,7 @@ def compare_outcomes(
             preexisting_failures=preexisting_failures,
             new_failures=new_failures,
             worsened_failures=worsened_failures,
+            regressed_failure_ids=tuple(regressed_failure_ids),
             **common,
         )
     return BaselineComparison(

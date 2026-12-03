@@ -115,6 +115,7 @@ from crucible.common.runners.parameters import (
     for_slice,
     resolve_project_working_dir,
 )
+from crucible.common.runners.repair_progress import runner_failing_test_ids
 from crucible.tools import ToolMutationIndeterminate
 from crucible.tools._context import ToolContext
 from crucible.tools._dispatch_budget import ProgressBoundedMutatingToolSet
@@ -7961,9 +7962,22 @@ def _format_test_results_for_judge(
     findings: tuple[Finding, ...] = (),
     language: str | None = None,
 ) -> str:
-    """Serialize parsed diagnostics for the Defender's text directive."""
+    """Serialize parsed diagnostics for the Defender's text directive.
+
+    The failing test ids the gate runner parsed, bounded, ride under
+    ``failing_tests`` ahead of the runner records.
+    """
 
     payload = _test_results_for_judge(outcome)
+    gate_result = _gate_result(outcome)
+    if gate_result is not None:
+        try:
+            runner_payload = json.loads(gate_result.raw_output.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            runner_payload = None
+        failing_ids = runner_failing_test_ids(runner_payload)
+        if failing_ids:
+            payload["failing_tests"] = failing_ids
     if outcome is not None and findings and language is not None:
         attack_observations = list(
             _pre_fix_attack_observations(
