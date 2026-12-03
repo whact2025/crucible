@@ -207,6 +207,55 @@ def _is_plan_review_rubric(rubric_name: str) -> bool:
     return _is_plan_review_contract(meta)
 
 
+def _unresolved_anchor_drop_fields(enabled: bool) -> dict[str, bool]:
+    """Return the removal field for a required-anchor call, if Assay has it."""
+
+    if enabled and "drop_unresolved_source_anchor_evidence" in {
+        item.name for item in dataclasses.fields(ReviewResponseRepairPolicy)
+    }:
+        return {"drop_unresolved_source_anchor_evidence": True}
+    return {}
+
+
+def _attempt_response_repair_policy(
+    response_repair_policy: ReviewResponseRepairPolicy,
+    *,
+    anchor_only_evidence: bool,
+    decision_consistency_repair: bool,
+) -> ReviewResponseRepairPolicy:
+    """Return one call's policy when its mode differs from the base policy.
+
+    A retry that turns anchors required, after a failed reference or for a
+    target-repair ledger, is a required-anchor review. It therefore carries
+    the same bounded removal of an unresolved anchor beside a catalog-bound
+    sibling as a review that required anchors from its first attempt, even
+    when the base policy was degraded to optional anchors for size.
+    Optional-anchor calls keep the base value.
+    """
+
+    return dataclasses.replace(
+        response_repair_policy,
+        require_source_anchors=anchor_only_evidence,
+        materialize_json_paths=(
+            False
+            if anchor_only_evidence
+            else response_repair_policy.materialize_json_paths
+        ),
+        repair_unique_whitespace_normalized_excerpt_char_spans=(
+            False
+            if anchor_only_evidence
+            else response_repair_policy.repair_unique_whitespace_normalized_excerpt_char_spans
+        ),
+        repair_unique_json_quote_escaped_excerpt_char_spans=(
+            False
+            if anchor_only_evidence
+            else response_repair_policy.repair_unique_json_quote_escaped_excerpt_char_spans
+        ),
+        recover_fully_satisfied_revise_to_pass=decision_consistency_repair,
+        **_unresolved_anchor_drop_fields(anchor_only_evidence),
+    )
+
+
 def _assay_response_repair_policy(
     *,
     backend: Any,
@@ -258,11 +307,9 @@ def _assay_response_repair_policy(
     # catalog-bound item; a container without one still fails closed. The
     # field is passed only to an Assay that defines it and only when it is
     # on, so an older Assay builds the same policy as before and fails closed.
-    later_fields: dict[str, bool] = {}
-    if anchor_only and "drop_unresolved_source_anchor_evidence" in {
-        item.name for item in dataclasses.fields(ReviewResponseRepairPolicy)
-    }:
-        later_fields["drop_unresolved_source_anchor_evidence"] = True
+    # A retry that turns required anchors on later carries the same removal;
+    # see ``_attempt_response_repair_policy``.
+    later_fields = _unresolved_anchor_drop_fields(anchor_only)
     return ReviewResponseRepairPolicy(
         repair_unique_exact_excerpt_char_spans=True,
         # Optional-anchor reviews may deterministically recover a mistyped
@@ -3494,27 +3541,12 @@ def review(*args: Any, **kwargs: Any):
         )
         if anchor_only_evidence or decision_consistency_repair:
             assert response_repair_policy is not None
-            call_kwargs["response_repair_policy"] = dataclasses.replace(
-                response_repair_policy,
-                require_source_anchors=anchor_only_evidence,
-                materialize_json_paths=(
-                    False
-                    if anchor_only_evidence
-                    else response_repair_policy.materialize_json_paths
-                ),
-                repair_unique_whitespace_normalized_excerpt_char_spans=(
-                    False
-                    if anchor_only_evidence
-                    else response_repair_policy.repair_unique_whitespace_normalized_excerpt_char_spans
-                ),
-                repair_unique_json_quote_escaped_excerpt_char_spans=(
-                    False
-                    if anchor_only_evidence
-                    else response_repair_policy.repair_unique_json_quote_escaped_excerpt_char_spans
-                ),
-                recover_fully_satisfied_revise_to_pass=(
-                    decision_consistency_repair
-                ),
+            call_kwargs["response_repair_policy"] = (
+                _attempt_response_repair_policy(
+                    response_repair_policy,
+                    anchor_only_evidence=anchor_only_evidence,
+                    decision_consistency_repair=decision_consistency_repair,
+                )
             )
         if original_budget is not None:
             call_kwargs["budget_usd"] = max(0.0, original_budget - spent_usd)
