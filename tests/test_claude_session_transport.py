@@ -284,7 +284,7 @@ def test_session_transport_exact_sdk_runtime_guard():
     assert REVIEWED_CLAUDE_CODE_VERSION == "2.1.261"
     assert REVIEWED_CLAUDE_FABLE_CODE_VERSION == "2.1.263"
     assert REVIEWED_CLAUDE_MYTHOS_CODE_VERSION == "2.1.263"
-    assert REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION == "2.1.280"
+    assert REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION == "2.1.330"
     assert dict(CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL) == {
         "claude-opus-5": frozenset({"2.1.220", "2.1.261"}),
         "claude-fable-5-1": frozenset({"2.1.261", "2.1.263"}),
