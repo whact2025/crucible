@@ -140,6 +140,20 @@ more than four packages ends the tier `breach_inconclusive` before any
 adversarial call, with `phase_3_breach` `{status: not_started, reason:
 crate_unprovable, message}`.
 
+A Rust candidate in one Cargo package keeps its one attack file. Before the
+Defender, when that file does not compile and no operator passes
+`--breach-tests`, its attacks become `runner_error` records, the first carrying
+the compiler output errors first, and the Test Author gets the same bounded
+repair. This holds only when the package listing exits with Cargo's own
+build-failure status and every compiler error is located in the generated
+file: a Cargo summary naming another target, an error without its location
+line, an error from a macro that is not a standard one, a compiler crash or
+coloured output fails the observation as before. A repair and a missing-node
+completion can both occur, so the round makes at most two bounded Test Author
+calls before the Defender. An error for an interface the candidate does not
+have is charged to the Test Author; the Defender is not asked for it. Every
+listing after the Defender fails the observation as before.
+
 A verifier result is a grade only when its reward artifact matches the private
 tests snapshot. When that snapshot's `tests/config.json` declares a whitelist,
 the grade is the DeepSWE 1.1 `reward.json`: exactly the contract fields, a
