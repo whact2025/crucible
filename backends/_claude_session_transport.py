@@ -231,12 +231,18 @@ REVIEWED_CLAUDE_CODE_VERSION = "2.1.261"
 REVIEWED_CLAUDE_FABLE_CODE_VERSION = "2.1.263"
 REVIEWED_CLAUDE_MYTHOS_CODE_VERSION = "2.1.263"
 # One Claude Code version is admitted for claude-opus-5-5, and for that model
-# only. Releases before 2.1.280 do not serve the model. With the fixed child
-# environment below, a request through the admitted version billed cache
-# writes at the five-minute rate and its usage record named one model. That
-# is not a completed semantic review of this pairing; the renewed-review rule
-# below still applies.
-REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION = "2.1.280"
+# only. Releases before 2.1.280 do not serve the model. 2.1.330 replaces
+# 2.1.280: with an account whose organization requires remote managed
+# settings, 2.1.280 exited before any request once its cached copy of those
+# settings was stale, and it did not load them again itself; 2.1.330 started
+# with the same sign-in and loaded them again. That reload was seen outside
+# the fixed child environment below; whether 2.1.330 reloads them inside it
+# has not been shown. With the fixed child environment below, a request
+# through 2.1.330 billed cache writes at the five-minute rate and its usage
+# record named one model, as one through 2.1.280 did. That is not a completed
+# semantic review of this pairing; the renewed-review rule below still
+# applies.
+REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION = "2.1.330"
 CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL = MappingProxyType({
     "claude-opus-5": frozenset({
         REVIEWED_CLAUDE_LEGACY_CODE_VERSION,
