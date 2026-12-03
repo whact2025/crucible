@@ -2544,6 +2544,211 @@ def test_declared_rust_file_maps_only_to_direct_integration_target(monkeypatch):
         )
 
 
+_RUST_TARGET = "crates/engine/tests/contract.rs"
+_RUST_MODULES = (
+    "crates/engine/src/tests/mod.rs",
+    "crates/engine/src/tests/scheduling.rs",
+)
+_LIBTEST_PASS = (
+    "running 1 test\n"
+    "test visible ... ok\n"
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n"
+)
+
+
+def _fake_rust_container(monkeypatch) -> list[str]:
+    calls: list[str] = []
+
+    def fake_exec(_container_id, command, **_kwargs):
+        calls.append(command)
+        return 0, _LIBTEST_PASS, ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner,
+        "_validate_declared_container_path",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        runner,
+        "_nearest_rust_package_dir",
+        lambda *_args, **_kwargs: "/app/crates/engine",
+    )
+    return calls
+
+
+def _rust_probe_parameters(surface: dict, **extra) -> dict:
+    return {
+        "role": "dev_verify",
+        "deepswe_metadata": {
+            "container_id": "candidate",
+            "language": "rust",
+        },
+        "declared_verification_surface": surface,
+        **extra,
+    }
+
+
+def test_declared_in_crate_rust_modules_are_reported_not_selected(
+    monkeypatch,
+):
+    calls = _fake_rust_container(monkeypatch)
+
+    rc, values, diagnostic, _wall, reference = (
+        runner._run_declared_test_probes(
+            "candidate",
+            _rust_probe_parameters(_declared_surface(*_RUST_MODULES)),
+            language="rust",
+            parser_kind="rust-libtest",
+        )
+    )
+
+    # The probe can never run an in-crate module, so selecting one would
+    # fail a green suite; it is left to the suite and named, never passed.
+    assert rc == 0
+    assert set(values.values()) == {0.0}
+    assert reference["outcomes"] == []
+    assert diagnostic.startswith("[crucible declared-test verification]")
+    assert diagnostic.count("status=not_selected") == 2
+    assert all(f"path={path} " in diagnostic for path in _RUST_MODULES)
+    assert "status=runner_error" not in diagnostic
+    assert calls == []
+
+
+def test_not_selected_rust_modules_reach_the_gate_output(monkeypatch):
+    calls = _fake_rust_container(monkeypatch)
+
+    rc, payload = _run_runner(
+        _rust_probe_parameters(_declared_surface(*_RUST_MODULES))
+    )
+
+    assert rc == 0
+    assert payload["values"]["dev_verify_declared_test_files_required"] == 0.0
+    assert payload["raw_output"].count("status=not_selected") == 2
+    assert all("cargo test --test" not in command for command in calls)
+
+
+def test_declared_rust_surface_probes_target_and_reports_module(monkeypatch):
+    calls = _fake_rust_container(monkeypatch)
+    surface = _declared_surface(_RUST_TARGET, _RUST_MODULES[1])
+
+    rc, values, diagnostic, _wall, reference = (
+        runner._run_declared_test_probes(
+            "candidate",
+            _rust_probe_parameters(surface),
+            language="rust",
+            parser_kind="rust-libtest",
+        )
+    )
+
+    assert rc == 0
+    assert values["dev_verify_declared_test_files_required"] == 1.0
+    assert values["dev_verify_declared_test_files_executed"] == 1.0
+    assert values["dev_verify_declared_test_files_passed"] == 1.0
+    assert values["dev_verify_declared_test_files_failed"] == 0.0
+    assert [item["path"] for item in reference["outcomes"]] == [_RUST_TARGET]
+    assert calls == [
+        "cd /app/crates/engine && cargo test --test contract "
+        "-- --test-threads=1"
+    ]
+    assert diagnostic.count("status=not_selected") == 1
+    assert f"path={_RUST_MODULES[1]} status=not_selected" in diagnostic
+    assert f"path={_RUST_TARGET} status=passed" in diagnostic
+
+
+def test_rust_predecessor_with_only_modules_binds_a_later_target(monkeypatch):
+    calls = _fake_rust_container(monkeypatch)
+    predecessor = _declared_surface(*_RUST_MODULES)
+    cumulative = {
+        **predecessor,
+        "slices": [
+            *predecessor["slices"],
+            {
+                "slice_id": "later-tests",
+                "files_in_scope": [],
+                "creates_paths": [_RUST_TARGET],
+            },
+        ],
+    }
+    reference = accepted_verification_reference_payload(
+        predecessor_surface=predecessor,
+        language="rust",
+        parser_kind="rust-libtest",
+        outcomes=(),
+    )
+
+    rc, values, diagnostic, _wall, _reference = (
+        runner._run_declared_test_probes(
+            "candidate",
+            _rust_probe_parameters(
+                cumulative,
+                accepted_declared_verification_reference=reference,
+            ),
+            language="rust",
+            parser_kind="rust-libtest",
+        )
+    )
+
+    # The earlier tier selected nothing, so its empty reference binds every
+    # predecessor file and the later target is probed on its own.
+    assert rc == 0
+    assert values["dev_verify_declared_test_files_passed"] == 1.0
+    assert values["dev_verify_declared_test_accepted_files_compared"] == 0.0
+    assert len(calls) == 1
+    assert diagnostic.count("status=not_selected") == 2
+
+
+def test_rust_package_below_src_is_reported_not_selected(monkeypatch):
+    calls = _fake_rust_container(monkeypatch)
+    below_src = "src/tools/gen/tests/smoke.rs"
+
+    rc, values, diagnostic, _wall, reference = (
+        runner._run_declared_test_probes(
+            "candidate",
+            _rust_probe_parameters(_declared_surface(below_src)),
+            language="rust",
+            parser_kind="rust-libtest",
+        )
+    )
+
+    # A path rule cannot tell a package below src from an in-crate module,
+    # so both are left to the suite and named rather than refused.
+    assert rc == 0
+    assert set(values.values()) == {0.0}
+    assert reference["outcomes"] == []
+    assert diagnostic.count("status=not_selected") == 1
+    assert f"path={below_src} status=not_selected" in diagnostic
+    assert calls == []
+
+
+def test_rust_target_of_a_deep_package_is_probed_in_its_package(monkeypatch):
+    calls = _fake_rust_container(monkeypatch)
+    monkeypatch.setattr(
+        runner,
+        "_nearest_rust_package_dir",
+        lambda *_args, **_kwargs: "/app/libs/net/proto/wire",
+    )
+    target = "libs/net/proto/wire/tests/framing.rs"
+
+    rc, values, diagnostic, _wall, reference = (
+        runner._run_declared_test_probes(
+            "candidate",
+            _rust_probe_parameters(_declared_surface(target)),
+            language="rust",
+            parser_kind="rust-libtest",
+        )
+    )
+
+    assert rc == 0
+    assert values["dev_verify_declared_test_files_passed"] == 1.0
+    assert [item["path"] for item in reference["outcomes"]] == [target]
+    assert calls == [
+        "cd /app/libs/net/proto/wire && cargo test --test framing "
+        "-- --test-threads=1"
+    ]
+    assert "status=not_selected" not in diagnostic
+
+
 def test_declared_surface_rejects_unsafe_path_after_primary_suite(monkeypatch):
     calls = []
     monkeypatch.setattr(
@@ -2661,6 +2866,14 @@ def test_absolute_runner_deadline_stops_later_probes_and_breach_execs(
         ("packages/core/api.test.ts", "typescript", True),
         ("crates/core/tests/contract.rs", "rust", True),
         ("crates/core/src/lib.rs", "rust", False),
+        ("tests/contract.rs", "rust", True),
+        ("crates/engine/tests/contract.rs", "rust", True),
+        ("crates/engine/src/tests/mod.rs", "rust", False),
+        ("crates/engine/src/tests/scheduling.rs", "rust", False),
+        ("crates/engine/src/vm/tests/opcodes.rs", "rust", False),
+        ("src/tests/contract.rs", "rust", False),
+        ("src/tools/gen/tests/smoke.rs", "rust", False),
+        ("libs/net/proto/wire/tests/framing.rs", "rust", True),
         ("pkg/api_test.go", "go", False),
     ],
 )

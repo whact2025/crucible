@@ -5359,6 +5359,61 @@ def test_accepted_checkpoint_rejects_tier_spec_and_surface_mismatch():
         )
 
 
+def test_accepted_checkpoint_admits_a_gate_that_selected_no_declared_file():
+    from crucible.common.runners.declared_verification import (
+        accepted_verification_reference_payload,
+        surface_from_directives,
+    )
+
+    # A slice whose declared test paths are all left to the full suite
+    # selects nothing: its complete reference has no outcome to bind.
+    directive = ImplementationDirective(
+        slice_id="suite-only",
+        intent="add in-crate unit tests",
+        files_in_scope=("crates/engine/src/tests/mod.rs",),
+        creates_paths=("crates/engine/src/tests/scheduling.rs",),
+        verify_mode="tests",
+        blast_radius={"max_files": 2},
+    )
+    reference = accepted_verification_reference_payload(
+        predecessor_surface=surface_from_directives((directive,)),
+        language="rust",
+        parser_kind="rust-libtest",
+        outcomes=(),
+    )
+    values = {
+        "dev_verify_declared_test_files_required": 0.0,
+        "dev_verify_declared_test_files_executed": 0.0,
+        "dev_verify_declared_test_files_passed": 0.0,
+        "dev_verify_declared_test_files_failed": 0.0,
+    }
+    runner_result = build_verify_module.RunnerResult(
+        role="dev_verify",
+        runner=_DEEPSWE_DEV_VERIFY_RUNNER,
+        returncode=0,
+        values=values,
+        raw_output=json.dumps({
+            "values": values,
+            "declared_verification_reference": reference,
+        }).encode(),
+        stderr=b"",
+        duration_s=0.0,
+    )
+    outcome = build_verify_module.BuildVerifyOutcome(
+        classification="success",
+        build=None,
+        verify=None,
+        dev_verify=runner_result,
+    )
+
+    accepted = build_verify_module.declared_verification_reference_from_outcome(
+        outcome,
+        verification_directives=(directive,),
+    )
+
+    assert accepted == reference
+
+
 def test_declared_reference_decode_recursion_is_typed_failure():
     recursive_json = b"[" * 50_000 + b"0" + b"]" * 50_000
     runner_result = build_verify_module.RunnerResult(
