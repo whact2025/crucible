@@ -439,6 +439,7 @@ def _setup(
     seed_initial_delete: bool = False,
     extra_creates_paths: tuple[str, ...] = (),
     seed_files: dict[str, str] | None = None,
+    runner_parameters: dict | None = None,
 ) -> tuple[Path, Corpus, Tier, Slice]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -503,6 +504,11 @@ def _setup(
                 runners
                 if runners is not None
                 else {"verify": "crucible.common.runners.polyglot"}
+            ),
+            **(
+                {"runner_parameters": runner_parameters}
+                if runner_parameters is not None
+                else {}
             ),
         ),
         execution=None,
@@ -580,6 +586,7 @@ def _install_accepted_breach(
     candidate_scope: tuple[str, ...] | None = None,
     admitted_attack_ids: tuple[str, ...] = (),
     argv_sink: list[tuple[str, ...]] | None = None,
+    breach_test_relative: str = "tests/test_breach.py",
 ) -> None:
     def _accepted_breach(
         argv,
@@ -598,7 +605,7 @@ def _install_accepted_breach(
                 (repo / remove_plan_path).unlink()
             else:
                 (repo / "a.py").write_text(f"value = '{final_value}'\n")
-            breach_test = repo / "tests" / "test_breach.py"
+            breach_test = repo / breach_test_relative
             breach_test.parent.mkdir(parents=True, exist_ok=True)
             breach_test.write_text(
                 "def test_defender_regression():\n"
@@ -1468,6 +1475,460 @@ def test_native_rust_unprovable_crate_propagates_without_a_container(
         match="spans multiple Cargo packages",
     ):
         _run_tier(repo, corpus, tier, skip_build=True)
+
+
+def _sealed_rust_gate_parameters(calls) -> list[dict]:
+    """The runner envelopes of the gates that ran with a sealed selection."""
+    return [
+        dict(call["extra_parameters"])
+        for call in calls
+        if isinstance(call.get("extra_parameters"), dict)
+        and "rust" in (call["extra_parameters"].get("per_language") or {})
+    ]
+
+
+def _rendered_rust_gate(parameters: dict) -> str:
+    """The Cargo command the DeepSWE runner renders from a sealed envelope."""
+    from crucible.common.runners.parameters import for_language
+    from crucible.products.deepswe.runners.deepswe_dev_verify import (
+        _rust_breach_command,
+    )
+
+    assert "dev_verify_command" not in parameters.get("deepswe_metadata", {})
+    return _rust_breach_command(for_language(parameters, "rust"))
+
+
+@pytest.mark.parametrize("attacks", ("no_attacks", "admitted"))
+def test_deepswe_rust_final_and_shipping_gates_seal_the_proven_package(
+    tmp_path: Path,
+    monkeypatch,
+    attacks: str,
+):
+    """The tier's final gates keep the package its crate proof returned.
+
+    Sealing drops the task's own gate command and a benchmark Spec names no
+    crate, so without the proven package these gates would build the whole
+    workspace while every earlier gate was scoped to one package.
+    """
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+    (repo / "Cargo.toml").write_text(_TIER_CRATE_MANIFEST, encoding="utf-8")
+    monkeypatch.setattr(
+        breach_workflow, "run_contained_docker_exec", _contained_cargo_metadata(0),
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_accepted_breach(
+        monkeypatch,
+        repo,
+        corpus,
+        status="no_attacks" if attacks == "no_attacks" else "proceed",
+        admitted_attack_ids=(
+            ("defender_regression",) if attacks == "admitted" else ()
+        ),
+        breach_test_relative="tests/breach_round.rs",
+    )
+    calls = _install_successful_final_gate(monkeypatch)
+
+    rc = _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        breach_policy=DEEPSWE_BREACH_POLICY,
+        extra_parameters={
+            "deepswe_metadata": {
+                "container_id": "c" * 64,
+                "language": "rust",
+                "dev_verify_command": "cd /app && cargo test -p tier-crate",
+            },
+        },
+    )
+
+    assert rc == 0
+    sealed = _sealed_rust_gate_parameters(calls)
+    # The final gate, then the shipping gate after the test cleanup.
+    assert len(sealed) == 2
+    for parameters in sealed:
+        assert parameters["working_dir"] == str(repo.resolve())
+        assert parameters["per_language"] == {"rust": {"crate": "tier-crate"}}
+        assert _rendered_rust_gate(parameters) == (
+            "cd /app && cargo build --quiet -p tier-crate && "
+            "cargo test -p tier-crate --no-fail-fast"
+        )
+
+
+def test_final_binding_seals_the_proven_package_with_breach_observations():
+    """A reproof of admitted attacks runs in the proven package too."""
+    from crucible.workflows.tier import _final_binding_runner_parameters
+
+    repo_spec = Spec(
+        version=0,
+        parent=None,
+        root=None,
+        schema_version=1,
+        project_context=ProjectContext(
+            project="tier-final-binding",
+            repo_url="https://example.invalid/tier-final-binding.git",
+            base_commit="0" * 40,
+            branch=None,
+            submodule_path=None,
+            runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+        ),
+        execution=None,
+        intent="bind accepted breach postimage",
+        constraints=(),
+        done_criteria=(),
+        plan_policy=None,
+    )
+
+    final = _final_binding_runner_parameters(
+        repo_spec,
+        {
+            "deepswe_metadata": {
+                "container_id": "c" * 64,
+                "language": "rust",
+                "dev_verify_command": "cd /app && cargo test -p tier-crate",
+            },
+        },
+        cwd="/workspace",
+        breach_language="rust",
+        breach_executed=True,
+        breach_test_file="tests/breach_round.rs",
+        breach_attack_ids=("defender_regression",),
+        proven_rust_crate="tier-crate",
+    )
+
+    assert final == {
+        "deepswe_metadata": {"container_id": "c" * 64, "language": "rust"},
+        "working_dir": "/workspace",
+        "per_language": {"rust": {"crate": "tier-crate"}},
+        "breach_observations": True,
+        "breach_test_file": "tests/breach_round.rs",
+        "breach_attack_ids": ["defender_regression"],
+    }
+    assert _rendered_rust_gate(final) == (
+        "cd /app && cargo build --quiet -p tier-crate && "
+        "cargo test -p tier-crate --no-fail-fast -- --test-threads=1"
+    )
+
+
+def test_deepswe_rust_review_amendment_reproves_attacks_in_the_proven_package(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A review retry after Breach reproves its attacks in the proven package.
+
+    Only an amended postimage sends the admitted attack ids to the final
+    gate, so this is the tier path that seals the package and the exact
+    breach observations together.
+    """
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_workflow
+    from crucible.workflows._build_verify import (
+        BuildVerifyOutcome,
+        RunnerResult,
+    )
+
+    repo, corpus, tier, slice_ = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+    (repo / "Cargo.toml").write_text(_TIER_CRATE_MANIFEST, encoding="utf-8")
+    monkeypatch.setattr(
+        breach_workflow, "run_contained_docker_exec", _contained_cargo_metadata(0),
+    )
+    backend = _ReviewRetryBackend(repo)
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: backend,
+    )
+    _install_accepted_breach(
+        monkeypatch,
+        repo,
+        corpus,
+        admitted_attack_ids=("defender_regression",),
+        breach_test_relative="tests/breach_round.rs",
+    )
+    calls = _install_successful_final_gate(monkeypatch)
+    successful_gate = tier_workflow._build_verify.build_and_verify
+
+    def _gate(*args, **kwargs):
+        outcome = successful_gate(*args, **kwargs)
+        parameters = kwargs.get("extra_parameters") or {}
+        if parameters.get("breach_observations") is not True:
+            return outcome
+        # The runner's per-test record of the reproved attack.
+        result = outcome.dev_verify
+        payload = json.loads(result.raw_output)
+        payload["test_observations"] = [{
+            "language": "rust",
+            "id": "breach_round::test_defender_regression",
+            "status": "passed",
+            "line": "test test_defender_regression ... ok",
+        }]
+        return BuildVerifyOutcome(
+            outcome.classification,
+            build=None,
+            verify=None,
+            dev_verify=RunnerResult(
+                role=result.role,
+                runner=result.runner,
+                returncode=result.returncode,
+                values=result.values,
+                raw_output=json.dumps(payload).encode(),
+                stderr=result.stderr,
+                duration_s=result.duration_s,
+            ),
+        )
+
+    monkeypatch.setattr(tier_workflow._build_verify, "build_and_verify", _gate)
+
+    assert _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        skip_review=False,
+        review_policy=ReviewPolicy(
+            rubrics=("tier_completeness",),
+            retry_budget=1,
+        ),
+        breach_policy=DEEPSWE_BREACH_POLICY,
+        extra_parameters={
+            "deepswe_metadata": {
+                "container_id": "c" * 64,
+                "language": "rust",
+                "dev_verify_command": "cd /app && cargo test -p tier-crate",
+            },
+        },
+    ) == 0
+    observed = [
+        dict(call["extra_parameters"])
+        for call in calls
+        if (call.get("extra_parameters") or {}).get("breach_observations")
+    ]
+    assert len(observed) == 1
+    assert observed[0]["per_language"] == {"rust": {"crate": "tier-crate"}}
+    assert observed[0]["breach_test_file"] == "tests/breach_round.rs"
+    assert observed[0]["breach_attack_ids"] == ["defender_regression"]
+    assert _rendered_rust_gate(observed[0]) == (
+        "cd /app && cargo build --quiet -p tier-crate && "
+        "cargo test -p tier-crate --no-fail-fast -- --test-threads=1"
+    )
+    run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    summary = json.loads((run / "summary.json").read_text())
+    reproof = summary["phase_5_breach_obligation_reproof"]
+    assert reproof["required"] is True
+    assert reproof["passed"] is True
+    landed, pending = _partition.partition_for_resume(
+        corpus,
+        tier,
+        spec=corpus.latest_spec(),
+    )
+    assert pending == ()
+    assert b"successful review retry" in corpus.get_artifact(
+        landed[slice_.id].diff_ref
+    )
+
+
+def test_deepswe_rust_spec_crate_keeps_its_sealed_final_selection(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A Spec that names the crate keeps today's sealed selection.
+
+    The crate proof already requires the proven package to equal it.
+    """
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+        runner_parameters={
+            "per_language": {
+                "rust": {
+                    "crate": "tier-crate",
+                    "cargo_test_args": ["--", "--test-threads=1"],
+                },
+            },
+        },
+    )
+    (repo / "Cargo.toml").write_text(_TIER_CRATE_MANIFEST, encoding="utf-8")
+    monkeypatch.setattr(
+        breach_workflow, "run_contained_docker_exec", _contained_cargo_metadata(0),
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_accepted_breach(
+        monkeypatch,
+        repo,
+        corpus,
+        status="no_attacks",
+        breach_test_relative="tests/breach_round.rs",
+    )
+    calls = _install_successful_final_gate(monkeypatch)
+
+    assert _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        breach_policy=DEEPSWE_BREACH_POLICY,
+        extra_parameters={
+            "deepswe_metadata": {"container_id": "c" * 64, "language": "rust"},
+        },
+    ) == 0
+    sealed = _sealed_rust_gate_parameters(calls)
+    assert len(sealed) == 2
+    for parameters in sealed:
+        assert parameters == {
+            "deepswe_metadata": {"container_id": "c" * 64, "language": "rust"},
+            "working_dir": str(repo.resolve()),
+            "per_language": {
+                "rust": {
+                    "crate": "tier-crate",
+                    "cargo_test_args": ["--", "--test-threads=1"],
+                },
+            },
+        }
+
+
+def test_native_rust_final_gates_keep_the_spec_bound_selection(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A native Rust tier seals what it sealed before the proven package.
+
+    Its crate proof runs and proves a package; without an authoring container
+    the final gates keep the Spec-bound selection, which names no crate here.
+    """
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_mod
+
+    repo, corpus, tier, _slice = _setup(tmp_path)
+    (repo / "Cargo.toml").write_text(_TIER_CRATE_MANIFEST, encoding="utf-8")
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_language", lambda *args, **kwargs: "rust",
+    )
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_admission", lambda *args, **kwargs: None,
+    )
+    # The host Cargo's answer, without running Cargo.
+    monkeypatch.setattr(
+        breach_workflow,
+        "_cargo_workspace_members",
+        lambda cwd, *, container_id=None: {
+            (Path(cwd) / "Cargo.toml").resolve(): (
+                "tier-crate", "path+file:///repo#tier-crate@0.1.0",
+            ),
+        },
+    )
+    proven: list[str] = []
+    resolve_crate = breach_workflow._resolve_rust_breach_crate
+
+    def _recording_proof(**kwargs):
+        proven.append(resolve_crate(**kwargs))
+        return proven[-1]
+
+    monkeypatch.setattr(
+        breach_workflow, "_resolve_rust_breach_crate", _recording_proof,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_accepted_breach(
+        monkeypatch,
+        repo,
+        corpus,
+        status="no_attacks",
+        breach_test_relative="tests/breach_round.rs",
+    )
+    calls = _install_successful_final_gate(monkeypatch)
+
+    assert _run_tier(repo, corpus, tier, skip_build=True) == 0
+    assert proven == ["tier-crate"]
+    sealed = _sealed_rust_gate_parameters(calls)
+    assert len(sealed) == 2
+    for parameters in sealed:
+        assert parameters == {
+            "working_dir": str(repo.resolve()),
+            "per_language": {"rust": {}},
+        }
+
+
+def test_deepswe_other_language_final_gates_are_untouched(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Only a Rust tier seals; another language keeps its envelope as is."""
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_mod
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+    )
+    metadata = {
+        "container_id": "c" * 64,
+        "language": "javascript",
+        "dev_verify_command": "cd /app && npm test",
+    }
+    monkeypatch.setattr(
+        breach_workflow,
+        "_resolve_test_file",
+        lambda *args, **kwargs: repo / "tests" / "test_breach.py",
+    )
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_admission", lambda *args, **kwargs: None,
+    )
+
+    def _no_crate_proof(**_kwargs):
+        pytest.fail("only a Rust tier proves a Cargo package")
+
+    monkeypatch.setattr(
+        breach_workflow, "_resolve_rust_breach_crate", _no_crate_proof,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_accepted_breach(monkeypatch, repo, corpus, status="no_attacks")
+    calls = _install_successful_final_gate(monkeypatch)
+
+    assert _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        breach_policy=DEEPSWE_BREACH_POLICY,
+        extra_parameters={"deepswe_metadata": dict(metadata)},
+    ) == 0
+    gates = [call["extra_parameters"] for call in calls]
+    assert len(gates) == 2
+    for parameters in gates:
+        assert parameters == {"deepswe_metadata": metadata}
 
 
 def test_explicit_legacy_breach_opt_out_omits_authority_packet(
