@@ -1371,6 +1371,24 @@ def test_rust_runner_rejects_malformed_selection(parameters):
         _build_cmd(parameters)
 
 
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"breach_rust_packages": ["first-pkg", "second-pkg"]},
+        {"breach_rust_targets": []},
+        {"breach_rust_isolate_discovery": True},
+        {"crate": "first-pkg", "breach_rust_packages": ["first-pkg"]},
+    ],
+)
+def test_native_rust_runner_refuses_breach_rust_keys(parameters):
+    from crucible.common.runners.lang.rust import _build_cmd
+
+    with pytest.raises(ValueError, match="several-package keys"):
+        _build_cmd(parameters)
+    with pytest.raises(ValueError, match="workflow-owned"):
+        _build_cmd({"per_language": {"rust": parameters}})
+
+
 def test_rust_convention_helpers_ignore_legacy_feature_environment(
     monkeypatch,
     tmp_path: Path,

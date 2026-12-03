@@ -66,7 +66,7 @@ exclusions, and the precise invocation scope.
 | `--backend-config` | Explicit closed routing YAML override; roles and discovery are defined by the workflow. |
 | `--backend-limit-deadline-seconds` | Finite positive monotonic deadline for each provider invocation; pair with limit mode. |
 | `--backend-limit-mode` | Explicit strict or diagnostic provider-limit admission; pair with the invocation deadline. |
-| `--breach-tests` | Path (absolute, or relative to --cwd) for the breach test file the Defender writes attack tests to. Default: tests/test_breach.py relative to cwd. |
+| `--breach-tests` | Path (absolute, or relative to --cwd) for the breach test file the Defender writes attack tests to. Default: tests/test_breach.py relative to cwd. For Rust the default is `<package>/tests/breach_round.rs`; a DeepSWE Rust diff over two to four packages gets one such file per touched package. An override names one file and requires a one-package diff. |
 | `--breaker-rubric` | Rubric name (under crucible/rubrics/) for the Breaker phase. Default: ``impl_breaker``. SWE-bench dispatch passes ``swebench_impl_breaker`` to get the alternative-interpretation attack-generator specialized for GitHub-issue ambiguity. |
 | `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
 | `--build-timeout-s` | Per-round build-phase subprocess timeout in seconds. Default matches _build_verify.DEFAULT_BUILD_TIMEOUT_S (60 min). Forwarded from tier when invoked as a sub-workflow. |

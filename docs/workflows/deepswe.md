@@ -121,6 +121,25 @@ the tier ends `breach_inconclusive` before any adversarial call, with
 `phase_3_breach` `{status: not_started, reason: go_excluded_package,
 message}`.
 
+A Rust candidate whose diff touches two to four Cargo packages of one
+workspace gets one attack file per touched package,
+`<package>/tests/breach_round.rs`, when the Spec sets no `crate` or
+`cargo_features` and no operator passes `--breach-tests`. The Test Author is
+told which file belongs to which package and writes each attack in the file of
+the package it exercises. The gate builds and tests every touched package with
+one `-p` each. The exact observation lists each generated target on its own
+and runs each attack once in the target that defines it; the records name the
+package and the file. Before the Defender, an attack file that does not
+compile turns its attacks into `runner_error` records that name the file; the
+first of them carries the compiler output, and the Test Author gets its one
+bounded repair turn. A listing the container exec itself could not finish
+fails the observation instead. After the Defender such a file fails the
+observation as for one package. The tier's final and shipping gates after the
+adversarial phase also run with one `-p` per touched package. A diff over
+more than four packages ends the tier `breach_inconclusive` before any
+adversarial call, with `phase_3_breach` `{status: not_started, reason:
+crate_unprovable, message}`.
+
 A verifier result is a grade only when its reward artifact matches the private
 tests snapshot. When that snapshot's `tests/config.json` declares a whitelist,
 the grade is the DeepSWE 1.1 `reward.json`: exactly the contract fields, a

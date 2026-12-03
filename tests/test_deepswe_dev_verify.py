@@ -399,6 +399,72 @@ def test_rust_gate_commands_run_every_test_binary():
     )
 
 
+@pytest.mark.parametrize("count", [2, 3, 4])
+def test_rust_gate_command_for_several_packages(count):
+    packages = ["alpha-pkg", "beta-pkg", "gamma-pkg", "delta-pkg"][:count]
+    scope = "".join(f" -p {package}" for package in packages)
+
+    assert dv._rust_breach_command({
+        "breach_rust_packages": packages,
+        "breach_observations": True,
+        "cargo_test_args": ["--", "--test-threads=1"],
+    }) == (
+        f"cd /app && cargo build --quiet{scope} && "
+        f"cargo test{scope} --no-fail-fast -- --test-threads=1"
+    )
+
+
+def test_rust_gate_command_for_one_package_is_unchanged():
+    selection = {
+        "crate": "alpha-pkg",
+        "breach_observations": True,
+        "cargo_test_args": ["--", "--test-threads=1"],
+    }
+
+    assert dv._rust_breach_command(selection) == (
+        "cd /app && cargo build --quiet -p alpha-pkg && "
+        "cargo test -p alpha-pkg --no-fail-fast -- --test-threads=1"
+    )
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"breach_rust_packages": ["alpha-pkg", "beta-pkg"], "crate": "alpha-pkg"},
+        {
+            "breach_rust_packages": ["alpha-pkg", "beta-pkg"],
+            "cargo_features": ["extra"],
+        },
+        {"breach_rust_packages": ["alpha-pkg"]},
+        {"breach_rust_packages": ["alpha-pkg", "alpha-pkg"]},
+        {"breach_rust_packages": [f"p{index}" for index in range(5)]},
+        {"breach_rust_packages": ["alpha-pkg", 7]},
+        {"breach_rust_packages": ["alpha-pkg", ""]},
+        {"breach_rust_packages": "alpha-pkg beta-pkg"},
+    ],
+    ids=[
+        "with_crate", "with_features", "one", "duplicate", "five",
+        "non_string", "empty_name", "not_a_list",
+    ],
+)
+def test_rust_gate_refuses_malformed_breach_rust_packages(monkeypatch, selection):
+    monkeypatch.setattr(
+        dv,
+        "_run_docker_exec",
+        lambda *_args, **_kwargs: pytest.fail(
+            "a malformed selection must not reach the container"
+        ),
+    )
+    params = _params(language="rust")
+    params.update(selection)
+
+    rc, payload = _run(params)
+
+    assert rc == 2
+    assert payload["values"]["dev_verify_runner_configuration_unavailable"] == 1.0
+    assert "breach_rust_packages" in payload["raw_output"]
+
+
 def test_direct_deepswe_rust_runner_honors_nested_spec_parameters(monkeypatch):
     fake = _fake_exec(rc=0, stdout="test result: ok. 1 passed; 0 failed; 0 ignored")
     monkeypatch.setattr(subprocess, "run", fake)

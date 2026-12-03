@@ -20,6 +20,9 @@ from crucible.common.runners.breach_observation import (
 WORKFLOW_CONTROL_KEYS = frozenset({
     "breach_attack_ids",
     "breach_observations",
+    "breach_rust_isolate_discovery",
+    "breach_rust_packages",
+    "breach_rust_targets",
     "breach_test_file",
     "deepswe_metadata",
     ACCEPTED_VERIFICATION_REFERENCE_KEY,

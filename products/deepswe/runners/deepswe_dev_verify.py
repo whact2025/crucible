@@ -73,6 +73,11 @@ Recognized ``parameters``:
   selection. The bundled Rust command applies these to the in-container Cargo
   invocation so a generated integration test cannot be omitted by workspace
   defaults. Project command overrides are rejected by breach preflight.
+  ``breach_rust_packages`` (top level, workflow-owned) replaces ``crate`` with
+  several ``-p``; ``breach_rust_targets`` selects per-target exact
+  observation; ``breach_rust_isolate_discovery`` (pre-fix only) records a
+  target that does not compile as ``runner_error`` for its unplaced attacks
+  instead of failing the observation.
 
 KPI shape emitted::
 
@@ -229,6 +234,10 @@ GATE_CREATED_PATHS_SCHEMA = "crucible.deepswe-gate-created-paths.v1"
 MAX_GATE_CREATED_PATHS = 256
 MAX_GATE_CREATED_PATH_BYTES = 16_384
 _CONTAINER_WORKSPACE = "/app"
+# The breach workflow attacks at most this many Cargo packages in one round;
+# the runner refuses a larger workflow-owned selection on its own.
+_RUST_BREACH_MAX_PACKAGES = 4
+_RUST_TEST_TARGET_RE = re.compile(r"[A-Za-z0-9_-]+\Z")
 
 
 class _RunnerDeadlineExceeded(RuntimeError):
@@ -1056,6 +1065,27 @@ def _rust_breach_command(parameters: dict[str, Any]) -> str:
     if crate is not None and (not isinstance(crate, str) or not crate):
         raise ValueError("Rust runner parameter 'crate' must be a non-empty string")
     scope = f" -p {shlex.quote(crate)}" if crate else ""
+    packages = parameters.get("breach_rust_packages")
+    if packages is not None:
+        # A breach diff over several packages builds and tests each touched
+        # package; the one-package ``crate`` and feature selection cannot
+        # be combined with that scope.
+        if (
+            not isinstance(packages, list)
+            or not 2 <= len(packages) <= _RUST_BREACH_MAX_PACKAGES
+            or not all(isinstance(name, str) and name for name in packages)
+            or len(set(packages)) != len(packages)
+        ):
+            raise ValueError(
+                "Rust runner parameter 'breach_rust_packages' must list 2 to "
+                f"{_RUST_BREACH_MAX_PACKAGES} distinct non-empty package names"
+            )
+        if crate is not None or parameters.get("cargo_features"):
+            raise ValueError(
+                "Rust runner parameter 'breach_rust_packages' excludes "
+                "'crate' and 'cargo_features'"
+            )
+        scope = "".join(f" -p {shlex.quote(name)}" for name in packages)
 
     def _string_list(key: str) -> list[str]:
         raw = parameters.get(key)
@@ -2206,6 +2236,14 @@ def _rust_exact_observations(
     from crucible.common.runners.lang.rust import _parse_libtest_observations
     from crucible.common.runners.observations import canonical_attack_test_ids
 
+    if parameters.get("breach_rust_targets") is not None:
+        return _rust_exact_observations_by_target(
+            container_id, parameters, deadline=deadline,
+        )
+    if "breach_rust_isolate_discovery" in parameters:
+        raise ValueError(
+            "breach_rust_isolate_discovery requires breach_rust_targets"
+        )
     attack_ids = parameters.get("breach_attack_ids")
     identities = canonical_attack_test_ids(attack_ids, "rust")
     crate = parameters.get("crate")
@@ -2288,6 +2326,244 @@ def _rust_exact_observations(
             "id": test_id,
             "status": status,
             "line": line,
+        })
+    return observations
+
+
+def _rust_breach_targets(parameters: dict[str, Any]) -> list[dict[str, str]]:
+    """Validate the workflow-owned generated targets of a several-package round."""
+
+    raw = parameters.get("breach_rust_targets")
+    if not isinstance(raw, list) or len(raw) > _RUST_BREACH_MAX_PACKAGES:
+        raise ValueError(
+            "breach_rust_targets must list at most "
+            f"{_RUST_BREACH_MAX_PACKAGES} generated breach targets"
+        )
+    targets: list[dict[str, str]] = []
+    packages: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("breach_rust_targets entries must be mappings")
+        package = entry.get("package")
+        target = entry.get("target")
+        test_file = entry.get("test_file")
+        if not isinstance(package, str) or not package:
+            raise ValueError(
+                "breach_rust_targets entry requires a non-empty package"
+            )
+        if not isinstance(target, str) or not _RUST_TEST_TARGET_RE.match(target):
+            raise ValueError(
+                f"breach_rust_targets entry has an invalid target: {target!r}"
+            )
+        if not isinstance(test_file, str) or not test_file:
+            raise ValueError(
+                "breach_rust_targets entry requires a test_file"
+            )
+        path = PurePosixPath(test_file)
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or path.suffix != ".rs"
+        ):
+            raise ValueError(
+                "breach_rust_targets test_file must be a relative .rs path "
+                f"below /app: {test_file!r}"
+            )
+        if package in packages:
+            raise ValueError(
+                f"breach_rust_targets names package {package!r} twice"
+            )
+        packages.add(package)
+        targets.append({
+            "package": package,
+            "target": target,
+            "test_file": test_file,
+        })
+    if parameters.get("cargo_features"):
+        raise ValueError(
+            "breach_rust_targets excludes 'cargo_features'"
+        )
+    isolate = parameters.get("breach_rust_isolate_discovery")
+    if "breach_rust_isolate_discovery" in parameters and isolate is not True:
+        raise ValueError(
+            "breach_rust_isolate_discovery must be true when present"
+        )
+    return targets
+
+
+def _rust_exact_observations_by_target(
+    container_id: str,
+    parameters: dict[str, Any],
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> list[dict[str, str]]:
+    """Run each attack once, in the generated target that defines it.
+
+    Each generated file is a separate integration-test target of its own
+    package, so discovery is per target and an attack's verdict comes from
+    a build of the package that defines it.  Only before the Defender
+    (``breach_rust_isolate_discovery``) does a target that fails discovery
+    become a repairable record for its unplaced attacks; afterwards it
+    fails the observation as the one-package observer does, so a Defender
+    edit that breaks a test target stays attributable.
+    """
+
+    from crucible.common.runners.lang.rust import _parse_libtest_observations
+    from crucible.common.runners.observations import canonical_attack_test_ids
+
+    identities = canonical_attack_test_ids(
+        parameters.get("breach_attack_ids"), "rust",
+    )
+    targets = _rust_breach_targets(parameters)
+    isolate = parameters.get("breach_rust_isolate_discovery") is True
+
+    listed: list[tuple[dict[str, str], set[str]]] = []
+    failed: list[tuple[dict[str, str], str]] = []
+    # A listing the exec supervisor itself ended (window closed, deadline,
+    # no containment, no client) says nothing about the file's code, so it
+    # never becomes a record the Test Author is asked to repair.
+    unrun: list[tuple[dict[str, str], str]] = []
+    for entry in targets:
+        prefix = (
+            f"cargo test -p {shlex.quote(entry['package'])} "
+            f"--test {shlex.quote(entry['target'])}"
+        )
+        rc, listed_stdout, listed_stderr = _run_started_docker_exec(
+            container_id,
+            f"cd /app && {prefix} -- --list",
+            deadline=deadline,
+        )
+        if rc != 0:
+            failed.append((entry, (listed_stderr or listed_stdout)[-1000:]))
+            if rc in _PLACEMENT_INFRASTRUCTURE_RCS:
+                unrun.append(failed[-1])
+            continue
+        listed.append((entry, {
+            line[:-6]
+            for line in listed_stdout.splitlines()
+            if line.endswith(": test")
+        }))
+
+    def _discovery_failure(
+        failures: list[tuple[dict[str, str], str]],
+    ) -> ValueError:
+        entry, tail = failures[0]
+        return ValueError(
+            "cargo test discovery failed for "
+            f"{entry['package']}/{entry['target']}: " + tail
+        )
+
+    if failed and not isolate:
+        raise _discovery_failure(failed)
+    if unrun:
+        raise _discovery_failure(unrun)
+
+    placements: list[tuple[str, list[tuple[dict[str, str], str]]]] = []
+    for attack_id, canonical_id in identities:
+        owners: list[tuple[dict[str, str], str]] = []
+        for entry, discovered in listed:
+            matches = sorted(
+                test_id for test_id in discovered
+                if test_id.rsplit("::", 1)[-1] == canonical_id
+            )
+            if len(matches) > 1:
+                raise ValueError(
+                    f"ambiguous libtest attack identity {attack_id!r}: "
+                    f"{matches!r}"
+                )
+            if matches:
+                owners.append((entry, matches[0]))
+        placements.append((canonical_id, owners))
+    if failed and all(owners for _canonical, owners in placements):
+        # The file that did not compile holds no attack the author could be
+        # told about, so nothing here is repairable: fail closed.
+        raise _discovery_failure(failed)
+
+    observations: list[dict[str, str]] = []
+    # Each compiler tail is carried once, by the first unplaced attack's
+    # record; the others name the files and point to it.  Repeating every
+    # tail per attack would overflow the bounded observation packet and
+    # lose the repair turn these records exist for.
+    tails_carried_by: str | None = None
+    for canonical_id, owners in placements:
+        if not owners:
+            if failed and tails_carried_by is None:
+                tails_carried_by = canonical_id
+                reason = (
+                    "canonical libtest node not discovered; generated breach "
+                    "targets that did not compile: "
+                    + "; ".join(
+                        f"{entry['test_file']}: {tail}"
+                        for entry, tail in failed
+                    )
+                )
+            elif failed:
+                reason = (
+                    "canonical libtest node not discovered; generated breach "
+                    "targets that did not compile: "
+                    + ", ".join(entry["test_file"] for entry, _tail in failed)
+                    + f" (compiler output in the record of {tails_carried_by})"
+                )
+            else:
+                reason = (
+                    "canonical libtest node absent from discovery of every "
+                    "generated breach target"
+                )
+            observations.append({
+                "language": "rust",
+                "id": canonical_id,
+                "status": "runner_error",
+                "line": f"{canonical_id} ({reason})",
+            })
+            continue
+        if len(owners) > 1:
+            files = ", ".join(entry["test_file"] for entry, _test_id in owners)
+            observations.append({
+                "language": "rust",
+                "id": canonical_id,
+                "status": "runner_error",
+                "line": (
+                    f"{canonical_id} (defined in several generated breach "
+                    f"targets: {files})"
+                ),
+            })
+            continue
+        entry, test_id = owners[0]
+        test_rc, test_stdout, test_stderr = _run_started_docker_exec(
+            container_id,
+            f"cd /app && cargo test -p {shlex.quote(entry['package'])} "
+            f"--test {shlex.quote(entry['target'])} {shlex.quote(test_id)} "
+            "-- --exact --test-threads=1",
+            deadline=deadline,
+        )
+        exact_records = [
+            record
+            for record in _parse_libtest_observations(test_stdout + test_stderr)
+            if record["id"] == test_id
+        ]
+        if len(exact_records) != 1:
+            status = "runner_error"
+            line = (
+                f"{test_id} (expected one exact libtest result, "
+                f"observed={len(exact_records)}, rc={test_rc})"
+            )
+        else:
+            record = exact_records[0]
+            observed_status = record["status"]
+            consistent = (
+                (observed_status == "passed" and test_rc == 0)
+                or (observed_status == "failed" and test_rc == 101)
+                or (observed_status == "not_observed" and test_rc == 0)
+            )
+            status = observed_status if consistent else "runner_error"
+            line = record["line"]
+        observations.append({
+            "language": "rust",
+            "id": test_id,
+            "status": status,
+            "line": line,
+            "package": entry["package"],
+            "test_file": entry["test_file"],
         })
     return observations
 

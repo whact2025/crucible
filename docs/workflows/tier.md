@@ -210,19 +210,32 @@ continues the run, retries, or lands anything:
   `permanent_failure`. A benchmark Rust tier, one with an authoring
   container, also ends `breach_inconclusive`, before
   any adversarial call and without a breach child, when the tier cannot
-  prove the single Cargo package of the diff: the diff spans several
-  packages, no package can be proven, the package is not a member of the
-  locked workspace, or the `cargo metadata` query fails or times out. Then
+  prove each touched Cargo package: the diff touches more than four
+  packages, a package cannot be proven, a package is not a member of the
+  locked workspace, a touched Rust or manifest path belongs to no package,
+  the generated test target of one of several touched packages cannot be
+  proven (also when a 2015-edition package declares `[[test]]` targets
+  without `autotests`, so Cargo would not discover the generated file), a
+  generated file a plan slice owns would have to ship from a directory that
+  did not exist, or held only ignored files, before the phase while another
+  generated file is restored, or the
+  `cargo metadata` query fails or times out. Then
   `phase_3_breach` is `{status: not_started, reason: crate_unprovable,
   message}`, the message carries the exact refusal, and the slices' bytes
   stay in the checkout. When the proof succeeds and the Spec names no
   crate, the tier's final and shipping gates after the adversarial phase
-  run with `-p` and the proven package, the scope of the breach child's own
-  gates, so no tier gate after that phase rebuilds the package's workspace
+  run with `-p` and the proven package (for a diff over several packages,
+  one `-p` per proven package), the scope of the breach child's own gates,
+  so no tier gate after that phase rebuilds the package's workspace
   dependents. A refusal of the package's test target, of the
   Spec's `crate` or of an operator's `--breach-tests` path is not that proof
-  and still raises out of the tier; so does the crate proof's own refusal in
-  a tier without an authoring container. A DeepSWE JavaScript tier whose
+  and still raises out of the tier; for a diff over several packages the
+  same test-target refusals end the phase this way instead, naming the
+  package. A diff over several packages is refused this way, with a message
+  that names the packages it spans, when the Spec sets `crate` or
+  `cargo_features` or an operator passes `--breach-tests`. The crate
+  proof's own refusal still raises out of a tier without an authoring
+  container. A DeepSWE JavaScript tier whose
   clean preflight parser is lib0 ends the same way, before any adversarial
   call, when the attack file cannot be placed from the clean base (the clean
   base gives no single place, or a placement command could not run): then

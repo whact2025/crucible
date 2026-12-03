@@ -1294,8 +1294,13 @@ def _checkpoint_live_breach_cleanup(
     costs: CostAccumulator,
     summary: dict,
     handle: Any,
+    rust_breach_targets: tuple[dict, ...] = (),
 ) -> None:
-    """Retain safe child accounting without inspecting live source state."""
+    """Retain safe child accounting without inspecting live source state.
+
+    ``rust_breach_targets`` are the generated targets of a Rust round over
+    several Cargo packages; the record keeps them as the normal one does.
+    """
 
     outcome = None
     try:
@@ -1358,6 +1363,10 @@ def _checkpoint_live_breach_cleanup(
                 "complete": False,
             },
         }
+        if rust_breach_targets:
+            summary["phase_3_breach"]["rust_breach_targets"] = list(
+                rust_breach_targets
+            )
         summary["costs"] = costs.to_dict()
         handle.write_summary(summary)
     except BaseException as evidence_error:  # noqa: BLE001 - keep owner exact
@@ -1378,6 +1387,7 @@ def _invoke_tier_breach_child(
     costs: CostAccumulator,
     summary: dict,
     handle: Any,
+    rust_breach_targets: tuple[dict, ...] = (),
 ) -> tuple[int | None, BaseException | None]:
     """Invoke Breach, but never reconcile source behind a live child owner."""
 
@@ -1430,6 +1440,7 @@ def _invoke_tier_breach_child(
             costs=costs,
             summary=summary,
             handle=handle,
+            rust_breach_targets=rust_breach_targets,
         )
         _raise_tier_child_provider_cleanup(
             breach_error,
@@ -2941,14 +2952,24 @@ def _final_binding_runner_parameters(
     breach_attack_ids: tuple[str, ...] = (),
     tier=None,
     proven_rust_crate: str | None = None,
+    proven_rust_packages: tuple[str, ...] = (),
+    rust_breach_targets: tuple = (),
 ) -> dict | None:
-    """Seal final-gate selection and optional exact breach observations."""
+    """Seal final-gate selection and optional exact breach observations.
+
+    ``proven_rust_packages`` are the Cargo packages the tier proved for a
+    Rust round over several packages: the suite runs with one ``-p`` per
+    package, as the round's own gates do, and ``proven_rust_crate`` is not
+    used. ``rust_breach_targets`` are that round's generated targets:
+    obligations are re-proved per target.
+    """
 
     parameters: dict = dict(extra_parameters or {})
     trusted = False
     if breach_executed and breach_language == "rust":
         selection = _tier_rust_selection(spec, tier, extra_parameters)
         crate = selection.crate
+        packages: tuple[str, ...] = ()
         if (
             crate is None
             and _authoring_container_id(extra_parameters) is not None
@@ -2959,13 +2980,19 @@ def _final_binding_runner_parameters(
             # The adversarial phase's own gates run with this package.
             # A Spec crate already equals it; a native tier keeps its
             # Spec-bound selection.
-            crate = proven_rust_crate
+            if len(proven_rust_packages) > 1:
+                # A round over several packages proved each one; its
+                # gates name every package, never the whole workspace.
+                packages = tuple(proven_rust_packages)
+            else:
+                crate = proven_rust_crate
         sealed_selection = breach_workflow._RustRunnerSelection(
             crate=crate,
             features=selection.features,
             test_args=breach_workflow.safe_breach_cargo_test_args(
                 selection.test_args
             ),
+            packages=packages,
         )
         parameters = breach_workflow.seal_breach_rust_parameters(
             parameters,
@@ -2974,19 +3001,40 @@ def _final_binding_runner_parameters(
         )
         trusted = True
     if breach_attack_ids:
-        if not breach_executed or not breach_test_file:
+        if not breach_executed or not (breach_test_file or rust_breach_targets):
             raise ValueError(
                 "breach obligation reproof requires an executed breach test"
             )
-        parameters.update({
-            "breach_observations": True,
-            "breach_test_file": breach_test_file,
-            "breach_attack_ids": list(breach_attack_ids),
-        })
+        if rust_breach_targets:
+            present = breach_workflow._existing_rust_targets(
+                cwd, rust_breach_targets,
+            )
+            if not present:
+                raise ValueError(
+                    "breach obligation reproof requires an executed breach test"
+                )
+            parameters.update({
+                "breach_observations": True,
+                "breach_rust_targets": present,
+                "breach_attack_ids": list(breach_attack_ids),
+            })
+        else:
+            parameters.update({
+                "breach_observations": True,
+                "breach_test_file": breach_test_file,
+                "breach_attack_ids": list(breach_attack_ids),
+            })
         trusted = True
     if trusted:
         return _build_verify.trusted_runner_overrides(parameters)
     return parameters or None
+
+
+def _proven_rust_packages(rust_breach_targets: tuple) -> tuple[str, ...]:
+    """Return the proven packages of a Rust round over several packages."""
+    if len(rust_breach_targets) <= 1:
+        return ()
+    return tuple(target.package for target in rust_breach_targets)
 
 
 def _single_tier_execution_binding(
@@ -8050,7 +8098,15 @@ def _run_tier_locked_body(
         post_breach_journal = None
         breach_test_journal = None
         breach_test_relative: str | None = None
+        # The one Cargo package the crate proof returned; stays ``None`` for
+        # a diff over several packages, whose proven set is
+        # ``breach_rust_targets``.
         proven_rust_crate: str | None = None
+        # Every generated breach test path, in order: one, or one per touched
+        # Cargo package of a DeepSWE Rust diff over several packages (then
+        # ``breach_test_relative`` stays ``None``).
+        breach_test_relatives: tuple[str, ...] = ()
+        breach_rust_targets: tuple = ()
         post_breach_scope: tuple[str, ...] = ()
         pre_breach_diff: bytes | None = None
         pre_breach_diff_sha256: str | None = None
@@ -12153,19 +12209,54 @@ def _run_tier_locked_body(
                 extra_parameters.get("deepswe_metadata")
                 if isinstance(extra_parameters, dict) else None
             )
+            predicted_rust_targets: tuple = ()
             try:
-                predicted_breach_test = breach_workflow._resolve_test_file(
-                    cwd,
-                    args.breach_tests,
-                    language=breach_language,
-                    diff_files=breach_diff_files,
-                    rust_crate=requested_rust_selection.crate,
-                    deepswe_metadata=(
-                        breach_metadata
-                        if isinstance(breach_metadata, dict) else None
-                    ),
-                )
-                if breach_language == "rust":
+                # A DeepSWE Rust diff over several packages gets one
+                # generated file per package; the diff's manifests are
+                # walked once on every path.
+                rust_mapped = None
+                if (
+                    breach_language == "rust"
+                    and breach_workflow._rust_multi_package_eligible(
+                        args.breach_tests,
+                        spec=cur_spec,
+                        rust_selection=requested_rust_selection,
+                        deepswe_metadata=(
+                            breach_metadata
+                            if isinstance(breach_metadata, dict) else None
+                        ),
+                    )
+                ):
+                    rust_mapped = breach_workflow._rust_diff_packages(
+                        cwd, breach_diff_files,
+                    )
+                if (
+                    rust_mapped is not None
+                    and len(rust_mapped.packages) > 1
+                    and isinstance(breach_metadata, dict)
+                ):
+                    predicted_rust_targets = (
+                        breach_workflow._resolve_rust_breach_targets(
+                            cwd,
+                            rust_mapped,
+                            container_id=str(breach_metadata["container_id"]),
+                        )
+                    )
+                    predicted_breach_test = predicted_rust_targets[0].test_file
+                else:
+                    predicted_breach_test = breach_workflow._resolve_test_file(
+                        cwd,
+                        args.breach_tests,
+                        language=breach_language,
+                        diff_files=breach_diff_files,
+                        rust_crate=requested_rust_selection.crate,
+                        deepswe_metadata=(
+                            breach_metadata
+                            if isinstance(breach_metadata, dict) else None
+                        ),
+                        rust_mapped=rust_mapped,
+                    )
+                if breach_language == "rust" and not predicted_rust_targets:
                     # Kept for the final binding's sealed Rust selection.
                     proven_rust_crate = breach_workflow._resolve_rust_breach_crate(
                         cwd=cwd,
@@ -12186,11 +12277,12 @@ def _run_tier_locked_body(
                     or _authoring_container_id(extra_parameters) is None
                 ):
                     raise
-                # The single Cargo package of the diff cannot be proven: a
-                # diff over several packages, a package that cannot be
-                # proven, or a failed contained metadata query. Other
-                # refusals (test target, operator paths) propagate, and so
-                # does this one for a tier without a benchmark authoring
+                # A touched Cargo package cannot be proven: more touched
+                # packages than the per-round limit, a package that cannot
+                # be proven, or a failed contained metadata query (and, over
+                # several packages, a package's test target). Other refusals
+                # (one package's test target, operator paths) propagate, and
+                # so does this one for a tier without a benchmark authoring
                 # container. The phase
                 # cannot judge this candidate; no adversarial call is made,
                 # and the slices' work stays for hidden verification.
@@ -12232,17 +12324,24 @@ def _run_tier_locked_body(
                     STATUS_BREACH_INCONCLUSIVE,
                     costs=costs,
                 )
-            try:
-                predicted_breach_test_relative = (
-                    predicted_breach_test.resolve()
-                    .relative_to(Path(cwd).resolve())
-                    .as_posix()
-                )
-            except ValueError as exc:
-                raise _mutation_journal.MutationJournalError(
-                    "breach test path escapes tier cwd: "
-                    f"{predicted_breach_test}"
-                ) from exc
+            predicted_breach_tests = (
+                tuple(target.test_file for target in predicted_rust_targets)
+                if predicted_rust_targets else (predicted_breach_test,)
+            )
+            predicted_relatives: list[str] = []
+            for predicted_path in predicted_breach_tests:
+                try:
+                    predicted_relatives.append(
+                        predicted_path.resolve()
+                        .relative_to(Path(cwd).resolve())
+                        .as_posix()
+                    )
+                except ValueError as exc:
+                    raise _mutation_journal.MutationJournalError(
+                        "breach test path escapes tier cwd: "
+                        f"{predicted_path}"
+                    ) from exc
+            predicted_breach_test_relative = predicted_relatives[0]
             try:
                 breach_workflow._validate_go_breach_test_file(
                     breach_language, breach_metadata,
@@ -12269,17 +12368,45 @@ def _run_tier_locked_body(
                     STATUS_BREACH_INCONCLUSIVE,
                     costs=costs,
                 )
-            breach_test_relative = _mutation_journal.normalize_scope_path(
-                cwd, predicted_breach_test_relative,
+            breach_test_relatives = tuple(
+                _mutation_journal.normalize_scope_path(cwd, relative)
+                for relative in predicted_relatives
             )
-            test_is_plan_owned = any(
-                breach_test_relative == path
-                or breach_test_relative.startswith(path.rstrip("/") + "/")
-                for path in tier_surface
+
+            def _plan_owned(relative: str) -> bool:
+                return any(
+                    relative == path
+                    or relative.startswith(path.rstrip("/") + "/")
+                    for path in tier_surface
+                )
+
+            # Only generated files no plan slice owns are restored after the
+            # phase; a plan-owned one ships with the candidate.
+            unowned_breach_tests = tuple(
+                relative for relative in breach_test_relatives
+                if not _plan_owned(relative)
             )
+            if len(breach_test_relatives) == 1:
+                breach_test_relative = breach_test_relatives[0]
+            breach_rust_target_records: tuple[dict, ...] = ()
+            if predicted_rust_targets:
+                breach_rust_targets = predicted_rust_targets
+                breach_rust_target_records = tuple(
+                    {
+                        "package": target.package,
+                        "test_file": relative,
+                        "target": target.target,
+                        "plan_owned": _plan_owned(relative),
+                    }
+                    for target, relative in zip(
+                        predicted_rust_targets,
+                        breach_test_relatives,
+                        strict=True,
+                    )
+                )
             post_breach_scope = tuple(dict.fromkeys((
                 *tier_surface,
-                breach_test_relative,
+                *breach_test_relatives,
             )))
             # Record the exact candidate protected by the outer journal.  A
             # later semantic review may reject Defender/retry bytes; fallback
@@ -12328,14 +12455,14 @@ def _run_tier_locked_body(
             phase1_rollback_stack.callback(
                 _restore_post_breach_if_active
             )
-            if not test_is_plan_owned:
+            if unowned_breach_tests:
                 journal_sequence += 1
                 breach_test_journal = (
                     _mutation_journal.WorkspaceMutationJournal.begin(
                         cwd=cwd,
                         journal_root=run_dir / "breach_test_mutations",
                         slice_id=f"{args.tier_id}__breach_test",
-                        scope=(breach_test_relative,),
+                        scope=unowned_breach_tests,
                         sequence=journal_sequence,
                         spec=cur_spec,
                         parent_transaction_id=(
@@ -12362,6 +12489,43 @@ def _run_tier_locked_body(
                 phase1_rollback_stack.callback(
                     _restore_breach_test_if_active
                 )
+                # When some generated files are restored and others ship,
+                # the nested journal hands a shipped file back to its parent
+                # only from a directory it captured when it began; its
+                # inventory leaves out a directory that is absent or holds
+                # only ignored files. Such a shipped file could not be handed
+                # back, so the phase refuses before the child instead of
+                # ending a successful round in pending cleanup; the rollback
+                # stack restores both journals, which nothing has written.
+                unhandable_breach_tests = (
+                    breach_test_journal.paths_without_captured_parent_chain(
+                        relative for relative in breach_test_relatives
+                        if _plan_owned(relative)
+                    )
+                )
+                if unhandable_breach_tests:
+                    message = (
+                        "plan-owned generated breach test files cannot ship "
+                        "beside restored ones from a directory the restore "
+                        "journal did not capture: "
+                        f"{list(unhandable_breach_tests)!r}"
+                    )
+                    logger.error(
+                        "tier %s: Rust breach crate is unprovable (%s) — "
+                        "halting",
+                        args.tier_id,
+                        message,
+                    )
+                    summary["phase_3_breach"] = {
+                        "status": "not_started",
+                        "reason": "crate_unprovable",
+                        "message": message,
+                    }
+                    return _finalize_tier_failure(
+                        handle, run_dir, summary, corpus, cur_spec,
+                        STATUS_BREACH_INCONCLUSIVE,
+                        costs=costs,
+                    )
             breach_argv = [
                 "--spec", str(args.spec),
                 "--diff", str(union_diff_path),
@@ -12531,6 +12695,7 @@ def _run_tier_locked_body(
                 costs=costs,
                 summary=summary,
                 handle=handle,
+                rust_breach_targets=breach_rust_target_records,
             )
 
             typed_breach = None
@@ -12911,6 +13076,10 @@ def _run_tier_locked_body(
                 },
                 "admitted_attack_ids": list(admitted_breach_attack_ids),
             }
+            if breach_rust_target_records:
+                summary["phase_3_breach"]["rust_breach_targets"] = list(
+                    breach_rust_target_records
+                )
             if breach_pricing_rollup.extended:
                 aggregate_pricing = breach_child_costs.get("pricing_evidence")
                 pricing_complete = bool(
@@ -15407,18 +15576,28 @@ def _run_tier_locked_body(
         if post_breach_journal is not None and not review_failed:
             # One unconditional tier-level gate closes every mutation made by
             # breach and review retries. It deliberately ignores per-slice
-            # verify-mode suppression and uses the preflight-sealed Rust
-            # selection so the breach-authored regression target executes
-            # even when the latest plan record already matches the workspace.
+            # verify-mode suppression and uses the Spec's Rust selection
+            # scoped to the proven package (or, when Breach wrote one
+            # generated target per Cargo package, to every proven package,
+            # with an exact per-target re-proof of obligations), so the
+            # breach-authored regression target executes even when the latest
+            # plan record already matches the workspace.
             final_runner_parameters = _final_binding_runner_parameters(
                 cur_spec,
                 extra_parameters,
                 cwd=cwd,
                 breach_language=breach_language,
-                breach_executed=breach_test_relative is not None,
+                breach_executed=bool(breach_test_relatives),
                 tier=tier,
                 proven_rust_crate=proven_rust_crate,
+                proven_rust_packages=_proven_rust_packages(
+                    breach_rust_targets
+                ),
                 breach_test_file=breach_test_relative,
+                rust_breach_targets=(
+                    breach_rust_targets
+                    if len(breach_rust_targets) > 1 else ()
+                ),
                 breach_attack_ids=(
                     admitted_breach_attack_ids
                     if post_breach_review_amended
@@ -15714,12 +15893,14 @@ def _run_tier_locked_body(
             ):
                 conflict_state["status"] = "final_gate_passed"
 
-            # The generated adversarial file was needed through the final
-            # gate, but is not shipping authority unless a plan slice already
-            # owns it. Restore its exact pre-breach bytes/mode/symlink state;
-            # a previously absent file is removed, a user file is preserved.
+            # The generated adversarial file(s) were needed through the final
+            # gate, but are not shipping authority unless a plan slice already
+            # owns them. Restore their exact pre-breach bytes/mode/symlink
+            # state; a previously absent file is removed, a user file is
+            # preserved.
             if breach_test_journal is not None and breach_test_journal.active:
-                # This nested snapshot owns only the generated test. A normal
+                # This nested snapshot owns only the generated test file(s)
+                # that no plan slice owns. A normal
                 # ``invoking`` restore defaults to full-worktree recovery,
                 # which would also erase accepted Defender production edits.
                 # The outer journal owns full failure rollback; success needs
@@ -15899,9 +16080,12 @@ def _run_tier_locked_body(
                         extra_parameters,
                         cwd=cwd,
                         breach_language=breach_language,
-                        breach_executed=breach_test_relative is not None,
+                        breach_executed=bool(breach_test_relatives),
                         tier=tier,
                         proven_rust_crate=proven_rust_crate,
+                        proven_rust_packages=_proven_rust_packages(
+                            breach_rust_targets
+                        ),
                     ),
                     gate=bv_gate,
                     writer_epoch_members=_writer_epoch_family(

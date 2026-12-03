@@ -2308,6 +2308,15 @@ def _validate_breach_cargo_test_args(
     return test_args
 
 
+# Workflow-owned top-level controls of a breach round over several Cargo
+# packages; neither a Spec nor runtime metadata may supply them.
+_RUST_BREACH_SEVERAL_PACKAGE_KEYS = (
+    "breach_rust_packages",
+    "breach_rust_targets",
+    "breach_rust_isolate_discovery",
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class _RustRunnerSelection:
     """Rust adapter view of the generic Spec-bound runner envelope."""
@@ -2315,9 +2324,15 @@ class _RustRunnerSelection:
     crate: str | None = None
     features: tuple[str, ...] = ()
     test_args: tuple[str, ...] = ()
+    packages: tuple[str, ...] = ()
 
     def apply(self, parameters: dict | None = None) -> dict:
-        """Seal this adapter-owned selection into the Rust parameter layer."""
+        """Seal this adapter-owned selection into the Rust parameter layer.
+
+        The proven packages of a several-package round are a workflow-owned
+        control, so they sit at the top level: a language overlay may not
+        carry such a key.
+        """
 
         merged = dict(parameters or {})
         per_language = merged.get("per_language")
@@ -2334,6 +2349,8 @@ class _RustRunnerSelection:
             rust["cargo_test_args"] = list(self.test_args)
         per_language["rust"] = rust
         merged["per_language"] = per_language
+        if self.packages:
+            merged["breach_rust_packages"] = list(self.packages)
         return merged
 
 
@@ -2423,6 +2440,12 @@ def validate_breach_rust_parameters(
                 raise ValueError(
                     f"{label}.{key} is runtime-controlled at the Rust breach "
                     "boundary; declare it in Spec runner_parameters"
+                )
+        for key in _RUST_BREACH_SEVERAL_PACKAGE_KEYS:
+            if key in layer:
+                raise ValueError(
+                    f"{label}.{key} is workflow-owned at the Rust breach "
+                    "boundary"
                 )
 
 
@@ -2559,6 +2582,7 @@ def seal_breach_rust_parameters(
         "cargo_features",
         "role",
         "working_dir",
+        *_RUST_BREACH_SEVERAL_PACKAGE_KEYS,
     }
     for key in reserved:
         merged.pop(key, None)
@@ -2801,7 +2825,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--breach-tests", type=Path, default=None,
                    help="Path (absolute, or relative to --cwd) for the "
                         "breach test file the Defender writes attack tests "
-                        "to. Default: tests/test_breach.py relative to cwd.")
+                        "to. Default: tests/test_breach.py relative to cwd. "
+                        "For Rust the default is "
+                        "`<package>/tests/breach_round.rs`; a DeepSWE Rust "
+                        "diff over two to four packages gets one such file "
+                        "per touched package. An override names one file and "
+                        "requires a one-package diff.")
     p.add_argument(
         "--parent-mutation-transaction-id",
         default=None,
@@ -3304,6 +3333,7 @@ def _resolve_test_file(
     diff_files: tuple[str, ...] = (),
     rust_crate: str | None = None,
     deepswe_metadata: dict | None = None,
+    rust_mapped: _RustDiffPackages | None = None,
 ) -> Path:
     """Resolve the per-run breach test file path, anchored at cwd.
 
@@ -3312,9 +3342,11 @@ def _resolve_test_file(
     gate never sees the Defender's adversarial tests (the polyglot
     no-op bug that made every non-Python DeepSWE task fly blind):
       - python     → ``tests/test_breach.py`` (pytest discovery)
-      - rust       → ``crates/<crate>/tests/breach_round.rs`` (crate from
-                      the first ``crates/<name>/`` diff segment; falls
-                      back to ``tests/breach_round.rs``)
+      - rust       → the nearest package's ``tests/breach_round.rs``;
+                      several packages are resolved by
+                      ``_resolve_rust_breach_targets``. ``rust_mapped`` is
+                      the diff's package mapping when the caller already
+                      walked it, so the manifests are not walked twice.
       - go         → ``<pkg_dir>/breach_test.go`` (``*_test.go`` must sit
                       in a package dir; ``go test ./...`` finds it; pkg
                       dir = the first modified ``.go`` file's dir)
@@ -3338,11 +3370,9 @@ def _resolve_test_file(
         # layouts other than ``crates/<directory>`` and avoids confusing a
         # directory name with Cargo's ``package.name``. The post-definition
         # lookup is safe: this function runs only after module initialization.
-        packages: dict[Path, _CargoPackage] = {}
-        for path in diff_files:
-            package = _cargo_package_for_path(cwd, Path(cwd) / path)
-            if package is not None:
-                packages[package.manifest] = package
+        if rust_mapped is None:
+            rust_mapped = _rust_diff_packages(cwd, diff_files)
+        packages = rust_mapped.packages
         if len(packages) == 1:
             package = next(iter(packages.values()))
             return package.root / "tests" / "breach_round.rs"
@@ -3410,6 +3440,61 @@ def _resolve_test_file(
     return Path(cwd) / "tests" / "test_breach.py"
 
 
+def _rust_diff_packages(
+    cwd: str,
+    diff_files: tuple[str, ...],
+) -> _RustDiffPackages:
+    """Map each diff path to its nearest Cargo package, in diff order.
+
+    This is the one walk of the diff's manifests that the generated test
+    path is derived from; its raises are the manifest refusals themselves.
+    """
+    packages: dict[Path, _CargoPackage] = {}
+    paths: dict[Path, list[str]] = {}
+    unowned: list[str] = []
+    for path in diff_files:
+        package = _cargo_package_for_path(cwd, Path(cwd) / path)
+        if package is None:
+            unowned.append(path)
+            continue
+        packages[package.manifest] = package
+        paths.setdefault(package.manifest, []).append(path)
+    return _RustDiffPackages(
+        packages=packages,
+        paths={manifest: tuple(owned) for manifest, owned in paths.items()},
+        unowned=tuple(unowned),
+    )
+
+
+def _rust_multi_package_eligible(
+    breach_tests_arg: Path | None,
+    *,
+    spec,
+    rust_selection: _RustRunnerSelection,
+    deepswe_metadata: dict | None,
+) -> bool:
+    """Whether a Rust diff over several packages may get one file per package.
+
+    Only a DeepSWE round with the workflow's own test paths and no Spec
+    Cargo selection qualifies: an operator path names one file, and a Spec
+    ``crate`` or feature set describes one package. Reads no manifest.
+    """
+    if breach_tests_arg is not None:
+        return False
+    if rust_selection.crate is not None:
+        return False
+    if rust_selection.features:
+        return False
+    if not isinstance(deepswe_metadata, dict) or not deepswe_metadata.get(
+        "container_id"
+    ):
+        return False
+    runners = dict(getattr(spec.project_context, "runners", {}) or {})
+    return runners.get("dev_verify") == (
+        "crucible.products.deepswe.runners.deepswe_dev_verify"
+    )
+
+
 def resolve_breach_test_target(
     *,
     spec,
@@ -3468,10 +3553,12 @@ _CONTAINED_CARGO_METADATA = (
 class RustCrateUnprovableError(ValueError):
     """The Rust crate proof cannot name one Cargo package for the diff.
 
-    Raised where the diff spans several packages, a package cannot be proven
-    or is not a member of the locked workspace, or the workspace query fails
-    or times out. Refusals about the test target or the operator's paths stay
-    plain ``ValueError``.
+    Raised where the diff spans several packages outside the DeepSWE
+    several-package mode, or more than four packages, a package cannot be
+    proven or is not a member of the locked workspace, or the workspace query
+    fails or times out. Refusals about the test target or the operator's
+    paths stay plain ``ValueError``, except that a test-target refusal of one
+    of several packages is raised as this type, naming the package.
     """
 
 
@@ -3483,6 +3570,30 @@ class _CargoPackage:
     autotests: bool
     test_targets: tuple[dict, ...]
     default_features: tuple[str, ...]
+
+
+# One adversarial round attacks at most this many Cargo packages: each adds
+# a target listing and, in principle, a rebuild under its own selection.
+_RUST_BREACH_MAX_PACKAGES = 4
+
+
+@dataclasses.dataclass(frozen=True)
+class _RustBreachTarget:
+    """The generated integration-test target of one touched Cargo package."""
+
+    package: str
+    test_file: Path
+    test_file_rel: str
+    target: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _RustDiffPackages:
+    """A diff's Cargo packages with the paths each owns, in diff order."""
+
+    packages: dict[Path, _CargoPackage]
+    paths: dict[Path, tuple[str, ...]]
+    unowned: tuple[str, ...]
 
 
 def _cargo_workspace_members(
@@ -3672,7 +3783,8 @@ def _resolve_rust_breach_crate(
     This proof happens before backend acquisition or mutation. A one-package
     Cargo invocation is unsafe when the diff spans multiple packages or when
     a custom test path lands anywhere other than that package's discoverable
-    integration-test directory.
+    integration-test directory. Several packages are proven one by one by
+    ``_resolve_rust_breach_targets``.
     """
     workspace = Path(cwd).resolve()
     test_package = _cargo_package_for_path(cwd, test_file)
@@ -3796,6 +3908,159 @@ def _resolve_rust_breach_crate(
     return test_package.name
 
 
+def _resolve_rust_breach_targets(
+    cwd: str,
+    mapped: _RustDiffPackages,
+    *,
+    container_id: str,
+) -> tuple[_RustBreachTarget, ...]:
+    """Prove one generated test target per touched package, in name order.
+
+    Each package goes through the unchanged one-package proof with its own
+    diff paths plus the paths no package owns, so an unowned Rust or
+    manifest path is still refused there. The first package in name order
+    that fails decides the refusal.
+    """
+    ordered = sorted(
+        mapped.packages.items(),
+        key=lambda item: (item[1].name, str(item[0])),
+    )
+    if len(ordered) > _RUST_BREACH_MAX_PACKAGES:
+        names = sorted(package.name for _manifest, package in ordered)
+        raise RustCrateUnprovableError(
+            f"Rust breach diff spans {len(ordered)} Cargo packages; at most "
+            f"{_RUST_BREACH_MAX_PACKAGES} can be attacked in one breach "
+            f"round: {names!r}"
+        )
+    workspace = Path(cwd).resolve()
+    targets: list[_RustBreachTarget] = []
+    for manifest, package in ordered:
+        test_file = package.root / "tests" / "breach_round.rs"
+        try:
+            name = _resolve_rust_breach_crate(
+                cwd=cwd,
+                diff_files=mapped.paths[manifest] + mapped.unowned,
+                test_file=test_file,
+                explicit_crate=None,
+                enabled_features=(),
+                container_id=container_id,
+            )
+        except RustCrateUnprovableError:
+            raise
+        except ValueError as exc:
+            # A test-target refusal of one package would otherwise raise out
+            # of the tier; over several packages it refuses the phase.
+            raise RustCrateUnprovableError(
+                "cannot prove the generated breach test target of Cargo "
+                f"package {package.name!r}: {exc}"
+            ) from exc
+        target = test_file.stem
+        declared_generated = False
+        for declared in package.test_targets:
+            declared_name = declared.get("name")
+            declared_path = declared.get("path", f"tests/{declared_name}.rs")
+            if (
+                isinstance(declared_name, str)
+                and isinstance(declared_path, str)
+                and (package.root / declared_path).resolve()
+                == test_file.resolve()
+            ):
+                target = declared_name
+                declared_generated = True
+                break
+        if (
+            not declared_generated
+            and package.test_targets
+            and _rust_2015_test_discovery_off(package)
+        ):
+            # Cargo does not discover the generated file in such a package,
+            # so its attacks could never be observed: refuse the phase.
+            raise RustCrateUnprovableError(
+                "cannot prove the generated breach test target of Cargo "
+                f"package {package.name!r}: Cargo package {package.name!r} "
+                "uses the 2015 edition and declares [[test]] targets without "
+                "autotests, so the generated path is not discovered"
+            )
+        try:
+            test_file_rel = (
+                test_file.resolve().relative_to(workspace).as_posix()
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"breach test path escapes --cwd: {test_file}"
+            ) from exc
+        targets.append(_RustBreachTarget(
+            package=name,
+            test_file=test_file,
+            test_file_rel=test_file_rel,
+            target=target,
+        ))
+    return tuple(targets)
+
+
+def _rust_2015_test_discovery_off(package: _CargoPackage) -> bool:
+    """Whether Cargo skips test auto-discovery for a 2015-edition package.
+
+    In the 2015 edition (also when ``edition`` is absent) any declared
+    ``[[test]]`` turns auto-discovery of the other test files off unless
+    ``autotests`` is set.  An inherited edition is taken as a later one.
+    """
+    import tomllib  # noqa: PLC0415
+
+    try:
+        data = tomllib.loads(package.manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise RustCrateUnprovableError(
+            f"cannot prove Cargo package identity from {package.manifest}: {exc}"
+        ) from exc
+    table = data.get("package")
+    if not isinstance(table, dict) or "autotests" in table:
+        return False
+    edition = table.get("edition", "2015")
+    return edition == "2015"
+
+
+def _existing_rust_targets(
+    cwd: str,
+    rust_targets: tuple[_RustBreachTarget, ...],
+) -> list[dict]:
+    """List the generated targets whose file exists now, in package order."""
+    return [
+        {
+            "package": target.package,
+            "target": target.target,
+            "test_file": target.test_file_rel,
+        }
+        for target in rust_targets
+        if (Path(cwd) / target.test_file_rel).is_file()
+    ]
+
+
+def _rust_gate_extra(
+    bv_extra: dict,
+    rust_targets: tuple[_RustBreachTarget, ...],
+    cwd: str,
+    *,
+    pre_fix: bool = False,
+) -> dict:
+    """Return one gate call's runner extras, built fresh for that call.
+
+    A single package keeps the very same extras object. Over several
+    packages the call names the generated targets present at that moment;
+    only the pre-fix gate lets a target that does not compile become a
+    repairable record instead of a failed observation.
+    """
+    if len(rust_targets) <= 1:
+        return bv_extra
+    extra = {
+        **bv_extra,
+        "breach_rust_targets": _existing_rust_targets(cwd, rust_targets),
+    }
+    if pre_fix:
+        extra["breach_rust_isolate_discovery"] = True
+    return extra
+
+
 @dataclasses.dataclass(frozen=True)
 class _BreachPreflight:
     """Validated execution inputs captured under the workspace lock."""
@@ -3809,6 +4074,9 @@ class _BreachPreflight:
     rust_selection: _RustRunnerSelection
     authority: BreachAuthority | None
     execution_binding: tuple[str, ImplementationDirective] | None
+    # One generated target per touched package when a DeepSWE Rust diff
+    # spans several packages; empty otherwise.
+    rust_targets: tuple[_RustBreachTarget, ...] = ()
 
 
 def _prepare_breach_execution(
@@ -3881,13 +4149,32 @@ def _prepare_breach_execution(
         if breach_language == "rust"
         else _RustRunnerSelection()
     )
-    test_file = _resolve_test_file(
-        cwd, args.breach_tests,
-        language=breach_language,
-        diff_files=diff_files,
-        rust_crate=rust_selection.crate,
+    # A DeepSWE Rust diff over several packages gets one generated file per
+    # package; the diff's manifests are walked once on every path.
+    rust_mapped: _RustDiffPackages | None = None
+    if breach_language == "rust" and _rust_multi_package_eligible(
+        args.breach_tests,
+        spec=spec,
+        rust_selection=rust_selection,
         deepswe_metadata=deepswe_metadata,
-    )
+    ):
+        rust_mapped = _rust_diff_packages(cwd, diff_files)
+    if rust_mapped is not None and len(rust_mapped.packages) > 1:
+        first_package = min(
+            rust_mapped.packages.values(),
+            key=lambda package: (package.name, str(package.manifest)),
+        )
+        test_file = first_package.root / "tests" / "breach_round.rs"
+    else:
+        test_file = _resolve_test_file(
+            cwd, args.breach_tests,
+            language=breach_language,
+            diff_files=diff_files,
+            rust_crate=rust_selection.crate,
+            deepswe_metadata=deepswe_metadata,
+            rust_mapped=rust_mapped,
+        )
+        rust_mapped = None
     try:
         test_file_rel = (
             test_file.resolve()
@@ -3915,6 +4202,30 @@ def _prepare_breach_execution(
     _validate_go_breach_test_file(
         breach_language, deepswe_metadata, test_file_rel,
     )
+    if rust_mapped is not None and deepswe_metadata is not None:
+        # Each touched package goes through the unchanged one-package proof.
+        rust_targets = _resolve_rust_breach_targets(
+            cwd,
+            rust_mapped,
+            container_id=str(deepswe_metadata["container_id"]),
+        )
+        return _BreachPreflight(
+            deepswe_metadata=deepswe_metadata,
+            swebench_metadata=swebench_metadata,
+            diff_files=diff_files,
+            language=breach_language,
+            test_file=rust_targets[0].test_file,
+            test_file_relative=rust_targets[0].test_file_rel,
+            authority=authority,
+            execution_binding=execution_binding,
+            rust_selection=_RustRunnerSelection(
+                crate=None,
+                features=(),
+                test_args=rust_selection.test_args,
+                packages=tuple(target.package for target in rust_targets),
+            ),
+            rust_targets=rust_targets,
+        )
     if breach_language == "rust":
         breach_verify_crate = _resolve_rust_breach_crate(
             cwd=cwd,
@@ -5842,6 +6153,7 @@ def _build_defender_intent(
     authority: BreachAuthority | None = None,
     admission_records: tuple[dict[str, object], ...] = (),
     lib0: bool = False,
+    rust_test_files: tuple[tuple[str, str], ...] = (),
 ) -> str:
     """Build an initial or bounded-repair test-author directive."""
     return _build_defender_intent_general(
@@ -5854,13 +6166,30 @@ def _build_defender_intent(
         authority=authority,
         admission_records=admission_records,
         lib0=lib0,
+        rust_test_files=rust_test_files,
     )
+
+
+def _backticked_list(paths: tuple[str, ...]) -> str:
+    """Render paths as backticked code, separated by commas."""
+
+    return ", ".join(f"`{path}`" for path in paths)
+
+
+def _backticked_conjunction(paths: tuple[str, ...]) -> str:
+    """Render paths as backticked code, with "and" before the last."""
+
+    quoted = [f"`{path}`" for path in paths]
+    if len(quoted) < 2:
+        return "".join(quoted)
+    return ", ".join(quoted[:-1]) + " and " + quoted[-1]
 
 
 def _build_missing_test_file_completion_intent(
     original_intent: str,
     *,
     test_file_rel: str,
+    test_files_rel: tuple[str, ...] = (),
 ) -> str:
     """Require one bounded completion after an eligible clean no-file result.
 
@@ -5869,15 +6198,37 @@ def _build_missing_test_file_completion_intent(
     exact attack identities, semantic oracles, authority admissions, language
     contract, and safety constraints.  The nudge grants no new scope and does
     not reinterpret generated attack data as instructions.
+    ``test_files_rel`` lists the generated files of a Rust round over several
+    Cargo packages.
     """
 
+    several = len(test_files_rel) > 1
+    if several:
+        opening = [
+            "The preceding author turn ended without creating any of the",
+            "declared generated test files "
+            f"({_backticked_list(test_files_rel)}). This is the sole",
+            "bounded completion opportunity. Investigation is over: create the",
+            "files the attacks need NOW, each attack in the file of the package",
+            "it exercises, with the available scoped write tool and materialize",
+            "exactly",
+        ]
+        closing = (
+            "Return only after at least one declared file exists on disk and "
+            "every attack is in one."
+        )
+    else:
+        opening = [
+            "The preceding author turn ended without creating",
+            f"the declared canonical test file `{test_file_rel}`. This is the sole",
+            "bounded completion opportunity. Investigation is over: create that",
+            "file NOW with the available scoped write tool and materialize exactly",
+        ]
+        closing = "Return only after the declared file exists on disk."
     return "\n".join([
         "# BREACH TEST AUTHOR — bounded missing-file completion",
         "",
-        "The preceding author turn ended without creating",
-        f"the declared canonical test file `{test_file_rel}`. This is the sole",
-        "bounded completion opportunity. Investigation is over: create that",
-        "file NOW with the available scoped write tool and materialize exactly",
+        *opening,
         "one executable or safety-skipped canonical node for every authoritative",
         "`test_id` in the original attack envelope.",
         "",
@@ -5886,7 +6237,7 @@ def _build_missing_test_file_completion_intent(
         "except for the original directive's explicit safety-unexecutable rule.",
         "All hash-bound authority, runtime-only, deterministic-termination,",
         "language, and observation requirements below remain unchanged.",
-        "Return only after the declared file exists on disk.",
+        closing,
         "",
         "## Original authoritative test-author directive",
         "",
@@ -6052,6 +6403,7 @@ def _build_missing_canonical_node_completion_intent(
     authority: BreachAuthority | None = None,
     admission_records: tuple[dict[str, object], ...] = (),
     lib0: bool = False,
+    test_files_rel: tuple[str, ...] = (),
 ) -> str:
     """Build one tight, write-first turn for observer-proven missing nodes.
 
@@ -6132,18 +6484,37 @@ def _build_missing_canonical_node_completion_intent(
         )
         node_form = f"Use one top-level `{cfg['decl']}` per exact `test_id`."
 
+    if len(test_files_rel) > 1:
+        absence = [
+            "proved that every `test_id` below is still absent from every",
+            "generated breach file "
+            f"({_backticked_list(test_files_rel)}). This is the sole additional "
+            "bounded",
+        ]
+        write_target = [
+            "file once, then immediately use the scoped write or patch tool on",
+            "the generated file of the package each attack exercises. Do not",
+            "return a plan, progress note, or prose before",
+        ]
+    else:
+        absence = [
+            "proved that every `test_id` below is still absent from the resolved",
+            f"breach file `{test_file_rel}`. This is the sole additional bounded",
+        ]
+        write_target = [
+            "file once, then immediately use the scoped write or patch tool on",
+            f"`{test_file_rel}`. Do not return a plan, progress note, or prose before",
+        ]
     return "\n".join([
         "# BREACH TEST AUTHOR — missing canonical-node completion",
         "",
         "The workflow-owned exact observer ran after the ordinary repair and",
-        "proved that every `test_id` below is still absent from the resolved",
-        f"breach file `{test_file_rel}`. This is the sole additional bounded",
+        *absence,
         "completion opportunity.",
         "",
         "Repository survey is over. Do not call search/navigation tools and do",
         "not inspect production source. If necessary, read the current breach",
-        "file once, then immediately use the scoped write or patch tool on",
-        f"`{test_file_rel}`. Do not return a plan, progress note, or prose before",
+        *write_target,
         "the write is complete and every exact canonical node exists on disk.",
         "",
         node_form,
@@ -6176,11 +6547,15 @@ def _build_defender_intent_general(
     authority: BreachAuthority | None = None,
     admission_records: tuple[dict[str, object], ...] = (),
     lib0: bool = False,
+    rust_test_files: tuple[tuple[str, str], ...] = (),
 ) -> str:
     """Render the directive the dedicated test author runs under implement.
 
     It writes one canonically named test for each Breaker finding into
-    ``test_file_rel`` and is scoped away from production source. The separate
+    ``test_file_rel`` or, for a Rust diff over several Cargo packages, into
+    the generated file of the package the attack exercises
+    (``rust_test_files``, pairs of package and relative path) and is scoped
+    away from production source. The separate
     production Defender runs only after these tests produce pre-fix results.
 
     The directive is language-aware (``_BREACH_LANG_PROMPT``): pytest
@@ -6251,7 +6626,21 @@ def _build_defender_intent_general(
         if repair_diagnostics is not None
         else "# BREACH TEST AUTHOR — round directive"
     )
-    if repair_diagnostics is None:
+    several = len(rust_test_files) > 1
+    if repair_diagnostics is None and several:
+        author_action = [
+            f"Write each attack as a top-level `{test_decl_pattern}`",
+            "   in the generated test file of the Cargo package whose public",
+            "   API the attack exercises. The generated files are listed under",
+            "   'Generated test files'. Each file is a separate cargo",
+            "   integration test of its own package: it can use only that",
+            "   package and that package's dependencies and dev-dependencies,",
+            "   so put an attack in the file whose package can reach every item",
+            "   the attack uses. Define each `test_id` in exactly one file.",
+            f"   {framework_note} If a file already exists, ADD the new",
+            "   functions; do not overwrite existing tests.",
+        ]
+    elif repair_diagnostics is None:
         author_action = [
             f"Write each attack as a top-level `{test_decl_pattern}`",
             f"   in `{test_file_rel}`. {framework_note} If the file already",
@@ -6259,11 +6648,28 @@ def _build_defender_intent_general(
             "   tests.",
         ]
     else:
+        edit_scope = (
+            [
+                "Edit only the generated test files listed under 'Generated",
+                "test files'. Preserve every unrelated test and helper already",
+                "in them. A diagnostic that a `test_id` is defined in several",
+                "generated breach targets means: keep it in exactly one file,",
+                "the one whose package the attack exercises, and delete the",
+                "other copies. A diagnostic that a `test_id` is absent from",
+                "discovery of every generated breach target means: write it in",
+                "the file of the package it exercises. Do not add duplicate",
+                "attack nodes,",
+            ]
+            if several
+            else [
+                f"Edit only `{test_file_rel}`. Preserve every unrelated test and",
+                "helper already in that file. Do not add duplicate attack nodes,",
+            ]
+        )
         author_action = [
             "Repair the existing canonical attack nodes in place so the",
             "workflow runner can compile, collect, discover, and execute them.",
-            f"Edit only `{test_file_rel}`. Preserve every unrelated test and",
-            "helper already in that file. Do not add duplicate attack nodes,",
+            *edit_scope,
             "change an attack identity or semantic oracle, weaken an assertion,",
             "or turn an executable attack into a skip/ignore merely to silence",
             f"a diagnostic. Each node remains a top-level `{test_decl_pattern}`.",
@@ -6296,9 +6702,25 @@ def _build_defender_intent_general(
         "permitted is the framework-native ignored/skipped safety fallback",
         "defined below. Do not parameterize, dynamically generate, alias,",
         "nest, or omit the canonical test.",
-        "Do not edit any file except the declared breach test file.",
-        "",
     ]
+    if several:
+        lines.extend([
+            "Do not edit any file except the declared generated breach test "
+            "files.",
+            "",
+            "## Generated test files",
+            "",
+            *(
+                f"- Cargo package `{package}`: `{path}`"
+                for package, path in rust_test_files
+            ),
+            "",
+        ])
+    else:
+        lines.extend([
+            "Do not edit any file except the declared breach test file.",
+            "",
+        ])
     authority_block = _authority_runtime_block(authority, admission_records)
     if authority_block:
         lines.extend([authority_block, ""])
@@ -6408,11 +6830,17 @@ def _build_fix_intent(
     *,
     authority: BreachAuthority | None = None,
     admission_records: tuple[dict[str, object], ...] = (),
+    test_files_rel: tuple[str, ...] = (),
 ) -> str:
     """Production-only Defender directive after tests have run pre-fix."""
 
     attack_ids = "\n".join(f"- `{f.id}`" for f in breaker_findings)
-    test_note = f"The adversarial tests are already authored in `{test_file_rel}`."
+    test_note = (
+        "The adversarial tests are already authored in "
+        f"{_backticked_conjunction(test_files_rel)}."
+        if len(test_files_rel) > 1
+        else f"The adversarial tests are already authored in `{test_file_rel}`."
+    )
     lines = [
         "# BREACH DEFENDER — production fix",
         "",
@@ -7750,12 +8178,24 @@ def _structured_attack_observations(
             continue
         if observed_id.rsplit("::", 1)[-1] != expected_id:
             continue
-        records.append({
+        record: dict[str, str] = {
             "language": observed_language,
             "id": observed_id,
             "status": str(status),
             "line": line,
-        })
+        }
+        # Over several Cargo packages the runner names the generated target
+        # that defines the attack; the placement travels with the record.
+        package = observation.get("package")
+        test_file = observation.get("test_file")
+        if (
+            language == "rust"
+            and isinstance(package, str)
+            and isinstance(test_file, str)
+        ):
+            record["package"] = package
+            record["test_file"] = test_file
+        records.append(record)
     return tuple(records)
 
 
@@ -8049,23 +8489,40 @@ def _observer_proven_missing_canonical_ids(
     test_file: Path,
     language: str,
     lib0: bool = False,
+    test_files: tuple[Path, ...] | None = None,
 ) -> tuple[str, ...]:
     """Return blocker ids whose exact canonical nodes are absent on disk.
 
     A generic suite failure or an unstructured ``runner_error`` is not enough
     to spend the extra completion turn.  Every blocker must carry the
     workflow runner's exact per-test record, and the declared literal identity
-    must be absent from the current generated file.  The latter check is
+    must be absent from the current generated file, or from every generated
+    file when ``test_files`` is given.  The latter check is
     deliberately conservative: a comment or unrelated longer identity can
     suppress the retry, but can never manufacture authority for one.
     """
 
     if not blockers:
         return ()
-    try:
-        source = test_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return ()
+    if test_files is None:
+        try:
+            source = test_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return ()
+    else:
+        # A file of a package that received no attack may not exist; an
+        # existing file that cannot be read proves nothing.
+        sources: list[str] = []
+        for path in test_files:
+            if not path.exists():
+                continue
+            try:
+                sources.append(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                return ()
+        if not sources:
+            return ()
+        source = "\n".join(sources)
     missing: list[str] = []
     for row in blockers:
         attack_id = row.get("attack_id")
@@ -8332,7 +8789,38 @@ def _build_attack_ledger(
             "pre_fix": pre_observation,
             "post_fix": post_observation,
         })
+    # Over several Cargo packages each exact record names the generated file
+    # that defines the attack; the Judge sees where every attack ran.
+    placements = [
+        _attack_placement(row["post_fix"]) or _attack_placement(row["pre_fix"])
+        for row in rows
+    ]
+    if any(placement is not None for placement in placements):
+        for row, placement in zip(rows, placements, strict=True):
+            row["placement"] = placement
     return tuple(rows)
+
+
+def _attack_placement(observation: object) -> dict[str, str] | None:
+    """Return the package and file one observation's record names, if any."""
+
+    if not isinstance(observation, dict):
+        return None
+    evidence = observation.get("evidence")
+    records = evidence.get("records") if isinstance(evidence, dict) else None
+    if not isinstance(records, list):
+        return None
+    for record in records:
+        if (
+            isinstance(record, dict)
+            and isinstance(record.get("package"), str)
+            and isinstance(record.get("test_file"), str)
+        ):
+            return {
+                "package": record["package"],
+                "test_file": record["test_file"],
+            }
+    return None
 
 
 def _attack_failure_signatures(
@@ -8912,6 +9400,48 @@ def _main(
         test_file = preflight.test_file
         test_file_rel = preflight.test_file_relative
         rust_selection = preflight.rust_selection
+        # A DeepSWE Rust diff over several packages has one generated file
+        # per package; every other run keeps its one file.
+        rust_targets = preflight.rust_targets
+        multi = len(rust_targets) > 1
+        test_files = (
+            tuple(target.test_file for target in rust_targets)
+            if multi else (test_file,)
+        )
+        test_files_rel = (
+            tuple(target.test_file_rel for target in rust_targets)
+            if multi else (test_file_rel,)
+        )
+        rust_test_files = (
+            tuple(
+                (target.package, target.test_file_rel)
+                for target in rust_targets
+            )
+            if multi else ()
+        )
+
+        def _no_generated_test_file() -> bool:
+            """Whether no generated breach test file exists yet."""
+
+            return not any(path.exists() for path in test_files)
+
+        def _absent_generated_test_files() -> tuple[str, ...]:
+            """The generated breach test files not yet created, in order."""
+
+            return tuple(
+                rel for path, rel in zip(
+                    test_files, test_files_rel, strict=True,
+                )
+                if not path.exists()
+            )
+
+        def _generated_test_file_field() -> dict:
+            """Name the generated file(s) in a round event."""
+
+            if multi:
+                return {"test_files": list(test_files_rel)}
+            return {"test_file": test_file_rel}
+
         deepswe_container_id = (
             str(deepswe_metadata["container_id"])
             if deepswe_metadata is not None else None
@@ -8945,7 +9475,7 @@ def _main(
         )
         in_container = authoring_container_id is not None
         transaction_scope = tuple(dict.fromkeys(
-            implementation_scope + (test_file_rel,)
+            implementation_scope + test_files_rel
         ))
         breach_baseline_diff, breach_baseline_files, _ = capture_workspace_delta(
             cwd=cwd,
@@ -11005,7 +11535,10 @@ def _main(
                 )
             bv_extra = dict(benchmark_extra_params or {})
             bv_extra["breach_observations"] = True
-            bv_extra["breach_test_file"] = test_file_rel
+            if not multi:
+                # Several generated Rust targets travel per gate call as
+                # ``breach_rust_targets`` instead of one test file.
+                bv_extra["breach_test_file"] = test_file_rel
             bv_extra["breach_attack_ids"] = [
                 finding.id for finding in state.admitted_findings
             ]
@@ -11159,16 +11692,19 @@ def _main(
                         author_impl.classification,
                     )
                     return "incomplete"
-                if not test_file.exists():
+                # An attack needs one file; a package that receives no
+                # attack may keep no generated file.
+                if _no_generated_test_file():
                     logger.error(
                         "breach round %d: test author did not create %s",
-                        round_number, test_file_rel,
+                        round_number, ", ".join(test_files_rel),
                     )
                     return "incomplete"
                 return None
 
             # General mode has a dedicated test-author phase. The author can
-            # write only the breach test file and never production source.
+            # write only the generated breach test file(s) and never
+            # production source.
             author_directive = ImplementationDirective(
                 slice_id=f"breach_test_author_r{r}",
                 intent=_build_defender_intent(
@@ -11180,13 +11716,15 @@ def _main(
                     authority=authority,
                     admission_records=admitted_authority_records,
                     lib0=_lib0_breach(breach_language, deepswe_metadata),
+                    rust_test_files=rust_test_files,
                 ),
-                files_in_scope=(test_file_rel,),
-                creates_paths=(
-                    () if test_file.exists() else (test_file_rel,)
-                ),
+                files_in_scope=test_files_rel,
+                creates_paths=_absent_generated_test_files(),
                 verify_mode="skip",
-                blast_radius={"max_files": 1, "languages": [breach_language]},
+                blast_radius={
+                    "max_files": len(test_files_rel),
+                    "languages": [breach_language],
+                },
                 requirement_refs=active_root_requirement_refs,
             )
             author_impl = _run_test_author(author_directive)
@@ -11228,7 +11766,7 @@ def _main(
                 and not is_terminal_implementer_disposition(
                     state.test_author_terminal_disposition
                 )
-                and not test_file.exists()
+                and _no_generated_test_file()
                 and state.test_author_completion_attempts
                 < _BREACH_TEST_AUTHOR_COMPLETION_BUDGET
             ):
@@ -11244,14 +11782,14 @@ def _main(
                     "status": "test_author_missing_file_completion",
                     "attempt": completion_attempt,
                     "prior_stop_reason": prior_stop_reason,
-                    "test_file": test_file_rel,
+                    **_generated_test_file_field(),
                 })
                 logger.warning(
                     "breach round %d: test author hit %s without creating %s; "
                     "running bounded completion %d/%d",
                     r,
                     prior_stop_reason,
-                    test_file_rel,
+                    ", ".join(test_files_rel),
                     completion_attempt,
                     _BREACH_TEST_AUTHOR_COMPLETION_BUDGET,
                 )
@@ -11263,12 +11801,14 @@ def _main(
                     intent=_build_missing_test_file_completion_intent(
                         author_directive.intent,
                         test_file_rel=test_file_rel,
+                        test_files_rel=test_files_rel if multi else (),
                     ),
-                    files_in_scope=(test_file_rel,),
-                    creates_paths=(test_file_rel,),
+                    files_in_scope=test_files_rel,
+                    creates_paths=_absent_generated_test_files(),
                     verify_mode="skip",
                     blast_radius={
-                        "max_files": 1, "languages": [breach_language]
+                        "max_files": len(test_files_rel),
+                        "languages": [breach_language],
                     },
                     mutation_regions=author_directive.mutation_regions,
                     requirement_refs=author_directive.requirement_refs,
@@ -11302,7 +11842,7 @@ def _main(
                 break
             if (
                 state.test_author_completion_attempts
-                and not test_file.exists()
+                and _no_generated_test_file()
             ):
                 state.skip_reason = "test_author_completion_exhausted"
                 handle.write_event({
@@ -11310,7 +11850,7 @@ def _main(
                     "status": "test_author_missing_file_completion_exhausted",
                     "skipped": True,
                     "attempts": state.test_author_completion_attempts,
-                    "test_file": test_file_rel,
+                    **_generated_test_file_field(),
                     "last_stop_reason": author_impl.stop_reason,
                 })
             author_terminal = _test_author_terminal_status(
@@ -11339,7 +11879,9 @@ def _main(
                     lambda writer_epoch_members,
                     current_spec=spec,
                     current_slice=pre_fix_slice,
-                    current_extra=bv_extra,
+                    current_extra=_rust_gate_extra(
+                        bv_extra, rust_targets, cwd, pre_fix=True,
+                    ),
                     current_kwargs=bv_kwargs: _build_verify.build_and_verify(
                         current_spec,
                         slice_id=(
@@ -11475,6 +12017,7 @@ def _main(
                         test_file=test_file,
                         language=breach_language,
                         lib0=_lib0_breach(breach_language, deepswe_metadata),
+                        test_files=test_files if multi else None,
                     )
                     missing_node_completion = bool(missing_node_ids)
                 if (
@@ -11539,13 +12082,18 @@ def _main(
                                 lib0=_lib0_breach(
                                     breach_language, deepswe_metadata,
                                 ),
+                                test_files_rel=(
+                                    test_files_rel if multi else ()
+                                ),
                             )
                         ),
-                        files_in_scope=(test_file_rel,),
-                        creates_paths=(),
+                        files_in_scope=test_files_rel,
+                        creates_paths=(
+                            _absent_generated_test_files() if multi else ()
+                        ),
                         verify_mode="skip",
                         blast_radius={
-                            "max_files": 1,
+                            "max_files": len(test_files_rel),
                             "languages": [breach_language],
                         },
                         requirement_refs=author_directive.requirement_refs,
@@ -11583,12 +12131,17 @@ def _main(
                             lib0=_lib0_breach(
                                 breach_language, deepswe_metadata,
                             ),
+                            rust_test_files=rust_test_files,
                         ),
-                        files_in_scope=(test_file_rel,),
-                        creates_paths=(),
+                        files_in_scope=test_files_rel,
+                        # A repair may move an attack into a generated file
+                        # of another package that does not exist yet.
+                        creates_paths=(
+                            _absent_generated_test_files() if multi else ()
+                        ),
                         verify_mode="skip",
                         blast_radius={
-                            "max_files": 1,
+                            "max_files": len(test_files_rel),
                             "languages": [breach_language],
                         },
                         requirement_refs=author_directive.requirement_refs,
@@ -11653,6 +12206,7 @@ def _main(
                     spec.intent or "",
                     authority=authority,
                     admission_records=admitted_authority_records,
+                    test_files_rel=test_files_rel if multi else (),
                 ),
                 files_in_scope=defender_files_in_scope,
                 creates_paths=defender_creates_paths,
@@ -11759,7 +12313,7 @@ def _main(
                     *defender_directive.files_in_scope,
                     *defender_directive.creates_paths,
                 )))
-                _defender_ctx.write_deny_scope = (test_file_rel,)
+                _defender_ctx.write_deny_scope = test_files_rel
                 defender_checkpoint = _begin_role_checkpoint(
                     defender_directive.slice_id,
                     defender_directive,
@@ -12125,7 +12679,9 @@ def _main(
                     lambda writer_epoch_members,
                     current_spec=spec,
                     round_number=r,
-                    current_extra=bv_extra,
+                    current_extra=_rust_gate_extra(
+                        bv_extra, rust_targets, cwd,
+                    ),
                     current_kwargs=bv_kwargs: _build_verify.build_and_verify(
                         current_spec,
                         slice_id=(
@@ -12465,7 +13021,9 @@ def _main(
                         round_number=r,
                         attempt=no_progress_attempt,
                         recovery_tag=recovery,
-                        current_extra=bv_extra,
+                        current_extra=_rust_gate_extra(
+                            bv_extra, rust_targets, cwd,
+                        ),
                         current_kwargs=bv_kwargs: (
                             _build_verify.build_and_verify(
                                 current_spec,
@@ -12630,7 +13188,7 @@ def _main(
                 cwd=cwd,
                 path_scope=tuple(dict.fromkeys(
                     implementation_scope
-                    + (test_file_rel,)
+                    + test_files_rel
                 )),
             )
             state.workspace_diff_ref = corpus.put_artifact(
@@ -12982,22 +13540,29 @@ def _main(
             all_dismissed: set[str] = set()
             for s in rounds:
                 all_dismissed.update(s.dismissed_attack_ids)
-            strip_container_path = (
-                f"/app/{test_file_rel}" if deepswe_container_id is not None
-                else None
-            )
-            stripped_count = _strip_dismissed_tests(
-                test_file, all_dismissed,
-                language=breach_language,
-                container_id=deepswe_container_id,
-                container_path=strip_container_path,
-                lib0=_lib0_breach(breach_language, deepswe_metadata),
-            )
-            if stripped_count:
-                logger.info(
-                    "breach: stripped %d dismissed-attack test(s) from %s (%s)",
-                    stripped_count, test_file, breach_language,
+            # Each generated file is stripped on its own; an absent file
+            # strips nothing.
+            for strip_file, strip_rel in zip(
+                test_files, test_files_rel, strict=True,
+            ):
+                strip_container_path = (
+                    f"/app/{strip_rel}" if deepswe_container_id is not None
+                    else None
                 )
+                file_stripped = _strip_dismissed_tests(
+                    strip_file, all_dismissed,
+                    language=breach_language,
+                    container_id=deepswe_container_id,
+                    container_path=strip_container_path,
+                    lib0=_lib0_breach(breach_language, deepswe_metadata),
+                )
+                if file_stripped:
+                    logger.info(
+                        "breach: stripped %d dismissed-attack test(s) from "
+                        "%s (%s)",
+                        file_stripped, strip_file, breach_language,
+                    )
+                stripped_count += file_stripped
             settlement_bv_kwargs = {}
             if authority_verification_directives:
                 settlement_bv_kwargs["verification_directives"] = (
@@ -13072,7 +13637,7 @@ def _main(
             settled_diff, settled_files, _ = capture_workspace_delta(
                 cwd=cwd,
                 path_scope=tuple(dict.fromkeys(
-                    implementation_scope + (test_file_rel,)
+                    implementation_scope + test_files_rel
                 )),
             )
         else:
@@ -13231,7 +13796,18 @@ def _main(
             "spent_usd": spent_usd,
             "costs": costs.to_dict(),
             "persistence": persistence,
-            "test_file": str(test_file),
+            "test_file": None if multi else str(test_file),
+            **({
+                "test_files": [str(path) for path in test_files],
+                "rust_breach_targets": [
+                    {
+                        "package": target.package,
+                        "target": target.target,
+                        "test_file": target.test_file_rel,
+                    }
+                    for target in rust_targets
+                ],
+            } if multi else {}),
             "stripped_dismissed_tests": stripped_count,
             "final_workspace_diff_ref": final_workspace_diff_ref,
             "final_workspace_files": list(settled_files),

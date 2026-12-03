@@ -1004,7 +1004,12 @@ def _contained_cargo_metadata(returncode: int, stderr: str = ""):
 
 @pytest.mark.parametrize(
     "case",
-    ("two_packages", "unprovable_package", "metadata_failed", "metadata_timeout"),
+    (
+        "two_packages_one_unlisted",
+        "unprovable_package",
+        "metadata_failed",
+        "metadata_timeout",
+    ),
 )
 def test_deepswe_unprovable_rust_crate_ends_breach_inconclusive(
     tmp_path: Path,
@@ -1021,7 +1026,7 @@ def test_deepswe_unprovable_rust_crate_ends_breach_inconclusive(
     )
     from crucible.workflows import breach as breach_workflow
 
-    two_packages = case == "two_packages"
+    two_packages = case == "two_packages_one_unlisted"
     repo, corpus, tier, _slice = _setup(
         tmp_path,
         runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
@@ -1044,10 +1049,12 @@ def test_deepswe_unprovable_rust_crate_ends_breach_inconclusive(
             'edition = "2021"\n',
             encoding="utf-8",
         )
+        # Each touched package is proven in name order; the member the
+        # locked workspace does not list is refused first.
         expected = (
-            "Rust breach diff spans multiple Cargo packages; an exact "
-            "generated test target is ambiguous: "
-            "['inner-crate', 'tier-crate']"
+            "generated breach test package is not an exact member of the "
+            "locked Cargo workspace: "
+            f"{(repo / 'inner' / 'Cargo.toml').resolve()}"
         )
         contained = _contained_cargo_metadata(0)
     elif case == "unprovable_package":
