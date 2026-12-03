@@ -5041,6 +5041,39 @@ def test_glm_plan_target_cardinality_retry_uses_fail_closed_ledger(
     } == {"materialize_source_anchor"}
 
 
+def test_glm_plan_target_ledger_retry_carries_unresolved_anchor_drop(
+    tmp_path,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _TargetLedgerGlmPlanJudgeBackend()
+
+    verdict = review(
+        _PLAN_ARTIFACT,
+        load("plan_judge"),
+        backend=backend,
+        corpus=corpus,
+        context=_plan_target_ledger_context(),
+        response_retry_budget=1,
+    )
+
+    assert verdict.decision == "pass"
+    manifest = _retry_manifest(corpus, verdict)
+    _assert_manifest_shape(manifest, attempts=2)
+    # Only the target ledger makes the second call anchor-only here: the
+    # first failure is a cardinality defect, not a reference error.
+    assert "unresolved" not in manifest["attempts"][0]["validation_error"]
+    first, second = (
+        json.loads(corpus.get_artifact(attempt["rubric_ref"]))[
+            "response_repair_policy"
+        ]
+        for attempt in manifest["attempts"]
+    )
+    assert first["require_source_anchors"] is False
+    assert first["drop_unresolved_source_anchor_evidence"] is False
+    assert second["require_source_anchors"] is True
+    assert second["drop_unresolved_source_anchor_evidence"] is True
+
+
 @pytest.mark.parametrize("model", _GLM_5_3_MODEL_IDS)
 def test_glm_plan_gets_one_target_ledger_extension_at_normal_retry_cap(
     tmp_path,

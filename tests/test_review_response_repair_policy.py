@@ -40,6 +40,7 @@ from crucible.workflows._analysis_handoff import (
 from crucible.workflows._review import (
     _anchor_only_catalog_is_bounded,
     _assay_response_repair_policy,
+    _attempt_response_repair_policy,
     _effective_source_anchor_catalog_available,
     _expand_material_prior_aliases,
     _obligations_rubric,
@@ -304,6 +305,8 @@ class _PlanCitationTypoBackend:
     whitespace_normalized_first_response: bool = False
     json_path_then_whitespace_anchor_retry: bool = False
     mistyped_anchor_beside_catalog_first_response: bool = False
+    mistyped_anchor_beside_catalog_retry: bool = False
+    invalid_severity_first_response: bool = False
     cache_creation_tokens: int = 0
     cache_read_tokens: int = 0
     invocations: list[Invocation] = field(default_factory=list)
@@ -398,7 +401,9 @@ class _PlanCitationTypoBackend:
     def invoke(self, invocation: Invocation) -> InvocationResult:
         attempt = len(self.invocations)
         self.invocations.append(invocation)
-        if attempt == 0 and self.mistyped_anchor_beside_catalog_first_response:
+        if (
+            attempt == 0 and self.mistyped_anchor_beside_catalog_first_response
+        ) or (attempt > 0 and self.mistyped_anchor_beside_catalog_retry):
             location = self._anchor(invocation, "context:spec_intent")
             mistyped = location[:-1] + ("0" if location[-1] != "0" else "1")
             evidence = [
@@ -508,7 +513,11 @@ class _PlanCitationTypoBackend:
             "findings": [{
                 "id": "runner-target-order",
                 "criterion_id": "prerequisites",
-                "severity": "High",
+                "severity": (
+                    "Severe"
+                    if attempt == 0 and self.invalid_severity_first_response
+                    else "High"
+                ),
                 "confidence": 0.99,
                 "disposition": "confirmed",
                 "category": "missing_prereq",
@@ -1315,6 +1324,248 @@ def test_unresolved_anchor_drop_is_limited_to_required_anchor_reviews(
         rollout="off",
         chunk_protocol=False,
     ) is None
+
+
+def _attempt_policies(corpus, verdict):
+    manifest = json.loads(corpus.get_artifact(
+        verdict.artifacts["review_retry_manifest"]
+    ))
+    return manifest, [
+        json.loads(corpus.get_artifact(attempt["rubric_ref"]))[
+            "response_repair_policy"
+        ]
+        for attempt in manifest["attempts"]
+    ]
+
+
+def _degraded_plan_critic_review(tmp_path, monkeypatch, backend):
+    # A retained input past the anchor-only bound degrades the requested
+    # required anchors to optional anchors for the first attempt.
+    monkeypatch.setattr(
+        "crucible.workflows._review._ANCHOR_ONLY_RETAINED_SOURCE_CHARS",
+        1,
+    )
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = review(
+        b"register target before creating its source",
+        load("plan_critic"),
+        backend=backend,
+        corpus=corpus,
+        context={
+            "spec_intent": (
+                "The Spec-bound runner, not workflow CLI arguments,\n"
+                "owns the fixed targets."
+            ),
+            "spec_constraints": "Edits remain in the declared scope.",
+            "spec_done_criteria": "The runner assertion must pass.",
+        },
+        review_anchor_policy="anchors_only",
+        response_retry_budget=1,
+    )
+    obligations = json.loads(corpus.get_artifact(
+        verdict.artifacts["review_obligations"]
+    ))
+    assert obligations["obligations"]["anchor_policy_resolution"] == {
+        "requested": "anchors_only",
+        "effective": "anchors",
+        "reason": "json_render_bound",
+    }
+    return corpus, verdict
+
+
+def test_degraded_review_drops_mistyped_anchor_on_anchor_only_retry(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _PlanCitationTypoBackend(
+        mistyped_anchor_beside_catalog_retry=True,
+    )
+
+    corpus, verdict = _degraded_plan_critic_review(
+        tmp_path, monkeypatch, backend,
+    )
+
+    assert verdict.decision == "revise"
+    assert len(backend.invocations) == 2
+    assert "ANCHOR-ONLY" not in backend.invocations[0].system
+    assert "ANCHOR-ONLY" in backend.invocations[1].system
+    manifest, policies = _attempt_policies(corpus, verdict)
+    assert manifest["terminal_reason"] == "repaired"
+    assert manifest["attempts"][1]["validation_error"] is None
+    assert policies[0]["require_source_anchors"] is False
+    assert policies[0]["drop_unresolved_source_anchor_evidence"] is False
+    assert policies[1]["require_source_anchors"] is True
+    assert policies[1]["drop_unresolved_source_anchor_evidence"] is True
+    (evidence,) = verdict.findings[0].evidence
+    assert evidence.source_id == "context:spec_intent"
+    repair = json.loads(corpus.get_artifact(
+        manifest["attempts"][1]["response_repair_ref"]
+    ))
+    assert repair["policy"]["drop_unresolved_source_anchor_evidence"] is True
+    drops = [
+        action
+        for action in repair["actions"]
+        if action["operation"] == "drop_unresolved_source_anchor_evidence"
+    ]
+    assert [action["path"] for action in drops] == ["findings[0].evidence[1]"]
+    assert drops[0]["remaining_materialized_evidence"] == 1
+
+
+def test_degraded_first_attempt_keeps_unresolved_anchor_drop_off(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _PlanCitationTypoBackend(
+        mistyped_anchor_beside_catalog_first_response=True,
+    )
+
+    corpus, verdict = _degraded_plan_critic_review(
+        tmp_path, monkeypatch, backend,
+    )
+
+    assert verdict.decision == "revise"
+    assert len(backend.invocations) == 2
+    manifest, policies = _attempt_policies(corpus, verdict)
+    assert manifest["attempts"][0]["validation_error"].endswith(
+        "findings[0].evidence[1].location: "
+        "unresolved deterministic source anchor"
+    )
+    assert policies[0]["require_source_anchors"] is False
+    assert policies[0]["drop_unresolved_source_anchor_evidence"] is False
+    assert policies[1]["require_source_anchors"] is True
+    assert policies[1]["drop_unresolved_source_anchor_evidence"] is True
+
+
+def test_degraded_retry_without_anchor_only_keeps_unresolved_anchor_drop_off(
+    tmp_path,
+    monkeypatch,
+):
+    # A failure that is not a reference error leaves the retry on optional
+    # anchors, so the removal stays outside it.
+    backend = _PlanCitationTypoBackend(
+        valid_first_response=True,
+        expect_anchor_retry=False,
+        invalid_severity_first_response=True,
+    )
+
+    corpus, verdict = _degraded_plan_critic_review(
+        tmp_path, monkeypatch, backend,
+    )
+
+    assert verdict.decision == "revise"
+    assert len(backend.invocations) == 2
+    assert "ANCHOR-ONLY" not in backend.invocations[1].system
+    manifest, policies = _attempt_policies(corpus, verdict)
+    assert manifest["terminal_reason"] == "repaired"
+    assert "severity" in manifest["attempts"][0]["validation_error"]
+    assert policies[1] == policies[0]
+    assert policies[1]["require_source_anchors"] is False
+    assert policies[1]["drop_unresolved_source_anchor_evidence"] is False
+
+
+def test_undegraded_required_anchor_review_keeps_drop_on_every_attempt(
+    tmp_path,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _PlanCitationTypoBackend(mistyped_anchor_first_response=True)
+
+    verdict = review(
+        b"register target before creating its source",
+        load("plan_critic"),
+        backend=backend,
+        corpus=corpus,
+        context={
+            "spec_intent": (
+                "The Spec-bound runner, not workflow CLI arguments,\n"
+                "owns the fixed targets."
+            ),
+            "spec_constraints": "Edits remain in the declared scope.",
+            "spec_done_criteria": "The runner assertion must pass.",
+        },
+        review_anchor_policy="anchors_only",
+        response_retry_budget=1,
+    )
+
+    assert verdict.decision == "revise"
+    _manifest, policies = _attempt_policies(corpus, verdict)
+    assert len(policies) == 2
+    assert policies[0] == policies[1]
+    assert policies[0]["require_source_anchors"] is True
+    assert policies[0]["drop_unresolved_source_anchor_evidence"] is True
+    base = _assay_response_repair_policy(
+        backend=backend,
+        rollout="anchors_only",
+        chunk_protocol=False,
+    )
+    assert base is not None
+    assert _attempt_response_repair_policy(
+        base,
+        anchor_only_evidence=True,
+        decision_consistency_repair=False,
+    ) == base
+
+
+def test_optional_anchor_call_policy_keeps_unresolved_anchor_drop_off():
+    base = _assay_response_repair_policy(
+        backend=_AnchorResponseBackend(model="nvidia/zai-org/glm-5.3"),
+        rollout="anchors",
+        chunk_protocol=False,
+    )
+    assert base is not None
+
+    optional = _attempt_response_repair_policy(
+        base,
+        anchor_only_evidence=False,
+        decision_consistency_repair=True,
+    )
+    required = _attempt_response_repair_policy(
+        base,
+        anchor_only_evidence=True,
+        decision_consistency_repair=False,
+    )
+
+    assert optional.require_source_anchors is False
+    assert optional.drop_unresolved_source_anchor_evidence is False
+    assert required.require_source_anchors is True
+    assert required.drop_unresolved_source_anchor_evidence is True
+
+
+def test_anchor_only_call_policy_builds_against_assay_without_drop(
+    monkeypatch,
+):
+    import dataclasses as dc
+
+    earlier_policy = dc.make_dataclass(
+        "ReviewResponseRepairPolicy",
+        [
+            (item.name, item.type, item)
+            for item in dc.fields(ReviewResponseRepairPolicy)
+            if item.name != "drop_unresolved_source_anchor_evidence"
+        ],
+        frozen=True,
+    )
+    review_module = importlib.import_module("crucible.workflows._review")
+    monkeypatch.setattr(
+        review_module,
+        "ReviewResponseRepairPolicy",
+        earlier_policy,
+    )
+    base = review_module._assay_response_repair_policy(
+        backend=_AnchorResponseBackend(model="nvidia/zai-org/glm-5.3"),
+        rollout="anchors",
+        chunk_protocol=False,
+    )
+
+    policy = review_module._attempt_response_repair_policy(
+        base,
+        anchor_only_evidence=True,
+        decision_consistency_repair=False,
+    )
+
+    assert isinstance(policy, earlier_policy)
+    assert not hasattr(policy, "drop_unresolved_source_anchor_evidence")
+    assert policy.require_source_anchors is True
+    assert policy.materialize_json_paths is False
 
 
 def test_anchor_only_catalog_has_a_conservative_retained_source_bound(
