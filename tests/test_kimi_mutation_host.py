@@ -4405,6 +4405,7 @@ def test_transient_write_restore_at_commit_checkpoint_never_returns_success(
             and descriptor == transaction.final_parent_descriptor
         ):
             injected = True
+            _assert_stamp_clock_settled(transaction)
             alias = tmp_path / "transient-new-alias.txt"
             os.link(target, alias)
             target.write_text("bad\n", encoding="utf-8")
@@ -4453,6 +4454,7 @@ def test_transient_restore_at_rollback_checkpoint_requires_later_retry(
             and descriptor == transaction.final_parent_descriptor
         ):
             injected = True
+            _assert_stamp_clock_settled(transaction)
             alias = tmp_path / "transient-old-alias.txt"
             os.link(target, alias)
             target.write_text("bad\n", encoding="utf-8")
@@ -4477,6 +4479,524 @@ def test_transient_restore_at_rollback_checkpoint_requires_later_retry(
     assert host.is_reaped is False
     host.stop()
     assert host.is_reaped is True
+
+
+def _assert_stamp_clock_settled(transaction: Any) -> None:
+    """The checkpoint window opens only after the stamp witness passed it."""
+
+    witness = getattr(transaction, "continuity_witness_ns", None)
+    assert witness is not None
+    expected = transaction._expected_continuity_checkpoint()  # noqa: SLF001
+    for identity in expected:
+        if identity is not None:
+            assert witness > identity[8]
+
+
+class _VirtualStampClock:
+    """Deterministic model of a kernel that stamps files from a coarse clock.
+
+    Every inode change observed through ``_stat_identity`` is stamped with the
+    current virtual tick, so a write-restore inside one tick repeats the
+    baseline's stamps exactly unless something advances the tick first.  Only
+    the stamp-clock pause seam advances it, so no test depends on real timing.
+    """
+
+    _TICK_NS = 1_000_000
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, host_mod: Any) -> None:
+        self.clock = [1_700_000_000_000_000_000]
+        self._stamps: dict[tuple[int, int], tuple[tuple[int, int], int]] = {}
+        self._dirty: set[tuple[int, int]] = set()
+        original = host_mod._stat_identity
+
+        def virtual_identity(metadata: os.stat_result) -> tuple[int, ...]:
+            real = original(metadata)
+            key = (metadata.st_dev, metadata.st_ino)
+            real_stamps = (metadata.st_mtime_ns, metadata.st_ctime_ns)
+            previous = self._stamps.get(key)
+            if previous is None or previous[0] != real_stamps or key in self._dirty:
+                self._dirty.discard(key)
+                virtual = self.clock[0]
+            else:
+                virtual = previous[1]
+            self._stamps[key] = (real_stamps, virtual)
+            return tuple(real[:7]) + (virtual, virtual)
+
+        def witness(descriptor: int) -> int:
+            os.fchown(descriptor, -1, -1)
+            return self.clock[0]
+
+        def pause(_seconds: float) -> None:
+            self.clock[0] += self._TICK_NS
+
+        monkeypatch.setattr(host_mod, "_stat_identity", virtual_identity)
+        monkeypatch.setattr(
+            host_mod, "_directory_stamp_witness_ns", witness, raising=False
+        )
+        monkeypatch.setattr(host_mod, "_pause_for_stamp_clock", pause, raising=False)
+
+    def mark_changed(self, path: Path) -> None:
+        metadata = os.stat(path)
+        self._dirty.add((metadata.st_dev, metadata.st_ino))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_commit_checkpoint_settles_stamp_clock_before_transient_restore(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    existing: bool,
+) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    stamps = _VirtualStampClock(monkeypatch, host_mod)
+    target = tmp_path / "target.txt"
+    arguments: dict[str, str] = {
+        "file_path": "target.txt",
+        "content": "new\n",
+    }
+    if existing:
+        target.write_text("old\n", encoding="utf-8")
+        arguments["expected_sha256"] = hashlib.sha256(b"old\n").hexdigest()
+    host = _host(tmp_path)
+    real_fsync = host_mod.os.fsync
+    injected = False
+
+    def transient_restore(descriptor: int) -> None:
+        nonlocal injected
+        transaction = host._active_transaction  # noqa: SLF001
+        if (
+            not injected
+            and transaction is not None
+            and transaction.phase == "committed_unsynced"
+            and descriptor == transaction.final_parent_descriptor
+        ):
+            injected = True
+            alias = tmp_path / "transient-new-alias.txt"
+            os.link(target, alias)
+            target.write_text("bad\n", encoding="utf-8")
+            target.write_text("new\n", encoding="utf-8")
+            alias.unlink()
+            stamps.mark_changed(target)
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(host_mod.os, "fsync", transient_restore)
+    with pytest.raises(MutationHostQualificationError, match="exact retry"):
+        host.dispatch("write_source", arguments)
+
+    assert injected is True
+    assert target.read_text(encoding="utf-8") == "new\n"
+    assert host.is_reaped is True
+
+
+def test_rollback_checkpoint_settles_stamp_clock_before_transient_restore(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    stamps = _VirtualStampClock(monkeypatch, host_mod)
+    target = tmp_path / "target.txt"
+    target.write_text("old\n", encoding="utf-8")
+    host = _host(tmp_path)
+    real_exchange = host_mod._rename_exchange
+    real_fsync = host_mod.os.fsync
+    killed = False
+    injected = False
+
+    def exchange_then_kill(parent: int, first: str, second: str) -> None:
+        nonlocal killed
+        real_exchange(parent, first, second)
+        if not killed:
+            killed = True
+            assert host.pid is not None
+            os.killpg(host.pid, signal.SIGKILL)
+
+    def transient_restore(descriptor: int) -> None:
+        nonlocal injected
+        transaction = host._active_transaction  # noqa: SLF001
+        if (
+            not injected
+            and transaction is not None
+            and transaction.phase == "rolled_back_unsynced"
+            and descriptor == transaction.final_parent_descriptor
+        ):
+            injected = True
+            alias = tmp_path / "transient-old-alias.txt"
+            os.link(target, alias)
+            target.write_text("bad\n", encoding="utf-8")
+            target.write_text("old\n", encoding="utf-8")
+            alias.unlink()
+            stamps.mark_changed(target)
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(host_mod, "_rename_exchange", exchange_then_kill)
+    monkeypatch.setattr(host_mod.os, "fsync", transient_restore)
+    with pytest.raises(MutationHostQualificationError, match="exact retry"):
+        host.dispatch(
+            "write_source",
+            {
+                "file_path": "target.txt",
+                "content": "new\n",
+                "expected_sha256": hashlib.sha256(b"old\n").hexdigest(),
+            },
+        )
+
+    assert injected is True
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert host.is_reaped is False
+    host.stop()
+    assert host.is_reaped is True
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_excused_checkpoint_failure_never_excuses_a_later_in_window_write(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    existing: bool,
+) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    transaction_type = host_mod._ParentPublicationTransaction
+    target = tmp_path / "target.txt"
+    arguments: dict[str, str] = {
+        "file_path": "target.txt",
+        "content": "new\n",
+    }
+    if existing:
+        target.write_text("old\n", encoding="utf-8")
+        arguments["expected_sha256"] = hashlib.sha256(b"old\n").hexdigest()
+    host = _host(tmp_path)
+    real_fsync = host_mod.os.fsync
+    real_capture = transaction_type._capture_exact_publication_state
+    real_revalidate = transaction_type.revalidate
+    state = {"parent_fsyncs": 0, "captures": 0, "injected_in": 0}
+    foreign: list[Path] = []
+
+    def counting_fsync(descriptor: int) -> None:
+        transaction = host._active_transaction  # noqa: SLF001
+        if (
+            transaction is not None
+            and transaction.phase == "committed_unsynced"
+            and descriptor == transaction.final_parent_descriptor
+        ):
+            state["parent_fsyncs"] += 1
+            state["captures"] = 0
+            if state["parent_fsyncs"] == 2 and foreign:
+                # The excused failure is settled before the retry's checks.
+                foreign[0].unlink()
+        real_fsync(descriptor)
+
+    def counting_capture(self, *, rolled_back: bool):
+        try:
+            return real_capture(self, rolled_back=rolled_back)
+        finally:
+            if self.phase == "committed_unsynced":
+                state["captures"] += 1
+
+    def injecting_revalidate(self) -> None:
+        attempt = state["parent_fsyncs"]
+        if (
+            self.phase == "committed_unsynced"
+            and state["captures"] == 1
+            and attempt in {1, 2}
+            and state["injected_in"] < attempt
+        ):
+            state["injected_in"] = attempt
+            if attempt == 1:
+                alias = tmp_path / self.stage_name
+                alias.write_text("foreign\n", encoding="utf-8")
+                foreign.append(alias)
+            else:
+                target.write_text("bad\n", encoding="utf-8")
+                target.write_text("new\n", encoding="utf-8")
+        real_revalidate(self)
+
+    monkeypatch.setattr(host_mod.os, "fsync", counting_fsync)
+    monkeypatch.setattr(
+        transaction_type, "_capture_exact_publication_state", counting_capture
+    )
+    monkeypatch.setattr(transaction_type, "revalidate", injecting_revalidate)
+    with pytest.raises(MutationHostQualificationError, match="exact retry"):
+        host.dispatch("write_source", arguments)
+
+    assert state["injected_in"] == 2
+    assert target.read_text(encoding="utf-8") == "new\n"
+    assert host.is_reaped is False
+    host.stop()
+    assert host.is_reaped is True
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+
+@pytest.mark.parametrize(
+    "variant", ["create", "replace", "rollback", "rollback_create"]
+)
+def test_unsettled_stamp_clock_fails_closed_and_settles_later(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    variant: str,
+) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    target = tmp_path / "target.txt"
+    arguments: dict[str, str] = {
+        "file_path": "target.txt",
+        "content": "new\n",
+    }
+    rollback = variant.startswith("rollback")
+    if variant in {"replace", "rollback"}:
+        target.write_text("old\n", encoding="utf-8")
+        arguments["expected_sha256"] = hashlib.sha256(b"old\n").hexdigest()
+    host = _host(tmp_path)
+    sync_phase = "rolled_back_unsynced" if rollback else "committed_unsynced"
+    real_fsync = host_mod.os.fsync
+    real_witness = getattr(host_mod, "_directory_stamp_witness_ns", None)
+    real_pause = getattr(host_mod, "_pause_for_stamp_clock", None)
+    transaction_type = host_mod._ParentPublicationTransaction
+    real_settle = getattr(transaction_type, "_settle_continuity_baseline", None)
+    counts = {"pauses": 0, "fsyncs": 0, "settlements": 0}
+
+    def counting_settle(self) -> None:
+        counts["settlements"] += 1
+        assert real_settle is not None
+        real_settle(self)
+
+    def stalled_witness(descriptor: int) -> int:
+        transaction = host._active_transaction  # noqa: SLF001
+        assert transaction is not None
+        held = [transaction.stage_descriptor, transaction.target_descriptor]
+        return max(os.fstat(fd).st_ctime_ns for fd in held if fd is not None)
+
+    def recorded_pause(_seconds: float) -> None:
+        counts["pauses"] += 1
+
+    def counting_fsync(descriptor: int) -> None:
+        transaction = host._active_transaction  # noqa: SLF001
+        if (
+            transaction is not None
+            and transaction.phase == sync_phase
+            and descriptor == transaction.final_parent_descriptor
+        ):
+            counts["fsyncs"] += 1
+        real_fsync(descriptor)
+
+    if variant == "rollback":
+        real_exchange = host_mod._rename_exchange
+        killed = False
+
+        def exchange_then_kill(parent: int, first: str, second: str) -> None:
+            nonlocal killed
+            real_exchange(parent, first, second)
+            if not killed:
+                killed = True
+                assert host.pid is not None
+                os.killpg(host.pid, signal.SIGKILL)
+
+        monkeypatch.setattr(host_mod, "_rename_exchange", exchange_then_kill)
+    elif variant == "rollback_create":
+        real_link = host_mod._link_descriptor_to_name
+        linked = False
+
+        def link_then_kill(source: int, parent: int, name: str) -> None:
+            nonlocal linked
+            real_link(source, parent, name)
+            if not linked:
+                linked = True
+                assert host.pid is not None
+                os.killpg(host.pid, signal.SIGKILL)
+
+        monkeypatch.setattr(host_mod, "_link_descriptor_to_name", link_then_kill)
+    monkeypatch.setattr(
+        host_mod, "_directory_stamp_witness_ns", stalled_witness, raising=False
+    )
+    monkeypatch.setattr(
+        host_mod, "_pause_for_stamp_clock", recorded_pause, raising=False
+    )
+    if real_settle is not None:
+        monkeypatch.setattr(
+            transaction_type, "_settle_continuity_baseline", counting_settle
+        )
+    monkeypatch.setattr(host_mod.os, "fsync", counting_fsync)
+    with pytest.raises(
+        MutationHostLifecycleError, match="did not pass the continuity baseline"
+    ):
+        host.dispatch("write_source", arguments)
+
+    # Each failed settlement pauses between its attempts only, however often
+    # dispatch and stop re-enter the checkpoint sequence.
+    attempts = getattr(host_mod, "_PUBLICATION_STAMP_SETTLE_ATTEMPTS", 0)
+    assert counts["settlements"] >= 1
+    assert counts["pauses"] >= 1
+    assert counts["pauses"] == counts["settlements"] * (attempts - 1)
+    assert counts["fsyncs"] == 0
+    assert host.is_reaped is False
+    monkeypatch.setattr(host_mod, "_directory_stamp_witness_ns", real_witness)
+    monkeypatch.setattr(host_mod, "_pause_for_stamp_clock", real_pause)
+    host.stop()
+    assert host.is_reaped is True
+    if variant == "rollback_create":
+        assert target.exists() is False
+        assert not tuple(tmp_path.glob(".*.crucible-*.tmp"))
+    else:
+        expected = "old\n" if variant == "rollback" else "new\n"
+        assert target.read_text(encoding="utf-8") == expected
+
+
+def test_stamp_witness_unavailable_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    target = tmp_path / "target.txt"
+    host = _host(tmp_path)
+    real_fsync = host_mod.os.fsync
+    real_witness = getattr(host_mod, "_directory_stamp_witness_ns", None)
+    fsyncs = 0
+
+    def denied_witness(descriptor: int) -> int:
+        raise OSError(errno.EPERM, "denied")
+
+    def counting_fsync(descriptor: int) -> None:
+        nonlocal fsyncs
+        transaction = host._active_transaction  # noqa: SLF001
+        if (
+            transaction is not None
+            and transaction.phase == "committed_unsynced"
+            and descriptor == transaction.final_parent_descriptor
+        ):
+            fsyncs += 1
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(
+        host_mod, "_directory_stamp_witness_ns", denied_witness, raising=False
+    )
+    monkeypatch.setattr(host_mod.os, "fsync", counting_fsync)
+    with pytest.raises(MutationHostLifecycleError, match="witness is unavailable"):
+        host.dispatch(
+            "write_source",
+            {"file_path": "target.txt", "content": "new\n"},
+        )
+
+    assert fsyncs == 0
+    assert host.is_reaped is False
+    monkeypatch.setattr(host_mod, "_directory_stamp_witness_ns", real_witness)
+    host.stop()
+    assert host.is_reaped is True
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+
+def test_directory_stamp_witness_orders_later_changes_and_preserves_directory(
+    tmp_path: Path,
+) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    directory = tmp_path / "w"
+    directory.mkdir()
+    os.chmod(directory, 0o2775)
+    before = os.stat(directory)
+    file_path = directory / "f"
+    file_path.write_bytes(b"payload")
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    file_fd = os.open(file_path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        witness = 0
+        change = 0
+        give_up = time.monotonic() + 2.0
+        for _attempt in range(64):
+            witness = host_mod._directory_stamp_witness_ns(directory_fd)
+            change = os.fstat(file_fd).st_ctime_ns
+            if witness > change or time.monotonic() > give_up:
+                break
+            time.sleep(0.001)
+        assert witness > change
+        os.pwrite(file_fd, b"x", 0)
+        changed = os.fstat(file_fd).st_ctime_ns
+        assert changed >= witness
+        assert changed != change
+        after = os.fstat(directory_fd)
+    finally:
+        os.close(file_fd)
+        os.close(directory_fd)
+    assert stat.S_IMODE(after.st_mode) == stat.S_IMODE(before.st_mode)
+    assert after.st_mode & stat.S_ISGID
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+
+
+def _record_settlement_order(
+    monkeypatch: pytest.MonkeyPatch, host_mod: Any
+) -> list[list[str]]:
+    """Log, per settlement, the witness reads and descriptor identities."""
+
+    transaction_type = host_mod._ParentPublicationTransaction
+    real_settle = transaction_type._settle_continuity_baseline
+    real_identity = host_mod._stat_identity
+    real_witness = host_mod._directory_stamp_witness_ns
+    logs: list[list[str]] = []
+    active = [False]
+
+    def logged_settle(self) -> None:
+        logs.append([])
+        active[0] = True
+        try:
+            real_settle(self)
+        finally:
+            active[0] = False
+        logs[-1].append("settled")
+
+    def logged_identity(metadata: os.stat_result) -> tuple[int, ...]:
+        if active[0]:
+            logs[-1].append("identity")
+        return real_identity(metadata)
+
+    def logged_witness(descriptor: int) -> int:
+        if active[0]:
+            logs[-1].append("witness")
+        return real_witness(descriptor)
+
+    monkeypatch.setattr(transaction_type, "_settle_continuity_baseline", logged_settle)
+    monkeypatch.setattr(host_mod, "_stat_identity", logged_identity)
+    monkeypatch.setattr(host_mod, "_directory_stamp_witness_ns", logged_witness)
+    return logs
+
+
+def _assert_witness_precedes_settled_observation(
+    logs: list[list[str]], compared: int
+) -> None:
+    settled = [log for log in logs if log and log[-1] == "settled"]
+    assert settled
+    for log in settled:
+        entries = log[:-1]
+        assert "witness" in entries
+        last_witness = len(entries) - 1 - entries[::-1].index("witness")
+        # The settled observation is exactly the identities read after the
+        # last witness; an identity read before it could hide a later write.
+        assert entries[last_witness + 1 :] == ["identity"] * compared
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_settlement_reads_stamp_witness_before_observing_descriptors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    existing: bool,
+) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    target = tmp_path / "target.txt"
+    arguments: dict[str, str] = {
+        "file_path": "target.txt",
+        "content": "new\n",
+    }
+    if existing:
+        target.write_text("old\n", encoding="utf-8")
+        arguments["expected_sha256"] = hashlib.sha256(b"old\n").hexdigest()
+    host = _host(tmp_path)
+    logs = _record_settlement_order(monkeypatch, host_mod)
+    host.dispatch("write_source", arguments)
+    host.stop()
+
+    assert host.is_reaped is True
+    assert target.read_text(encoding="utf-8") == "new\n"
+    _assert_witness_precedes_settled_observation(logs, 2 if existing else 1)
 
 
 @pytest.mark.parametrize("rollback", [False, True])

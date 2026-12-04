@@ -44,7 +44,7 @@ from types import ModuleType as _ModuleType
 # host-module bytes are never imported by Python's path loader.  Update this
 # digest deliberately whenever ``_isolated_mutation_host.py`` changes.
 _ISOLATED_MUTATION_HOST_SOURCE_SHA256 = (
-    "301beae4ccd496b347e694c64c100b35398aa9e5a85138bdc5386cef3eba8585"
+    "8b949df69807ef01bd4714db346d02269e4a8a38846d4f864a7eada3763b9146"
 )
 _ISOLATED_MUTATION_HOST_NAME = __name__ + "._isolated_mutation_host"
 _ISOLATED_MUTATION_HOST_PATH = _Path(__file__).with_name("_isolated_mutation_host.py")
