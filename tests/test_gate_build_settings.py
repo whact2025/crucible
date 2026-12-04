@@ -191,6 +191,7 @@ def _recording_gate(monkeypatch, module, specs: list[object]) -> None:
     monkeypatch.setattr(module._build_verify, "build_and_verify", _record)
 
 
+@pytest.mark.timeout(300)
 def test_tier_final_and_shipping_gates_carry_the_plan_settings(
     tmp_path, monkeypatch,
 ):
@@ -223,6 +224,7 @@ def test_tier_final_and_shipping_gates_carry_the_plan_settings(
         assert spec.tier_dag.build_settings == ("postimage",)
 
 
+@pytest.mark.timeout(300)
 def test_breach_pre_fix_and_post_fix_gates_carry_the_plan_settings(
     tmp_path, monkeypatch,
 ):
@@ -311,6 +313,7 @@ def _assert_gate_injects(monkeypatch, spec, settings: tuple[str, ...]) -> None:
     }
 
 
+@pytest.mark.timeout(300)
 def test_tier_slice_attempt_gate_carries_the_plan_settings(
     tmp_path, monkeypatch,
 ):
