@@ -54,6 +54,56 @@ _GO_FORM_ENVIRONMENT: dict[str, frozenset[str]] = {
 _GO_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _GO_TAG_RE = re.compile(r"[A-Za-z0-9_.]+")
 _GO_PACKAGE_PREFIX_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+# One plan-recorded build setting is one Go build tag: the gate's tag regex.
+GO_BUILD_TAG_RE = _GO_TAG_RE
+MAX_BUILD_SETTINGS = 8
+_MAX_BUILD_SETTING_CHARS = 64
+_GO_RELEASE_TAG_RE = re.compile(r"go1\.\d+")
+# Words the Go toolchain itself satisfies or reserves in build constraints
+# (go/build's known operating systems and architectures, and the toolchain
+# words): as a recorded setting each would change file selection wholesale.
+_GO_RESERVED_BUILD_WORDS = frozenset({
+    # GOOS
+    "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos",
+    "ios", "js", "linux", "nacl", "netbsd", "openbsd", "plan9", "solaris",
+    "wasip1", "windows", "zos",
+    # GOARCH
+    "386", "amd64", "amd64p32", "arm", "arm64", "arm64be", "armbe",
+    "loong64", "mips", "mipsle", "mips64", "mips64le", "mips64p32",
+    "mips64p32le", "ppc", "ppc64", "ppc64le", "riscv", "riscv64", "s390",
+    "s390x", "sparc", "sparc64", "wasm",
+    # toolchain words
+    "cgo", "gc", "gccgo", "ignore", "unix",
+})
+
+
+def go_build_setting_refusal(tag: object) -> str | None:
+    """Why ``tag`` is not an admissible plan-recorded build setting, or None.
+
+    A setting is one Go build tag token, at most 64 characters, starting
+    with a letter, a digit or ``_``, and not a word the Go toolchain itself
+    satisfies (an operating system, an architecture, a toolchain word or a
+    release tag such as ``go1.21``).
+    """
+
+    if not isinstance(tag, str):
+        return f"build setting {tag!r} is not a string"
+    if GO_BUILD_TAG_RE.fullmatch(tag) is None:
+        return f"build setting {tag!r} is not one build tag token"
+    if len(tag) > _MAX_BUILD_SETTING_CHARS:
+        return (
+            f"build setting {tag!r} is longer than "
+            f"{_MAX_BUILD_SETTING_CHARS} characters"
+        )
+    if tag[0] == ".":
+        return f"build setting {tag!r} does not start with a letter, digit or _"
+    if tag in _GO_RESERVED_BUILD_WORDS or _GO_RELEASE_TAG_RE.fullmatch(tag):
+        return (
+            f"build setting {tag!r} is a word the Go toolchain itself sets "
+            "(an operating system, an architecture, a toolchain word or a "
+            "release tag)"
+        )
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -131,6 +181,13 @@ class GoTestForm:
             if self.build_tags else ""
         )
         return f"{environment}go {verb}{tags}"
+
+    def with_build_setting(self, tag: str) -> GoTestForm:
+        """This form with one more build tag, validated as every tag is."""
+
+        return dataclasses.replace(
+            self, build_tags=tuple(dict.fromkeys((*self.build_tags, tag))),
+        )
 
     def excludes_directory(self, directory: str) -> bool:
         """True when a package directory (relative to /app) is left out."""
@@ -422,8 +479,11 @@ def resolve_javascript_probe_profile(
 
 
 __all__ = [
+    "GO_BUILD_TAG_RE",
     "GoTestForm",
     "JavaScriptProbeProfile",
+    "MAX_BUILD_SETTINGS",
+    "go_build_setting_refusal",
     "resolve_dev_verify_command",
     "resolve_go_test_form",
     "resolve_javascript_probe_profile",

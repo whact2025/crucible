@@ -24,12 +24,18 @@ the ``assay.Spec`` dataclass:
   cited_path_exists         — cited paths exist in the supplied RuleContext
   scope_covers_intent       — requested workspace paths are covered by scope
   read_only_references      — source identity, excerpts and read/write separation
+  build_settings            — recorded build settings are single tag tokens
+                              stated in the root intent
+  build_settings_project    — recorded build settings need a Go project root
 
-``cited_path_exists``, ``scope_covers_intent`` and ``read_only_references``
-require the caller to supply an Assay ``RuleContext``.
+``cited_path_exists``, ``scope_covers_intent``, ``read_only_references`` and
+``build_settings_project`` require the caller to supply an Assay
+``RuleContext``.
 """
 
 from .blast_radius import blast_radius
+from .build_settings import build_settings
+from .build_settings_project import build_settings_project
 from .cited_path_exists import cited_path_exists
 from .creates_declaration import creates_declaration
 from .creates_paths import creates_paths
@@ -49,6 +55,7 @@ from .ungrounded_citation import ungrounded_citation
 #   threaded through; verdict reflects the local working tree.
 _PURE_RULE_NAMES = (
     "blast_radius",
+    "build_settings",
     "creates_declaration",
     "creates_paths",
     "cycle",
@@ -64,6 +71,7 @@ _CONTEXT_AWARE_RULE_NAMES = (
     "cited_path_exists",
     "scope_covers_intent",
     "read_only_references",
+    "build_settings_project",
 )
 
 _RULE_NAMES = _PURE_RULE_NAMES + _CONTEXT_AWARE_RULE_NAMES
@@ -82,6 +90,8 @@ __all__ = [
     "available",
     "context_aware",
     "blast_radius",
+    "build_settings",
+    "build_settings_project",
     "cited_path_exists",
     "creates_declaration",
     "creates_paths",

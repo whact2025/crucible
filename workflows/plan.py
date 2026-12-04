@@ -836,10 +836,20 @@ def _strict_review_candidate_dag(payload: Any) -> TierDAG:
     """Hydrate an explicit candidate through the closed Planner schema."""
 
     _validate_review_candidate_json(payload)
+    # ``build_settings`` is optional beside ``tiers``: a plan without
+    # settings keeps the exact root it always had.
     root = _exact_object(
         payload,
-        keys=frozenset({"tiers"}),
+        keys=(
+            frozenset({"tiers", "build_settings"})
+            if isinstance(payload, dict) and "build_settings" in payload
+            else frozenset({"tiers"})
+        ),
         location="candidate",
+    )
+    build_settings = (
+        _string_list(root["build_settings"], location="candidate.build_settings")
+        if "build_settings" in root else ()
     )
     tiers_payload = root["tiers"]
     if not isinstance(tiers_payload, list):
@@ -968,7 +978,7 @@ def _strict_review_candidate_dag(payload: Any) -> TierDAG:
             slices=tuple(slices),
         ))
     try:
-        dag = TierDAG(tiers=tuple(tiers))
+        dag = TierDAG(tiers=tuple(tiers), build_settings=build_settings)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"candidate TierDAG is invalid: {exc}") from exc
     if not dag.tiers:
@@ -1159,7 +1169,10 @@ def _diagnostic_candidate_dag(artifact: bytes) -> TierDAG:
             )
             for tier in payload["tiers"]
         )
-        return TierDAG(tiers=tiers)
+        return TierDAG(
+            tiers=tiers,
+            build_settings=tuple(payload.get("build_settings", ())),
+        )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(
             "plan review received an invalid TierDAG artifact"
@@ -1715,6 +1728,20 @@ _PLANNER_VALIDATION_RULES: tuple[tuple[str, str], ...] = (
         f"line range), stay within {MAX_CONTEXT_BYTES // 1024} KiB, so keep "
         "the excerpts well below that. One `reference_id` always denotes the "
         "same evidence.",
+    ),
+    (
+        "build_settings",
+        "`build_settings` lists only build settings (Go build tags) that the "
+        "root intent states as ones new code must be built under, each one "
+        "tag word copied exactly as the root intent writes it, at most eight "
+        "and each once, and never a word the Go toolchain itself sets (an "
+        "operating system, an architecture, `cgo`, `ignore` or a Go release "
+        "such as `go1.21`).",
+    ),
+    (
+        "build_settings_project",
+        "A plan records `build_settings` only for a project with a Go module "
+        "or workspace (`go.mod` or `go.work`) at its root.",
     ),
 )
 
