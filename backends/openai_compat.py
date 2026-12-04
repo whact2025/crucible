@@ -202,6 +202,28 @@ def validate_provider_schema_omissions(
     return tuple(names)
 
 
+def _choice_types_are_disjoint(branches: list) -> bool:
+    """Removing validation keywords cannot make disjoint JSON types overlap."""
+    seen: set[str] = set()
+    for branch in branches:
+        if branch is False:
+            continue
+        if not isinstance(branch, dict) or "$ref" in branch:
+            return False
+        declared = branch.get("type")
+        if isinstance(declared, str):
+            declared = [declared]
+        if not isinstance(declared, list) or not all(isinstance(t, str) for t in declared):
+            return False
+        kinds = set(declared)
+        if "number" in kinds:
+            kinds.add("integer")
+        if kinds & seen:
+            return False
+        seen.update(kinds)
+    return True
+
+
 def _schema_children(node: dict) -> Iterator[tuple[tuple[str, ...], Any, bool]]:
     """Yield each subschema's pointer tokens, value and need for exact matching."""
     for key in _SCHEMA_DIRECT_SUBSCHEMA_KEYS:
@@ -215,7 +237,7 @@ def _schema_children(node: dict) -> Iterator[tuple[tuple[str, ...], Any, bool]]:
     for key in _SCHEMA_SUBSCHEMA_ARRAY_KEYS:
         children = node.get(key)
         if isinstance(children, list):
-            exact = key == "oneOf" and len(children) > 1
+            exact = key == "oneOf" and len(children) > 1 and not _choice_types_are_disjoint(children)
             for i, item in enumerate(children):
                 yield (key, str(i)), item, exact
     for key in (*_SCHEMA_NAMED_SUBSCHEMA_MAP_KEYS, "dependencies"):

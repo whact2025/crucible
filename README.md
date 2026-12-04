@@ -200,8 +200,9 @@ decoder would ignore `uniqueItems`). Only validation keywords may be named:
 keyword such as `type`, `properties`, `required`, `items`, `enum`, or `$ref`
 included, is refused when the routing file is loaded or linted. The keywords
 can be removed wherever doing so preserves every valid answer. The adapter
-keeps the predicates of `not`, `if`, multi-branch `oneOf`, and `contains`
-with `maxContains` intact, including definitions they reference. It follows
+keeps the predicates of `not`, `if`, and upper-bounded `contains` intact,
+including definitions they reference. It preserves multi-branch `oneOf`
+predicates unless their declared JSON types are disjoint. It follows
 document-local JSON Pointers. For other reference forms, unresolved targets
 or nested resource IDs with references, it sends the original schema.
 Property names and literal values stay intact. The caller keeps its original

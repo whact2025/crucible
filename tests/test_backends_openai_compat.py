@@ -579,7 +579,20 @@ def test_omitted_keywords_leave_every_depth_and_nothing_else():
     assert sent["schema"]["$defs"]["name"]["maxLength"] == 64
 
 
+@pytest.mark.parametrize("string_type", ["string", ["boolean", "string"]])
+def test_schema_omits_provider_keyword_from_a_disjoint_nullable_choice(string_type):
+    schema = {"oneOf": [{"type": string_type, "minLength": 1}, {"type": "null"}]}
+    backend = OpenAIBackend(model="x", provider_schema_omit_keywords=["minLength"])
+    request, removed = backend._structured_output_request(schema)
+    assert removed == ("minLength",)
+    assert request["response_format"]["json_schema"]["schema"] == {
+        "oneOf": [{"type": string_type}, {"type": "null"}],
+    }
+    assert schema["oneOf"][0]["minLength"] == 1
+
+
 @pytest.mark.parametrize(("predicate", "value"), [
+    ({"oneOf": [{"type": "number", "maximum": 0}, {"type": "integer", "minimum": 1}]}, 1),
     ({"oneOf": [{"type": "integer", "maximum": 0}, {"type": "integer", "minimum": 1}]}, 0),
     ({"oneOf": [{"$ref": "#/$defs/bound"}, {"type": "integer", "minimum": 1}]}, 1),
     ({"not": {"$ref": "#/$defs/bound"}}, 1),
