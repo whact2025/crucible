@@ -56,8 +56,10 @@ _KILL_GRACE_SECONDS = 2.0
 # compared change stamps.  The wait is bounded by itself, not by the
 # invocation deadline, because the same settlement runs from stop() after
 # that deadline has expired.  A dispatch whose settlement cannot pass can
-# therefore end up to twice this bound after its deadline: once in the
-# dispatch and once in stop()'s exact retry.
+# therefore wait twice after its deadline, once in the dispatch and once in
+# stop()'s exact retry, and a third time when an interrupt makes stop()
+# retry.  Each wait lasts about this bound at most: the last pause can
+# oversleep and one more observation follows it.
 _PUBLICATION_STAMP_SETTLE_SECONDS = 2.0
 _PUBLICATION_STAMP_SETTLE_ATTEMPTS = 64
 _PUBLICATION_STAMP_PAUSE_INITIAL_SECONDS = 0.00025
@@ -5773,7 +5775,10 @@ class _ParentPublicationTransaction:
             _pause_for_stamp_clock(pause)
             pause = min(pause * 2, _PUBLICATION_STAMP_PAUSE_MAX_SECONDS)
         raise MutationHostLifecycleError(
-            "publication stamp clock did not pass the continuity baseline"
+            "publication stamp clock did not pass the continuity baseline: "
+            "the held parent directory's change stamp stayed at or before a "
+            "compared file's (for example a filesystem that does not stamp a "
+            "no-op ownership change, or a file stamp ahead of the clock)"
         )
 
     def publish(

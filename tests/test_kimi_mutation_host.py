@@ -4394,9 +4394,10 @@ def test_transient_write_restore_at_commit_checkpoint_never_returns_success(
     host = _host(tmp_path)
     real_fsync = host_mod.os.fsync
     injected = False
+    settled_at_injection = False
 
     def transient_restore(descriptor: int) -> None:
-        nonlocal injected
+        nonlocal injected, settled_at_injection
         transaction = host._active_transaction  # noqa: SLF001
         if (
             not injected
@@ -4405,7 +4406,7 @@ def test_transient_write_restore_at_commit_checkpoint_never_returns_success(
             and descriptor == transaction.final_parent_descriptor
         ):
             injected = True
-            _assert_stamp_clock_settled(transaction)
+            settled_at_injection = _stamp_clock_settled(transaction)
             alias = tmp_path / "transient-new-alias.txt"
             os.link(target, alias)
             target.write_text("bad\n", encoding="utf-8")
@@ -4418,6 +4419,7 @@ def test_transient_write_restore_at_commit_checkpoint_never_returns_success(
         host.dispatch("write_source", arguments)
 
     assert injected is True
+    assert settled_at_injection is True
     assert target.read_text(encoding="utf-8") == "new\n"
     assert host.is_reaped is True
 
@@ -4435,6 +4437,7 @@ def test_transient_restore_at_rollback_checkpoint_requires_later_retry(
     real_fsync = host_mod.os.fsync
     killed = False
     injected = False
+    settled_at_injection = False
 
     def exchange_then_kill(parent: int, first: str, second: str) -> None:
         nonlocal killed
@@ -4445,7 +4448,7 @@ def test_transient_restore_at_rollback_checkpoint_requires_later_retry(
             os.killpg(host.pid, signal.SIGKILL)
 
     def transient_restore(descriptor: int) -> None:
-        nonlocal injected
+        nonlocal injected, settled_at_injection
         transaction = host._active_transaction  # noqa: SLF001
         if (
             not injected
@@ -4454,7 +4457,7 @@ def test_transient_restore_at_rollback_checkpoint_requires_later_retry(
             and descriptor == transaction.final_parent_descriptor
         ):
             injected = True
-            _assert_stamp_clock_settled(transaction)
+            settled_at_injection = _stamp_clock_settled(transaction)
             alias = tmp_path / "transient-old-alias.txt"
             os.link(target, alias)
             target.write_text("bad\n", encoding="utf-8")
@@ -4475,21 +4478,45 @@ def test_transient_restore_at_rollback_checkpoint_requires_later_retry(
         )
 
     assert injected is True
+    assert settled_at_injection is True
     assert target.read_text(encoding="utf-8") == "old\n"
     assert host.is_reaped is False
     host.stop()
     assert host.is_reaped is True
 
 
-def _assert_stamp_clock_settled(transaction: Any) -> None:
-    """The checkpoint window opens only after the stamp witness passed it."""
+def _stamp_clock_settled(transaction: Any) -> bool:
+    """Whether the stamp witness passed every compared stamp before the window.
 
-    witness = getattr(transaction, "continuity_witness_ns", None)
-    assert witness is not None
+    The hooks call this inside the host's patched fsync, where the host turns
+    any raised error into a lifecycle error.  They record the answer and the
+    test asserts it after the dispatch.
+    """
+
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    witness = transaction.continuity_witness_ns
+    if witness is None:
+        return False
+    index = host_mod._STAT_IDENTITY_CTIME_INDEX
     expected = transaction._expected_continuity_checkpoint()  # noqa: SLF001
-    for identity in expected:
-        if identity is not None:
-            assert witness > identity[8]
+    return all(
+        witness > identity[index] for identity in expected if identity is not None
+    )
+
+
+def test_stat_identity_ctime_index_names_the_change_stamp(tmp_path: Path) -> None:
+    from crucible.tools import _isolated_mutation_host as host_mod
+
+    path = tmp_path / "f"
+    path.write_bytes(b"payload")
+    os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+    metadata = os.stat(path)
+    assert metadata.st_mtime_ns != metadata.st_ctime_ns
+    identity = host_mod._stat_identity(metadata)
+    # The stamp-clock rule orders on this position; mtime, which a writer can
+    # set, must never take its place.
+    assert identity[host_mod._STAT_IDENTITY_CTIME_INDEX] == metadata.st_ctime_ns
 
 
 class _VirtualStampClock:
@@ -4530,10 +4557,8 @@ class _VirtualStampClock:
             self.clock[0] += self._TICK_NS
 
         monkeypatch.setattr(host_mod, "_stat_identity", virtual_identity)
-        monkeypatch.setattr(
-            host_mod, "_directory_stamp_witness_ns", witness, raising=False
-        )
-        monkeypatch.setattr(host_mod, "_pause_for_stamp_clock", pause, raising=False)
+        monkeypatch.setattr(host_mod, "_directory_stamp_witness_ns", witness)
+        monkeypatch.setattr(host_mod, "_pause_for_stamp_clock", pause)
 
     def mark_changed(self, path: Path) -> None:
         metadata = os.stat(path)
@@ -4749,16 +4774,23 @@ def test_unsettled_stamp_clock_fails_closed_and_settles_later(
     host = _host(tmp_path)
     sync_phase = "rolled_back_unsynced" if rollback else "committed_unsynced"
     real_fsync = host_mod.os.fsync
-    real_witness = getattr(host_mod, "_directory_stamp_witness_ns", None)
-    real_pause = getattr(host_mod, "_pause_for_stamp_clock", None)
+    real_witness = host_mod._directory_stamp_witness_ns
+    real_pause = host_mod._pause_for_stamp_clock
     transaction_type = host_mod._ParentPublicationTransaction
-    real_settle = getattr(transaction_type, "_settle_continuity_baseline", None)
+    real_settle = transaction_type._settle_continuity_baseline
     counts = {"pauses": 0, "fsyncs": 0, "settlements": 0}
+    slowest_settlement = 0.0
 
     def counting_settle(self) -> None:
+        nonlocal slowest_settlement
         counts["settlements"] += 1
-        assert real_settle is not None
-        real_settle(self)
+        started = time.monotonic()
+        try:
+            real_settle(self)
+        finally:
+            slowest_settlement = max(
+                slowest_settlement, time.monotonic() - started
+            )
 
     def stalled_witness(descriptor: int) -> int:
         transaction = host._active_transaction  # noqa: SLF001
@@ -4805,16 +4837,11 @@ def test_unsettled_stamp_clock_fails_closed_and_settles_later(
                 os.killpg(host.pid, signal.SIGKILL)
 
         monkeypatch.setattr(host_mod, "_link_descriptor_to_name", link_then_kill)
+    monkeypatch.setattr(host_mod, "_directory_stamp_witness_ns", stalled_witness)
+    monkeypatch.setattr(host_mod, "_pause_for_stamp_clock", recorded_pause)
     monkeypatch.setattr(
-        host_mod, "_directory_stamp_witness_ns", stalled_witness, raising=False
+        transaction_type, "_settle_continuity_baseline", counting_settle
     )
-    monkeypatch.setattr(
-        host_mod, "_pause_for_stamp_clock", recorded_pause, raising=False
-    )
-    if real_settle is not None:
-        monkeypatch.setattr(
-            transaction_type, "_settle_continuity_baseline", counting_settle
-        )
     monkeypatch.setattr(host_mod.os, "fsync", counting_fsync)
     with pytest.raises(
         MutationHostLifecycleError, match="did not pass the continuity baseline"
@@ -4822,11 +4849,19 @@ def test_unsettled_stamp_clock_fails_closed_and_settles_later(
         host.dispatch("write_source", arguments)
 
     # Each failed settlement pauses between its attempts only, however often
-    # dispatch and stop re-enter the checkpoint sequence.
-    attempts = getattr(host_mod, "_PUBLICATION_STAMP_SETTLE_ATTEMPTS", 0)
+    # dispatch and stop re-enter the checkpoint sequence.  It uses every
+    # attempt unless its own time bound cuts it short, which cannot have
+    # happened when the slowest settlement stayed inside that bound.
+    every_attempt = counts["settlements"] * (
+        host_mod._PUBLICATION_STAMP_SETTLE_ATTEMPTS - 1
+    )
     assert counts["settlements"] >= 1
-    assert counts["pauses"] >= 1
-    assert counts["pauses"] == counts["settlements"] * (attempts - 1)
+    assert 1 <= counts["pauses"] <= every_attempt
+    if slowest_settlement < (
+        host_mod._PUBLICATION_STAMP_SETTLE_SECONDS
+        - host_mod._PUBLICATION_STAMP_PAUSE_MAX_SECONDS
+    ):
+        assert counts["pauses"] == every_attempt
     assert counts["fsyncs"] == 0
     assert host.is_reaped is False
     monkeypatch.setattr(host_mod, "_directory_stamp_witness_ns", real_witness)
@@ -4850,7 +4885,7 @@ def test_stamp_witness_unavailable_fails_closed(
     target = tmp_path / "target.txt"
     host = _host(tmp_path)
     real_fsync = host_mod.os.fsync
-    real_witness = getattr(host_mod, "_directory_stamp_witness_ns", None)
+    real_witness = host_mod._directory_stamp_witness_ns
     fsyncs = 0
 
     def denied_witness(descriptor: int) -> int:
@@ -4867,9 +4902,7 @@ def test_stamp_witness_unavailable_fails_closed(
             fsyncs += 1
         real_fsync(descriptor)
 
-    monkeypatch.setattr(
-        host_mod, "_directory_stamp_witness_ns", denied_witness, raising=False
-    )
+    monkeypatch.setattr(host_mod, "_directory_stamp_witness_ns", denied_witness)
     monkeypatch.setattr(host_mod.os, "fsync", counting_fsync)
     with pytest.raises(MutationHostLifecycleError, match="witness is unavailable"):
         host.dispatch(
@@ -4899,10 +4932,8 @@ def test_directory_stamp_witness_orders_later_changes_and_preserves_directory(
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     file_fd = os.open(file_path, os.O_RDWR | os.O_CLOEXEC)
     try:
-        witness = 0
-        change = 0
         give_up = time.monotonic() + 2.0
-        for _attempt in range(64):
+        while True:
             witness = host_mod._directory_stamp_witness_ns(directory_fd)
             change = os.fstat(file_fd).st_ctime_ns
             if witness > change or time.monotonic() > give_up:
@@ -4918,8 +4949,12 @@ def test_directory_stamp_witness_orders_later_changes_and_preserves_directory(
         os.close(file_fd)
         os.close(directory_fd)
     assert stat.S_IMODE(after.st_mode) == stat.S_IMODE(before.st_mode)
-    assert after.st_mode & stat.S_ISGID
     assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+    if not before.st_mode & stat.S_ISGID:
+        pytest.skip(
+            "the set-group-id bit could not be set on a directory here; "
+            "the ordering, mode and owner checks above passed"
+        )
 
 
 def _record_settlement_order(
