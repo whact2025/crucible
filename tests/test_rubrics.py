@@ -46,7 +46,7 @@ RUBRICS_DIR = Path(__file__).parents[1] / "rubrics"
 
 
 def test_inventory_is_complete_and_all_bundled_rubrics_are_active():
-    assert len(available()) == 18
+    assert len(available()) == 19
     assert {item.name for item in contracts()} == set(available())
     assert available(include_dormant=False) == available()
     assert all(item.status == "active" for item in contracts())
@@ -847,6 +847,10 @@ _CONTRACT_TEXT_SHA256_BEFORE_REQUIRED_STRING_WORDING = {
     ),
     "breach_attack_entailment": (
         "cc2d7245675abb8a9271d95432360491cd73ce11a23030e0ef1f24ca3d9457e7"
+    ),
+    # Added with the rubric itself; recorded from its first contract text.
+    "breach_defender_block_reason": (
+        "16a1e6aadcea9ccaf3d7b71515ec5c3d7e9edaebae7d1af67a80bc96ea503b73"
     ),
     "breach_judge": (
         "4a221bf516ead05f2ca3ce4fa5130a7f3f84bfd59e74a985f0381d6566f7aec0"
@@ -1923,7 +1927,7 @@ def test_inventory_markdown_is_deterministic_and_complete():
     assert rendered.startswith(
         "| Rubric | Family | Role | Status | Artifact | Floor |"
     )
-    assert rendered.count("\n| `") == 18
+    assert rendered.count("\n| `") == 19
     for name in available():
         assert f"| `{name}` |" in rendered
 
