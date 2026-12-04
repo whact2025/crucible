@@ -44,13 +44,18 @@ Payload shape:
                   "cache_creation_tokens": ..., "cache_read_tokens": ...},
         "pricing_evidence": {"segments": [...], "complete": false},
         "stop_reason": "end_turn",
-        "error": null | {"kind": "...", "message": "...", "retriable": ..., "http_status": ...}
+        "error": null | {"kind": "...", "message": "...", "retriable": ..., "http_status": ...},
+        "finish_reasons": ["stop", "length", ...]
       },
       "text_captures": [...],
       "full_redacted_result_ref": "sha256:<digest>" | null,
       "full_redacted_result_path": "sdk_artifacts/<digest>.json" | null,
       "traceback": null | "Traceback (most recent call last): ..."
     }
+
+``result.finish_reasons`` is present only for a backend that reports it (the
+OpenAI-compatible backend): the provider's finish reason of each served reply
+of the call, in request order, ``null`` where a reply reported none.
 
 Redaction always happens before truncation or hashing. ``text_captures`` gives
 exact redacted character counts and a SHA-256 for every bounded text field.
@@ -724,12 +729,15 @@ class SdkDebugSink:
         traceback_str: str | None = None,
         re_raised: bool = False,
         attempt: int = 0,
+        finish_reasons: Sequence[str | None] | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
 
         ``result`` may be None when the SDK raised an unclassified
         exception that we re-raised — in that case ``traceback_str``
-        carries the formatted exception chain.
+        carries the formatted exception chain. A backend that passes
+        ``finish_reasons`` (the provider's finish reason of each served
+        reply, in order) has them recorded as ``result.finish_reasons``.
         """
         if self.log_dir is None:
             return None
@@ -748,6 +756,7 @@ class SdkDebugSink:
                             attempt=attempt,
                             seq=-1,
                             backend=self.backend_name,
+                            finish_reasons=finish_reasons,
                         )
                     )
                 )
@@ -813,6 +822,7 @@ def _build_payload(
     attempt: int,
     seq: int,
     backend: str,
+    finish_reasons: Sequence[str | None] | None = None,
 ) -> dict:
     inv_payload: dict | None = None
     if invocation is not None:
@@ -857,6 +867,8 @@ def _build_payload(
             "stop_reason": getattr(result, "stop_reason", None),
             "error": err_payload,
         }
+        if finish_reasons is not None:
+            result_payload["finish_reasons"] = list(finish_reasons)
 
     return {
         "schema_version": _SCHEMA_VERSION,
