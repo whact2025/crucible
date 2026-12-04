@@ -226,6 +226,26 @@ halts inconclusive rather than failing or passing. All builds share the
 gate's one runner deadline. A plan without settings runs the same commands
 as before.
 
+The added Go test files of a DeepSWE candidate may not depend on each other.
+A Go development gate whose surface declares a `_test.go` file lists the
+candidate's new test files (untracked or added to the index, read only, and
+declared files the clean base does not have). In every directory holding two
+or more of them, it scans every `.go` file whatever its build constraints,
+and each added file the surface declares may not use top-level names that
+only other added test files declare: by bare name, as an unexported method
+those files add to a package type, or, from an external test package,
+through the import of the package under test or a dot import. An exported
+method is never counted, so a call of another type's method of the same
+name cannot fire. A dependency fails the gate
+(`dev_verify_failed`) with a message that names the file and the names; an
+added test file that cannot be read, or that is not Go when the gate's own
+run already failed, fails it the same way. A listing, transfer, toolchain or
+clean-base anomaly, or a scan failure on a gate whose run passed, is
+`dev_verify_unavailable`. A gate whose command timed out skips the check and
+stays a timeout. The DeepSWE option `--go-test-file-deps off` turns the
+check off; with fewer than two added test files in a directory nothing is
+read and the record is unchanged.
+
 Three statuses record work that nothing judged. `outcome.json` classifies
 them as `inconclusive`, never as a permanent failure, and none of them
 continues the run, retries, or lands anything:

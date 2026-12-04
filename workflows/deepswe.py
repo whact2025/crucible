@@ -761,6 +761,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "DEEPSWE_BREACH_POLICY.enabled=True.",
     )
     p.add_argument(
+        "--go-test-file-deps", choices=("on", "off"), default="on",
+        help="Check that every Go test file the cascade adds builds without "
+             "the other added test files (benchmark product only; "
+             "default: on).",
+    )
+    p.add_argument(
         "--replan", action="store_true",
         help="Regenerate each task's plan. Accepted plans are otherwise "
              "reused only when their saved execution and planning policy "
@@ -3939,6 +3945,20 @@ def _run_task_cascade(
             )
             architect_parameters["deepswe_metadata"] = architect_metadata
             kwargs["extra_parameters"] = architect_parameters
+        if getattr(args, "go_test_file_deps", "on") == "off":
+            # Only the product setting writes the key; with the default the
+            # metadata, and every gate's payload, stay as they were.
+            from crucible.products.deepswe.runners import (  # noqa: PLC0415
+                deepswe_dev_verify,
+            )
+
+            architect_parameters = dict(kwargs["extra_parameters"])
+            architect_metadata = dict(architect_parameters["deepswe_metadata"])
+            architect_metadata[
+                deepswe_dev_verify.GO_TEST_FILE_DEPS_SETTING_KEY
+            ] = "off"
+            architect_parameters["deepswe_metadata"] = architect_metadata
+            kwargs["extra_parameters"] = architect_parameters
         if kwargs["breach_policy"].enabled:
             # The tier's admission, asked with the inputs Architect will pass
             # to it: a task the adversarial phase would refuse at tier entry
@@ -5328,6 +5348,8 @@ def _deepswe_checkpoint_fingerprint(
                 child_budget_usd, planner_count=args.planner_count,
             ),
             "include_breach": not args.no_include_breach,
+            **({"go_test_file_deps": "off"}
+               if getattr(args, "go_test_file_deps", "on") == "off" else {}),
             "replan": args.replan,
             "planner_source_tool_budget": {
                 "call_limit": args.planner_tool_call_limit,

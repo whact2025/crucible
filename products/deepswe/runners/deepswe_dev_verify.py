@@ -74,6 +74,18 @@ Recognized ``parameters``:
   record in its package from a build the gate ran that compiled the file (a
   skip is not a run); otherwise the gate fails with a message that points to
   the plan's build settings (the ``go_added_test_floor`` KPI record).
+  The added Go test files may not depend on each other: in every directory
+  that holds two or more test files the candidate added (new against the
+  clean base: untracked, added to the index, or declared and absent from
+  the clean base), each added file the surface declares may not use
+  top-level names, unexported methods on a package type, or (from an
+  external test package) exports that only other added test files declare
+  (an exported method is never counted).  The check is a
+  static scan of every ``.go`` file of the directory whatever its build
+  constraints; a dependency fails the gate with the file and the names (the
+  ``go_test_file_dependencies`` KPI record).  ``deepswe_metadata`` key
+  ``dev_verify_go_test_file_deps`` (``"on"``, the default, or ``"off"``)
+  is the product setting that turns the check off.
 - ``plan_build_settings``: workflow-owned (injected only when the accepted
   plan records build settings; no Spec overlay may carry it). Each setting is
   one Go build tag: the runner-owned Go form runs once more per setting, each
@@ -171,7 +183,13 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     cached_baseline_outcome,
     compare_lib0_breach_outcomes,
     compare_outcomes,
+    GoFileFacts,
+    GoPackageClauseError,
+    GoScanError,
+    go_file_facts,
+    go_internal_package_clause,
     go_json_top_level_test_ids,
+    go_test_file_dependencies,
     go_top_level_test_names,
     lib0_frame_modules,
     lib0_frame_tests,
@@ -232,6 +250,21 @@ _GO_TEST_FILES_TEMPLATE = (
     '{{.ImportPath}}{{"\\t"}}{{join .TestGoFiles "/"}}'
     '{{"\\t"}}{{join .XTestGoFiles "/"}}'
 )
+# Added Go test files that depend on each other: the KPI record, the
+# metadata key of the product setting that turns the check off, and the
+# bounds on what it reads and reports.
+GO_TEST_FILE_DEPS_KEY = "go_test_file_dependencies"
+GO_TEST_FILE_DEPS_SCHEMA = "crucible.deepswe-go-test-file-deps.v1"
+GO_TEST_FILE_DEPS_SETTING_KEY = "dev_verify_go_test_file_deps"
+_MAX_GO_NEW_TEST_FILES = 512
+_MAX_GO_DIRECTORY_FILES = 1024
+_MAX_GO_DIRECTORY_BYTES = 16 * 1_048_576
+_MAX_TESTDEPS_MESSAGE_ENTRIES = 20
+_MAX_TESTDEPS_NAMES_PER_ENTRY = 10
+_MAX_TESTDEPS_RECORD_ENTRIES = 256
+_MAX_TESTDEPS_MESSAGE_CHARS = 2_000
+# Directories the Go tool ignores besides those starting with ``_`` or ``.``.
+_GO_IGNORED_DIRECTORIES = frozenset({"testdata", "vendor"})
 _RUNNER_CLEANUP_RESERVE_MAX_SEC = 5.0
 _RUNNER_CLEANUP_RESERVE_FRACTION = 0.10
 _SEALED_NETWORK_FAILURE_RE = re.compile(
@@ -3251,6 +3284,492 @@ def _go_added_test_floor(
     return (1 if stopped else 0), values, diagnostic, record
 
 
+def _go_test_file_deps_enabled(metadata: dict[str, Any]) -> bool:
+    """The product setting of the added-test-file dependency check.
+
+    Absent or ``"on"`` is on, ``"off"`` is off; any other value is a
+    configuration error (``ValueError``).
+    """
+
+    raw = metadata.get(GO_TEST_FILE_DEPS_SETTING_KEY)
+    if raw is None or raw == "on":
+        return True
+    if raw == "off":
+        return False
+    raise ValueError(
+        f"{GO_TEST_FILE_DEPS_SETTING_KEY} must be 'on' or 'off', got {raw!r}"
+    )
+
+
+def _go_tool_test_path(path: str) -> bool:
+    """Whether the Go tool builds ``path`` as a test file of a package."""
+
+    parts = PurePosixPath(path).parts
+    return (
+        bool(parts)
+        and parts[-1].endswith("_test.go")
+        and not parts[-1].startswith(("_", "."))
+        and not any(
+            part in _GO_IGNORED_DIRECTORIES or part.startswith(("_", "."))
+            for part in parts[:-1]
+        )
+    )
+
+
+def _go_new_test_files(
+    container_id: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[str, ...]:
+    """The candidate's new Go test files: untracked or added to the index.
+
+    One read-only ``git status`` through the product's hermetic container
+    Git (no hooks, fsmonitor, attributes or system and global config; no
+    optional locks).  A command or listing that does not behave raises
+    ``ValueError``.
+    """
+
+    from crucible.products.deepswe.git_safety import (
+        hermetic_container_git_shell_function,
+    )
+
+    command = (
+        "cd /app\n"
+        + hermetic_container_git_shell_function()
+        + "\ngit status --porcelain=v1 -z --untracked-files=all"
+    )
+    rc, stdout, stderr = _run_started_docker_exec(
+        container_id,
+        command,
+        timeout=60,
+        deadline=deadline,
+    )
+    if rc != 0:
+        raise ValueError(
+            "cannot list the candidate's new files: "
+            f"rc={rc}, stderr={stderr[-500:]!r}"
+        )
+    if stdout and not stdout.endswith("\0"):
+        raise ValueError("the candidate's file listing is malformed")
+    entries = stdout.split("\0")[:-1] if stdout else []
+    found: dict[str, None] = {}
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if len(entry) < 4 or entry[2] != " ":
+            raise ValueError("the candidate's file listing is malformed")
+        status, path = entry[:2], entry[3:]
+        if status[0] in {"R", "C"}:
+            # The entry's source path follows it; neither is a new file.
+            if index >= len(entries):
+                raise ValueError("the candidate's file listing is malformed")
+            index += 1
+            continue
+        if status != "??" and status[0] != "A":
+            continue
+        normalized = posixpath.normpath(path)
+        if (
+            path.startswith("/")
+            or normalized != path
+            or normalized.startswith("../")
+            or normalized in {".", ".."}
+        ):
+            raise ValueError(
+                f"the candidate's file listing holds an unsafe path: {path!r}"
+            )
+        if _go_tool_test_path(path):
+            found[path] = None
+    if len(found) > _MAX_GO_NEW_TEST_FILES:
+        raise ValueError(
+            "the candidate added more than "
+            f"{_MAX_GO_NEW_TEST_FILES} Go test files"
+        )
+    return tuple(sorted(found))
+
+
+def _read_go_directory_sources(
+    container_id: str,
+    directory: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Every ``.go`` file directly in one ``/app`` directory.
+
+    Returns ``({base name: text}, {base name: reason})``: a symlink, a file
+    that is not regular, larger than the limit or not UTF-8 is listed as
+    unread, not raised.  Names starting with ``_`` or ``.`` are left out, as
+    the Go tool leaves them out.  One read-only command; a directory that is
+    not an ordinary directory inside ``/app``, too many files or bytes, a
+    non-zero status or a malformed transfer raises ``ValueError``.
+    """
+
+    absolute = (
+        (PurePosixPath("/app") / PurePosixPath(directory)).as_posix()
+        if directory else "/app"
+    )
+    command = (
+        f"dir={shlex.quote(absolute)}\n"
+        '[ -d "$dir" ] && [ ! -L "$dir" ] || exit 41\n'
+        'resolved=$(readlink -f "$dir") || exit 42\n'
+        '[ "$resolved" = "$dir" ] || exit 44\n'
+        'for f in "$dir"/*.go; do\n'
+        '  [ -e "$f" ] || [ -L "$f" ] || continue\n'
+        '  name=$(printf "%s" "${f##*/}" | base64 | tr -d "\\n") || exit 45\n'
+        '  if [ -L "$f" ]; then printf "symlink\\t%s\\n" "$name"; continue; fi\n'
+        '  if [ ! -f "$f" ]; then printf "other\\t%s\\n" "$name"; continue; fi\n'
+        '  size=$(wc -c < "$f") || exit 45\n'
+        f'  if [ "$size" -gt {_MAX_GO_TEST_FILE_BYTES} ]; then '
+        'printf "oversize\\t%s\\n" "$name"; continue; fi\n'
+        '  printf "file\\t%s\\t" "$name"\n'
+        '  base64 < "$f" | tr -d "\\n" || exit 45\n'
+        '  printf "\\n"\n'
+        "done\n"
+        'printf "end\\n"'
+    )
+    rc, stdout, stderr = _run_started_docker_exec(
+        container_id,
+        command,
+        timeout=120,
+        deadline=deadline,
+    )
+    lines = stdout.split("\n")
+    if rc != 0 or lines[-2:] != ["end", ""]:
+        raise ValueError(
+            "cannot read the Go files of a directory: "
+            f"directory={directory!r}, rc={rc}, stderr={stderr[-500:]!r}"
+        )
+    texts: dict[str, str] = {}
+    unread: dict[str, str] = {}
+    total = 0
+    reasons = {
+        "symlink": "a symbolic link",
+        "other": "not a regular file",
+        "oversize": f"larger than {_MAX_GO_TEST_FILE_BYTES} bytes",
+    }
+    entries = lines[:-2]
+    if len(entries) > _MAX_GO_DIRECTORY_FILES:
+        raise ValueError(
+            f"directory {directory!r} holds more than "
+            f"{_MAX_GO_DIRECTORY_FILES} Go files"
+        )
+    for line in entries:
+        fields = line.split("\t")
+        try:
+            name = base64.b64decode(fields[1], validate=True).decode(
+                "utf-8", errors="replace",
+            )
+            raw = (
+                base64.b64decode(fields[2], validate=True)
+                if fields[0] == "file" and len(fields) == 3 else None
+            )
+        except (IndexError, binascii.Error, ValueError) as exc:
+            raise ValueError(
+                f"the Go files of directory {directory!r} are malformed"
+            ) from exc
+        if (
+            not name or "/" in name
+            or (fields[0] == "file") != (raw is not None)
+            or (fields[0] != "file" and (
+                fields[0] not in reasons or len(fields) != 2
+            ))
+        ):
+            raise ValueError(
+                f"the Go files of directory {directory!r} are malformed"
+            )
+        if name.startswith(("_", ".")):
+            continue
+        if raw is None:
+            unread[name] = reasons[fields[0]]
+            continue
+        total += len(raw)
+        if total > _MAX_GO_DIRECTORY_BYTES:
+            raise ValueError(
+                f"the Go files of directory {directory!r} exceed "
+                f"{_MAX_GO_DIRECTORY_BYTES} bytes"
+            )
+        if len(raw) > _MAX_GO_TEST_FILE_BYTES:
+            unread[name] = reasons["oversize"]
+            continue
+        try:
+            texts[name] = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            unread[name] = "not UTF-8 text"
+    return texts, unread
+
+
+def _testdeps_names(names: tuple[str, ...] | list[str]) -> str:
+    shown = ", ".join(names[:_MAX_TESTDEPS_NAMES_PER_ENTRY])
+    if len(names) > _MAX_TESTDEPS_NAMES_PER_ENTRY:
+        shown += f", and {len(names) - _MAX_TESTDEPS_NAMES_PER_ENTRY} more"
+    return shown
+
+
+def _go_test_file_deps_message(
+    *,
+    dependencies: list[dict[str, Any]],
+    incomplete: list[dict[str, str]],
+    unread: list[dict[str, str]],
+) -> str:
+    """The repair feedback of the check, at most a fixed number of characters."""
+
+    users = {item["user"] for item in dependencies}
+    head = [
+        "[crucible added test files depend on each other]",
+        f"{len(users)} test file(s) that this candidate added use top-level "
+        "names declared only in another test file that the candidate added. "
+        "Each added test file must build on its own, without the other "
+        "added test files, because they are not always present together "
+        "where the tests are run later.",
+    ]
+    entries: list[str] = []
+    for item in dependencies:
+        names = _testdeps_names(item["names"])
+        declarers = ", ".join(item["declarers"])
+        if item["kind"] == "method":
+            entries.append(
+                f"  {item['user']}: calls method(s) {names} declared only in "
+                f"{declarers}"
+            )
+        elif item["kind"] in {"selector", "dot_import"}:
+            entries.append(
+                f"  {item['user']}: uses {names} exported only by "
+                f"{declarers} (an added internal test file)"
+            )
+        else:
+            entries.append(
+                f"  {item['user']}: uses {names} declared only in {declarers}"
+            )
+    entries.extend(
+        f"  {item['path']}: could not be read or scanned as Go "
+        f"({item['reason']}); this check could not decide its package"
+        for item in incomplete
+    )
+    tail = [
+        "How to meet this inside the file that uses the names: declare in "
+        "that file the helpers, types, variables and constants it needs, "
+        "under names that no other test file of the package declares, or "
+        "write its tests without them. An external test package (package "
+        "x_test) cannot rely on names that only an added internal test file "
+        "exports: write those tests in the internal package in the same "
+        "file, or use the package's non-test API. Keep every test you added.",
+    ]
+    if unread:
+        tail.append(
+            "Files taken to declare nothing because they could not be read: "
+            + ", ".join(item["path"] for item in unread[:10])
+            + (f", and {len(unread) - 10} more" if len(unread) > 10 else "")
+        )
+    budget = _MAX_TESTDEPS_MESSAGE_CHARS - sum(
+        len(line) + 1 for line in (*head, *tail)
+    )
+    shown: list[str] = []
+    for entry in entries[:_MAX_TESTDEPS_MESSAGE_ENTRIES]:
+        if len(entry) + 1 > budget - 40:
+            break
+        shown.append(entry)
+        budget -= len(entry) + 1
+    if len(shown) < len(entries):
+        shown.append(f"  ... and {len(entries) - len(shown)} more")
+    return "\n".join((*head, *shown, *tail))[:_MAX_TESTDEPS_MESSAGE_CHARS]
+
+
+def _go_test_file_dependency_check(
+    container_id: str,
+    declared: tuple[str, ...],
+    *,
+    baseline: dict[str, str] | None,
+    command: str,
+    candidate: TestOutcome,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[int, dict[str, float], str, dict[str, object] | None]:
+    """Refuse a checked added test file that leans on another added one.
+
+    The added test files are the candidate's new ``_test.go`` files, and the
+    declared ones the clean base does not have.  Only the added files that
+    the gate's surface ``declared`` names are checked; every added file
+    declares.  A directory with fewer than two added test files, or none
+    checked, is not read, and with no such directory the result is
+    ``(0, {}, "", None)``.  Returns ``(rc, values, diagnostic, record)``:
+    rc 1 when a checked file depends on another added test file, or when an
+    added test file cannot be read or scanned (the candidate's own gate run
+    having failed), else 0.  A command, transfer or clean-base anomaly, and
+    a scan failure on an added file of a gate whose run passed, raise
+    ``ValueError``.
+    """
+
+    new = _go_new_test_files(container_id, deadline=deadline)
+    new_paths = set(new)
+    new_directories = {posixpath.dirname(path) for path in new}
+    added = set(new)
+    for path in declared:
+        if (
+            path in new_paths
+            or not _go_tool_test_path(path)
+            or posixpath.dirname(path) not in new_directories
+            or baseline is None
+        ):
+            continue
+        state, reason = _read_go_test_file(
+            baseline["baseline_container_id"], path, deadline=deadline,
+        )
+        if state == "refused":
+            raise ValueError(
+                "clean-base declared Go test file cannot be read: "
+                f"path={path!r}, reason={reason}"
+            )
+        if state == "absent":
+            added.add(path)
+    checked = added & set(declared)
+    by_directory: dict[str, set[str]] = {}
+    for path in added:
+        by_directory.setdefault(posixpath.dirname(path), set()).add(path)
+    directories = sorted(
+        directory for directory, paths in by_directory.items()
+        if len(paths) >= 2 and paths & checked
+    )
+    if not directories:
+        return 0, {}, "", None
+
+    gate_failed = not candidate.structurally_valid or candidate.returncode != 0
+    dependencies: list[dict[str, Any]] = []
+    incomplete: list[dict[str, str]] = []
+    unread: list[dict[str, str]] = []
+    scan_faults: list[str] = []
+    scanned: list[dict[str, Any]] = []
+    for directory in directories:
+        texts, unread_names = _read_go_directory_sources(
+            container_id, directory, deadline=deadline,
+        )
+        facts: dict[str, GoFileFacts] = {}
+        dir_added: list[str] = []
+        undecided = False
+        for path in sorted(by_directory[directory]):
+            name = posixpath.basename(path)
+            if name in texts:
+                dir_added.append(name)
+            elif name in unread_names:
+                incomplete.append({"path": path, "reason": unread_names[name]})
+                undecided = True
+            elif path in new_paths:
+                incomplete.append({
+                    "path": path,
+                    "reason": "listed as new but not found in its directory",
+                })
+                undecided = True
+            # A declared path the candidate does not hold is the added-test
+            # floor's finding, not this check's.
+        for name, text in sorted(texts.items()):
+            path = posixpath.join(directory, name)
+            try:
+                facts[name] = go_file_facts(text)
+            except GoScanError as exc:
+                if name in dir_added:
+                    if gate_failed:
+                        incomplete.append({"path": path, "reason": str(exc)})
+                        undecided = True
+                    else:
+                        scan_faults.append(f"{path}: {exc}")
+                else:
+                    # Taken to declare nothing: it can only add a finding.
+                    unread.append({"path": path, "reason": str(exc)})
+        unread.extend(
+            {"path": posixpath.join(directory, name), "reason": reason}
+            for name, reason in sorted(unread_names.items())
+            if posixpath.join(directory, name) not in by_directory[directory]
+        )
+        users = sorted(
+            name for name in dir_added
+            if posixpath.join(directory, name) in checked
+        )
+        if undecided or scan_faults or len(dir_added) < 2 or not users:
+            continue
+        try:
+            internal = go_internal_package_clause(facts, frozenset(dir_added))
+        except GoPackageClauseError as exc:
+            incomplete.append({"path": directory or ".", "reason": str(exc)})
+            continue
+        import_path: str | None = None
+        if internal is not None and any(
+            facts[name].package == internal + "_test" for name in users
+        ):
+            import_path = _go_package_build(
+                container_id, _go_gate_form(command), directory,
+                deadline=deadline,
+            )[0]
+        scanned.append({
+            "directory": directory,
+            "added_test_files": [
+                posixpath.join(directory, name) for name in dir_added
+            ],
+            "checked_files": [
+                posixpath.join(directory, name) for name in users
+            ],
+            "import_path": import_path,
+        })
+        dependencies.extend(
+            {
+                "user": posixpath.join(directory, dependency.user),
+                "declarers": [
+                    posixpath.join(directory, name)
+                    for name in dependency.declarers
+                ],
+                "kind": dependency.kind,
+                "names": list(dependency.names),
+            }
+            for dependency in go_test_file_dependencies(
+                facts,
+                added_tests=frozenset(dir_added),
+                users=frozenset(users),
+                package_import_path=import_path,
+            )
+        )
+    if scan_faults:
+        raise ValueError(
+            "the scanner could not read an added Go test file of a gate whose "
+            "run passed: " + "; ".join(scan_faults)[:500]
+        )
+    values = {
+        "dev_verify_go_test_deps_directories_scanned": float(len(scanned)),
+        "dev_verify_go_test_deps_added_test_files": float(sum(
+            len(item["added_test_files"]) for item in scanned
+        )),
+        "dev_verify_go_test_deps_dependent_files": float(
+            len({item["user"] for item in dependencies})
+        ),
+        "dev_verify_go_test_deps_names": float(len({
+            (item["user"], name)
+            for item in dependencies for name in item["names"]
+        })),
+        "dev_verify_go_test_deps_incomplete": 1.0 if incomplete else 0.0,
+    }
+
+    def bounded(items: list[Any]) -> list[Any]:
+        return items[:_MAX_TESTDEPS_RECORD_ENTRIES]
+
+    record: dict[str, object] = {
+        "schema_version": GO_TEST_FILE_DEPS_SCHEMA,
+        "directories": bounded(scanned),
+        "dependencies": bounded(dependencies),
+        "incomplete_files": bounded(incomplete),
+        "unread_files": bounded(unread),
+        "truncated": any(
+            len(items) > _MAX_TESTDEPS_RECORD_ENTRIES
+            for items in (scanned, dependencies, incomplete, unread)
+        ),
+    }
+    stopped = bool(dependencies or incomplete)
+    diagnostic = (
+        _go_test_file_deps_message(
+            dependencies=dependencies,
+            incomplete=incomplete,
+            unread=unread,
+        )
+        if stopped else ""
+    )
+    return (1 if stopped else 0), values, diagnostic, record
+
+
 def _plan_build_settings(parameters: dict[str, Any]) -> tuple[str, ...]:
     """The workflow-injected build settings of the accepted plan, or ``()``."""
 
@@ -4624,6 +5143,7 @@ def _emit_kpi(
     breach_observation_failure_payload: dict[str, str] | None = None,
     failing_test_ids: tuple[str, ...] = (),
     go_added_test_floor: dict[str, object] | None = None,
+    go_test_file_dependencies: dict[str, object] | None = None,
 ) -> None:
     payload = {
         "values": values,
@@ -4651,6 +5171,8 @@ def _emit_kpi(
         )
     if go_added_test_floor is not None:
         payload[GO_ADDED_TEST_FLOOR_KEY] = go_added_test_floor
+    if go_test_file_dependencies is not None:
+        payload[GO_TEST_FILE_DEPS_KEY] = go_test_file_dependencies
     json.dump(payload, stdout)
     stdout.write("\n")
 
@@ -5420,6 +5942,71 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                 "[crucible added-test floor]\n"
                 f"status=runner_error reason={str(exc)[:500]}"
             )
+    deps_diagnostic = ""
+    deps_record: dict[str, object] | None = None
+    if language == "go" and DECLARED_VERIFICATION_SURFACE_KEY in parameters:
+        try:
+            deps_enabled = _go_test_file_deps_enabled(metadata)
+        except ValueError as exc:
+            deps_enabled = False
+            effective_rc = max(effective_rc, 2)
+            values.update({
+                "dev_verify_infrastructure_unavailable": 1.0,
+                "dev_verify_runner_configuration_unavailable": 1.0,
+            })
+            deps_diagnostic = (
+                "[crucible added test files depend on each other]\n"
+                f"status=runner_error reason={str(exc)[:500]}"
+            )
+        try:
+            declared_go = (
+                _declared_go_test_files(parameters) if deps_enabled else ()
+            )
+            if declared_go and rc == 124:
+                # The gate command timed out: the gate fails as it is, and no
+                # later command may turn that into an unavailable gate.
+                values["dev_verify_go_test_deps_skipped_after_timeout"] = 1.0
+            elif declared_go:
+                deps_rc, deps_values, deps_diagnostic, deps_record = (
+                    _go_test_file_dependency_check(
+                        str(container_id),
+                        declared_go,
+                        baseline=baseline,
+                        command=command,
+                        candidate=candidate,
+                        deadline=deadline,
+                    )
+                )
+                effective_rc = max(effective_rc, deps_rc)
+                values.update(deps_values)
+        except _RunnerDeadlineExceeded as exc:
+            effective_rc = max(effective_rc, 124)
+            values["dev_verify_go_test_deps_unavailable"] = 1.0
+            if rc != 124:
+                values["dev_verify_infrastructure_unavailable"] = 1.0
+            deps_diagnostic = (
+                "[crucible added test files depend on each other]\n"
+                f"status=timeout reason={str(exc)[:500]}"
+            )
+        except (
+            _ContainedCommandNotStarted,
+            OSError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            # The runner, Git, the toolchain, the clean base or the scanner
+            # did not answer as the check requires: never a pass.
+            effective_rc = max(effective_rc, 2)
+            values.update({
+                "dev_verify_go_test_deps_unavailable": 1.0,
+                "dev_verify_go_test_deps_incomplete": 1.0,
+            })
+            if rc != 124 or not isinstance(exc, _ContainedCommandNotStarted):
+                values["dev_verify_infrastructure_unavailable"] = 1.0
+            deps_diagnostic = (
+                "[crucible added test files depend on each other]\n"
+                f"status=runner_error reason={str(exc)[:500]}"
+            )
     if (
         clean_probe
         and values.get("dev_verify_infrastructure_unavailable") == 1.0
@@ -5585,6 +6172,10 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         raw_diagnostic = (
             raw_diagnostic + "\n" + floor_diagnostic
         )[-_RAW_OUTPUT_LIMIT:]
+    if deps_diagnostic:
+        raw_diagnostic = (
+            raw_diagnostic + "\n" + deps_diagnostic
+        )[-_RAW_OUTPUT_LIMIT:]
     if residue_diagnostic:
         raw_diagnostic = (
             raw_diagnostic
@@ -5633,6 +6224,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             *variant_failing_ids,
         ),
         go_added_test_floor=floor_record,
+        go_test_file_dependencies=deps_record,
     )
 
     return effective_rc
