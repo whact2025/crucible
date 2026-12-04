@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import unicodedata
 from typing import Callable
 
 
@@ -660,6 +661,95 @@ def _go_json_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOu
         summary=summary,
         failures=failures,
     )
+
+
+_GO_TEST_FUNCTION_RE = re.compile(r"(?<![\w.])func\s+(Test\w*)\s*[\[(]")
+
+
+def _go_blank_comments_and_literals(source: str) -> str:
+    """Replace Go comments and string/rune literals with spaces.
+
+    Newlines are kept, so a declaration after a literal stays where it was.
+    """
+
+    out: list[str] = []
+    index = 0
+    length = len(source)
+
+    def blank(end: int) -> None:
+        nonlocal index
+        out.extend("\n" if char == "\n" else " " for char in source[index:end])
+        index = end
+
+    while index < length:
+        char = source[index]
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            blank(length if end < 0 else end)
+        elif source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            blank(length if end < 0 else end + 2)
+        elif char == "`":
+            end = source.find("`", index + 1)
+            blank(length if end < 0 else end + 1)
+        elif char in {'"', "'"}:
+            end = index + 1
+            while end < length and source[end] not in {char, "\n"}:
+                end += 2 if source[end] == "\\" else 1
+            blank(min(length, end + 1))
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
+def go_top_level_test_names(source: str) -> tuple[str, ...]:
+    """Top-level ``func TestXxx`` names of one Go test file, in source order.
+
+    A lexical scan: comments and literals are blanked first, a method never
+    matches, and a name counts when ``go test`` treats it as a test (``Test``
+    alone, or ``Test`` followed by a character that is not a lowercase letter
+    in Go's sense).  ``TestMain`` is not a test.  The signature is not read:
+    a misnamed helper fails ``go test`` itself.
+    """
+
+    names: dict[str, None] = {}
+    for match in _GO_TEST_FUNCTION_RE.finditer(
+        _go_blank_comments_and_literals(source)
+    ):
+        name = match.group(1)
+        if name == "TestMain":
+            continue
+        if name == "Test" or unicodedata.category(name[4]) != "Ll":
+            names.setdefault(name, None)
+    return tuple(names)
+
+
+def go_json_top_level_test_ids(stdout: str) -> frozenset[tuple[str, str]]:
+    """``(Package, Test)`` of every top-level test that passed or failed.
+
+    A skipped test did not run its body and is left out, as are subtests,
+    package records and lines that are not JSON objects.
+    """
+
+    ids: set[tuple[str, str]] = set()
+    for raw_line in stdout.splitlines():
+        try:
+            record = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        package = record.get("Package")
+        test_id = record.get("Test")
+        if (
+            record.get("Action") in {"pass", "fail"}
+            and isinstance(package, str)
+            and isinstance(test_id, str)
+            and "/" not in test_id
+        ):
+            ids.add((package, test_id))
+    return frozenset(ids)
 
 
 def _jest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutcome:
@@ -1868,6 +1958,8 @@ __all__ = [
     "cached_baseline_outcome",
     "compare_lib0_breach_outcomes",
     "compare_outcomes",
+    "go_json_top_level_test_ids",
+    "go_top_level_test_names",
     "identity_key",
     "lib0_frame_modules",
     "lib0_frame_tests",

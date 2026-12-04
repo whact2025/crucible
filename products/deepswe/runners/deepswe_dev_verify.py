@@ -68,7 +68,18 @@ Recognized ``parameters``:
   directory above it; a ``tests/<name>.rs`` file below a ``src`` directory
   is left to the full suite and reported as not selected, never as passed.
   Other in-crate test files are neither selected nor reported. The primary
-  suite and its clean-base cache identity remain unchanged.
+  suite and its clean-base cache identity remain unchanged. A Go gate is not
+  probed per file: every top-level ``func TestXxx`` that a declared
+  ``_test.go`` file adds over the clean base must have a ``pass`` or ``fail``
+  record in its package from a build the gate ran that compiled the file (a
+  skip is not a run); otherwise the gate fails with a message that points to
+  the plan's build settings (the ``go_added_test_floor`` KPI record).
+- ``plan_build_settings``: workflow-owned (injected only when the accepted
+  plan records build settings; no Spec overlay may carry it). Each setting is
+  one Go build tag: the runner-owned Go form runs once more per setting, each
+  build compared with the clean base's run of the same command and every
+  attack observed under each build that compiles the attack file. A setting
+  on a gate that is not a Go form, or a malformed payload, is unavailable.
 - ``crate`` / ``cargo_features`` / ``cargo_test_args``: sealed Rust breach
   selection. The bundled Rust command applies these to the in-container Cargo
   invocation so a generated integration test cannot be omitted by workspace
@@ -102,6 +113,8 @@ per-language default.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import dataclasses
 import hashlib
 import json
@@ -130,7 +143,11 @@ from crucible.common.runners.declared_verification import (
     parse_accepted_verification_reference,
     parse_declared_verification_surface,
 )
-from crucible.common.runners.parameters import for_language
+from crucible.common.runners.parameters import (
+    PLAN_BUILD_SETTINGS_KEY,
+    PLAN_BUILD_SETTINGS_SCHEMA,
+    for_language,
+)
 from crucible.common.runners.pytest_policy import (
     PYTEST_DEV_VERIFY_MAXFAIL_ARG,
     PYTEST_DEV_VERIFY_REPORT_ARG,
@@ -154,6 +171,8 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     cached_baseline_outcome,
     compare_lib0_breach_outcomes,
     compare_outcomes,
+    go_json_top_level_test_ids,
+    go_top_level_test_names,
     lib0_frame_modules,
     lib0_frame_tests,
     lib0_single_skipped,
@@ -202,6 +221,17 @@ _DECLARED_TEST_HELPER_DIRS = frozenset({
     "testdata",
 })
 _MAX_DECLARED_TEST_FILES = 64
+# The Go added-test floor: the KPI record of the declared test functions a
+# gate required, and the bounds on what it reads and reports.
+GO_ADDED_TEST_FLOOR_KEY = "go_added_test_floor"
+GO_ADDED_TEST_FLOOR_SCHEMA = "crucible.deepswe-go-added-test-floor.v1"
+_MAX_GO_TEST_FILE_BYTES = 1_048_576
+_MAX_FLOOR_RECORD_ENTRIES = 256
+_MAX_FLOOR_MESSAGE_ENTRIES = 20
+_GO_TEST_FILES_TEMPLATE = (
+    '{{.ImportPath}}{{"\\t"}}{{join .TestGoFiles "/"}}'
+    '{{"\\t"}}{{join .XTestGoFiles "/"}}'
+)
 _RUNNER_CLEANUP_RESERVE_MAX_SEC = 5.0
 _RUNNER_CLEANUP_RESERVE_FRACTION = 0.10
 _SEALED_NETWORK_FAILURE_RE = re.compile(
@@ -2741,11 +2771,18 @@ def _go_exact_observations(
     parameters: dict[str, Any],
     *,
     deadline: _RunnerDeadline | None = None,
+    builds: tuple[tuple[str, Any], ...] = (),
+    inclusion: dict[str, bool] | None = None,
+    inclusion_error: BaseException | None = None,
 ) -> list[dict[str, str]]:
     """Run each canonical Go attack in its one containing package.
 
     A task whose gate is a runner-owned Go form is observed with the form's
-    environment and build tags; a free Go gate command is refused.
+    environment and build tags; a free Go gate command is refused.  When the
+    accepted plan records build settings, ``builds`` are the gate's builds
+    (the default first) and ``inclusion`` says which compile the attack
+    file: each attack is observed in every build that does, and its status
+    is the worst of them.
     """
 
     from crucible.common.runners.observations import canonical_attack_test_ids
@@ -2768,8 +2805,67 @@ def _go_exact_observations(
             "Go exact observation requires the gate of a runner-owned Go "
             "form; the task's dev_verify_command is a free command string"
         )
+    if inclusion_error is not None:
+        raise inclusion_error
     parent = path.parent.as_posix()
     package = "." if parent in {"", "."} else f"./{parent}"
+    attack_ids = parameters.get("breach_attack_ids")
+    if not builds:
+        return [
+            {"language": "go", "id": test_id, "status": status, "line": line}
+            for test_id, status, line in _go_observe_attacks(
+                container_id, form, package, attack_ids, deadline=deadline,
+            )
+        ]
+    per_build: list[tuple[str, dict[str, tuple[str, str]] | None]] = []
+    for setting, build_form in builds:
+        if not (inclusion or {}).get(setting, False):
+            per_build.append((setting, None))
+            continue
+        per_build.append((setting, {
+            test_id: (status, line)
+            for test_id, status, line in _go_observe_attacks(
+                container_id, build_form, package, attack_ids,
+                deadline=deadline,
+            )
+        }))
+    identities = canonical_attack_test_ids(attack_ids, "go")
+    rank = {"passed": 0, "not_observed": 1, "failed": 2, "runner_error": 3}
+    observations: list[dict[str, str]] = []
+    for _attack_id, test_id in identities:
+        statuses = [
+            results[test_id][0]
+            for _setting, results in per_build if results is not None
+        ]
+        lines = [
+            f"[{_go_build_label(setting)}] "
+            + (
+                results[test_id][1] if results is not None
+                else "excluded: the build does not compile the attack file"
+            )
+            for setting, results in per_build
+        ]
+        observations.append({
+            "language": "go",
+            "id": test_id,
+            "status": max(statuses, key=rank.__getitem__),
+            "line": " | ".join(lines),
+        })
+    return observations
+
+
+def _go_observe_attacks(
+    container_id: str,
+    form: Any,
+    package: str,
+    attack_ids: object,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> list[tuple[str, str, str]]:
+    """``(test_id, status, line)`` of each attack run alone in one build."""
+
+    from crucible.common.runners.observations import canonical_attack_test_ids
+
     list_command = (
         f"cd /app && {form.go('list')} -f '{{{{.ImportPath}}}}' "
         + shlex.quote(package)
@@ -2787,12 +2883,9 @@ def _go_exact_observations(
             f"stdout={list_stdout[-500:]!r}, stderr={list_stderr[-500:]!r}"
         )
     expected_package = import_paths[0]
-    identities = canonical_attack_test_ids(
-        parameters.get("breach_attack_ids"),
-        "go",
-    )
+    identities = canonical_attack_test_ids(attack_ids, "go")
 
-    observations: list[dict[str, str]] = []
+    observations: list[tuple[str, str, str]] = []
     for _attack_id, test_id in identities:
         command = (
             f"cd /app && {form.go('test')} -json "
@@ -2840,13 +2933,567 @@ def _go_exact_observations(
                 or (observed_status == "not_observed" and rc == 0)
             )
             status = observed_status if consistent else "runner_error"
-        observations.append({
-            "language": "go",
-            "id": test_id,
-            "status": status,
-            "line": line,
-        })
+        observations.append((test_id, status, line))
     return observations
+
+
+@dataclasses.dataclass(frozen=True)
+class _GoBuildRun:
+    """One Go build the gate ran: ``setting`` is ``""`` for the default."""
+
+    setting: str
+    form: Any
+    outcome: TestOutcome
+    stdout: str
+
+
+def _go_gate_form(command: str) -> Any:
+    """The runner-owned Go form whose rendered gate is ``command``."""
+
+    from crucible.products.deepswe.dev_verify_overrides import (
+        GoTestForm,
+        resolve_go_test_form,
+    )
+
+    default = GoTestForm()
+    if command == default.gate_command():
+        return default
+    form = resolve_go_test_form(command)
+    if form is None:
+        raise ValueError(
+            "the Go added-test floor and recorded build settings require the "
+            "gate of a runner-owned Go form; the gate is a free command string"
+        )
+    return form
+
+
+def _declared_go_test_files(parameters: dict[str, Any]) -> tuple[str, ...]:
+    """Every declared ``_test.go`` path of the workflow-owned surface."""
+
+    raw_surface = parameters.get(DECLARED_VERIFICATION_SURFACE_KEY)
+    if raw_surface is None:
+        return ()
+    selected = tuple(dict.fromkeys(
+        path
+        for item in parse_declared_verification_surface(raw_surface)
+        for path in (*item.files_in_scope, *item.creates_paths)
+        if path.endswith("_test.go")
+    ))
+    if len(selected) > _MAX_DECLARED_TEST_FILES:
+        raise ValueError("declared verification selected too many test files")
+    return selected
+
+
+def _read_go_test_file(
+    container_id: str,
+    path: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[str, str]:
+    """Return ``(state, text)`` of one declared Go test file in ``/app``.
+
+    ``state`` is ``absent``, ``file`` (``text`` is the source) or ``refused``
+    (``text`` is the reason: the path is not an ordinary unaliased file inside
+    ``/app``, is larger than the limit, or is not UTF-8).  A command or
+    transfer that does not behave raises ``ValueError``.
+    """
+
+    absolute = (PurePosixPath("/app") / PurePosixPath(path)).as_posix()
+    command = (
+        f"candidate={shlex.quote(absolute)}; "
+        'if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then '
+        'printf "absent\\n"; exit 0; fi; '
+        '[ -f "$candidate" ] && [ ! -L "$candidate" ] || exit 41; '
+        'resolved=$(readlink -f "$candidate") || exit 42; '
+        'case "$resolved" in /app/*) ;; *) exit 43 ;; esac; '
+        '[ "$resolved" = "$candidate" ] || exit 44; '
+        'size=$(wc -c < "$candidate") || exit 45; '
+        f'if [ "$size" -gt {_MAX_GO_TEST_FILE_BYTES} ]; then '
+        'printf "oversize\\n"; exit 0; fi; '
+        'printf "file\\n"; base64 < "$candidate"'
+    )
+    rc, stdout, stderr = _run_started_docker_exec(
+        container_id,
+        command,
+        timeout=60,
+        deadline=deadline,
+    )
+    if rc in {41, 42, 43, 44}:
+        return "refused", "not an ordinary file inside /app"
+    marker, _newline, body = stdout.partition("\n")
+    marker = marker.strip()
+    if rc != 0 or marker not in {"absent", "oversize", "file"}:
+        raise ValueError(
+            "cannot read declared Go test file: "
+            f"path={path!r}, rc={rc}, stderr={stderr[-500:]!r}"
+        )
+    if marker == "absent":
+        return "absent", ""
+    if marker == "oversize":
+        return "refused", f"larger than {_MAX_GO_TEST_FILE_BYTES} bytes"
+    try:
+        raw = base64.b64decode("".join(body.split()), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(
+            f"declared Go test file transfer is malformed: path={path!r}"
+        ) from exc
+    if len(raw) > _MAX_GO_TEST_FILE_BYTES:
+        return "refused", f"larger than {_MAX_GO_TEST_FILE_BYTES} bytes"
+    try:
+        return "file", raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "refused", "not UTF-8 text"
+
+
+def _go_package_build(
+    container_id: str,
+    form: Any,
+    directory: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[str, frozenset[str]]:
+    """Import path and test file names one build compiles in ``directory``."""
+
+    argument = "." if directory in {"", "."} else f"./{directory}"
+    command = (
+        f"cd /app && {form.go('list')} -e -f "
+        f"{shlex.quote(_GO_TEST_FILES_TEMPLATE)} {shlex.quote(argument)}"
+    )
+    rc, stdout, stderr = _run_started_docker_exec(
+        container_id,
+        command,
+        timeout=120,
+        deadline=deadline,
+    )
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    fields = lines[0].split("\t") if len(lines) == 1 else []
+    if rc != 0 or len(fields) != 3 or not fields[0].strip():
+        raise ValueError(
+            "cannot list the Go package of a declared test file: "
+            f"directory={directory!r}, rc={rc}, "
+            f"stdout={stdout[-500:]!r}, stderr={stderr[-500:]!r}"
+        )
+    return fields[0].strip(), frozenset(
+        name for part in fields[1:] for name in part.split("/") if name
+    )
+
+
+def _go_build_label(setting: str) -> str:
+    return "default build" if not setting else f"build with -tags {setting}"
+
+
+def _go_added_test_floor_message(
+    *,
+    missing: list[dict[str, str]],
+    absent: list[str],
+    refused: list[dict[str, str]],
+    builds: list[str],
+    plan_settings: tuple[str, ...],
+) -> str:
+    lines = ["[crucible added-test floor]"]
+    if missing:
+        lines.append(
+            f"{len(missing)} test function(s) added in this slice's declared "
+            "test files did not run in any build this gate ran; a skipped "
+            "test did not run:"
+        )
+    entries = [
+        *(f"  {item['path']}: {item['package']}.{item['test']}"
+          for item in missing),
+        *(f"  {path}: declared test file is absent" for path in absent),
+        *(f"  {item['path']}: declared test file cannot be read "
+          f"({item['reason']})" for item in refused),
+    ]
+    lines.extend(entries[:_MAX_FLOOR_MESSAGE_ENTRIES])
+    if len(entries) > _MAX_FLOOR_MESSAGE_ENTRIES:
+        lines.append(
+            f"  ... and {len(entries) - _MAX_FLOOR_MESSAGE_ENTRIES} more"
+        )
+    lines.append(
+        "Builds this gate ran: "
+        + ", ".join(_go_build_label(setting) for setting in builds)
+        + ". Build settings recorded in the accepted plan: "
+        + (", ".join(plan_settings) if plan_settings else "none")
+        + "."
+    )
+    lines.append(
+        "A test runs only when a build the gate runs compiles its file: the "
+        "file must be in a package directory the gate tests (not testdata, "
+        "not a directory whose name starts with _ or ., not a package the "
+        "gate leaves out), and the function must be a top-level "
+        "func TestXxx(t *testing.T)."
+    )
+    lines.append(
+        "If the task statement requires code to be built under a build "
+        "setting, the gate runs that build only when the setting is recorded "
+        "in the plan's build_settings; a slice cannot add it to the gate. A "
+        "build constraint the task statement requires is part of the task "
+        "and must be kept."
+    )
+    return "\n".join(lines)
+
+
+def _go_added_test_floor(
+    container_id: str,
+    files: tuple[str, ...],
+    *,
+    runs: tuple[_GoBuildRun, ...],
+    baseline: dict[str, str] | None,
+    plan_settings: tuple[str, ...] = (),
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[int, dict[str, float], str, dict[str, object]]:
+    """Require every top-level test a slice added to have run in a build.
+
+    The added tests of a declared file are its ``func TestXxx`` names less
+    the clean base's (all of them without a clean base).  One is met when a
+    build that compiled its file has a ``pass`` or ``fail`` record of it in
+    its package.  Returns ``(rc, values, diagnostic, record)``: rc 1 when a
+    test did not run or a declared file is absent or cannot be read, else 0.
+    A command, toolchain or clean-base anomaly raises ``ValueError``.
+    """
+
+    required: list[dict[str, str]] = []
+    absent: list[str] = []
+    refused: list[dict[str, str]] = []
+    for path in files:
+        state, text = _read_go_test_file(container_id, path, deadline=deadline)
+        if state == "absent":
+            absent.append(path)
+            continue
+        if state == "refused":
+            refused.append({"path": path, "reason": text})
+            continue
+        base_names: set[str] = set()
+        if baseline is not None:
+            base_state, base_text = _read_go_test_file(
+                baseline["baseline_container_id"], path, deadline=deadline,
+            )
+            if base_state == "refused":
+                raise ValueError(
+                    "clean-base declared Go test file cannot be read: "
+                    f"path={path!r}, reason={base_text}"
+                )
+            if base_state == "file":
+                base_names = set(go_top_level_test_names(base_text))
+        required.extend(
+            {"path": path, "package": "", "test": name}
+            for name in go_top_level_test_names(text)
+            if name not in base_names
+        )
+    packages: dict[str, str] = {}
+    built: dict[tuple[int, str], frozenset[str]] = {}
+    for directory in dict.fromkeys(
+        posixpath.dirname(entry["path"]) for entry in required
+    ):
+        for index, run in enumerate(runs):
+            import_path, names = _go_package_build(
+                container_id, run.form, directory, deadline=deadline,
+            )
+            if packages.setdefault(directory, import_path) != import_path:
+                raise ValueError(
+                    "Go builds disagree on the import path of a declared "
+                    f"test directory: directory={directory!r}"
+                )
+            built[(index, directory)] = names
+    ran = [
+        go_json_top_level_test_ids(run.stdout)
+        if run.outcome.structurally_valid else frozenset()
+        for run in runs
+    ]
+    for entry in required:
+        entry["package"] = packages[posixpath.dirname(entry["path"])]
+    missing = [
+        entry for entry in required
+        if not any(
+            posixpath.basename(entry["path"])
+            in built[(index, posixpath.dirname(entry["path"]))]
+            and (entry["package"], entry["test"]) in ran[index]
+            for index in range(len(runs))
+        )
+    ]
+    builds = [run.setting for run in runs]
+    values = {
+        "dev_verify_go_added_tests_required": float(len(required)),
+        "dev_verify_go_added_tests_run": float(len(required) - len(missing)),
+        "dev_verify_go_added_tests_missing": float(len(missing)),
+        "dev_verify_go_declared_test_files_absent": float(len(absent)),
+        "dev_verify_go_declared_test_files_refused": float(len(refused)),
+        "dev_verify_go_added_test_floor_structural_failures": 0.0,
+    }
+
+    def bounded(items: list[Any]) -> list[Any]:
+        return items[:_MAX_FLOOR_RECORD_ENTRIES]
+
+    record: dict[str, object] = {
+        "schema_version": GO_ADDED_TEST_FLOOR_SCHEMA,
+        "builds": builds,
+        "plan_build_settings": list(plan_settings),
+        "required": bounded(required),
+        "missing": bounded(missing),
+        "absent_files": bounded(absent),
+        "refused_files": bounded(refused),
+        "truncated": any(
+            len(items) > _MAX_FLOOR_RECORD_ENTRIES
+            for items in (required, missing, absent, refused)
+        ),
+    }
+    stopped = bool(missing or absent or refused)
+    diagnostic = (
+        _go_added_test_floor_message(
+            missing=missing,
+            absent=absent,
+            refused=refused,
+            builds=builds,
+            plan_settings=plan_settings,
+        )
+        if stopped else ""
+    )
+    return (1 if stopped else 0), values, diagnostic, record
+
+
+def _plan_build_settings(parameters: dict[str, Any]) -> tuple[str, ...]:
+    """The workflow-injected build settings of the accepted plan, or ``()``."""
+
+    from crucible.products.deepswe.dev_verify_overrides import (
+        MAX_BUILD_SETTINGS,
+        go_build_setting_refusal,
+    )
+
+    raw = parameters.get(PLAN_BUILD_SETTINGS_KEY)
+    if raw is None:
+        return ()
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"schema_version", "settings"}
+        or raw["schema_version"] != PLAN_BUILD_SETTINGS_SCHEMA
+    ):
+        raise ValueError("plan build settings payload is malformed")
+    settings = raw["settings"]
+    if (
+        not isinstance(settings, list)
+        or not 1 <= len(settings) <= MAX_BUILD_SETTINGS
+        or not all(isinstance(setting, str) for setting in settings)
+        or len(set(settings)) != len(settings)
+    ):
+        raise ValueError(
+            "plan build settings must list 1 to "
+            f"{MAX_BUILD_SETTINGS} distinct strings"
+        )
+    for setting in settings:
+        refusal = go_build_setting_refusal(setting)
+        if refusal is not None:
+            raise ValueError(refusal)
+    return tuple(settings)
+
+
+def _go_breach_build_inclusion(
+    container_id: str,
+    parameters: dict[str, Any],
+    builds: tuple[tuple[str, Any], ...],
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> dict[str, bool]:
+    """Which of the gate's builds compile the round's attack file.
+
+    An attack file the default build compiles must be compiled by every
+    build with a recorded setting, so its attacks are observed under each;
+    one that only a recorded setting compiles is observed under the builds
+    that compile it.  A file no build compiles cannot be observed.
+    """
+
+    test_file = parameters.get("breach_test_file")
+    if not isinstance(test_file, str) or not test_file:
+        raise ValueError("breach_observations requires breach_test_file")
+    path = PurePosixPath(test_file)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("breach_test_file must be relative to /app")
+    directory = path.parent.as_posix()
+    inclusion: dict[str, bool] = {}
+    import_paths: set[str] = set()
+    for setting, form in builds:
+        import_path, names = _go_package_build(
+            container_id, form, directory, deadline=deadline,
+        )
+        import_paths.add(import_path)
+        inclusion[setting] = path.name in names
+    if len(import_paths) != 1:
+        raise ValueError(
+            "Go builds disagree on the import path of the attack file's "
+            f"package: directory={directory!r}"
+        )
+    if not any(inclusion.values()):
+        raise ValueError(
+            "the attack file is compiled by no build this gate runs: "
+            f"file={test_file!r}"
+        )
+    if inclusion[""] and not all(inclusion.values()):
+        excluded = [
+            _go_build_label(setting)
+            for setting, included in inclusion.items() if not included
+        ]
+        raise ValueError(
+            "the attack file is compiled by the default build but not by "
+            f"{', '.join(excluded)}; an attack is observed under every build "
+            f"with a recorded setting: file={test_file!r}"
+        )
+    return inclusion
+
+
+@dataclasses.dataclass(frozen=True)
+class _GoVariantResult:
+    runs: tuple[_GoBuildRun, ...]
+    effective_rc: int
+    failed: int
+    unavailable: bool
+    failing_ids: tuple[str, ...]
+    diagnostic: str
+
+
+def _go_build_variant_runs(
+    container_id: str,
+    variants: tuple[tuple[str, Any], ...],
+    *,
+    parser_hint: str | None,
+    baseline: dict[str, str] | None,
+    gate_created_paths: tuple[str, ...],
+    expected_extra: dict[str, int],
+    deadline: _RunnerDeadline | None = None,
+) -> _GoVariantResult:
+    """Run the gate once more per recorded build setting.
+
+    Each variant is the runner-owned form with one more build tag.  With a
+    clean base it is compared with the clean base's run of the same command
+    (cached under that command); a clean base that yields no valid outcome
+    under the setting makes the comparison unavailable, never a pass.
+    """
+
+    runs: list[_GoBuildRun] = []
+    effective_rc = 0
+    failed = 0
+    unavailable = False
+    failing_ids: list[str] = []
+    blocks: list[str] = []
+    share = (_RAW_OUTPUT_LIMIT // 2) // max(1, len(variants))
+    for setting, form in variants:
+        command = form.gate_command()
+        rc, run_stdout, run_stderr = _run_started_docker_exec(
+            container_id, command, deadline=deadline,
+        )
+        if rc == CONTAINMENT_UNUSABLE_RC:
+            raise ValueError(
+                "the candidate checkout was unusable for the "
+                f"{_go_build_label(setting)}"
+            )
+        outcome = parse_test_outcome(
+            language="go",
+            command=command,
+            actual_returncode=rc,
+            stdout=run_stdout,
+            stderr=run_stderr,
+            parser_hint=parser_hint,
+        )
+        run_rc = rc if rc in {124, 127} else outcome.returncode
+        comparison: BaselineComparison | None = None
+        if baseline is not None and outcome.structurally_valid:
+            identity = baseline_identity(
+                image_digest=baseline["image_digest"],
+                base_commit=baseline["base_commit"],
+                command=command,
+                language="go",
+                parser_hint=parser_hint,
+            )
+
+            def _produce(command: str = command) -> TestOutcome | None:
+                probe_error = _probe_clean_baseline_container(
+                    baseline, deadline=deadline,
+                )
+                if probe_error:
+                    return _invalid_baseline_outcome(
+                        parser_hint or "go", probe_error,
+                    )
+                base_rc, base_stdout, base_stderr = _run_docker_exec(
+                    baseline["baseline_container_id"],
+                    command,
+                    deadline=deadline,
+                )
+                residue_error = _baseline_gate_residue_error(
+                    baseline, gate_created_paths, deadline=deadline,
+                )
+                if residue_error:
+                    return _invalid_baseline_outcome(
+                        parser_hint or "go", residue_error,
+                    )
+                return parse_test_outcome(
+                    language="go",
+                    command=command,
+                    actual_returncode=base_rc,
+                    stdout=base_stdout,
+                    stderr=base_stderr,
+                    parser_hint=parser_hint,
+                )
+
+            base_outcome, cache_hit, cache_key, cache_error = (
+                cached_baseline_outcome(identity, _produce)
+            )
+            if base_outcome is None or not base_outcome.structurally_valid:
+                comparison = BaselineComparison(
+                    mode="unavailable",
+                    effective_returncode=2,
+                    reason=(
+                        "the clean base gave no valid outcome under the "
+                        f"{_go_build_label(setting)}: "
+                        + (cache_error or "clean-base outcome is invalid")
+                    ),
+                    cache_hit=cache_hit,
+                    cache_key=cache_key,
+                    baseline_returncode=(
+                        base_outcome.returncode
+                        if base_outcome is not None else None
+                    ),
+                )
+            else:
+                comparison = compare_outcomes(
+                    outcome,
+                    base_outcome,
+                    expected_extra_tests=expected_extra.get(setting, 0),
+                    cache_hit=cache_hit,
+                    cache_key=cache_key,
+                )
+            run_rc = comparison.effective_returncode
+        elif baseline is not None:
+            comparison = BaselineComparison(
+                mode="incomparable",
+                effective_returncode=run_rc,
+                reason="candidate outcome is structurally invalid",
+            )
+        if comparison is not None and comparison.mode == "unavailable":
+            unavailable = True
+        if comparison is not None and comparison.mode == "regressed":
+            failing_ids.extend(comparison.regressed_failure_ids)
+        if run_rc != 0:
+            failed += 1
+        effective_rc = max(effective_rc, run_rc)
+        runs.append(_GoBuildRun(setting, form, outcome, run_stdout))
+        header = (
+            f"[crucible build setting run tags={','.join(form.build_tags)}]"
+        )
+        note = _diagnostic_output("", outcome, comparison)
+        blocks.append(
+            header + "\n"
+            + _errors_first_output(
+                run_stdout + run_stderr,
+                share - len(header) - len(note) - 1,
+            )
+            + note
+        )
+    return _GoVariantResult(
+        runs=tuple(runs),
+        effective_rc=effective_rc,
+        failed=failed,
+        unavailable=unavailable,
+        failing_ids=tuple(failing_ids),
+        diagnostic="\n".join(blocks),
+    )
 
 
 def _last_json_object(text: str) -> dict[str, Any] | None:
@@ -3976,6 +4623,7 @@ def _emit_kpi(
     clean_infrastructure_provenance: dict[str, object] | None = None,
     breach_observation_failure_payload: dict[str, str] | None = None,
     failing_test_ids: tuple[str, ...] = (),
+    go_added_test_floor: dict[str, object] | None = None,
 ) -> None:
     payload = {
         "values": values,
@@ -4001,6 +4649,8 @@ def _emit_kpi(
         payload[BREACH_OBSERVATION_FAILURE_KEY] = (
             breach_observation_failure_payload
         )
+    if go_added_test_floor is not None:
+        payload[GO_ADDED_TEST_FLOOR_KEY] = go_added_test_floor
     json.dump(payload, stdout)
     stdout.write("\n")
 
@@ -4200,6 +4850,39 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             diagnostic=f"deepswe_dev_verify: {exc}",
             specific_flag="dev_verify_runner_configuration_unavailable",
             runner_started=runner_started,
+        )
+        return 2
+
+    # The accepted plan's build settings: the gate runs its own command and
+    # then the runner-owned Go form once more per setting.
+    variant_builds: tuple[tuple[str, Any], ...] = ()
+    settings_form: Any = None
+    try:
+        plan_settings = _plan_build_settings(parameters)
+        if plan_settings:
+            if language != "go":
+                raise ValueError(
+                    "recorded build settings are supported for Go gates "
+                    f"only; language={language!r}"
+                )
+            settings_form = _go_gate_form(command)
+            variant_builds = tuple(
+                (setting, variant)
+                for setting in plan_settings
+                if (variant := settings_form.with_build_setting(setting))
+                != settings_form
+            )
+    except ValueError as exc:
+        diagnostic = f"deepswe_dev_verify: {exc}"
+        _emit_runner_unavailable(
+            stdout,
+            diagnostic=diagnostic,
+            specific_flag="dev_verify_build_settings_unavailable",
+            runner_started=runner_started,
+            breach_observation_failure_payload=_unobserved_gate_failure(
+                breach_observations,
+                diagnostic,
+            ),
         )
         return 2
 
@@ -4412,6 +5095,31 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
     effective_rc = (
         rc if rc in {124, 127} else candidate.returncode
     )
+    # With recorded settings, a breach round's attack tests are expected
+    # only from the builds that compile the attack file.
+    breach_inclusion: dict[str, bool] = {}
+    breach_inclusion_error: BaseException | None = None
+    if variant_builds and breach_observations:
+        try:
+            breach_inclusion = _go_breach_build_inclusion(
+                str(container_id),
+                parameters,
+                (("", settings_form), *variant_builds),
+                deadline=deadline,
+            )
+        except (
+            _RunnerDeadlineExceeded,
+            _ContainedCommandNotStarted,
+            OSError,
+            ValueError,
+        ) as exc:
+            breach_inclusion_error = exc
+
+    def _expected_extra(setting: str) -> int:
+        if not breach_inclusion.get(setting, True):
+            return 0
+        return _expected_breach_test_delta(parameters)
+
     comparison: BaselineComparison | None = None
     baseline_attempted = False
     baseline, baseline_error = _baseline_metadata(
@@ -4518,9 +5226,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                 comparison = compare_outcomes(
                     candidate,
                     baseline_outcome,
-                    expected_extra_tests=(
-                        _expected_breach_test_delta(parameters)
-                    ),
+                    expected_extra_tests=_expected_extra(""),
                     cache_hit=cache_hit,
                     cache_key=cache_key,
                 )
@@ -4557,6 +5263,55 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         ))
     if comparison is not None and comparison.mode == "unavailable":
         values["dev_verify_infrastructure_unavailable"] = 1.0
+    variant_runs: tuple[_GoBuildRun, ...] = ()
+    variant_failing_ids: tuple[str, ...] = ()
+    variant_diagnostic = ""
+    if variant_builds:
+        try:
+            variant_result = _go_build_variant_runs(
+                str(container_id),
+                variant_builds,
+                parser_hint=parser_hint,
+                baseline=baseline,
+                gate_created_paths=gate_created_paths,
+                expected_extra={
+                    setting: _expected_extra(setting)
+                    for setting, _form in variant_builds
+                },
+                deadline=deadline,
+            )
+        except _RunnerDeadlineExceeded as exc:
+            effective_rc = max(effective_rc, 124)
+            values.update({
+                "dev_verify_infrastructure_unavailable": 1.0,
+                "dev_verify_build_settings_unavailable": 1.0,
+            })
+            variant_diagnostic = (
+                "[crucible build setting run]\n"
+                f"status=timeout reason={str(exc)[:500]}"
+            )
+        except (_ContainedCommandNotStarted, OSError, ValueError) as exc:
+            effective_rc = max(effective_rc, 2)
+            values["dev_verify_build_settings_unavailable"] = 1.0
+            if rc != 124 or not isinstance(exc, _ContainedCommandNotStarted):
+                values["dev_verify_infrastructure_unavailable"] = 1.0
+            variant_diagnostic = (
+                "[crucible build setting run]\n"
+                f"status=runner_error reason={str(exc)[:500]}"
+            )
+        else:
+            variant_runs = variant_result.runs
+            variant_failing_ids = variant_result.failing_ids
+            variant_diagnostic = variant_result.diagnostic
+            effective_rc = max(effective_rc, variant_result.effective_rc)
+            values["dev_verify_build_setting_runs"] = float(
+                len(variant_result.runs)
+            )
+            values["dev_verify_build_setting_runs_failed"] = float(
+                variant_result.failed
+            )
+            if variant_result.unavailable:
+                values["dev_verify_infrastructure_unavailable"] = 1.0
     declared_diagnostic = ""
     declared_reference: dict[str, object] | None = None
     if DECLARED_VERIFICATION_SURFACE_KEY in parameters:
@@ -4612,6 +5367,59 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                 "[crucible declared-test verification]\n"
                 f"path=<surface> status=runner_error reason={str(exc)[:500]}"
             )
+    floor_diagnostic = ""
+    floor_record: dict[str, object] | None = None
+    if language == "go" and DECLARED_VERIFICATION_SURFACE_KEY in parameters:
+        try:
+            go_test_files = _declared_go_test_files(parameters)
+            if go_test_files:
+                floor_rc, floor_values, floor_diagnostic, floor_record = (
+                    _go_added_test_floor(
+                        str(container_id),
+                        go_test_files,
+                        runs=(
+                            _GoBuildRun(
+                                "", _go_gate_form(command), candidate,
+                                exec_stdout,
+                            ),
+                            *variant_runs,
+                        ),
+                        baseline=baseline,
+                        plan_settings=plan_settings,
+                        deadline=deadline,
+                    )
+                )
+                effective_rc = max(effective_rc, floor_rc)
+                values.update(floor_values)
+        except _RunnerDeadlineExceeded as exc:
+            effective_rc = max(effective_rc, 124)
+            values.update({
+                "dev_verify_infrastructure_unavailable": 1.0,
+                "dev_verify_go_added_test_floor_unavailable": 1.0,
+            })
+            floor_diagnostic = (
+                "[crucible added-test floor]\n"
+                f"status=timeout reason={str(exc)[:500]}"
+            )
+        except (
+            _ContainedCommandNotStarted,
+            OSError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            # The runner, the toolchain or the clean base did not answer as
+            # the floor requires: no evidence about the candidate either way.
+            effective_rc = max(effective_rc, 2)
+            values.update({
+                "dev_verify_go_added_test_floor_unavailable": 1.0,
+                "dev_verify_go_added_test_floor_structural_failures": 1.0,
+            })
+            if rc != 124 or not isinstance(exc, _ContainedCommandNotStarted):
+                values["dev_verify_infrastructure_unavailable"] = 1.0
+            floor_diagnostic = (
+                "[crucible added-test floor]\n"
+                f"status=runner_error reason={str(exc)[:500]}"
+            )
     if (
         clean_probe
         and values.get("dev_verify_infrastructure_unavailable") == 1.0
@@ -4647,6 +5455,13 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                 raw_observations = _rust_exact_observations(
                     str(container_id), parameters, deadline=deadline,
                     compile_failures=rust_compile_failures,
+                )
+            elif language == "go" and variant_builds:
+                raw_observations = _go_exact_observations(
+                    str(container_id), parameters, deadline=deadline,
+                    builds=(("", settings_form), *variant_builds),
+                    inclusion=breach_inclusion,
+                    inclusion_error=breach_inclusion_error,
                 )
             elif language == "go":
                 raw_observations = _go_exact_observations(
@@ -4762,6 +5577,14 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         raw_diagnostic = (
             raw_diagnostic + "\n" + declared_diagnostic
         )[-_RAW_OUTPUT_LIMIT:]
+    if variant_diagnostic:
+        raw_diagnostic = (
+            raw_diagnostic + "\n" + variant_diagnostic
+        )[-_RAW_OUTPUT_LIMIT:]
+    if floor_diagnostic:
+        raw_diagnostic = (
+            raw_diagnostic + "\n" + floor_diagnostic
+        )[-_RAW_OUTPUT_LIMIT:]
     if residue_diagnostic:
         raw_diagnostic = (
             raw_diagnostic
@@ -4802,10 +5625,14 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         ),
         breach_observation_failure_payload=observation_failure_payload,
         failing_test_ids=(
-            comparison.regressed_failure_ids
-            if comparison is not None and comparison.mode == "regressed"
-            else ()
+            *(
+                comparison.regressed_failure_ids
+                if comparison is not None and comparison.mode == "regressed"
+                else ()
+            ),
+            *variant_failing_ids,
         ),
+        go_added_test_floor=floor_record,
     )
 
     return effective_rc

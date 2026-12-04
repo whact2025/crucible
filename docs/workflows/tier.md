@@ -207,6 +207,25 @@ An accepted breach whose final recapture, adversarial-state gate,
 shipping-state gate, or plan binding cannot be proven against the original
 plan terminates as `final_binding_failed`.
 
+A DeepSWE Go development gate also requires that every top-level
+`func TestXxx` a declared `_test.go` file adds over the clean base ran: a
+`pass` or `fail` record of it in its package, from a build the gate ran that
+compiled the file (a skip is not a run). A test that did not run, or a
+declared test file that is absent or cannot be read, fails the gate
+(`dev_verify_failed`) with a message that names the builds the gate ran and
+the plan's recorded build settings; a toolchain or clean-base anomaly is
+`dev_verify_unavailable`. When the accepted plan records `build_settings`,
+each development gate runs its own command unchanged and then the
+runner-owned Go form once more per setting (`-tags`), each build compared
+with the clean base's run of the same command, and a breach round observes
+each attack under every build that compiles the attack file; an attack file
+the default build compiles must be compiled by every such build, and one no
+build compiles is a channel failure. A clean base that gives no valid
+outcome under a recorded setting makes the gate unavailable, so the slice
+halts inconclusive rather than failing or passing. All builds share the
+gate's one runner deadline. A plan without settings runs the same commands
+as before.
+
 Three statuses record work that nothing judged. `outcome.json` classifies
 them as `inconclusive`, never as a permanent failure, and none of them
 continues the run, retries, or lands anything:

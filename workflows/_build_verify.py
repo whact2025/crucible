@@ -86,7 +86,12 @@ from crucible.common.process_supervisor_contract import (
     TargetHeldDataDescriptor,
     encode_target_held_data_descriptors,
 )
-from crucible.common.runners.parameters import for_slice, validate_static
+from crucible.common.runners.parameters import (
+    PLAN_BUILD_SETTINGS_KEY,
+    PLAN_BUILD_SETTINGS_SCHEMA,
+    for_slice,
+    validate_static,
+)
 from crucible.common.runners.declared_verification import (
     ACCEPTED_VERIFICATION_REFERENCE_KEY,
     DECLARED_VERIFICATION_REFERENCE_OUTPUT_KEY,
@@ -3417,6 +3422,33 @@ def verify(
     )
 
 
+def _admitted_plan_build_settings(spec) -> tuple[str, ...]:
+    """The accepted plan's build settings, refused unless each is admissible.
+
+    The plan rule runs here again, so a plan accepted on a path that did not
+    run the full rule set cannot drive a gate with a setting the root intent
+    does not state.
+    """
+
+    tier_dag = getattr(spec, "tier_dag", None)
+    settings = tuple(getattr(tier_dag, "build_settings", ()) or ())
+    if not settings:
+        return ()
+    from crucible.rules.build_settings import build_settings  # noqa: PLC0415
+
+    findings = build_settings(spec)
+    if findings:
+        raise ValueError(
+            "the accepted plan records build settings that are not "
+            "admissible: "
+            + "; ".join(
+                f"{finding.id}: {finding.suggested_action}"
+                for finding in findings
+            )
+        )
+    return settings
+
+
 def dev_verify(
     spec,
     *,
@@ -3455,6 +3487,7 @@ def dev_verify(
         for key in (
             DECLARED_VERIFICATION_SURFACE_KEY,
             ACCEPTED_VERIFICATION_REFERENCE_KEY,
+            PLAN_BUILD_SETTINGS_KEY,
         )
         if key in parameters
     )
@@ -3464,6 +3497,7 @@ def dev_verify(
             "derived from accepted slice directives: "
             f"{forbidden_controls!r}"
         )
+    plan_build_settings = _admitted_plan_build_settings(spec)
     if (
         not checkpoint_capable
         and (verification_directives or accepted_verification_reference is not None)
@@ -3485,6 +3519,12 @@ def dev_verify(
         parameters[DECLARED_VERIFICATION_SURFACE_KEY] = (
             surface_from_directives(directives)
         )
+    if plan_build_settings:
+        # Only a plan that records settings changes the runner's input.
+        parameters[PLAN_BUILD_SETTINGS_KEY] = {
+            "schema_version": PLAN_BUILD_SETTINGS_SCHEMA,
+            "settings": list(plan_build_settings),
+        }
     if accepted_verification_reference is not None:
         if not directives:
             raise ValueError(

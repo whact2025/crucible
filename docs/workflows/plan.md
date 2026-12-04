@@ -489,6 +489,23 @@ rules are stated as what a slice may say and declare, not as the shape of each
 check, and the checks are unchanged. The root Spec and its plan policy are not
 changed by this text.
 
+A plan may record `build_settings` beside `tiers`: the compile-time build
+settings (Go build tags) under which the root intent requires new code to be
+built. The `build_settings` rule admits a setting only when it is one tag
+token (letters, digits, `_` and `.`, at most 64 characters, not starting
+with `.`, and not a word the Go toolchain itself sets, such as an operating
+system, an architecture, `cgo`, `ignore` or a release tag like `go1.21`)
+that appears in the root intent as a whole token (a sentence's closing dot
+does not join it to a longer token), each at most once and at most eight;
+each refusal is a High finding at `tier_dag.build_settings[<i>]`. The
+context-aware `build_settings_project` rule refuses recorded settings when
+the project root holds neither `go.mod` nor `go.work`. A plan without
+settings omits the key and keeps its review bytes and record hash. Because a
+plan can be accepted without the full rule set (`--no-validate-gate`, an
+architect run that skips validation), every development gate checks the
+recorded settings against the root intent again and refuses an inadmissible
+one before it runs.
+
 A `scope_omits_referenced_path` finding names the offending path in its
 `targets` when the intent spells it canonically, so a correction of that slice
 may add exactly that path to its write scope; a non-canonical spelling (such as

@@ -324,7 +324,8 @@ def normalize_swebench_plan(dag: TierDAG) -> PlanNormalization:
         normalized_tiers.append(tier)
 
     return PlanNormalization(
-        dag=TierDAG(tiers=tuple(normalized_tiers)),
+        # Every other plan field, the build settings among them, is kept.
+        dag=replace(dag, tiers=tuple(normalized_tiers)),
         stripped_paths=_unique(stripped_paths),
         dropped_slices=_unique(dropped_slices),
         dropped_tiers=dropped_tiers,
