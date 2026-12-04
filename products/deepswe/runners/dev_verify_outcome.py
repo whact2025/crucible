@@ -725,6 +725,689 @@ def go_top_level_test_names(source: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+class GoScanError(ValueError):
+    """The scanner could not read a file as Go source."""
+
+
+class GoPackageClauseError(ValueError):
+    """The added internal test files of one directory declare two packages."""
+
+
+_GO_KEYWORDS = frozenset({
+    "break", "case", "chan", "const", "continue", "default", "defer",
+    "else", "fallthrough", "for", "func", "go", "goto", "if", "import",
+    "interface", "map", "package", "range", "return", "select", "struct",
+    "switch", "type", "var",
+})
+_GO_OPERATORS = tuple(sorted(
+    {
+        "<<=", ">>=", "&^=", "...", "&&", "||", "<-", "++", "--", "==",
+        "!=", "<=", ">=", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+        "^=", "<<", ">>", "&^", "~", "+", "-", "*", "/", "%", "&", "|",
+        "^", "<", ">", "=", "!", "(", ")", "[", "]", "{", "}", ",", ";",
+        ".", ":",
+    },
+    key=len,
+    reverse=True,
+))
+_GO_SEMICOLON_KEYWORDS = frozenset({
+    "break", "continue", "fallthrough", "return",
+})
+_GO_SEMICOLON_OPERATORS = frozenset({"++", "--", ")", "]", "}"})
+_GO_OPEN_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+_GO_CLOSE_BRACKETS = frozenset({")", "]", "}"})
+
+
+def _go_letter(char: str) -> bool:
+    return char == "_" or unicodedata.category(char).startswith("L")
+
+
+def _go_letter_or_digit(char: str) -> bool:
+    return _go_letter(char) or unicodedata.category(char) == "Nd"
+
+
+def _go_number_end(source: str, index: int) -> int:
+    """End of the number literal at ``index``; its form is not validated."""
+
+    exponents = "pP" if source.startswith(("0x", "0X"), index) else "eE"
+    end = index
+    while end < len(source):
+        char = source[end]
+        if char in exponents and source[end + 1:end + 2] in {"+", "-"}:
+            end += 2
+        elif char == "." and source.startswith("..", end):
+            break
+        elif char == "." or char == "_" or (char.isascii() and char.isalnum()):
+            end += 1
+        else:
+            break
+    return end
+
+
+def _go_quoted_end(source: str, index: int, quote: str) -> int:
+    """Index after the interpreted string or rune literal at ``index``."""
+
+    end = index + 1
+    while True:
+        if end >= len(source) or source[end] == "\n":
+            kind = "string" if quote == '"' else "rune"
+            raise GoScanError(f"unterminated {kind} literal at offset {index}")
+        if source[end] == "\\":
+            if source[end + 1:end + 2] in {"", "\n"}:
+                raise GoScanError(f"unterminated escape at offset {end}")
+            end += 2
+            continue
+        if source[end] == quote:
+            if quote == "'" and end == index + 1:
+                raise GoScanError(f"empty rune literal at offset {index}")
+            return end + 1
+        end += 1
+
+
+def _go_tokens(source: str) -> list[tuple[str, str, int]]:
+    """Tokens ``(kind, text, offset)`` of Go source, semicolons inserted.
+
+    Kinds are ``ident``, ``keyword``, ``lit`` (a number, string, raw string
+    or rune), ``op`` and ``;``.  A semicolon is inserted at a newline or at
+    the end of the file after an identifier, a literal, one of the keywords
+    ``break continue fallthrough return`` or one of ``++ -- ) ] }``, as the
+    Go specification says; a block comment that spans a newline counts as
+    one.  Text that is not Go raises ``GoScanError``.
+    """
+
+    tokens: list[tuple[str, str, int]] = []
+    index = 1 if source.startswith("﻿") else 0
+    length = len(source)
+
+    def newline(offset: int) -> None:
+        if not tokens:
+            return
+        kind, text, _offset = tokens[-1]
+        if (
+            kind in {"ident", "lit"}
+            or (kind == "keyword" and text in _GO_SEMICOLON_KEYWORDS)
+            or (kind == "op" and text in _GO_SEMICOLON_OPERATORS)
+        ):
+            tokens.append((";", "\n", offset))
+
+    while index < length:
+        char = source[index]
+        if char == "\n":
+            newline(index)
+            index += 1
+        elif char in {" ", "\t", "\r"}:
+            index += 1
+        elif source.startswith("//", index):
+            end = source.find("\n", index)
+            index = length if end < 0 else end
+        elif source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end < 0:
+                raise GoScanError(
+                    f"unterminated block comment at offset {index}"
+                )
+            if "\n" in source[index:end]:
+                newline(index)
+            index = end + 2
+        elif _go_letter(char):
+            end = index + 1
+            while end < length and _go_letter_or_digit(source[end]):
+                end += 1
+            word = source[index:end]
+            tokens.append(
+                ("keyword" if word in _GO_KEYWORDS else "ident", word, index)
+            )
+            index = end
+        elif "0" <= char <= "9" or (
+            char == "." and source[index + 1:index + 2] in set("0123456789")
+        ):
+            end = _go_number_end(source, index)
+            tokens.append(("lit", source[index:end], index))
+            index = end
+        elif char in {'"', "'"}:
+            end = _go_quoted_end(source, index, char)
+            tokens.append(("lit", source[index:end], index))
+            index = end
+        elif char == "`":
+            end = source.find("`", index + 1)
+            if end < 0:
+                raise GoScanError(
+                    f"unterminated raw string literal at offset {index}"
+                )
+            tokens.append(("lit", source[index:end + 1], index))
+            index = end + 1
+        else:
+            operator = next(
+                (op for op in _GO_OPERATORS if source.startswith(op, index)),
+                None,
+            )
+            if operator is None:
+                raise GoScanError(
+                    f"unexpected character {char!r} at offset {index}"
+                )
+            tokens.append(
+                (";" if operator == ";" else "op", operator, index)
+            )
+            index += len(operator)
+    newline(length)
+    return tokens
+
+
+@dataclasses.dataclass(frozen=True)
+class GoFileFacts:
+    """What one Go file declares and uses, read without type information.
+
+    ``top_level`` holds the package-level names (functions, types, variables
+    and constants; not methods, not ``_``).  ``members`` holds method names,
+    struct field names and interface method names; ``methods`` holds each
+    method as ``(receiver base type, name)``.  ``own_names`` is
+    ``top_level`` and every local declaration (``:=``, local ``var``,
+    ``const`` and ``type``, parameters, results, receivers and type
+    parameters), whatever its scope.  ``bare_uses`` are identifiers used as
+    names; ``selector_uses`` are ``(qualifier, name)`` of every ``x.name``,
+    the qualifier ``""`` when the token before the dot is not an identifier.
+    ``imports`` are ``(local, path)``, local being the alias, ``.``, ``_``
+    or ``""``.
+    """
+
+    package: str
+    top_level: frozenset[str]
+    members: frozenset[str]
+    methods: frozenset[tuple[str, str]]
+    own_names: frozenset[str]
+    bare_uses: frozenset[str]
+    selector_uses: frozenset[tuple[str, str]]
+    imports: tuple[tuple[str, str], ...]
+
+
+def go_file_facts(source: str) -> GoFileFacts:
+    """Read the declarations and uses of one Go file (see ``GoFileFacts``).
+
+    A token scan with Go's semicolon rule; build constraints are not read,
+    so a file is scanned whatever its ``//go:build`` line.  A file that is
+    not Go (no package clause, a malformed import, unbalanced brackets, an
+    unterminated literal or comment) raises ``GoScanError``.
+    """
+
+    tokens = _go_tokens(source)
+    count = len(tokens)
+    kinds = [token[0] for token in tokens]
+    texts = [token[1] for token in tokens]
+    match: dict[int, int] = {}
+    depth = [0] * count
+    stack: list[int] = []
+    for index, (kind, text, offset) in enumerate(tokens):
+        depth[index] = len(stack)
+        if kind != "op":
+            continue
+        if text in _GO_OPEN_BRACKETS:
+            stack.append(index)
+        elif text in _GO_CLOSE_BRACKETS:
+            if not stack or _GO_OPEN_BRACKETS[texts[stack[-1]]] != text:
+                raise GoScanError(f"unbalanced {text!r} at offset {offset}")
+            match[stack.pop()] = index
+    if stack:
+        raise GoScanError(f"unclosed bracket at offset {tokens[stack[-1]][2]}")
+
+    def is_op(index: int, text: str) -> bool:
+        return 0 <= index < count and kinds[index] == "op" and texts[index] == text
+
+    def is_ident(index: int) -> bool:
+        return 0 <= index < count and kinds[index] == "ident"
+
+    def is_keyword(index: int, *words: str) -> bool:
+        return (
+            0 <= index < count
+            and kinds[index] == "keyword"
+            and texts[index] in words
+        )
+
+    if not (
+        is_keyword(0, "package") and is_ident(1) and count > 2
+        and kinds[2] == ";"
+    ):
+        raise GoScanError("the file does not start with a package clause")
+    package = texts[1]
+    marks: dict[int, str] = {1: "skip"}
+    methods: set[tuple[str, str]] = set()
+
+    def mark(index: int, kind: str) -> None:
+        if is_ident(index):
+            marks.setdefault(index, "skip" if texts[index] == "_" else kind)
+
+    def entries(open_index: int, separator: str) -> list[tuple[int, int]]:
+        """Non-empty ``[start, end)`` ranges between separators at one depth."""
+
+        close = match[open_index]
+        inner = depth[open_index] + 1
+        ranges: list[tuple[int, int]] = []
+        start = open_index + 1
+        for index in range(open_index + 1, close + 1):
+            at_separator = index == close or (
+                depth[index] == inner
+                and (
+                    kinds[index] == ";" if separator == ";"
+                    else kinds[index] == "op" and texts[index] == separator
+                )
+            )
+            if at_separator:
+                if index > start:
+                    ranges.append((start, index))
+                start = index + 1
+        return ranges
+
+    imports: list[tuple[str, str]] = []
+
+    def import_spec(start: int, end: int) -> None:
+        if end - start == 1 and kinds[start] == "lit":
+            local, literal = "", texts[start]
+        elif (
+            end - start == 2
+            and (is_ident(start) or is_op(start, "."))
+            and kinds[start + 1] == "lit"
+        ):
+            local, literal = texts[start], texts[start + 1]
+        else:
+            raise GoScanError(
+                f"malformed import at offset {tokens[start][2]}"
+            )
+        if literal[0] not in {'"', "`"}:
+            raise GoScanError(
+                f"malformed import path at offset {tokens[start][2]}"
+            )
+        value = literal[1:-1]
+        imports.append((local, "" if literal[0] == '"' and "\\" in value
+                        else value))
+        for index in range(start, end):
+            marks.setdefault(index, "skip")
+
+    index = 3
+    while is_keyword(index, "import"):
+        if is_op(index + 1, "("):
+            for start, end in entries(index + 1, ";"):
+                import_spec(start, end)
+            index = match[index + 1] + 1
+        else:
+            end = index + 1
+            while end < count and kinds[end] != ";":
+                end += 1
+            import_spec(index + 1, end)
+            index = end
+        if index >= count or kinds[index] != ";":
+            raise GoScanError("an import declaration is not terminated")
+        index += 1
+    declarations_start = index
+
+    def mark_parameters(open_index: int, *, always_named: bool = False) -> None:
+        groups = entries(open_index, ",")
+
+        def named(start: int, end: int) -> bool:
+            if end - start < 2 or not is_ident(start):
+                return False
+            if is_op(start + 1, "."):
+                return False
+            if is_op(start + 1, "["):
+                # ``a []T`` and ``a [N]T`` name a parameter; ``T[int]``
+                # alone is an instantiated generic type.
+                return match[start + 1] != end - 1
+            return True
+
+        if always_named or any(named(start, end) for start, end in groups):
+            for start, _end in groups:
+                mark(start, "own")
+
+    def mark_signature(open_index: int) -> None:
+        if not is_op(open_index, "("):
+            return
+        mark_parameters(open_index)
+        results = match[open_index] + 1
+        if is_op(results, "("):
+            mark_parameters(results)
+
+    def mark_identifier_list(start: int, kind: str) -> None:
+        index = start
+        while is_ident(index):
+            mark(index, kind)
+            if not is_op(index + 1, ","):
+                return
+            index += 2
+
+    def mark_type_spec(start: int, kind: str) -> None:
+        if not is_ident(start):
+            return
+        mark(start, kind)
+        bracket = start + 1
+        if (
+            is_op(bracket, "[")
+            and is_ident(bracket + 1)
+            and bracket + 2 < match[bracket]
+            and not is_op(bracket + 2, ".")
+        ):
+            # ``type T[P any]``: a type parameter list, not ``type A [N]T``.
+            mark_parameters(bracket, always_named=True)
+
+    def spec_starts(keyword: int) -> list[int]:
+        if is_op(keyword + 1, "("):
+            return [start for start, _end in entries(keyword + 1, ";")]
+        return [keyword + 1]
+
+    def mark_receiver(open_index: int) -> str:
+        mark_parameters(open_index)
+        groups = entries(open_index, ",")
+        if len(groups) != 1:
+            return ""
+        start, end = groups[0]
+        if (
+            end - start >= 2 and is_ident(start)
+            and not is_op(start + 1, "[") and not is_op(start + 1, ".")
+        ):
+            start += 1
+        while start < end and (is_op(start, "*") or is_op(start, "(")):
+            start += 1
+        if not is_ident(start):
+            return ""
+        if is_op(start + 1, "["):
+            mark_parameters(start + 1, always_named=True)
+        return texts[start]
+
+    def field_entries(open_index: int) -> list[tuple[int, int]]:
+        return entries(open_index, ";")
+
+    for index in range(declarations_start, count):
+        kind = kinds[index]
+        text = texts[index]
+        scope = "top" if depth[index] == 0 else "own"
+        # A declaration starts a top-level statement; ``var f = func(...)``
+        # at top level is a function literal.
+        declaration = depth[index] == 0 and (
+            index == declarations_start or kinds[index - 1] == ";"
+        )
+        if kind == "keyword" and text == "func":
+            if declaration and is_op(index + 1, "("):
+                base = mark_receiver(index + 1)
+                name = match[index + 1] + 1
+                if is_ident(name):
+                    mark(name, "member")
+                    methods.add((base, texts[name]))
+                    mark_signature(name + 1)
+            elif declaration and is_ident(index + 1):
+                mark(index + 1, "top")
+                parameters = index + 2
+                if is_op(parameters, "["):
+                    mark_parameters(parameters, always_named=True)
+                    parameters = match[parameters] + 1
+                mark_signature(parameters)
+            else:
+                mark_signature(index + 1)
+        elif kind == "keyword" and text == "type":
+            for start in spec_starts(index):
+                mark_type_spec(start, scope)
+        elif kind == "keyword" and text in {"var", "const"}:
+            for start in spec_starts(index):
+                mark_identifier_list(start, scope)
+        elif kind == "op" and text == ":=":
+            back = index - 1
+            while is_ident(back) and not is_op(back - 1, "."):
+                mark(back, "own")
+                if not is_op(back - 1, ","):
+                    break
+                back -= 2
+        elif kind == "keyword" and text == "struct" and is_op(index + 1, "{"):
+            for start, end in field_entries(index + 1):
+                if not is_ident(start):
+                    continue
+                after = start + 1
+                if is_op(after, ","):
+                    mark_identifier_list(start, "member")
+                elif after >= end or is_op(after, ".") or kinds[after] == "lit":
+                    continue  # an embedded field, a use
+                elif is_op(after, "["):
+                    closing = match[after]
+                    if closing + 1 < end and kinds[closing + 1] != "lit":
+                        mark(start, "member")
+                else:
+                    mark(start, "member")
+        elif (
+            kind == "keyword" and text == "interface"
+            and is_op(index + 1, "{")
+        ):
+            for start, _end in field_entries(index + 1):
+                if is_ident(start) and is_op(start + 1, "("):
+                    mark(start, "member")
+                    mark_signature(start + 1)
+
+    top_level: set[str] = set()
+    members: set[str] = set()
+    own_names: set[str] = set()
+    for index, mark_kind in marks.items():
+        if mark_kind == "top":
+            top_level.add(texts[index])
+            own_names.add(texts[index])
+        elif mark_kind == "own":
+            own_names.add(texts[index])
+        elif mark_kind == "member":
+            members.add(texts[index])
+
+    bare_uses: set[str] = set()
+    selector_uses: set[tuple[str, str]] = set()
+    # Each open bracket, and whether a ``case`` or ``default`` clause has
+    # opened in it and not yet reached its ``:``.
+    open_brackets: list[str] = []
+    case_open: list[bool] = []
+    for index in range(count):
+        kind = kinds[index]
+        text = texts[index]
+        if kind == "op" and text in _GO_OPEN_BRACKETS:
+            open_brackets.append(text)
+            case_open.append(False)
+            continue
+        if kind == "op" and text in _GO_CLOSE_BRACKETS:
+            open_brackets.pop()
+            case_open.pop()
+            continue
+        if kind == "keyword" and text in {"case", "default"}:
+            if case_open:
+                case_open[-1] = True
+            continue
+        if kind == "op" and text == ":":
+            if case_open:
+                case_open[-1] = False
+            continue
+        if kind != "ident" or index in marks or index < declarations_start:
+            continue
+        if is_op(index - 1, "."):
+            qualifier = texts[index - 2] if is_ident(index - 2) else ""
+            selector_uses.add((qualifier, text))
+            continue
+        if is_keyword(index - 1, "break", "continue", "goto"):
+            continue  # a label
+        if (
+            is_op(index + 1, ":")
+            and open_brackets
+            and open_brackets[-1] == "{"
+            and not case_open[-1]
+        ):
+            continue  # a composite-literal key or a label
+        bare_uses.add(text)
+    return GoFileFacts(
+        package=package,
+        top_level=frozenset(top_level - {"_"}),
+        members=frozenset(members),
+        methods=frozenset(methods),
+        own_names=frozenset(own_names),
+        bare_uses=frozenset(bare_uses),
+        selector_uses=frozenset(selector_uses),
+        imports=tuple(imports),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class GoTestFileDependency:
+    """A checked file that uses names only other added test files declare."""
+
+    user: str
+    declarers: tuple[str, ...]
+    names: tuple[str, ...]
+    kind: str
+
+
+def _go_exported(name: str) -> bool:
+    return unicodedata.category(name[0]) == "Lu"
+
+
+def go_internal_package_clause(
+    facts: dict[str, GoFileFacts],
+    added_tests: frozenset[str],
+) -> str | None:
+    """The package clause of the added internal test files of a directory.
+
+    ``None`` when no added test file is internal.  Two clauses raise
+    ``GoPackageClauseError``: such files cannot build as one package.
+    """
+
+    clauses = sorted({
+        facts[name].package for name in added_tests
+        if name in facts and not facts[name].package.endswith("_test")
+    })
+    if len(clauses) > 1:
+        raise GoPackageClauseError(
+            "added internal test files declare different packages: "
+            + ", ".join(clauses)
+        )
+    return clauses[0] if clauses else None
+
+
+def go_test_file_dependencies(
+    facts: dict[str, GoFileFacts],
+    *,
+    added_tests: frozenset[str],
+    users: frozenset[str],
+    package_import_path: str | None,
+) -> tuple[GoTestFileDependency, ...]:
+    """Names each user takes only from other added test files of its directory.
+
+    ``facts`` holds every readable ``.go`` file of one directory by base
+    name; ``added_tests`` are the added test files (the declarers) and
+    ``users`` the files checked.  A name counts when every file that could
+    supply it is an added test file:
+
+    - ``same_package``: a bare use declared at top level by a file of the
+      user's own package clause;
+    - ``dot_import``: from an external test package that dot-imports the
+      package under test, an exported bare use declared at top level only by
+      added internal test files;
+    - ``selector``: from an external test package, ``q.Name`` through the
+      import of the package under test, ``Name`` declared at top level only
+      by added internal test files (the ``export_test.go`` pattern);
+    - ``method``: ``x.m`` with an unexported ``m`` where an added test file
+      of the user's package declares a method ``m`` on a type that a file
+      other than an added test file declares, and no such file declares a
+      member ``m``.  An exported ``m`` never counts: the receiver of a
+      selector is not typed here, and every method of an imported type is
+      exported.  A method on a type an added test file declares is reached
+      through that type's name.
+
+    The user's own names (top level and local) are never counted.  The
+    internal package is the clause of the added internal test files (see
+    ``go_internal_package_clause``); an external package is that clause with
+    ``_test``.
+    """
+
+    internal = go_internal_package_clause(facts, added_tests)
+
+    def clause(name: str) -> str:
+        return facts[name].package
+
+    def declarers(
+        name: str, package: str | None, *, other_than: str = "",
+    ) -> set[str]:
+        return {
+            file for file in facts
+            if file != other_than
+            and clause(file) == package
+            and name in facts[file].top_level
+        }
+
+    outside_members: set[str] = set()
+    outside_types: dict[str, set[str]] = {}
+    for file, file_facts in facts.items():
+        if file in added_tests:
+            continue
+        outside_members |= file_facts.members
+        outside_types.setdefault(file_facts.package, set()).update(
+            file_facts.top_level
+        )
+    found: dict[tuple[str, str, tuple[str, ...]], set[str]] = {}
+
+    def add(user: str, kind: str, files: set[str], name: str) -> None:
+        found.setdefault((user, kind, tuple(sorted(files))), set()).add(name)
+
+    for user in sorted(users):
+        user_facts = facts[user]
+        own = user_facts.own_names
+        external = internal is not None and clause(user) == internal + "_test"
+        locals_of_package = (
+            [local for local, path in user_facts.imports
+             if path == package_import_path]
+            if external and package_import_path is not None else []
+        )
+        dot_import = "." in locals_of_package
+        qualifiers = {
+            local or str(internal) for local in locals_of_package
+            if local not in {".", "_"}
+        }
+        for name in sorted(user_facts.bare_uses - own):
+            files = declarers(name, clause(user), other_than=user)
+            if files:
+                if files <= added_tests:
+                    add(user, "same_package", files, name)
+                continue
+            if dot_import and _go_exported(name):
+                files = declarers(name, internal)
+                if files and files <= added_tests:
+                    add(user, "dot_import", files, name)
+        through_import: set[tuple[str, str]] = set()
+        for qualifier, name in sorted(user_facts.selector_uses):
+            if qualifier in qualifiers and qualifier not in own:
+                through_import.add((qualifier, name))
+                files = declarers(name, internal)
+                if files and files <= added_tests:
+                    add(user, "selector", files, name)
+        for qualifier, name in sorted(user_facts.selector_uses):
+            if (
+                (qualifier, name) in through_import
+                or name in own
+                or name in user_facts.members
+                or name in outside_members
+            ):
+                continue
+            if _go_exported(name):
+                # A selector's receiver type is unknown here, and every
+                # method of an imported type is exported: an exported name
+                # never counts, so an ordinary call cannot fire.
+                continue
+            files = set()
+            for file in added_tests:
+                if file == user or file not in facts:
+                    continue
+                if clause(file) != clause(user):
+                    continue
+                if any(
+                    method == name
+                    and base in outside_types.get(clause(file), set())
+                    for base, method in facts[file].methods
+                ):
+                    files.add(file)
+            if files:
+                add(user, "method", files, name)
+    return tuple(
+        GoTestFileDependency(
+            user=user, declarers=files, names=tuple(sorted(names)), kind=kind,
+        )
+        for (user, kind, files), names in sorted(found.items())
+    )
+
+
 def go_json_top_level_test_ids(stdout: str) -> frozenset[tuple[str, str]]:
     """``(Package, Test)`` of every top-level test that passed or failed.
 
@@ -1952,13 +2635,20 @@ __all__ = [
     "BASELINE_CACHE_SCHEMA",
     "PARSER_SCHEMA",
     "BaselineComparison",
+    "GoFileFacts",
+    "GoPackageClauseError",
+    "GoScanError",
+    "GoTestFileDependency",
     "TapTestRecord",
     "TestOutcome",
     "baseline_identity",
     "cached_baseline_outcome",
     "compare_lib0_breach_outcomes",
     "compare_outcomes",
+    "go_file_facts",
+    "go_internal_package_clause",
     "go_json_top_level_test_ids",
+    "go_test_file_dependencies",
     "go_top_level_test_names",
     "identity_key",
     "lib0_frame_modules",

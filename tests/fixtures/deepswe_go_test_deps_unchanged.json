@@ -1,0 +1,472 @@
+{
+ "gate_timed_out": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && go build ./... && go test -json ./..."
+   ],
+   [
+    "candidate",
+    "candidate=/app/a_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "baseline",
+    "candidate=/app/a_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/b_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "baseline",
+    "candidate=/app/b_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "candidate",
+    "cd /app && go list -e -f '{{.ImportPath}}{{\"\\t\"}}{{join .TestGoFiles \"/\"}}{{\"\\t\"}}{{join .XTestGoFiles \"/\"}}' ."
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "go",
+    "outcomes": [],
+    "parser_kind": "go-json",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "a_test.go",
+        "b_test.go"
+       ],
+       "files_in_scope": [
+        "widget.go"
+       ],
+       "slice_id": "s1"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "fb7d260408a4167e5cdf23f7f2988e29ba98d8f7f5e5fb7c58e912cd266f985a",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "go_added_test_floor": {
+    "absent_files": [],
+    "builds": [
+     ""
+    ],
+    "missing": [
+     {
+      "package": "example.test/widget",
+      "path": "b_test.go",
+      "test": "TestB"
+     }
+    ],
+    "plan_build_settings": [],
+    "refused_files": [],
+    "required": [
+     {
+      "package": "example.test/widget",
+      "path": "b_test.go",
+      "test": "TestB"
+     }
+    ],
+    "schema_version": "crucible.deepswe-go-added-test-floor.v1",
+    "truncated": false
+   },
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=false\nstructural_error=test output was vacuous or inconsistent with process status; process_returncode=124\n[crucible clean-base comparison]\nmode=incomparable\nreason=candidate outcome is structurally invalid\ncache_hit=false\ncache_key=\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible added-test floor]\n1 test function(s) added in this slice's declared test files did not run in any build this gate ran; a skipped test did not run:\n  b_test.go: example.test/widget.TestB\nBuilds this gate ran: default build. Build settings recorded in the accepted plan: none.\nA test runs only when a build the gate runs compiles its file: the file must be in a package directory the gate tests (not testdata, not a directory whose name starts with _ or ., not a package the gate leaves out), and the function must be a top-level func TestXxx(t *testing.T).\nIf the task statement requires code to be built under a build setting, the gate runs that build only when the setting is recorded in the plan's build_settings; a slice cannot add it to the gate. A build constraint the task statement requires is part of the task and must be kept.",
+   "values": {
+    "dev_verify_baseline_attempted": 0.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 0.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 1.0,
+    "dev_verify_candidate_process_returncode": 124.0,
+    "dev_verify_candidate_returncode": 2.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 0.0,
+    "dev_verify_declared_test_files_failed": 0.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 0.0,
+    "dev_verify_declared_test_files_structural_failures": 0.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 0.0,
+    "dev_verify_go_added_test_floor_structural_failures": 0.0,
+    "dev_verify_go_added_tests_missing": 1.0,
+    "dev_verify_go_added_tests_required": 1.0,
+    "dev_verify_go_added_tests_run": 0.0,
+    "dev_verify_go_declared_test_files_absent": 0.0,
+    "dev_verify_go_declared_test_files_refused": 0.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 0.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 1.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 124.0,
+    "tests_failed": 0.0,
+    "tests_passed": 1.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 124
+ },
+ "go_without_a_surface": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && go build ./... && go test -json ./..."
+   ],
+   [
+    "baseline",
+    "cd /app && go build ./... && go test -json ./..."
+   ]
+  ],
+  "payload": {
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 2.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 0.0,
+    "tests_failed": 0.0,
+    "tests_passed": 2.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 0
+ },
+ "off_with_a_dependency": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && go build ./... && go test -json ./..."
+   ],
+   [
+    "baseline",
+    "cd /app && go build ./... && go test -json ./..."
+   ],
+   [
+    "candidate",
+    "candidate=/app/a_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "baseline",
+    "candidate=/app/a_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/b_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "baseline",
+    "candidate=/app/b_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "candidate",
+    "cd /app && go list -e -f '{{.ImportPath}}{{\"\\t\"}}{{join .TestGoFiles \"/\"}}{{\"\\t\"}}{{join .XTestGoFiles \"/\"}}' ."
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "go",
+    "outcomes": [],
+    "parser_kind": "go-json",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "a_test.go",
+        "b_test.go"
+       ],
+       "files_in_scope": [
+        "widget.go"
+       ],
+       "slice_id": "s1"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "fb7d260408a4167e5cdf23f7f2988e29ba98d8f7f5e5fb7c58e912cd266f985a",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "go_added_test_floor": {
+    "absent_files": [],
+    "builds": [
+     ""
+    ],
+    "missing": [],
+    "plan_build_settings": [],
+    "refused_files": [],
+    "required": [
+     {
+      "package": "example.test/widget",
+      "path": "b_test.go",
+      "test": "TestB"
+     }
+    ],
+    "schema_version": "crucible.deepswe-go-added-test-floor.v1",
+    "truncated": false
+   },
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 0.0,
+    "dev_verify_declared_test_files_failed": 0.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 0.0,
+    "dev_verify_declared_test_files_structural_failures": 0.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_go_added_test_floor_structural_failures": 0.0,
+    "dev_verify_go_added_tests_missing": 0.0,
+    "dev_verify_go_added_tests_required": 1.0,
+    "dev_verify_go_added_tests_run": 1.0,
+    "dev_verify_go_declared_test_files_absent": 0.0,
+    "dev_verify_go_declared_test_files_refused": 0.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 2.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 0.0,
+    "tests_failed": 0.0,
+    "tests_passed": 2.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 0
+ },
+ "one_added_test_file": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && go build ./... && go test -json ./..."
+   ],
+   [
+    "baseline",
+    "cd /app && go build ./... && go test -json ./..."
+   ],
+   [
+    "candidate",
+    "candidate=/app/b_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "baseline",
+    "candidate=/app/b_test.go; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; size=$(wc -c < \"$candidate\") || exit 45; if [ \"$size\" -gt 1048576 ]; then printf \"oversize\\n\"; exit 0; fi; printf \"file\\n\"; base64 < \"$candidate\""
+   ],
+   [
+    "candidate",
+    "cd /app && go list -e -f '{{.ImportPath}}{{\"\\t\"}}{{join .TestGoFiles \"/\"}}{{\"\\t\"}}{{join .XTestGoFiles \"/\"}}' ."
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "go",
+    "outcomes": [],
+    "parser_kind": "go-json",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "b_test.go"
+       ],
+       "files_in_scope": [
+        "widget.go"
+       ],
+       "slice_id": "s1"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "719c82710a2e6f02fb11bf5ef3e4e9644a08d84248de103e118a111386f05e70",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "go_added_test_floor": {
+    "absent_files": [],
+    "builds": [
+     ""
+    ],
+    "missing": [],
+    "plan_build_settings": [],
+    "refused_files": [],
+    "required": [
+     {
+      "package": "example.test/widget",
+      "path": "b_test.go",
+      "test": "TestB"
+     }
+    ],
+    "schema_version": "crucible.deepswe-go-added-test-floor.v1",
+    "truncated": false
+   },
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 0.0,
+    "dev_verify_declared_test_files_failed": 0.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 0.0,
+    "dev_verify_declared_test_files_structural_failures": 0.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_go_added_test_floor_structural_failures": 0.0,
+    "dev_verify_go_added_tests_missing": 0.0,
+    "dev_verify_go_added_tests_required": 1.0,
+    "dev_verify_go_added_tests_run": 1.0,
+    "dev_verify_go_declared_test_files_absent": 0.0,
+    "dev_verify_go_declared_test_files_refused": 0.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 2.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 0.0,
+    "tests_failed": 0.0,
+    "tests_passed": 2.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 0
+ },
+ "surface_without_a_go_test_file": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && go build ./... && go test -json ./..."
+   ],
+   [
+    "baseline",
+    "cd /app && go build ./... && go test -json ./..."
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "go",
+    "outcomes": [],
+    "parser_kind": "go-json",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [],
+       "files_in_scope": [
+        "widget.go"
+       ],
+       "slice_id": "s1"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "ef37e2d42d7d9c2135bbd26d896f7aecf2b3a4ad363b15db8f285157d6504a5d",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 0.0,
+    "dev_verify_declared_test_files_failed": 0.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 0.0,
+    "dev_verify_declared_test_files_structural_failures": 0.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 2.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 0.0,
+    "tests_failed": 0.0,
+    "tests_passed": 2.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 0
+ }
+}

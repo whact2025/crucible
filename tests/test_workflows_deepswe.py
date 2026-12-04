@@ -3627,6 +3627,75 @@ def test_breach_admission_admits_python_without_override(
     assert "_ArchitectReached" in summary["error"]
 
 
+def test_go_test_file_deps_setting_defaults_on_and_refuses_other_values(
+    tmp_path: Path,
+):
+    base = ["--spec", str(tmp_path / "s"), "--dataset", str(tmp_path / "d"),
+            "--list"]
+    assert wf._parse_args(base).go_test_file_deps == "on"
+    assert wf._parse_args(
+        [*base, "--go-test-file-deps", "off"]
+    ).go_test_file_deps == "off"
+    with pytest.raises(SystemExit) as exc:
+        wf._parse_args([*base, "--go-test-file-deps", "maybe"])
+    assert exc.value.code == 2
+
+
+def test_go_test_file_deps_off_is_bound_in_the_checkpoint_and_on_is_not(
+    tmp_path: Path,
+):
+    manifest = _build_corpus(tmp_path)
+    argv = ["--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+            "--implement", "--budget-usd-per-instance", "12"]
+    on = wf._parse_args(argv)
+    inst = wf._load_and_filter(on)[0]
+    # A namespace without the setting is what the base built.
+    before = _namespace_without(on, "go_test_file_deps")
+    off = wf._parse_args([*argv, "--go-test-file-deps", "off"])
+
+    def fingerprint(args):
+        return wf._deepswe_checkpoint_fingerprint(
+            inst, args=args, child_budget_usd=12.0,
+        )
+
+    assert fingerprint(on) == fingerprint(before)
+    assert fingerprint(off) != fingerprint(on)
+
+
+def _namespace_without(namespace, name: str):
+    import argparse
+
+    values = dict(vars(namespace))
+    values.pop(name)
+    return argparse.Namespace(**values)
+
+
+@pytest.mark.parametrize("setting", ["on", "off"])
+def test_go_test_file_deps_reaches_the_gates_only_when_off(
+    tmp_path: Path,
+    monkeypatch,
+    setting: str,
+):
+    from crucible.products.deepswe.runners import deepswe_dev_verify
+
+    parse = wf._parse_args
+    monkeypatch.setattr(
+        wf, "_parse_args",
+        lambda argv: parse([*argv, "--go-test-file-deps", setting]),
+    )
+    _summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path, monkeypatch,
+    )
+
+    assert len(architect_calls) == 1
+    metadata = architect_calls[0]["extra_parameters"]["deepswe_metadata"]
+    key = deepswe_dev_verify.GO_TEST_FILE_DEPS_SETTING_KEY
+    if setting == "off":
+        assert metadata[key] == "off"
+    else:
+        assert key not in metadata
+
+
 @pytest.mark.parametrize(
     ("language", "parser_kind", "refused"),
     (
@@ -11125,6 +11194,7 @@ def test_single_call_flag_absent_keeps_the_cascade_namespace(tmp_path: Path):
         "backend_limit_mode", "backend_limit_deadline_seconds",
         "diagnostic_cost_policy", "planner_tool_call_limit",
         "planner_tool_result_bytes", "max_patch_bytes", "no_include_breach",
+        "go_test_file_deps",
         "replan", "rerun", "rerun_status", "lifecycle_out", "skip_disk_check",
     }
 

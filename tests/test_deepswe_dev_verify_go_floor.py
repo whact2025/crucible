@@ -145,6 +145,8 @@ class GoContainer:
         return shlex.split(match.group(1))[0] if match else ""
 
     def kind(self, command: str) -> str:
+        if "status --porcelain=v1" in command:
+            return "status"
         if "base64" in command:
             return "read"
         if "TestGoFiles" in command:
@@ -158,6 +160,9 @@ class GoContainer:
     def __call__(self, container_id, command, **_kwargs):
         self.calls.append((container_id, command))
         kind = self.kind(command)
+        if kind == "status":
+            # The candidate's listing of new files: none are untracked here.
+            return 0, "", ""
         if kind == "read":
             quoted = re.search(r"^candidate=(.+?); ", command).group(1)
             path = shlex.split(quoted)[0].removeprefix("/app/")

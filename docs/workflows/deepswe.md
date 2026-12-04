@@ -378,6 +378,7 @@ exclusions, and the precise invocation scope.
 | `--dataset` | Path to the deep-swe clone's tasks/manifest.json. Fetch out-of-band: `git clone https://github.com/datacurve-ai/deep-swe.git`. |
 | `--diagnostic-cost-policy` | Explicit diagnostic-only conservative cost interval policy; requires `--planner-count 1` and results remain non-promotable. |
 | `--dry-run` | Print the selected task plan without running the cascade. |
+| `--go-test-file-deps` | `on` (default) or `off`: whether each Go development gate checks that every added test file its surface declares builds without the other test files the cascade added. `off` is bound in the task checkpoint. |
 | `--implement` | Run the cascade per task (plan → tier → breach → review → verify) in a serial task loop. |
 | `--language` | Whitelist by language (typescript / python / go / rust / javascript); case-insensitive; repeatable. |
 | `--lifecycle-out` | If set, checkpoint one durable lifecycle record per task (`{task_id, ext_id, status, rc, wall_seconds, ...}`) in JSONL format. Repeated runs repair a torn tail, skip already-recorded task identities, and never add duplicate rows. This is a LIFECYCLE report, not a leaderboard predictions JSONL — model.patch capture from /logs/artifacts/model.patch is a separate concern not exposed by this flag. |
