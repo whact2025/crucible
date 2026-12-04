@@ -2384,6 +2384,47 @@ def test_accepted_predecessor_reference_blocks_exact_later_tier_regressions(
     assert baseline_focused_calls == 0
 
 
+def test_accepted_predecessor_reference_admits_kept_and_added_tests(
+    tmp_path,
+    monkeypatch,
+):
+    """A later gate that keeps every accepted test and adds more passes.
+
+    The review-feedback retry gate applies this same reference; a correct
+    retry that extends the shared test file must not fail it.
+    """
+
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    test_file = "tests/test_declared.py"
+
+    def fake_exec(container_id, command, **_kwargs):
+        if "readlink -f" in command:
+            return 0, "safe\n", ""
+        if test_file in command and container_id != "baseline":
+            return 0, "5 passed in 0.10s", ""
+        return 0, _PYTEST_PASS, ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner,
+        "_probe_clean_baseline_container",
+        lambda _baseline, **_kwargs: "",
+    )
+    parameters = _baseline_parameters()
+    parameters["declared_verification_surface"] = _declared_surface(test_file)
+    parameters["accepted_declared_verification_reference"] = (
+        _accepted_python_reference(test_file, "3 passed in 0.10s")
+    )
+
+    rc, payload = _run_runner(parameters)
+
+    assert rc == 0, payload["raw_output"]
+    assert payload["values"][
+        "dev_verify_declared_test_accepted_files_compared"
+    ] == 1.0
+    assert "baseline=accepted_predecessor" in payload["raw_output"]
+
+
 def test_accepted_predecessor_reference_fails_closed_on_missing_outcome(
     monkeypatch,
 ):

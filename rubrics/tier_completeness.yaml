@@ -43,6 +43,18 @@ system_prompt: |
     establish new behavioral semantics. Mechanical scope and ``creates_paths``
     checks remain decidable, but semantic completeness is inconclusive.
 
+  PREDECESSOR-RELATIVE INPUT: when a section headed ``THIS TIER'S CHANGE
+  (relative to the accepted state left by its dependency tiers)`` precedes
+  ``## UNION DIFF``, that section is this tier's own change relative to the
+  accepted state its dependency tiers left, and the union diff after it is
+  background: the cumulative change versus the project base, including
+  content earlier tiers delivered and had accepted. Judge this tier's
+  delivery from the first section and read the background only for context;
+  content that appears only in the background was delivered by an earlier
+  tier, not by this one. A ``-`` line in the first section is this tier
+  removing accepted content. Verification evidence still binds to the
+  union-diff digest printed under ``## UNION DIFF``.
+
   You do NOT judge code quality, security, or correctness — the
   Breaker / build / verify passes covered those. You judge ONLY
   delivery: did the diff produce the changes each slice's directive
@@ -96,11 +108,13 @@ system_prompt: |
 user_template: |
   ## TIER UNDER REVIEW
 
-  The artifact below has two required sections and one optional typed-evidence
-  section: each slice's authoritative root clauses and generated current-slice
-  allocation notes, the union diff, and workflow-recorded verification
-  evidence when a deterministic gate ran. Root clauses define meaning;
-  generated notes define only this increment's allocation.
+  The artifact below has two required sections and two optional sections:
+  each slice's authoritative root clauses and generated current-slice
+  allocation notes, this tier's own change relative to its accepted
+  predecessors when earlier tiers wrote the same paths, the union diff, and
+  workflow-recorded verification evidence when a deterministic gate ran. Root
+  clauses define meaning; generated notes define only this increment's
+  allocation.
 
   Use only the artifact as evidence — do NOT consult external files.
 

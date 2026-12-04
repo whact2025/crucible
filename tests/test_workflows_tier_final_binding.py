@@ -4576,3 +4576,418 @@ def test_cumulative_gate_accepts_recorded_rewrites(
     )
     assert {record for _slice_id, record in records} == {frozenset({fixture})}
     assert (repo / fixture).read_bytes() == b"fixture baseline\n"
+
+
+# ---------------------------------------------------------------------------
+# Review-feedback retry slice gate: the final gate's accepted reference
+# ---------------------------------------------------------------------------
+
+
+_CONTAINER_PARAMETERS = {
+    "deepswe_metadata": {
+        "container_id": "authoring-container",
+        "language": "python",
+    },
+}
+
+
+class _SuccessorReviewRetryBackend(_UnusedBackend):
+    """Write the successor file; reject the first review and pass the rest."""
+
+    def __init__(self, repo: Path):
+        self.repo = repo
+        self.review_calls = 0
+        self.implement_calls = 0
+
+    def invoke(self, invocation):
+        message: object
+        if "assay.review.v2" in (getattr(invocation, "system", "") or ""):
+            self.review_calls += 1
+            revise = self.review_calls == 1
+            message = {
+                "schema_version": "assay.review.v2",
+                "decision": "revise" if revise else "pass",
+                "reasoning": (
+                    "The first successor candidate is incomplete."
+                    if revise else "The successor candidate is complete."
+                ),
+                "coverage": {
+                    "complete": True,
+                    "sources_reviewed": ["artifact"],
+                    "omissions": [],
+                },
+                "findings": ([{
+                    "id": "successor_incomplete",
+                    "criterion_id": "slice_delivery",
+                    "severity": "High",
+                    "confidence": 0.95,
+                    "disposition": "confirmed",
+                    "category": "partial_delivery",
+                    "targets": [],
+                    "evidence": [{
+                        "source_id": "artifact",
+                        "kind": "diff",
+                        "location": "successor.py",
+                        "excerpt": "successor attempt 1",
+                    }],
+                    "proposal": {
+                        "action": "Complete the successor value.",
+                        "replacement": None,
+                    },
+                    "attack_spec": None,
+                }] if revise else []),
+            }
+        else:
+            self.implement_calls += 1
+            (self.repo / "successor.py").write_text(
+                f"value = 'successor attempt {self.implement_calls}'\n",
+                encoding="utf-8",
+            )
+            message = "implemented the successor"
+        return InvocationResult(
+            final_message=(
+                json.dumps(message) if isinstance(message, dict) else str(message)
+            ),
+            transcript=(),
+            usage=Usage(input_tokens=1, output_tokens=1, cost_usd=0.0),
+            stop_reason="end_turn",
+            completeness=_COMPLETE_EXECUTION,
+            execution_trace=_COMPLETE_TRACE,
+        )
+
+
+def _accepted_container_predecessor(tmp_path: Path, monkeypatch):
+    """Land t0 in a container tier so t1 receives an accepted reference."""
+
+    repo, corpus, tier, _slice = _setup(
+        tmp_path,
+        verify_mode="tests",
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+        include_successor=True,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_successful_final_gate(monkeypatch)
+    assert _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=False,
+        breach_policy=BreachPolicy(enabled=False),
+        extra_parameters=_CONTAINER_PARAMETERS,
+    ) == 0
+    successor = next(
+        candidate
+        for candidate in corpus.latest_spec().tier_dag.tiers
+        if candidate.tier_id == "t1"
+    )
+    return repo, corpus, successor
+
+
+def _install_retry_gate(monkeypatch, *, retry_outcome=None):
+    """Pass every gate, or return ``retry_outcome`` at the second gate.
+
+    The second gate of the successor tier is its review-retry slice gate.
+    """
+
+    from crucible.workflows import tier as tier_workflow
+
+    calls = _install_successful_final_gate(monkeypatch)
+    succeed = tier_workflow._build_verify.build_and_verify
+    failing = _contract_aware_build_verify_stub(
+        lambda *_args, **_kwargs: retry_outcome
+    )
+
+    def gate(*args, **kwargs):
+        if retry_outcome is not None and len(calls) == 1:
+            calls.append(kwargs)
+            return failing(*args, **kwargs)
+        return succeed(*args, **kwargs)
+
+    monkeypatch.setattr(tier_workflow._build_verify, "build_and_verify", gate)
+    return calls
+
+
+def _run_successor_review_retry(repo, corpus, successor, monkeypatch):
+    backend = _SuccessorReviewRetryBackend(repo)
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: backend,
+    )
+    rc = _run_tier(
+        repo,
+        corpus,
+        successor,
+        skip_build=False,
+        skip_review=False,
+        review_policy=ReviewPolicy(
+            rubrics=("tier_completeness",),
+            retry_budget=1,
+        ),
+        breach_policy=BreachPolicy(enabled=False),
+        extra_parameters=_CONTAINER_PARAMETERS,
+    )
+    tier_run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    summary = json.loads((tier_run / "summary.json").read_text())
+    return rc, summary, backend
+
+
+def _successor_candidate(repo: Path) -> bytes:
+    diff, _files, _base = capture_workspace_delta(
+        cwd=str(repo),
+        path_scope=("successor.py",),
+    )
+    return diff
+
+
+def _dev_verify_failure(
+    *,
+    stdout: bytes,
+    values: dict[str, float] | None = None,
+    classification: str = "dev_verify_failed",
+):
+    from crucible.workflows._build_verify import (
+        BuildVerifyOutcome,
+        RunnerResult,
+    )
+
+    result = RunnerResult(
+        role="dev_verify",
+        runner=_DEEPSWE_DEV_VERIFY_RUNNER,
+        returncode=2,
+        values=dict(values or {}),
+        raw_output=stdout,
+        stderr=b"",
+        duration_s=0.0,
+    )
+    return BuildVerifyOutcome(
+        classification,
+        build=None,
+        verify=None,
+        dev_verify=result,
+    )
+
+
+def test_review_retry_gate_applies_the_final_gates_accepted_reference(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import _build_verify
+
+    repo, corpus, successor = _accepted_container_predecessor(
+        tmp_path,
+        monkeypatch,
+    )
+    spec = corpus.latest_spec()
+    reference = _build_verify.accepted_predecessor_verification_reference(
+        corpus,
+        spec,
+        current_tier_id="t1",
+    )
+    directives = _build_verify.accepted_plan_verification_directives(
+        corpus,
+        spec,
+        current_tier_id="t1",
+    )
+    assert reference is not None
+    calls = _install_retry_gate(monkeypatch)
+
+    rc, summary, backend = _run_successor_review_retry(
+        repo, corpus, successor, monkeypatch,
+    )
+
+    assert rc == 0, summary
+    assert backend.implement_calls == 2
+    assert [call["slice_id"] for call in calls[:2]] == [
+        "successor_slice",
+        "successor_slice",
+    ]
+    # The Phase-1 slice gate keeps its own surface; the review-retry slice
+    # gate receives exactly the final gate's pair.
+    assert "accepted_verification_reference" not in calls[0]
+    retry_gate = calls[1]
+    assert retry_gate["accepted_verification_reference"] == reference
+    assert retry_gate["verification_directives"] == directives
+    assert calls[2]["accepted_verification_reference"] == reference
+    assert calls[2]["verification_directives"] == directives
+    assert summary["phase_4_review_retry_gates"] == [{
+        "review_attempt": 1,
+        "slice_id": "successor_slice",
+        "accepted_reference_applied": True,
+        "declared_slice_count": len(directives),
+        "classification": "success",
+    }]
+
+
+def test_review_retry_gate_rejection_restores_and_reaches_conflict_path(
+    tmp_path: Path,
+    monkeypatch,
+):
+    repo, corpus, successor = _accepted_container_predecessor(
+        tmp_path,
+        monkeypatch,
+    )
+    calls = _install_retry_gate(
+        monkeypatch,
+        retry_outcome=_dev_verify_failure(
+            stdout=(
+                b"declared test file structural failure: 2 tests where 5 "
+                b"were accepted"
+            ),
+        ),
+    )
+
+    rc, summary, backend = _run_successor_review_retry(
+        repo, corpus, successor, monkeypatch,
+    )
+
+    assert rc != 0
+    assert backend.implement_calls == 2
+    assert calls[1]["accepted_verification_reference"] is not None
+    assert summary["phase_4_review_retry_gates"][0]["classification"] == (
+        "dev_verify_failed"
+    )
+    # The rejected retry is restored byte for byte and the exact reviewed
+    # candidate reaches the review-conflict authority.
+    assert (repo / "successor.py").read_text() == (
+        "value = 'successor attempt 1'\n"
+    )
+    authority = summary["phase_4_review_conflict_authority"]
+    assert authority["gate_rejection_count"] == 1
+    assert authority["candidate_sha256"] == hashlib.sha256(
+        _successor_candidate(repo)
+    ).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("stdout", "values", "classification"),
+    [
+        # No diagnostic record: nothing executable to bind.
+        (b"", {}, "dev_verify_failed"),
+        # The runner could not run the declared probes.
+        (
+            b"declared probe command changed",
+            {"dev_verify_infrastructure_unavailable": 1.0},
+            "dev_verify_unavailable",
+        ),
+    ],
+)
+def test_review_retry_gate_without_bindable_rejection_restores_the_retry(
+    tmp_path: Path,
+    monkeypatch,
+    stdout: bytes,
+    values: dict[str, float],
+    classification: str,
+):
+    repo, corpus, successor = _accepted_container_predecessor(
+        tmp_path,
+        monkeypatch,
+    )
+    _install_retry_gate(
+        monkeypatch,
+        retry_outcome=_dev_verify_failure(
+            stdout=stdout,
+            values=values,
+            classification=classification,
+        ),
+    )
+
+    _rc, summary, backend = _run_successor_review_retry(
+        repo, corpus, successor, monkeypatch,
+    )
+
+    # Nothing is bound for the authority: the failed retry is restored and
+    # today's loop re-reviews the restored candidate.
+    assert backend.implement_calls == 2
+    assert backend.review_calls == 2
+    assert summary["phase_4_review_retry_gates"][0]["classification"] == (
+        classification
+    )
+    assert "phase_4_review_conflict_authority" not in summary
+    assert (repo / "successor.py").read_text() == (
+        "value = 'successor attempt 1'\n"
+    )
+
+
+def test_review_retry_gate_invalid_authority_ends_before_the_retry(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    repo, corpus, successor = _accepted_container_predecessor(
+        tmp_path,
+        monkeypatch,
+    )
+    _install_retry_gate(monkeypatch)
+    real = tier_workflow._build_verify.accepted_plan_verification_directives
+
+    def directives_then_raise(*args, **kwargs):
+        # Setup resolves the authority before the first implementation; the
+        # retry gate resolves it again after the successor file exists.
+        if (repo / "successor.py").exists():
+            raise ValueError("predecessor became partly landed")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "accepted_plan_verification_directives",
+        directives_then_raise,
+    )
+
+    rc, summary, backend = _run_successor_review_retry(
+        repo, corpus, successor, monkeypatch,
+    )
+
+    assert rc == 2
+    assert summary["error_kind"] == "invalid_cumulative_verification_authority"
+    assert backend.implement_calls == 1
+    assert backend.review_calls == 1
+    assert "phase_4_review_retry_gates" not in summary
+
+
+def test_review_retry_gate_keywords_follow_the_final_gate_capability(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from crucible.workflows import tier as tier_workflow
+
+    reference = {"predecessor_surface": {"slices": []}}
+    tier = SimpleNamespace(tier_id="t1")
+    capable = {"value": True}
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "supports_declared_verification_checkpoints",
+        lambda _spec: capable["value"],
+    )
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "accepted_plan_verification_directives",
+        lambda *_args, **kwargs: ("cumulative", kwargs["current_tier_id"]),
+    )
+
+    def keywords(**overrides):
+        arguments = {
+            "corpus": object(),
+            "spec": object(),
+            "tier": tier,
+            "bv_gate": "dev_verify",
+            "accepted_predecessor_reference": reference,
+            "ignore_landed_later": False,
+        }
+        arguments.update(overrides)
+        return tier_workflow._review_retry_gate_verification(**arguments)
+
+    assert keywords() == {
+        "verification_directives": ("cumulative", "t1"),
+        "accepted_verification_reference": reference,
+    }
+    # Without a reference, on the ordinary verify gate, or with a runner that
+    # lacks the checkpoint capability, today's call is unchanged.
+    assert keywords(accepted_predecessor_reference=None) == {}
+    assert keywords(bv_gate="verify") == {}
+    capable["value"] = False
+    assert keywords() == {}
