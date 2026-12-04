@@ -259,7 +259,7 @@ def _attempt_response_repair_policy(
 def _assay_response_repair_policy(
     *,
     backend: Any,
-    rollout: Literal["auto", "off", "anchors", "anchors_only"],
+    rollout: Literal["auto", "off", "anchors", "anchors_only", "paths_only"],
     chunk_protocol: bool,
     deterministic_source_evidence_repair: bool = False,
 ) -> ReviewResponseRepairPolicy | None:
@@ -270,9 +270,24 @@ def _assay_response_repair_policy(
     source-bound JSON quote-escape canonicalization.  That opt-in creates no
     anchor catalog, JSON-path instructions, or decision-repair authority.
     ``off`` remains an absolute disable and chunk reviews retain their own
-    source/reducer ledger.
+    source/reducer ledger.  ``paths_only`` is the ``anchors`` policy with
+    source anchors not materialized: Assay's own degraded form, which offers
+    JSON-path evidence and no anchor catalog.
     """
 
+    if rollout == "paths_only":
+        anchors_policy = _assay_response_repair_policy(
+            backend=backend,
+            rollout="anchors",
+            chunk_protocol=chunk_protocol,
+            deterministic_source_evidence_repair=(
+                deterministic_source_evidence_repair
+            ),
+        )
+        assert anchors_policy is not None
+        return dataclasses.replace(
+            anchors_policy, materialize_source_anchors=False,
+        )
     anchor_policy_enabled = (
         rollout in {"anchors", "anchors_only"}
         or (
@@ -2966,8 +2981,8 @@ def review(*args: Any, **kwargs: Any):
     if "response_repair_policy" in kwargs:
         raise TypeError(
             "response_repair_policy is adapter-owned; use "
-            "review_anchor_policy='auto', 'off', 'anchors', or "
-            "'anchors_only'"
+            "review_anchor_policy='auto', 'off', 'anchors', "
+            "'anchors_only', or 'paths_only'"
         )
     if "map_context_source_ids" in kwargs:
         raise TypeError("map_context_source_ids is adapter-owned")
@@ -3013,10 +3028,11 @@ def review(*args: Any, **kwargs: Any):
         "off",
         "anchors",
         "anchors_only",
+        "paths_only",
     }:
         raise ValueError(
-            "review_anchor_policy must be 'auto', 'off', 'anchors', or "
-            "'anchors_only'"
+            "review_anchor_policy must be 'auto', 'off', 'anchors', "
+            "'anchors_only', or 'paths_only'"
         )
 
     artifact, rubric = _review_arguments(args, kwargs)

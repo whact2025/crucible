@@ -445,7 +445,11 @@ def select_plan_candidate(
             load("plan_selection"), backend=backend, corpus=corpus,
             max_turns=max_turns, budget_usd=budget_usd, kind="judge",
             response_retry_budget=2, response_contract_validator=response_errors,
-            review_anchor_policy="anchors",
+            # JSON paths resolve to exactly one field's range, which the
+            # grounding rule in ``_parse_selection`` requires; fixed-width
+            # source anchors rarely lie wholly inside one field, so none
+            # are offered.
+            review_anchor_policy="paths_only",
         )
     verdict = replace(
         verdict,

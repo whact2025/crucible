@@ -74,8 +74,12 @@ any other route is neither recorded nor noted, so its reviewer prompts are
 unchanged, unless it was corrected (see below).
 
 The separate comparison reviewer can choose an accepted candidate by exact
-id/digest, abstain, or propose a full synthesis. A synthesis must pass fresh
-Critic, Judge, and deterministic gates. Only a draft whose latest Critic and
+id/digest, abstain, or propose a full synthesis. Its evidence must ground the
+root Spec, every compared DAG, and each draft's final Critic and Judge record,
+each by a cited span wholly inside that field. It is offered JSON-path evidence
+only, never source anchors; a reply that cites an anchor is refused and retried
+within the comparison's bounded retries, never dropped. A synthesis must pass
+fresh Critic, Judge, and deterministic gates. Only a draft whose latest Critic and
 latest Judge verdicts (after its correction, when it had one) are both
 rulings enters the comparison: complete coverage, and not a review
 infrastructure, protocol or budget failure. A draft whose Critic or Judge gave
