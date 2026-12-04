@@ -3129,6 +3129,7 @@ def _dependency_implementation_bindings(
     tier,
     *,
     root_descriptor: int | None = None,
+    gate: str = "verify",
 ) -> tuple[tuple[str, Implementation], ...]:
     """Return the exact composed predecessor records in canonical order."""
 
@@ -3147,6 +3148,7 @@ def _dependency_implementation_bindings(
             corpus,
             dependency,
             spec=spec,
+            gate=gate,
         )
         retained = partition.verified_retained
         if (
@@ -7418,7 +7420,7 @@ def _run_tier_writer_frontier_locked(
                     spec
                 )
             )
-            else ()
+            else tuple(item.directive for item in tier.slices) if gate == "verify" else ()
         )
         build_kwargs: dict[str, float | None] = {}
         if args.build_timeout_s is not None:
@@ -10040,7 +10042,7 @@ def _run_tier_locked_body(
                 "slice_id": slice_.id,
                 "classification": (
                     "success"
-                    if evidence.satisfies_required_gate
+                    if evidence.satisfies_verify_mode(slice_.directive.verify_mode)
                     else "soft_fail_no_changes"
                     if evidence.disposition == "waived"
                     else evidence.classification
@@ -10168,7 +10170,7 @@ def _run_tier_locked_body(
                 )
                 if matched is not None:
                     evidence_ref, evidence = matched
-                    if not required_gate or evidence.satisfies_required_gate:
+                    if not required_gate or evidence.satisfies_verify_mode(slice_.directive.verify_mode):
                         record = {
                             "slice_id": slice_.id,
                             "classification": implementation.classification,
@@ -10267,7 +10269,7 @@ def _run_tier_locked_body(
                 # partition route it back through verification_pending
                 # instead of acquiring a paid Implementer backend.
                 updated_classification = str(record["classification"])
-                if required_gate and not evidence.satisfies_required_gate:
+                if required_gate and not evidence.satisfies_verify_mode(slice_.directive.verify_mode):
                     updated_classification = implementation.classification
                     record["classification"] = updated_classification
                 updated = _replace(
@@ -10326,7 +10328,7 @@ def _run_tier_locked_body(
                     "verification_evidence_ref": str(evidence_ref),
                     "source": source,
                 })
-                if required_gate and not evidence.satisfies_required_gate:
+                if required_gate and not evidence.satisfies_verify_mode(slice_.directive.verify_mode):
                     return False, (
                         f"verification replay slice {slice_.id} did not pass "
                         f"the exact final candidate: {evidence.classification}"
@@ -10351,6 +10353,7 @@ def _run_tier_locked_body(
                     corpus,
                     tier,
                     spec=spec,
+                    gate=bv_gate,
                     tool_authority_digests=tool_authority_digests,
                 )
             )
@@ -10370,6 +10373,7 @@ def _run_tier_locked_body(
                     corpus,
                     tier,
                     spec=spec,
+                    gate=bv_gate,
                     tool_authority_digests=tool_authority_digests,
                 )
             )
@@ -10460,6 +10464,7 @@ def _run_tier_locked_body(
                     spec,
                     tier,
                     root_descriptor=workspace_root_descriptor,
+                    gate=bv_gate,
                 )
             )
             dependency_bindings_at_composition = (
@@ -15885,6 +15890,7 @@ def _run_tier_locked_body(
                         observed_spec,
                         tier,
                         root_descriptor=workspace_root_descriptor,
+                        gate=bv_gate,
                     )
                 )
             )
@@ -15991,7 +15997,7 @@ def _run_tier_locked_body(
                 ignore_landed_later=bool(args.fresh_lineage),
             )
             if declared_verification_capable and not review_failed
-            else ()
+            else tuple(item.directive for item in tier.slices) if bv_gate == "verify" else ()
         )
         accepted_checkpoint_ref: ContentHash | None = None
 
@@ -17142,6 +17148,7 @@ def _run_tier_locked_body(
                         cur_spec,
                         tier,
                         root_descriptor=workspace_root_descriptor,
+                        gate=bv_gate,
                     )
                 )
                 manifest_ref = (
@@ -17215,6 +17222,10 @@ def _run_tier_locked_body(
                     slice_.id for slice_ in manifest_obligation_slices
                 ),
                 require_gate=not args.skip_build_verify,
+                expected_gate=bv_gate,
+                verify_modes={
+                    slice_.id: slice_.directive.verify_mode for slice_ in manifest_obligation_slices
+                },
             ):
                 return _finalize_tier_failure(
                     handle,

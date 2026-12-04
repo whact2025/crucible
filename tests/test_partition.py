@@ -88,13 +88,14 @@ def _corpus(
     *,
     attached: list[MagicMock] | None = None,
     bind_identity: bool = True,
+    runners: dict[str,str] | None = None,
     tool_authority_digest: str | None = None,
 ):
     """Build a corpus whose Spec attachment order is authoritative."""
     from crucible.workflows._partition import _resume_identity_payload
 
     attached = impls if attached is None else attached
-    spec = _spec(tier, tuple(impl.diff_ref for impl in attached))
+    spec = _spec(tier, tuple(impl.diff_ref for impl in attached), runners=runners)
     records = {impl.diff_ref: impl for impl in impls}
     blobs: dict[str, bytes] = {}
     if bind_identity:
@@ -400,6 +401,8 @@ def test_required_verification_partition_separates_replay_from_implementation(
         slice_id,
         spec_execution_authority_hash,
         require_gate,
+        expected_gate,
+        verify_mode,
     ):
         calls.append((
             actual_corpus,
@@ -624,6 +627,26 @@ def test_required_verification_partition_rejects_superseded_sibling_b2(
     assert partition.tier_manifest_verified is False
     assert set(partition.verified_retained) == {"b"}
     assert set(partition.verification_pending) == {"a"}
+
+
+@pytest.mark.parametrize(("runners","gate","needs_replay"), [
+    ({}, "verify", True),
+    ({"dev_verify":"dev"}, "verify", True),
+    ({"dev_verify":"dev"}, "dev_verify", False),
+    ({"test":"test"}, "verify", False),
+])
+def test_legacy_writable_test_requirement_uses_its_gate(runners, gate, needs_replay):
+    from crucible.workflows._partition import partition_for_required_verification
+
+    tier = _tier(("requested", "optional"))
+    requested, optional = tier.slices
+    requested = replace(requested, directive=replace(requested.directive, verify_mode="tests"))
+    tier = replace(tier, slices=(requested, optional))
+    corpus, spec = _corpus(tier, [_impl("requested", "success"), _impl("optional", "success")], runners=runners)
+    partition = partition_for_required_verification(corpus, tier, spec=spec, gate=gate)
+    assert set(partition.verification_pending) == ({"requested"} if needs_replay else set())
+    assert set(partition.verified_retained) == ({"optional"} if needs_replay else {"requested","optional"})
+    assert not partition.implementation_pending
 
 
 def test_tier_manifest_authoritatively_promotes_handoff_pending_slice(

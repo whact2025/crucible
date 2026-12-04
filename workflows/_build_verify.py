@@ -37,17 +37,15 @@ Runner protocol (mirrors ``assay.bench``):
 
 Classification matrix (returned by ``build_and_verify``):
 
-- ``success``        — build returned 0 AND verify returned 0 (or ordinary
-                       test verification is unconfigured). An explicitly
-                       requested benchmark never takes the unconfigured
-                       success path.
+- ``success``        — build succeeded and the requested verify adapter succeeded,
+                       or the directive allows a build alone.
 - ``build_failed``   — build returned non-zero. No verify attempted.
 - ``verify_failed``  — build passed, verify returned non-zero.
 - ``partial``        — verify returned 0 but the values map shows at
                        least one ``tests_failed > 0``. Pytest-style
                        runners can emit partial passes; the workflow
                        decides whether that's blocking.
-- ``runner_missing`` — Spec did not declare a ``build`` runner.
+- ``runner_missing`` — the Spec lacks a required build or verify adapter.
 
 The classifications above replace the coarser ``assay.implement``
 classifications (``success`` / ``soft_fail_no_changes`` /
@@ -3359,19 +3357,19 @@ def _requested_verify_mode(slice_directive) -> str:
     return mode
 
 
-def _missing_bench_runner() -> RunnerResult:
-    """Represent a requested benchmark with no adapter as a hard failure."""
+def _missing_verify_runner(mode: str) -> RunnerResult:
+    """Report an explicitly requested verification mode with no configured adapter."""
 
     message = (
-        b"bench verification was requested, but project_context.runners "
-        b"declares neither a verify nor test runner"
+        f"{mode} verification was requested, but project_context.runners "
+        "declares neither a verify nor test runner"
     )
     return RunnerResult(
         role="verify",
         runner="<unconfigured>",
         returncode=2,
         values={"returncode": 2.0},
-        raw_output=message,
+        raw_output=message.encode(),
         stderr=b"",
         duration_s=0.0,
     )
@@ -3386,15 +3384,15 @@ def verify(
     timeout: float | None = None,
     extra_parameters: dict | None = None,
     slice_directive=None,
+    verification_directives: tuple[object, ...] = (),
     writer_epoch_members: tuple[WriterEpochStorage, ...] | None = None,
 ) -> RunnerResult | None:
     """Run the project's verify (or ``test``) runner. ``verify`` wins.
 
     ``tests`` and ``bench`` are passed as the generic workflow-owned
     ``runner_mode``. ``skip`` / ``build_only`` return None. A missing runner
-    also returns None for ordinary tests,
-    but produces a failing synthetic result for ``bench`` because silently
-    omitting an explicitly requested benchmark would be a false success.
+    returns None only when a caller supplies no explicit verification mode.
+    Explicit tests and benchmarks require a configured adapter.
     """
     mode = _requested_verify_mode(slice_directive)
     if mode in ("skip", "build_only"):
@@ -3402,7 +3400,11 @@ def verify(
     runners = spec.project_context.runners or {}
     runner = runners.get("verify") or runners.get("test")
     if not runner:
-        return _missing_bench_runner() if mode == "bench" else None
+        for directive in (slice_directive, *verification_directives):
+            required_mode = getattr(directive, "verify_mode", None)
+            if required_mode in {"tests", "bench"}:
+                return _missing_verify_runner(required_mode)
+        return None
     languages = _resolve_languages(spec, slice_directive)
     payload = {
         "bench_id": f"verify_{slice_id or 'all'}",
@@ -3697,8 +3699,8 @@ def build_and_verify(
 
     Classification strings:
       - ``success``           — build 0; gate runner 0 (or absent for an
-                                ordinary test gate). A requested benchmark
-                                requires a configured, acknowledging adapter.
+                                implicit gate). Explicit tests and benchmarks
+                                require a configured adapter.
       - ``build_failed``      — build returned non-zero.
       - ``verify_failed``     — build 0; the ``verify`` gate returned
                                 non-zero.
@@ -3714,7 +3716,7 @@ def build_and_verify(
                                 This is not model-retriable.
       - ``partial``           — gate returned 0 but values map shows
                                 ``tests_failed > 0``.
-      - ``runner_missing``    — spec did not declare a build runner.
+      - ``runner_missing``    — the Spec lacks a required build or verify adapter.
 
     ``build_timeout`` / ``verify_timeout`` are passed through to the
     subprocess runner; ``None`` disables the per-call timeout (NOT
@@ -3796,6 +3798,7 @@ def build_and_verify(
             v = verify(
                 spec, slice_id=slice_id, cwd=cwd, log_dir=log_dir,
                 timeout=verify_timeout, slice_directive=slice_directive,
+                verification_directives=verification_directives,
                 extra_parameters=extra_parameters,
                 writer_epoch_members=writer_epoch_members,
             )
@@ -3821,6 +3824,8 @@ def build_and_verify(
             dev_verify=dev_v,
         )
     if not v.ok:
+        if gate == "verify" and v.runner == "<unconfigured>":
+            failed_classification = "runner_missing"
         if gate == "dev_verify" and _dev_verify_evidence_unavailable(v):
             failed_classification = "dev_verify_unavailable"
         return BuildVerifyOutcome(

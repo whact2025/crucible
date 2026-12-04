@@ -1443,6 +1443,60 @@ def test_rust_bench_uses_only_frozen_bench_arguments():
     ]
 
 
+@pytest.mark.parametrize("args", (
+    ["--bench", "sample", "--no-run"],
+    ["--unit-graph"], ["--help"], ["--", "--list"],
+))
+def test_rust_benchmark_refuses_nonexecuting_requests(args, monkeypatch):
+    from crucible.common.runners.lang import rust
+
+    def unexpected_command(*args, **kwargs):
+        pytest.fail("A non-executing benchmark request launched Cargo")
+
+    monkeypatch.setattr(rust.subprocess, "run", unexpected_command)
+    out = io.StringIO()
+    rc = rust.main(stdin=io.StringIO(json.dumps({"parameters": {
+        "role": "verify", "runner_mode": "bench", "cargo_bench_args": args,
+    }})), stdout=out)
+    payload = json.loads(out.getvalue())
+    assert rc == 2
+    assert "runner_mode" not in payload
+    assert "requires execution" in payload["raw_output"]
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="Cargo is required for native benchmark coverage")
+def test_rust_benchmark_requires_a_selected_executable(tmp_path):
+    from crucible.common.runners.lang import rust
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "benches").mkdir()
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n'
+        '[lib]\nbench=false\n[[bench]]\nname="sample"\nharness=false\n'
+    )
+    (tmp_path / "src/lib.rs").write_text("")
+    (tmp_path / "benches/sample.rs").write_text(
+        'fn main(){std::fs::write("ran", "yes").unwrap();}'
+    )
+    marker = tmp_path / "ran"
+    for selection, expected in [
+        (["--quiet", "--bins"], False),
+        (["--examples"], False),
+        (["-vh"], False),
+        (["--bench", "sample", "--quiet"], True),
+        (["--message-format=short", "--bench", "sample", "--quiet"], True),
+    ]:
+        marker.unlink(missing_ok=True)
+        output = io.StringIO()
+        rc = rust.main(stdin=io.StringIO(json.dumps({"parameters": {
+            "working_dir": str(tmp_path), "role": "verify", "runner_mode": "bench",
+            "cargo_bench_args": selection,
+        }})), stdout=output)
+        assert (rc == 0) == expected, (selection, output.getvalue())
+        assert (json.loads(output.getvalue()).get("runner_mode") == "bench") == expected
+        assert marker.exists() == expected
+
+
 @pytest.mark.parametrize("language", ["python", "cpp"])
 def test_non_benchmark_language_adapters_fail_closed_before_execution(
     language: str,
@@ -1554,51 +1608,6 @@ def test_exact_libtest_observer_marks_missing_discovery_as_runner_error(
 # ----------------------------------------------------------------------
 # C++ language runner — exercise ctest-output parsing
 # ----------------------------------------------------------------------
-
-
-def test_cpp_runner_parses_ctest_summary(tmp_path: Path, monkeypatch):
-    """cmake build + ctest, summarize ``X% tests passed, Y failed out of Z``."""
-    cpp_runner = __import__(
-        "crucible.common.runners.lang.cpp", fromlist=["main"]
-    )
-
-    class _FakeCompleted:
-        def __init__(self, rc, out):
-            self.returncode = rc
-            self.stdout = out
-            self.stderr = ""
-
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kw):  # noqa: ARG001
-        calls.append(list(cmd))
-        if cmd[0] == "cmake":
-            return _FakeCompleted(0, "cmake build ok\n")
-        # ctest
-        return _FakeCompleted(
-            1,
-            "Test #1: foo .......... Passed\n"
-            "Test #2: bar .......... Failed\n"
-            "75% tests passed, 1 tests failed out of 4\n",
-        )
-
-    monkeypatch.setattr(cpp_runner.subprocess, "run", fake_run)
-    stdin = io.StringIO(json.dumps({
-        "bench_id": "t",
-        "parameters": {"build_dir": "build"},
-        "env": {},
-    }))
-    stdout = io.StringIO()
-    rc = cpp_runner.main(stdin=stdin, stdout=stdout)
-
-    assert rc == 1  # ctest failed
-    assert calls[0][:3] == ["cmake", "--build", "build"]
-    assert calls[1][:3] == ["ctest", "--test-dir", "build"]
-    v = json.loads(stdout.getvalue())["values"]
-    assert v["tests_failed"] == 1.0
-    assert v["tests_passed"] == 3.0  # 4 total - 1 failed
-    assert v["cpp_build_returncode"] == 0.0
-    assert v["cpp_ctest_returncode"] == 1.0
 
 
 def test_cpp_runner_short_circuits_on_build_failure(monkeypatch):

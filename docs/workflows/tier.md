@@ -125,6 +125,16 @@ and nested result formats require a separately qualified adapter. A
 missing report, no tests, all tests skipped, a failing test, or a compiler
 error leaves verification unsuccessful.
 
+A slice requesting `tests` or `bench` needs a configured `verify` or `test`
+runner for the ordinary gate. A successful build alone satisfies an explicit
+`build_only` directive. For C++, verification uses CTest 3.21 or later and a
+fresh JUnit report. Skipped and disabled cases count separately from passes;
+at least one test must execute. A requested Cargo benchmark must execute its
+harness. Compile-only, help, list-only and empty target selections cannot
+satisfy that gate. Cargo’s artifact stream identifies the selected executable.
+When an explicit message format omits this evidence, a compile-only check
+confirms the selection without running the harness a second time.
+
 Read the language-specific counters when a product requires a given test
 population. In particular, Cargo can exit successfully for a crate with
 zero tests. A cross-language service contract needs a test that exercises
