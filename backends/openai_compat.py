@@ -307,6 +307,48 @@ def planner_draft_finalization(
         _PLANNER_DRAFT_FINALIZATION.reset(token)
 
 
+_OUTPUT_LIMIT_CONTINUATION: ContextVar[bool] = ContextVar(
+    "output_limit_continuation", default=False,
+)
+
+# Consecutive tool-less replies cut at the output limit that an opted-in call
+# survives; the reply that reaches the bound ends the call as before.
+OUTPUT_LIMIT_CUT_BOUND = 3
+
+_OUTPUT_LIMIT_CONTINUATION_NUDGE = (
+    "Output limit: your previous reply was cut at its output limit before "
+    "it finished. Continue the task from where it stopped. Make your next "
+    "step a tool call, and keep each reply short enough to finish."
+)
+
+
+@contextmanager
+def output_limit_continuation() -> Iterator[None]:
+    """Opt the tool-loop call made inside this block, on this thread, in.
+
+    Without the opt-in a tool-less reply cut at the output limit ends the
+    call with the max-turns signal. With it, such a reply costs one turn and
+    the call goes on while turns and budget remain, up to
+    ``OUTPUT_LIMIT_CUT_BOUND`` consecutive cut replies.
+    """
+
+    token = _OUTPUT_LIMIT_CONTINUATION.set(True)
+    try:
+        yield
+    finally:
+        _OUTPUT_LIMIT_CONTINUATION.reset(token)
+
+
+def _response_finish_reason(response: Any) -> str | None:
+    """The finish reason the provider reported for ``response``, if any."""
+
+    try:
+        reason = response.choices[0].finish_reason
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return None
+    return reason if isinstance(reason, str) and reason else None
+
+
 def _draft_accepts(opt_in: PlannerDraftFinalization, text: str) -> str | None:
     """The text an opted-in draft keeps for ``text``, or ``None`` to force.
 
@@ -363,6 +405,9 @@ class _InvocationControl:
             self.deadline = time.monotonic() + float(timeout_seconds)
         self._close_event = close_event
         self.events: list[BackendExecutionEvent] = []
+        # The provider's finish reason of each served reply, in order
+        # (``None`` where the reply reported none).
+        self.finish_reasons: list[str | None] = []
 
     def record(
         self,
@@ -820,6 +865,7 @@ class OpenAIBackend:
                         started_iso=started_iso,
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
+                        finish_reasons=control.finish_reasons,
                     )
                     return result
                 err = self._classify(exc)
@@ -848,6 +894,7 @@ class OpenAIBackend:
                         started_iso=started_iso,
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
+                        finish_reasons=control.finish_reasons,
                     )
                     delay = rate_limits.next_wait(exc)
                     if delay is None:
@@ -870,6 +917,7 @@ class OpenAIBackend:
                         started_iso=started_iso,
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
+                        finish_reasons=control.finish_reasons,
                     )
                     return result
                 self._sdk_sink.dump(
@@ -877,6 +925,7 @@ class OpenAIBackend:
                     started_iso=started_iso,
                     duration_s=time.monotonic() - start_mono,
                     attempt=attempt,
+                    finish_reasons=control.finish_reasons,
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
                 logger.info(
@@ -905,6 +954,7 @@ class OpenAIBackend:
                 started_iso=started_iso,
                 duration_s=time.monotonic() - start_mono,
                 attempt=attempt,
+                finish_reasons=control.finish_reasons,
             )
             # Single-shot calls can return a structured retriable error (the
             # empty-completion guard below is the current producer) without
@@ -1257,6 +1307,7 @@ class OpenAIBackend:
             "usage",
             name="complete" if _usage_is_complete(response) else "incomplete",
         )
+        control.finish_reasons.append(_response_finish_reason(response))
         stopped = control.stopped()
         if stopped is not None:
             return self._control_result(
@@ -1523,7 +1574,10 @@ class OpenAIBackend:
         the results as ``role=tool`` messages, and iterate. The loop
         ends when the model stops calling tools, on ``finish_reason=
         length``, when ``max_turns`` is hit, or when accumulated cost
-        exceeds ``invocation.budget_usd``.
+        exceeds ``invocation.budget_usd``. Inside
+        :func:`output_limit_continuation` a tool-less ``length`` reply instead
+        costs one turn while turns and budget remain, until
+        ``OUTPUT_LIMIT_CUT_BOUND`` consecutive cut replies.
         """
         tool_authority_digest = self._tool_authority_digest(
             toolset,
@@ -1582,6 +1636,12 @@ class OpenAIBackend:
         source_edit_failure_recovery_used = False
         length_write_continuation_used = False
         write_only_continuation_pending = False
+        # Opt-in (single-call path only): a tool-less reply cut at the output
+        # limit costs one turn instead of ending the call, up to
+        # OUTPUT_LIMIT_CUT_BOUND consecutive cut replies.
+        continue_after_cut = _OUTPUT_LIMIT_CONTINUATION.get()
+        consecutive_cut_replies = 0
+        turns_taken = 0
         implementation_phase_announced = False
         # Mutation-capable invocations promise the model a bounded
         # investigation window.  Enforce that boundary in the transport
@@ -1680,6 +1740,7 @@ class OpenAIBackend:
             if turn == max_turns and not write_only_continuation_pending:
                 loop_exhausted = True
                 break
+            turns_taken = min(turn + 1, max_turns)
             # A generic no-tools finalization can summarize an analytical
             # answer, but it cannot rescue an implementation that spent every
             # turn reading. Reserve the final in-budget tool turn for scoped
@@ -1894,6 +1955,7 @@ class OpenAIBackend:
                     else "incomplete"
                 ),
             )
+            control.finish_reasons.append(_response_finish_reason(response))
             stopped = control.stopped()
             if stopped is not None:
                 return stopped_result(stopped)
@@ -1933,6 +1995,11 @@ class OpenAIBackend:
                 transcript.append(Message(role="assistant", content=text))
 
             tool_calls = getattr(msg, "tool_calls", None) or []
+            consecutive_cut_replies = (
+                consecutive_cut_replies + 1
+                if finish_reason == "length" and not tool_calls
+                else 0
+            )
             if not tool_calls:
                 if require_tool_call:
                     # Some compatible gateways ignore ``tool_choice=required``.
@@ -2032,6 +2099,36 @@ class OpenAIBackend:
                     length_write_continuation_used = True
                     write_only_continuation_pending = True
                     next_request_phase = "length_write_recovery"
+                    stop_reason = "max_turns"
+                    continue
+                if (
+                    continue_after_cut
+                    and finish_reason == "length"
+                    and consecutive_cut_replies < OUTPUT_LIMIT_CUT_BOUND
+                    and turn < max_turns - 1
+                ):
+                    if (
+                        invocation.budget_usd is not None
+                        and total_cost_usd >= invocation.budget_usd
+                    ):
+                        stop_reason = "budget_exhausted"
+                        control.record("limit", name="budget_usd")
+                        logger.info(
+                            "OpenAIBackend output-limit continuation skipped "
+                            "at budget cap $%.4f >= $%.4f on turn %d",
+                            total_cost_usd,
+                            invocation.budget_usd,
+                            turn,
+                        )
+                        break
+                    # Opted in: the cut reply costs this turn and the call
+                    # goes on in the same conversation with all its tools.
+                    messages.append(_assistant_text_message(msg, text))
+                    messages.append({
+                        "role": "user",
+                        "content": _OUTPUT_LIMIT_CONTINUATION_NUDGE,
+                    })
+                    next_request_phase = "output_limit_continuation"
                     stop_reason = "max_turns"
                     continue
                 if write_only_continuation_turn:
@@ -2362,6 +2459,18 @@ class OpenAIBackend:
             if (
                 write_only_continuation_turn
                 and not write_only_continuation_pending
+                and continue_after_cut
+                and length_write_continuation_used
+                and not source_edit_unresolved
+                and turn < max_turns - 1
+            ):
+                # Opted in: the write after an output-limit cut succeeded, so
+                # the call returns to its normal loop with the turns it has
+                # left instead of ending.
+                continue
+            if (
+                write_only_continuation_turn
+                and not write_only_continuation_pending
             ):
                 # Exactly one same-conversation write-only completion is
                 # permitted. Its tool calls have been dispatched and retained
@@ -2471,7 +2580,8 @@ class OpenAIBackend:
             ):
                 control.record("limit", name="max_turns")
             result_error = MaxTurnsExceeded(
-                turns_used=max_turns,
+                # An opted-in call reports the turns it really used.
+                turns_used=turns_taken if continue_after_cut else max_turns,
                 turns_limit=max_turns,
                 message=(
                     "OpenAI-compatible tool loop exhausted its turn budget"
@@ -2629,6 +2739,7 @@ class OpenAIBackend:
             "usage",
             name="complete" if usage_complete else "incomplete",
         )
+        control.finish_reasons.append(_response_finish_reason(response))
         evidence = _ForcedFinalOutcome(
             text="",
             input_tokens=fin_tok,

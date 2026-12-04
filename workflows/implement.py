@@ -40,6 +40,7 @@ from assay.corpus.runs import RunResult
 from assay.corpus.store import Corpus
 from assay.primitives.implement import implement
 
+from crucible.backends.openai_compat import output_limit_continuation
 from crucible.common.cost import CostAccumulator, CostLimitExceeded
 from crucible.tools import ToolMutationIndeterminate
 from crucible.tools._context import ToolContext
@@ -428,9 +429,13 @@ class _TerminalPrecedenceBackend:
         self,
         backend: Any,
         settlement_stack: ProviderSettlementExitStack,
+        *,
+        output_limit_continuation: bool = False,
     ) -> None:
         self._backend = backend
         self._settlement_stack = settlement_stack
+        # The caller's per-call opt-in; only the single-call path sets it.
+        self._output_limit_continuation = output_limit_continuation
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
         self.invocation_started = False
@@ -467,7 +472,11 @@ class _TerminalPrecedenceBackend:
             )
         self.invocation_started = True
         try:
-            result = self._backend.invoke(invocation)
+            if self._output_limit_continuation:
+                with output_limit_continuation():
+                    result = self._backend.invoke(invocation)
+            else:
+                result = self._backend.invoke(invocation)
         except ToolMutationIndeterminate as error:
             self._retain(error)
             raise
@@ -1320,6 +1329,10 @@ def run_implement(
             observed_backend = _TerminalPrecedenceBackend(
                 backend,
                 settlement_stack,
+                # Set only by the caller's arguments; never defaulted on here.
+                output_limit_continuation=(
+                    getattr(args, "output_limit_continuation", False) is True
+                ),
             )
             backend_name = observed_backend.name
             backend_model = observed_backend.model

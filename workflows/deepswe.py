@@ -3159,6 +3159,9 @@ def _single_call_implement_args(
             args, "backend_limit_deadline_seconds", None,
         ),
         diagnostic_cost_policy=None,
+        # A reply cut at the output limit costs one turn of the one call
+        # instead of ending it (bounded inside max_turns by the backend).
+        output_limit_continuation=True,
     )
 
 

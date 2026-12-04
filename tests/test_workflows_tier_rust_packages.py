@@ -762,6 +762,9 @@ def _single_package_tier_trace(
     return trace
 
 
+# Two whole tier runs in one test: about 100 seconds on a hosted runner, and
+# past the suite's 120-second default on a slow one.
+@pytest.mark.timeout(300)
 def test_single_package_rust_tier_records_unchanged(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
