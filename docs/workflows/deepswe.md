@@ -119,6 +119,21 @@ beside the full suite, except a type-test file (`*.test-d.ts` or
 probing it, as it names an in-crate Rust test module; an absent one still
 fails the gate as any absent declared test file does.
 
+A declared existing test file whose clean-base play was invalid gets a
+`path=<file> clean_base=unusable` record line with each play's verdict class,
+status and parsed test count, the floor used, and how the file was judged,
+followed by a note that names the clean base. A file that the clean base
+leaves without a usable comparison is reported as
+`status=clean_base_unavailable` with its kind, beside the runner's unavailable
+flags. The gate values carry `dev_verify_declared_test_baseline_files_unusable`,
+`dev_verify_declared_test_baseline_second_plays`,
+`dev_verify_declared_test_baseline_second_plays_valid`,
+`dev_verify_declared_test_baseline_second_plays_skipped_deadline`,
+`dev_verify_declared_test_baseline_floor_judged` and
+`dev_verify_declared_test_baseline_files_unavailable`, each only when it is
+not zero, so a gate whose every clean-base play is valid reports exactly the
+values it reported before (see [Tier](tier.md)).
+
 With the adversarial phase on, the tier's breach admission runs once more
 after the preflight and before Architect, with the parameters and checkout
 Architect passes to each tier; for JavaScript and TypeScript it reads the

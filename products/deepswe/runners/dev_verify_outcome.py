@@ -22,7 +22,7 @@ from pathlib import Path
 import re
 import tempfile
 import unicodedata
-from typing import Callable
+from typing import Callable, Iterable
 
 
 PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v5"
@@ -2375,6 +2375,121 @@ def _failure_total(outcome: TestOutcome) -> int:
     return summary.get("tests_failed", 0) + summary.get("tests_errored", 0)
 
 
+# The skipped and non-passing summary counts a candidate may not raise above
+# the clean base's.
+NON_PASSING_SUMMARY_KEYS = (
+    "tests_skipped",
+    "tests_expected_failed",
+    "tests_unexpected_successes",
+    "tests_deselected",
+    "tests_rerun",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class CleanBaseFloor:
+    """The counts the clean base's invalid plays of one file parsed.
+
+    ``tests_run`` is the highest count parsed; ``non_passing`` holds, per
+    ``NON_PASSING_SUMMARY_KEYS``, the lowest count among the parsed plays.
+    """
+
+    parser_kind: str
+    tests_run: int
+    non_passing: tuple[tuple[str, int], ...]
+    plays_parsed: int
+
+
+def clean_base_floor(outcomes: Iterable[TestOutcome]) -> CleanBaseFloor | None:
+    """Return the floor of the parsed clean-base plays, or ``None``.
+
+    Only a play whose own summary parsed a test count counts; without one
+    there is no floor.  The plays share one command and so one parser kind;
+    plays of different kinds give no floor.
+    """
+
+    parsed = [item for item in outcomes if item.tests_run is not None]
+    if not parsed or len({item.parser_kind for item in parsed}) != 1:
+        return None
+    return CleanBaseFloor(
+        parser_kind=parsed[0].parser_kind,
+        tests_run=max(item.tests_run or 0 for item in parsed),
+        non_passing=tuple(
+            (key, min(dict(item.summary).get(key, 0) for item in parsed))
+            for key in NON_PASSING_SUMMARY_KEYS
+        ),
+        plays_parsed=len(parsed),
+    )
+
+
+def compare_to_clean_base_floor(
+    candidate: TestOutcome,
+    floor: CleanBaseFloor,
+    *,
+    cache_key: str = "",
+) -> BaselineComparison:
+    """Judge a candidate's play of a file whose clean base gave no valid play.
+
+    The rules of ``compare_outcomes`` against the floor: the same parser
+    kind, at least the floor's test count, and no skipped or non-passing
+    count above it.  No candidate failure is forgiven.
+    """
+
+    common = {"cache_key": cache_key}
+    blocking_rc = max(1, candidate.returncode)
+    if not candidate.structurally_valid:
+        return BaselineComparison(
+            "incomparable",
+            blocking_rc,
+            "candidate outcome was structurally invalid",
+            **common,
+        )
+    if candidate.parser_kind != floor.parser_kind:
+        return BaselineComparison(
+            "incomparable",
+            blocking_rc,
+            "candidate and clean-base parser kinds differ",
+            **common,
+        )
+    if (candidate.tests_run or 0) < floor.tests_run:
+        return BaselineComparison(
+            "incomparable",
+            blocking_rc,
+            "candidate did not execute every test the clean base's invalid "
+            "plays ran",
+            **common,
+        )
+    candidate_summary = dict(candidate.summary)
+    for key, bound in floor.non_passing:
+        if candidate_summary.get(key, 0) > bound:
+            return BaselineComparison(
+                "regressed",
+                blocking_rc,
+                "candidate increased skipped or non-passing outcomes",
+                worsened_failures=1,
+                **common,
+            )
+    if candidate.returncode != 0:
+        return BaselineComparison(
+            "regressed",
+            1,
+            "candidate failed tests of a file whose clean base gave no valid "
+            "play; no failure is forgiven",
+            new_failures=_failure_total(candidate),
+            regressed_failure_ids=tuple(
+                node_id for node_id, _status, _reason in candidate.failures
+            ),
+            **common,
+        )
+    return BaselineComparison(
+        "clean_base_floor_match",
+        0,
+        "candidate passed every test and met the floor of the clean base's "
+        "invalid plays",
+        **common,
+    )
+
+
 def compare_outcomes(
     candidate: TestOutcome,
     baseline: TestOutcome,
@@ -2431,13 +2546,7 @@ def compare_outcomes(
         )
     candidate_summary = dict(candidate.summary)
     baseline_summary = dict(baseline.summary)
-    for key in (
-        "tests_skipped",
-        "tests_expected_failed",
-        "tests_unexpected_successes",
-        "tests_deselected",
-        "tests_rerun",
-    ):
+    for key in NON_PASSING_SUMMARY_KEYS:
         if candidate_summary.get(key, 0) > baseline_summary.get(key, 0):
             return BaselineComparison(
                 "regressed",
@@ -2633,8 +2742,10 @@ def cached_baseline_outcome(
 
 __all__ = [
     "BASELINE_CACHE_SCHEMA",
+    "NON_PASSING_SUMMARY_KEYS",
     "PARSER_SCHEMA",
     "BaselineComparison",
+    "CleanBaseFloor",
     "GoFileFacts",
     "GoPackageClauseError",
     "GoScanError",
@@ -2643,8 +2754,10 @@ __all__ = [
     "TestOutcome",
     "baseline_identity",
     "cached_baseline_outcome",
+    "clean_base_floor",
     "compare_lib0_breach_outcomes",
     "compare_outcomes",
+    "compare_to_clean_base_floor",
     "go_file_facts",
     "go_internal_package_clause",
     "go_json_top_level_test_ids",
