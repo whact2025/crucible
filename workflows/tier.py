@@ -2705,6 +2705,111 @@ def _admitted_breach_attack_ids(summary: dict | None) -> tuple[str, ...]:
     return tuple(admitted)
 
 
+_ADMITTED_NOT_OBSERVED_SCHEMA = "crucible.breach.admitted-not-observed.v1"
+_ADMITTED_NOT_OBSERVED_KEYS = (
+    "admitted_not_observed",
+    "admitted_not_observed_count",
+    "adversarial_observation",
+    "stripped_admitted_not_observed_tests",
+    "all_admitted_not_observed",
+)
+
+
+def _valid_bound_requirement(binding: object) -> bool:
+    if not isinstance(binding, dict) or set(binding) != {
+        "slice_id", "requirement_index", "requirement_sha256",
+    }:
+        return False
+    index = binding["requirement_index"]
+    digest = binding["requirement_sha256"]
+    return (
+        isinstance(binding["slice_id"], str)
+        and bool(binding["slice_id"])
+        and isinstance(index, int)
+        and not isinstance(index, bool)
+        and index >= 0
+        and isinstance(digest, str)
+        and len(digest) == 64
+        and all(ch in "0123456789abcdef" for ch in digest)
+    )
+
+
+def _admitted_not_observed_records(
+    summary: dict | None,
+) -> tuple[dict, ...] | None:
+    """Validate the accepted breach's admitted, not observed records.
+
+    ``()`` when the summary carries none of the keys (a fully observed
+    run). ``None`` (fail closed) when any key is present but the set is not
+    exactly: a ``proceed`` status; a non-empty list of v1 records with
+    unique attack ids, each with a non-empty, well-formed list of bound
+    requirements, ``reason_kind`` ``safety_skip`` and ``stripped`` true, and
+    together naming exactly the rows of the accepting (last) round's ledger
+    that carry the ``admitted_not_observed`` marker; a matching count; and
+    the ``partially_observed`` phase. An accepted summary with marked rows
+    and no records is also ``None``."""
+
+    if not isinstance(summary, dict):
+        return ()
+    rounds = summary.get("rounds")
+    last_round = rounds[-1] if isinstance(rounds, list) and rounds else None
+    ledger = (
+        last_round.get("attack_ledger") if isinstance(last_round, dict) else None
+    )
+    marked = {
+        row.get("attack_id")
+        for row in (ledger if isinstance(ledger, list) else ())
+        if isinstance(row, dict)
+        and isinstance(row.get("admitted_not_observed"), dict)
+    }
+    if not any(key in summary for key in _ADMITTED_NOT_OBSERVED_KEYS):
+        # An accepted breach whose accepting round marked a row always
+        # writes its records; their absence is a broken contract.
+        if summary.get("status") == "proceed" and marked:
+            return None
+        return ()
+    records = summary.get("admitted_not_observed")
+    count = summary.get("admitted_not_observed_count")
+    stripped = summary.get("stripped_admitted_not_observed_tests")
+    if (
+        summary.get("status") != "proceed"
+        or not isinstance(records, list)
+        or not records
+        or not isinstance(count, int)
+        or isinstance(count, bool)
+        or count != len(records)
+        or summary.get("adversarial_observation") != "partially_observed"
+        or not isinstance(stripped, int)
+        or isinstance(stripped, bool)
+        or stripped < 0
+        or summary.get("all_admitted_not_observed", True) is not True
+    ):
+        return None
+    seen: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            return None
+        attack_id = record.get("attack_id")
+        bound = record.get("bound_requirements")
+        if (
+            record.get("schema_version") != _ADMITTED_NOT_OBSERVED_SCHEMA
+            or not isinstance(attack_id, str)
+            or not attack_id
+            or attack_id in seen
+            or attack_id not in marked
+            or record.get("reason_kind") != "safety_skip"
+            or record.get("stripped") is not True
+            or not isinstance(bound, list)
+            or not bound
+            or not all(_valid_bound_requirement(item) for item in bound)
+        ):
+            return None
+        seen.add(attack_id)
+    if seen != marked:
+        return None
+    return tuple(records)
+
+
 def _capture_plan_slice_delta(
     *,
     spec,
@@ -13761,6 +13866,41 @@ def _run_tier_locked_body(
                     handle, run_dir, summary, corpus, cur_spec,
                     STATUS_BREACH_FAILED,
                     costs=costs,
+                )
+
+            # Admitted attacks the lane skipped with a typed SAFETY reason
+            # were accepted unobserved and stripped; the count is carried
+            # into this tier's summary. A malformed record set fails closed.
+            breach_unobserved = _admitted_not_observed_records(breach_summary)
+            if breach_unobserved is None:
+                logger.error(
+                    "tier %s: breach admitted-not-observed records are "
+                    "malformed — halting",
+                    args.tier_id,
+                )
+                return _finalize_tier_failure(
+                    handle, run_dir, summary, corpus, cur_spec,
+                    STATUS_BREACH_FAILED,
+                    costs=costs,
+                    error_kind="admitted_not_observed_contract",
+                    error_message=(
+                        "the accepted breach summary carries malformed "
+                        "admitted, not observed records"
+                    ),
+                )
+            if breach_unobserved:
+                summary["phase_3_breach"]["admitted_not_observed"] = list(
+                    breach_unobserved
+                )
+                summary["phase_3_breach"]["admitted_not_observed_count"] = len(
+                    breach_unobserved
+                )
+                summary["admitted_not_observed_count"] = len(breach_unobserved)
+                summary["adversarial_observation"] = "partially_observed"
+                logger.warning(
+                    "tier %s: %d admitted attack(s) accepted unobserved "
+                    "(typed SAFETY skip); adversarial phase partially observed",
+                    args.tier_id, len(breach_unobserved),
                 )
 
             # Breach is mutating: Defender rounds may have changed the

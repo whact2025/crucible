@@ -11,7 +11,10 @@ runs a production-only Defender when an admitted attack fails, records the
 corresponding post-fix result, and gives the independent Judge the complete
 per-attack ledger. When every admitted attack already passes, a deterministic
 zero-cost no-change record replaces the unnecessary mutating call; independent
-Judge adjudication remains mandatory.
+Judge adjudication remains mandatory. The same holds when no admitted attack
+failed because the lane skipped some with a typed SAFETY reason; such an
+attack is recorded as admitted, not observed, and stripped from an accepted
+result (see ``docs/workflows/breach.md``).
 
 Only ``Judge.decision=pass`` accepts a round.  ``revise`` may continue within
 the cumulative round/cost budgets; ``reject`` and ``inconclusive`` fail closed.
@@ -212,6 +215,12 @@ _BREACH_DEFENDER_BUILD_BREAK_DIAGNOSTIC_MAX_BYTES = 16 * 1024
 _BREACH_DEFENDER_NOT_REQUIRED_CLASSIFICATION = (
     "success_pre_fix_attacks_passed"
 )
+# No admitted attack failed pre-fix: each passed or was skipped by the lane
+# with a typed SAFETY reason (admitted, not observed).
+_BREACH_DEFENDER_NOT_REQUIRED_UNOBSERVED_CLASSIFICATION = (
+    "success_pre_fix_no_attack_failed"
+)
+_ADMITTED_NOT_OBSERVED_SCHEMA = "crucible.breach.admitted-not-observed.v1"
 _HANDLED_TOOL_MUTATION_TERMINAL_ATTR = (
     "_crucible_breach_tool_mutation_terminal_handled"
 )
@@ -7404,6 +7413,322 @@ def _strip_dismissed_tests(
     return stripped
 
 
+# ----------------------------------------------------------------------
+# Admitted, not observed: the canonical node of an attack that the lane
+# skipped with a typed SAFETY reason.
+#
+# ``_canonical_node_count`` is the one locator both the exemption
+# classifier (exactly one node) and the post-strip check (no node left)
+# use. ``_strip_exempt_tests`` removes an exempt node from a generated file.
+# What the strip leaves behind, per lane (the unchanged final shipping gate
+# decides whether that still builds and runs; nothing here repairs it):
+#   python → the function and its decorator go; the file is re-rendered by
+#            ``ast.unparse``, so comments go too; imports stay (unused
+#            imports do not fail pytest).
+#   rust   → ``fn`` plus its ``#[...]``/``///`` lines go; ``use`` lines stay
+#            (an unused import is a warning).
+#   go     → ``func`` only; ``//`` lines above it and every import stay. An
+#            import used only by the stripped body no longer compiles, so the
+#            final gate refuses and the breach restores (fail closed).
+#   javascript / typescript → the ``test.skip``/``it.skip`` call and the
+#            ``//`` SAFETY comment block directly above it go; imports stay
+#            (a type check with unused-local errors fails closed the same
+#            way as Go).
+#   lib0   → the export and the ``//`` SAFETY comment block directly above
+#            it go; imports stay.
+# ----------------------------------------------------------------------
+
+_SAFETY_TEXT_MAX_BYTES = 512
+_JS_COMMENT_LINE_RE = re.compile(r"^[ \t]*//(?P<text>[^\r\n]*)$")
+
+
+def _safety_reason_ok(text: str) -> bool:
+    """The lane's reason literal: ``SAFETY:`` and at least one non-space."""
+
+    return text.startswith("SAFETY:") and bool(text[len("SAFETY:"):].strip())
+
+
+def _comment_block_above(
+    source: str, start: int,
+) -> tuple[int, tuple[str, ...]] | None:
+    """The contiguous ``//`` comment block directly above the line at
+    ``start`` (no blank line between). Returns ``(block start index, the
+    text of each block line after ``//`` and spaces, top first)``, or
+    ``None`` when the line directly above is not a ``//`` line."""
+
+    block_start = None
+    texts: list[str] = []
+    line_start = _line_start(source, start)
+    while line_start > 0:
+        prev_end = line_start - 1
+        prev_start = source.rfind("\n", 0, prev_end) + 1
+        match = _JS_COMMENT_LINE_RE.fullmatch(source[prev_start:prev_end])
+        if match is None:
+            break
+        block_start = prev_start
+        texts.insert(0, match.group("text").strip())
+        line_start = prev_start
+    if block_start is None:
+        return None
+    return block_start, tuple(texts)
+
+
+def _safety_comment_block_above(source: str, start: int) -> int | None:
+    """Start of the ``//`` block directly above ``start`` when its first line
+    carries the SAFETY form; ``None`` otherwise (fail closed)."""
+
+    block = _comment_block_above(source, start)
+    if block is None or not _safety_reason_ok(block[1][0]):
+        return None
+    return block[0]
+
+
+def _safety_comment_reason_above(source: str, start: int) -> str | None:
+    """The SAFETY reason of the ``//`` block directly above ``start``: the
+    whole block, joined, when its first line starts with the SAFETY form."""
+
+    block = _comment_block_above(source, start)
+    if block is None or not _safety_reason_ok(block[1][0]):
+        return None
+    return " ".join(text for text in block[1] if text)
+
+
+def _ts_js_any_node_re(test_id: str) -> re.Pattern[str]:
+    # Any ``test``/``it`` call, with or without a modifier (``.skip``,
+    # ``.only``, ``.todo``, ...), titled with the exact id.
+    return re.compile(
+        r"\b(?:test|it)(?:\s*\.\s*\w+)?\s*\(\s*(['\"`])"
+        + re.escape(test_id) + r"\1"
+    )
+
+
+def _ts_js_skip_node_re(test_id: str) -> re.Pattern[str]:
+    # A top-level (column 0) ``test.skip(``/``it.skip(`` with the exact title.
+    return re.compile(
+        r"^(?:test|it)\.skip\s*\(\s*(['\"`])" + re.escape(test_id) + r"\1",
+        re.M,
+    )
+
+
+def _lib0_export_matches(source: str, export: str) -> list[re.Match[str]]:
+    name = re.escape(export)
+    return [
+        *re.finditer(
+            rf"^export\s+(?:async\s+)?function\s+{name}\s*\(", source, re.M,
+        ),
+        *re.finditer(rf"^export\s+const\s+{name}\s*=", source, re.M),
+    ]
+
+
+def _canonical_node_count(
+    source: str, attack_id: str, *, language: str, lib0: bool,
+) -> int:
+    """How many times the canonical node of ``attack_id`` occurs in
+    ``source``; ``-1`` when the source cannot be read as its language."""
+
+    lang = (language or "").lower()
+    if lang == "javascript" and lib0:
+        from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+            lib0_attack_exports,
+        )
+
+        try:
+            ((_aid, export, _name),) = lib0_attack_exports([attack_id])
+        except ValueError:
+            return -1
+        return len(_lib0_export_matches(source, export))
+    test_id = canonical_attack_test_id(attack_id, lang)
+    if lang == "python":
+        try:
+            module = ast.parse(source)
+        except (SyntaxError, ValueError):
+            return -1
+        return sum(
+            1 for node in ast.walk(module)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == test_id
+        )
+    if lang == "rust":
+        return len(re.findall(r"\bfn\s+" + re.escape(test_id) + r"\b", source))
+    if lang == "go":
+        return len(
+            re.findall(r"\bfunc\s+" + re.escape(test_id) + r"\s*\(", source)
+        )
+    if lang in ("javascript", "typescript"):
+        return len(_ts_js_any_node_re(test_id).findall(source))
+    return -1
+
+
+def _locate_ts_js_skip_spans(
+    source: str, test_ids: set[str], language: str,
+) -> list[tuple[int, int]]:
+    """Locate the top-level ``test.skip``/``it.skip`` node of each id, with
+    the ``//`` SAFETY comment block directly above it. The dismissed locator
+    (``_locate_ts_js_spans``) matches only ``test(``/``it(`` and is not
+    changed."""
+
+    spans: list[tuple[int, int]] = []
+    for test_id in test_ids:
+        matches = list(_ts_js_skip_node_re(test_id).finditer(source))
+        if len(matches) != 1:
+            continue
+        m = matches[0]
+        paren = source.index("(", m.start())
+        end = _match_delim(source, paren, "(", ")", language)
+        if end == -1:
+            continue
+        while end < len(source) and source[end] in " \t":
+            end += 1
+        if end < len(source) and source[end] == ";":
+            end += 1
+        start = _safety_comment_block_above(source, m.start())
+        spans.append((m.start() if start is None else start, end))
+    return spans
+
+
+def _strip_exempt_tests(
+    test_file: Path,
+    exempt_ids: set[str],
+    *,
+    language: str | None,
+    container_id: str | None = None,
+    container_path: str | None = None,
+    lib0: bool = False,
+) -> int:
+    """Remove the canonical nodes of admitted, not observed attacks.
+
+    Python uses the dismissed AST strip; rust and go the dismissed text
+    strip; JavaScript and TypeScript the ``.skip`` locator; lib0 the export
+    locator, widened over the SAFETY comment block. Returns the count of
+    removed nodes. The caller re-checks with ``_canonical_node_count`` that
+    no exempt node remains (see the per-lane note above)."""
+
+    if not exempt_ids or not test_file.exists():
+        return 0
+    lang = (language or "").lower()
+    if lang == "python" or test_file.suffix == ".py":
+        return _ast_strip_dismissed_tests(
+            test_file, exempt_ids,
+            container_id=container_id, container_path=container_path,
+        )
+    if lang in ("rust", "go"):
+        return _strip_dismissed_tests(
+            test_file, exempt_ids, language=lang,
+            container_id=container_id, container_path=container_path,
+        )
+    if lang not in ("typescript", "javascript"):
+        return 0
+    source = test_file.read_text(encoding="utf-8")
+    if lib0 and lang == "javascript":
+        spans = []
+        for start, end in _locate_lib0_export_spans(source, set(exempt_ids)):
+            block = _safety_comment_block_above(source, start)
+            spans.append((start if block is None else block, end))
+    else:
+        spans = _locate_ts_js_skip_spans(
+            source,
+            {canonical_attack_test_id(aid, lang) for aid in exempt_ids},
+            lang,
+        )
+    new_source, stripped = _remove_spans(source, spans)
+    if stripped == 0 or new_source == source:
+        return 0
+    _persist_stripped(test_file, new_source, container_id, container_path)
+    return stripped
+
+
+def _strip_admitted_not_observed(
+    exempt_files: Mapping[str, str],
+    generated_files: Mapping[str, Path],
+    *,
+    language: str | None,
+    container_id: str | None,
+    lib0: bool,
+) -> int:
+    """Strip every exempt node still present, then prove none is left.
+
+    ``exempt_files`` maps attack id -> the generated file (relative) that
+    held its node; ``generated_files`` maps each generated relative path to
+    its host path. Runs after the dismissed strip: an id whose node the
+    dismissed strip already removed is not present and is skipped, one it
+    left (a JavaScript ``.skip`` node, which the dismissed locator does not
+    match) is stripped here. Raises ``ValueError`` when a file is unknown,
+    unreadable as its language, or still holds an exempt node; the caller
+    restores and ends ``inconclusive_post_strip_verify``."""
+
+    lang = (language or "").lower()
+    by_file: dict[str, set[str]] = {}
+    for attack_id, rel in exempt_files.items():
+        by_file.setdefault(rel, set()).add(attack_id)
+    stripped = 0
+    for rel in sorted(by_file):
+        if rel not in generated_files:
+            raise ValueError(f"exempt node in an unknown file: {rel!r}")
+        path = generated_files[rel]
+        ids = by_file[rel]
+        if path.exists():
+            source = path.read_text(encoding="utf-8")
+            present = {
+                attack_id for attack_id in ids
+                if _canonical_node_count(
+                    source, attack_id, language=lang, lib0=lib0,
+                ) != 0
+            }
+            if present:
+                stripped += _strip_exempt_tests(
+                    path,
+                    present,
+                    language=lang,
+                    container_id=container_id,
+                    container_path=(
+                        f"/app/{rel}" if container_id is not None else None
+                    ),
+                    lib0=lib0,
+                )
+        if not path.exists():
+            continue
+        source = path.read_text(encoding="utf-8")
+        remaining = sorted(
+            attack_id for attack_id in ids
+            if _canonical_node_count(
+                source, attack_id, language=lang, lib0=lib0,
+            ) != 0
+        )
+        if remaining:
+            raise ValueError(
+                f"exempt node(s) still present in {rel!r}: {remaining!r}"
+            )
+    return stripped
+
+
+def _admitted_not_observed_record(
+    pre_fix: "_SafetyExemption",
+    post_fix: "_SafetyExemption",
+    *,
+    tier_id: str | None,
+    round_index: int,
+) -> dict[str, object]:
+    """One typed record of an admitted attack accepted unobserved."""
+
+    return {
+        "schema_version": _ADMITTED_NOT_OBSERVED_SCHEMA,
+        "attack_id": post_fix.attack_id,
+        "test_id": post_fix.test_id,
+        "tier_id": tier_id,
+        "round": round_index,
+        "bound_requirements": [
+            dict(binding) for binding in post_fix.bound_requirements
+        ],
+        "reason_kind": "safety_skip",
+        "reason_text": post_fix.reason_text,
+        "lane": post_fix.lane,
+        "test_file": post_fix.test_file,
+        "pre_fix_line": pre_fix.runner_line,
+        "post_fix_line": post_fix.runner_line,
+        "stripped": False,
+    }
+
+
 def _remaining_budget(budget_usd: float | None, spent_usd: float) -> float | None:
     if budget_usd is None:
         return None
@@ -7685,6 +8010,19 @@ class _RoundState:
     observation_failure: dict[str, str] | None = None
     judge_findings: tuple[Finding, ...] = ()
     dismissed_attack_ids: tuple[str, ...] = ()
+    # Admitted attacks of this round that the lane skipped with a typed
+    # SAFETY reason, exempt in both phases: attack id -> (pre-fix, post-fix)
+    # classification. Held in memory only; the round's written trace is the
+    # per-row ``admitted_not_observed`` marker in ``attack_ledger``. Typed
+    # records are built from the accepting round alone, at settlement.
+    safety_exemptions: dict[
+        str, tuple["_SafetyExemption", "_SafetyExemption"]
+    ] = dataclasses.field(default_factory=dict)
+    # The pre-fix classification made at dispatch time, per attack id; the
+    # ledger's pre-fix classification must equal it (memory only).
+    pre_fix_safety_exemptions: dict[str, "_SafetyExemption"] = (
+        dataclasses.field(default_factory=dict)
+    )
     build_classification: str = "not_run"
     # Full Implementation captured for next-round artifact threading.
     # The implementation's ``artifacts`` dict carries the round's
@@ -8478,6 +8816,608 @@ def _pre_fix_attack_observations(
     } for finding in findings)
 
 
+# ----------------------------------------------------------------------
+# Admitted, not observed: per-lane exemption classifier.
+#
+# A ``not_observed`` row is exempt only when the runner-owned exact
+# observer recorded one ``not_observed`` record for the canonical id, that
+# record's line has the lane's skip/ignore shape, the canonical node occurs
+# exactly once in exactly one generated file, the node carries the lane's
+# unconditional skip form with a ``SAFETY:`` reason, and the attack has a
+# bound requirement. Anything else, and any doubt, returns ``None``: the
+# row keeps the ordinary path.
+#
+# What code checks and what it cannot: the runner's line shape and the
+# *form* of the node, never that the stated reason is true, nor whether it
+# names a safety rule or a runtime limitation (both are written the same
+# way). In two lanes the runner line has the same shape for a passed, a
+# failed and a skipped record and so decides nothing about the skip:
+# python (the line is the node id) and mocha (the line is the reporter's
+# record, which carries no status). There the exemption rests on the
+# runner's ``not_observed`` status plus the node form alone.
+# ----------------------------------------------------------------------
+
+_SAFETY_EXEMPT_LANGUAGES = frozenset({
+    "python", "rust", "go", "javascript", "typescript",
+})
+_JEST_LIKE_PARSER_KINDS = frozenset({"jest", "vitest"})
+_TAP_PARSER_KINDS = frozenset({"node-tap", "ava-tap"})
+_RUST_SAFETY_IGNORE_RE = re.compile(
+    r'#\[ignore\s*=\s*"(?P<reason>(?:[^"\\]|\\.)+)"\]'
+)
+_LIB0_TESTING_IMPORT_RE = re.compile(
+    r"^import\s+\*\s+as\s+t\s+from\s+(['\"])lib0/testing\1\s*;?\s*$", re.M,
+)
+_PYTEST_MODULE_SKIP_CALLS = frozenset({"skip", "importorskip", "xfail", "exit"})
+
+
+@dataclasses.dataclass(frozen=True)
+class _SafetyExemption:
+    """One admitted attack the lane skipped with a typed SAFETY reason."""
+
+    attack_id: str
+    test_id: str
+    lane: str  # python | rust | go | javascript | typescript | lib0
+    test_file: str  # relative to the breach cwd; the file holding the node
+    runner_line: str  # the record's line, capped, control characters replaced
+    reason_text: str  # the node's SAFETY text; untrusted, capped
+    bound_requirements: tuple[dict[str, object], ...]
+
+
+def _capped_untrusted_text(text: str) -> str:
+    cleaned = "".join(
+        "�" if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in text
+    )
+    return cleaned.encode("utf-8")[:_SAFETY_TEXT_MAX_BYTES].decode(
+        "utf-8", errors="ignore",
+    )
+
+
+def _bound_requirements(
+    attack_id: str,
+    admitted_authority_records: tuple[dict[str, object], ...],
+) -> tuple[dict[str, object], ...]:
+    """The requirements the admission bound ``attack_id`` to.
+
+    Read from the one admitted authority record of the attack (its
+    ``requirement_bindings``), projected to ``slice_id``,
+    ``requirement_index`` and the sha256 of the requirement text, sorted.
+    Empty on any doubt (no record, two records, a malformed or repeated
+    binding); an attack with no bound requirement is never exempt."""
+
+    matches = [
+        record for record in admitted_authority_records
+        if isinstance(record, dict) and record.get("attack_id") == attack_id
+    ]
+    if len(matches) != 1:
+        return ()
+    raw = matches[0].get("requirement_bindings")
+    if not isinstance(raw, list) or not raw:
+        return ()
+    projected: dict[tuple[str, int], dict[str, object]] = {}
+    for binding in raw:
+        if not isinstance(binding, dict):
+            return ()
+        slice_id = binding.get("slice_id")
+        requirement_index = binding.get("requirement_index")
+        requirement_ref = binding.get("requirement_ref")
+        if (
+            not isinstance(slice_id, str)
+            or not slice_id
+            or not isinstance(requirement_index, int)
+            or isinstance(requirement_index, bool)
+            or requirement_index < 0
+            or not isinstance(requirement_ref, str)
+        ):
+            return ()
+        key = (slice_id, requirement_index)
+        if key in projected:
+            return ()
+        projected[key] = {
+            "slice_id": slice_id,
+            "requirement_index": requirement_index,
+            "requirement_sha256": hashlib.sha256(
+                requirement_ref.encode("utf-8")
+            ).hexdigest(),
+        }
+    return tuple(projected[key] for key in sorted(projected))
+
+
+def _first_body_line(source: str, brace: int) -> tuple[int, str] | None:
+    """The first line of the body opened at ``brace`` that is neither blank
+    nor a ``//`` comment line: ``(its start index, its text)``. The rest of
+    the brace's own line must be blank or a ``//`` comment."""
+
+    eol = source.find("\n", brace)
+    if eol == -1:
+        return None
+    rest = source[brace + 1:eol].strip()
+    if rest and not rest.startswith("//"):
+        return None
+    pos = eol + 1
+    while pos < len(source):
+        end = source.find("\n", pos)
+        end = len(source) if end == -1 else end
+        text = source[pos:end]
+        stripped = text.strip()
+        if stripped and not stripped.startswith("//"):
+            return pos, text
+        pos = end + 1
+    return None
+
+
+def _python_module_skip_calls(module: ast.Module) -> bool:
+    """True when code outside function bodies calls ``pytest.skip`` and
+    the like (a module- or class-level skip, xfail or exit)."""
+
+    stack: list[ast.AST] = list(module.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.extend(node.decorator_list)
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _PYTEST_MODULE_SKIP_CALLS
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "pytest"
+        ):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _python_binds_pytest_once(module: ast.Module) -> bool:
+    """Exactly one top-level ``import pytest`` and no other binding of the
+    name ``pytest`` anywhere (assignment, def, class, argument, another
+    import, a star import, ``global``), and no store or delete whose target
+    is rooted at it (``pytest.mark.skip = ...``, ``del pytest.mark``)."""
+
+    plain = [
+        node for node in module.body
+        if isinstance(node, ast.Import)
+        and any(a.name == "pytest" and a.asname is None for a in node.names)
+    ]
+    if len(plain) != 1:
+        return False
+    plain_aliases = [
+        a for a in plain[0].names if a.name == "pytest" and a.asname is None
+    ]
+    if len(plain_aliases) != 1:
+        return False
+    for node in ast.walk(module):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    return False
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound == "pytest" and alias is not plain_aliases[0]:
+                    return False
+        elif isinstance(node, ast.Name):
+            if node.id == "pytest" and not isinstance(node.ctx, ast.Load):
+                return False
+        elif isinstance(node, (ast.Attribute, ast.Subscript)):
+            if not isinstance(node.ctx, ast.Load):
+                root: ast.expr = node
+                while isinstance(root, (ast.Attribute, ast.Subscript)):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id == "pytest":
+                    return False
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+        ):
+            if node.name == "pytest":
+                return False
+        elif isinstance(node, ast.arg):
+            if node.arg == "pytest":
+                return False
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name == "pytest":
+                return False
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            if "pytest" in node.names:
+                return False
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name == "pytest":
+                return False
+        elif isinstance(node, ast.MatchMapping):
+            if node.rest == "pytest":
+                return False
+    return True
+
+
+def _python_safety_reason(source: str, test_id: str) -> str | None:
+    """The SAFETY reason of the one top-level ``test_id`` function whose only
+    decorator is ``@pytest.mark.skip(reason="SAFETY: ...")``."""
+
+    module = ast.parse(source)
+    if not _python_binds_pytest_once(module):
+        return None
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name) and node.id == "pytestmark":
+            return None
+    if _python_module_skip_calls(module):
+        return None
+    defs = [
+        node for node in ast.walk(module)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == test_id
+    ]
+    if len(defs) != 1 or defs[0] not in module.body:
+        return None
+    decorators = defs[0].decorator_list
+    if len(decorators) != 1:
+        return None
+    call = decorators[0]
+    if not (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "skip"
+        and isinstance(call.func.value, ast.Attribute)
+        and call.func.value.attr == "mark"
+        and isinstance(call.func.value.value, ast.Name)
+        and call.func.value.value.id == "pytest"
+        and not call.args
+        and len(call.keywords) == 1
+        and call.keywords[0].arg == "reason"
+        and isinstance(call.keywords[0].value, ast.Constant)
+        and isinstance(call.keywords[0].value.value, str)
+    ):
+        return None
+    reason = call.keywords[0].value.value
+    return reason if _safety_reason_ok(reason) else None
+
+
+def _rust_safety_reason(source: str, test_id: str) -> str | None:
+    """The SAFETY reason of ``fn test_id`` whose attribute lines are exactly
+    one ``#[test]`` and one ``#[ignore = "SAFETY: ..."]`` (doc comments
+    allowed); any other attribute refuses."""
+
+    matches = list(re.finditer(r"\bfn\s+" + re.escape(test_id) + r"\b", source))
+    if len(matches) != 1:
+        return None
+    line_start = _line_start(source, matches[0].start())
+    if source[line_start:matches[0].start()].strip():
+        return None
+    attrs: list[str] = []
+    start = line_start
+    while start > 0:
+        prev_end = start - 1
+        prev_start = source.rfind("\n", 0, prev_end) + 1
+        line = source[prev_start:prev_end].strip()
+        if line.startswith("#["):
+            attrs.append(line)
+        elif not (line.startswith("///") or line.startswith("//!")):
+            break
+        start = prev_start
+    ignores = [
+        match for attr in attrs
+        if (match := _RUST_SAFETY_IGNORE_RE.fullmatch(attr)) is not None
+    ]
+    if (
+        len(attrs) != 2
+        or attrs.count("#[test]") != 1
+        or len(ignores) != 1
+    ):
+        return None
+    reason = ignores[0].group("reason")
+    return reason if _safety_reason_ok(reason) else None
+
+
+def _go_safety_reason(source: str, test_id: str) -> str | None:
+    """The SAFETY reason of ``func test_id(t *testing.T)`` whose first
+    statement (after blank and ``//`` lines) is ``t.Skip("SAFETY: ...")``."""
+
+    matches = list(
+        re.finditer(r"\bfunc\s+" + re.escape(test_id) + r"\s*\(", source)
+    )
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    if m.start() != _line_start(source, m.start()):
+        return None
+    signature = re.compile(
+        r"\(\s*(?P<param>[A-Za-z_]\w*)\s+\*testing\.T\s*\)\s*\{"
+    ).match(source, m.end() - 1)
+    if signature is None:
+        return None
+    first = _first_body_line(source, signature.end() - 1)
+    if first is None:
+        return None
+    statement = re.compile(
+        r"[ \t]*" + re.escape(signature.group("param"))
+        + r"\.Skip\(\s*(?:\"(?P<dq>(?:[^\"\\]|\\.)+)\"|`(?P<bq>[^`]+)`)\s*\)"
+        r"[ \t]*;?[ \t]*(?://.*)?"
+    ).fullmatch(first[1])
+    if statement is None:
+        return None
+    reason = statement.group("dq") or statement.group("bq") or ""
+    return reason if _safety_reason_ok(reason) else None
+
+
+def _ts_js_safety_reason(source: str, test_id: str) -> str | None:
+    """The SAFETY reason of the one top-level ``test.skip``/``it.skip`` node
+    titled ``test_id``, read from the ``//`` block directly above it. Any
+    other node with the same title (plain, ``.only``, ``.todo``, nested)
+    refuses."""
+
+    if len(_ts_js_any_node_re(test_id).findall(source)) != 1:
+        return None
+    skips = list(_ts_js_skip_node_re(test_id).finditer(source))
+    if len(skips) != 1:
+        return None
+    return _safety_comment_reason_above(source, skips[0].start())
+
+
+def _lib0_safety_reason(source: str, attack_id: str) -> str | None:
+    """The SAFETY reason of the one lib0 export of ``attack_id`` whose first
+    statement is ``t.skip()``, ``t`` being the one ``lib0/testing`` import;
+    the ``//`` SAFETY block sits directly above that call or the export."""
+
+    from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+        lib0_attack_exports,
+    )
+
+    ((_aid, export, _name),) = lib0_attack_exports([attack_id])
+    if len(_LIB0_TESTING_IMPORT_RE.findall(source)) != 1:
+        return None
+    if re.search(r"\b(?:const|let|var|function|class)\s+t\b", source):
+        return None
+    matches = _lib0_export_matches(source, export)
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    if re.match(r"export\s+const\b", m.group(0)):
+        head = re.compile(
+            r"\s*(?:async\s+)?(?P<params>\w+|\([^()]*\))\s*=>\s*\{"
+        ).match(source, m.end())
+        if head is None:
+            return None
+        params = head.group("params")
+        brace = head.end() - 1
+    else:
+        close = _match_delim(source, m.end() - 1, "(", ")", "javascript")
+        if close == -1:
+            return None
+        params = source[m.end() - 1:close]
+        after = re.compile(r"\s*\{").match(source, close)
+        if after is None:
+            return None
+        brace = after.end() - 1
+    if re.search(r"\bt\b", params):
+        return None
+    first = _first_body_line(source, brace)
+    if first is None:
+        return None
+    if re.fullmatch(r"[ \t]*t\.skip\(\s*\)[ \t]*;?[ \t]*", first[1]) is None:
+        return None
+    reason = _safety_comment_reason_above(source, first[0])
+    if reason is None:
+        reason = _safety_comment_reason_above(source, m.start())
+    return reason
+
+
+def _safety_runner_line_ok(
+    line: str,
+    record_id: str,
+    *,
+    test_id: str,
+    attack_id: str,
+    language: str,
+    lib0: bool,
+    parser_kind: str | None,
+) -> bool:
+    """The record's line has the lane's skip/ignore shape."""
+
+    if language == "python":
+        # The exact observer's only shape: the node id. Decides nothing.
+        return line == record_id
+    if language == "rust":
+        from crucible.common.runners.lang.rust import (  # noqa: PLC0415
+            _LIBTEST_OBSERVATION_RE,
+        )
+
+        match = _LIBTEST_OBSERVATION_RE.fullmatch(line)
+        return bool(
+            match is not None
+            and match.group("status") is None
+            and match.group("id").rsplit("::", 1)[-1] == test_id
+            and match.group("ignore_reason") is not None
+            and _safety_reason_ok(match.group("ignore_reason"))
+        )
+    if language == "go":
+        event = json.loads(line)
+        return bool(
+            isinstance(event, dict)
+            and event.get("Action") == "skip"
+            and event.get("Test") == test_id
+        )
+    if lib0:
+        from crucible.products.deepswe.runners.deepswe_dev_verify import (  # noqa: PLC0415
+            lib0_attack_exports,
+        )
+
+        ((_aid, export, name),) = lib0_attack_exports([attack_id])
+        suffix = f": {name} ({export}, skipped)"
+        if not line.endswith(suffix):
+            return False
+        relative = line[: -len(suffix)]
+        record_file = record_id.rsplit("::", 1)[0]
+        return bool(
+            relative
+            and "\n" not in relative
+            and (record_file == relative or record_file.endswith("/" + relative))
+        )
+    if parser_kind in _JEST_LIKE_PARSER_KINDS:
+        record = json.loads(line)
+        return bool(
+            isinstance(record, dict)
+            and record.get("title") == test_id
+            and record.get("status") in {"pending", "skipped"}
+        )
+    if parser_kind == "mocha":
+        # Mocha's record has no status for any outcome. Decides nothing.
+        record = json.loads(line)
+        return bool(
+            isinstance(record, dict)
+            and record.get("title") == test_id
+            and "status" not in record
+        )
+    if parser_kind in _TAP_PARSER_KINDS:
+        from crucible.products.deepswe.runners.dev_verify_outcome import (  # noqa: PLC0415
+            _TAP_DIRECTIVE_RE,
+            _TAP_RESULT_RE,
+        )
+
+        result = _TAP_RESULT_RE.match(line)
+        if result is None or result.group("result").lower() != "ok":
+            return False
+        title = (result.group("title") or "").strip()
+        directive = _TAP_DIRECTIVE_RE.search(title)
+        return bool(
+            directive is not None
+            and directive.group("directive").upper() == "SKIP"
+            and title[: directive.start()].rstrip() == test_id
+        )
+    return False
+
+
+def _safety_exemption(
+    observation: object,
+    *,
+    attack_id: str,
+    language: str,
+    lib0: bool,
+    parser_kind: str | None,
+    cwd: Path,
+    test_files_rel: tuple[str, ...],
+    admitted_authority_records: tuple[dict[str, object], ...],
+) -> _SafetyExemption | None:
+    """Classify one attack's observation as admitted-not-observed, or not.
+
+    ``None`` keeps today's path; it is returned on any doubt and on any
+    read, decode or parse error."""
+
+    try:
+        return _safety_exemption_unchecked(
+            observation,
+            attack_id=attack_id,
+            language=language,
+            lib0=lib0,
+            parser_kind=parser_kind,
+            cwd=cwd,
+            test_files_rel=test_files_rel,
+            admitted_authority_records=admitted_authority_records,
+        )
+    except (OSError, UnicodeDecodeError, ValueError, SyntaxError, RecursionError):
+        return None
+
+
+def _safety_exemption_unchecked(
+    observation: object,
+    *,
+    attack_id: str,
+    language: str,
+    lib0: bool,
+    parser_kind: str | None,
+    cwd: Path,
+    test_files_rel: tuple[str, ...],
+    admitted_authority_records: tuple[dict[str, object], ...],
+) -> _SafetyExemption | None:
+    lang = (language or "").strip().lower()
+    if lang not in _SAFETY_EXEMPT_LANGUAGES or (lib0 and lang != "javascript"):
+        return None
+    if not isinstance(observation, dict):
+        return None
+    if observation.get("status") != "not_observed":
+        return None
+    evidence = observation.get("evidence")
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("source") != "runner_structured_observations"
+    ):
+        return None
+    records = evidence.get("records")
+    if not isinstance(records, list) or len(records) != 1:
+        return None
+    record = records[0]
+    if not isinstance(record, dict):
+        return None
+    record_id = record.get("id")
+    line = record.get("line")
+    if (
+        record.get("status") != "not_observed"
+        or record.get("language") != lang
+        or not isinstance(record_id, str)
+        or not isinstance(line, str)
+    ):
+        return None
+    test_id = canonical_attack_test_id(attack_id, lang)
+    if record_id.rsplit("::", 1)[-1] != test_id:
+        return None
+    if not _safety_runner_line_ok(
+        line, record_id,
+        test_id=test_id, attack_id=attack_id, language=lang,
+        lib0=lib0, parser_kind=parser_kind,
+    ):
+        return None
+    bound = _bound_requirements(attack_id, admitted_authority_records)
+    if not bound:
+        return None
+    record_file = record.get("test_file")
+    if record_file is not None and (
+        lang != "rust"
+        or not isinstance(record_file, str)
+        or record_file not in test_files_rel
+    ):
+        return None
+    found: list[tuple[str, str]] = []
+    for rel in dict.fromkeys(test_files_rel):
+        path = Path(cwd) / rel
+        if not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8")
+        count = _canonical_node_count(
+            source, attack_id, language=lang, lib0=lib0,
+        )
+        if count < 0 or count > 1:
+            return None
+        if count == 1:
+            found.append((rel, source))
+    if len(found) != 1:
+        return None
+    rel, source = found[0]
+    if record_file is not None and rel != record_file:
+        return None
+    reason: str | None
+    if lang == "python":
+        reason = _python_safety_reason(source, test_id)
+    elif lang == "rust":
+        reason = _rust_safety_reason(source, test_id)
+    elif lang == "go":
+        reason = _go_safety_reason(source, test_id)
+    elif lib0:
+        reason = _lib0_safety_reason(source, attack_id)
+    else:
+        reason = _ts_js_safety_reason(source, test_id)
+    if reason is None:
+        return None
+    return _SafetyExemption(
+        attack_id=attack_id,
+        test_id=test_id,
+        lane="lib0" if lib0 else lang,
+        test_file=rel,
+        runner_line=_capped_untrusted_text(line),
+        reason_text=_capped_untrusted_text(reason),
+        bound_requirements=bound,
+    )
+
+
 def _pre_fix_authoring_blockers(
     observations: tuple[dict[str, object], ...],
     *,
@@ -9083,10 +10023,19 @@ def _enforce_observation_gate(
     verdict: Verdict,
     ledger: tuple[dict[str, object], ...],
     required_attack_ids: frozenset[str] | None = None,
+    exempt_attack_ids: frozenset[str] = frozenset(),
 ) -> Verdict:
-    """Prevent a Judge pass without successful post-fix observations."""
+    """Prevent a Judge pass without successful post-fix observations.
 
-    blockers = _post_fix_blockers(ledger, required_attack_ids)
+    ``exempt_attack_ids`` names admitted attacks the lane skipped with a
+    typed SAFETY reason in both phases; only those rows leave the blocker
+    set. A ``failed`` row still forces ``revise`` and every other blocker
+    still forces ``inconclusive``. The default keeps the gate unchanged."""
+
+    blockers = tuple(
+        row for row in _post_fix_blockers(ledger, required_attack_ids)
+        if row.get("attack_id") not in exempt_attack_ids
+    )
     if verdict.decision != "pass" or not blockers:
         return verdict
     observed_failures = tuple(
@@ -9497,6 +10446,29 @@ def _main(
             )
             if multi else ()
         )
+
+        def _round_safety_exemption(
+            observation: object,
+            attack_id: str,
+            admission_records: tuple[dict[str, object], ...],
+        ) -> _SafetyExemption | None:
+            """Classify one phase of one admitted attack against the
+            round's generated files (``None``: today's path)."""
+
+            parser_kind = (
+                deepswe_metadata.get(DEEPSWE_CLEAN_PARSER_KIND_KEY)
+                if isinstance(deepswe_metadata, dict) else None
+            )
+            return _safety_exemption(
+                observation,
+                attack_id=attack_id,
+                language=breach_language,
+                lib0=_lib0_breach(breach_language, deepswe_metadata),
+                parser_kind=parser_kind if isinstance(parser_kind, str) else None,
+                cwd=Path(cwd),
+                test_files_rel=test_files_rel,
+                admitted_authority_records=admission_records,
+            )
 
         def _no_generated_test_file() -> bool:
             """Whether no generated breach test file exists yet."""
@@ -10990,6 +11962,9 @@ def _main(
         spent_usd = 0.0
         final_status = "incomplete"
         final_finding: Finding | None = None
+        # The round whose Judge pass set ``proceed``; typed admitted-not-
+        # observed records and their strip come from its ledger alone.
+        accepting_round: _RoundState | None = None
 
         benchmark_extra_params = (
             {"swebench_metadata": swebench_metadata}
@@ -12285,6 +13260,51 @@ def _main(
             pre_fix_all_passed = bool(pre_fix_statuses) and all(
                 status == "passed" for status in pre_fix_statuses
             )
+            # No admitted attack failed: each passed, or the lane skipped it
+            # with a typed SAFETY reason. Nothing failed that a Defender
+            # could be measured against, so the deterministic no-change
+            # Defender is taken. Any ``failed``, ``runner_error`` or other
+            # ``not_observed`` row keeps the Defender model. Each pre-fix
+            # ``not_observed`` row is classified here, once; the ledger's
+            # pre-fix classification must later equal this one.
+            state.pre_fix_safety_exemptions = {}
+            for row in pre_observations:
+                observation = row.get("observation")
+                if (
+                    not isinstance(observation, dict)
+                    or observation.get("status") != "not_observed"
+                ):
+                    continue
+                row_id = str(row.get("attack_id"))
+                exemption = _round_safety_exemption(
+                    observation, row_id, admitted_authority_records,
+                )
+                if exemption is not None:
+                    state.pre_fix_safety_exemptions[row_id] = exemption
+            pre_fix_exempt_ids: list[str] = []
+            if (
+                not pre_fix_all_passed
+                and pre_fix_statuses
+                and all(
+                    status in ("passed", "not_observed")
+                    for status in pre_fix_statuses
+                )
+            ):
+                for row in pre_observations:
+                    observation = row.get("observation")
+                    if (
+                        isinstance(observation, dict)
+                        and observation.get("status") == "passed"
+                    ):
+                        continue
+                    exemption = state.pre_fix_safety_exemptions.get(
+                        str(row.get("attack_id"))
+                    )
+                    if exemption is None:
+                        pre_fix_exempt_ids = []
+                        break
+                    pre_fix_exempt_ids.append(exemption.attack_id)
+            pre_fix_no_failure_typed = bool(pre_fix_exempt_ids)
 
             defender_directive = ImplementationDirective(
                 slice_id=f"breach_defender_r{r}",
@@ -12323,21 +13343,34 @@ def _main(
                 round_state.defender_impl = terminal_impl
 
             defender_completion_disposition: ImplementerCompletionDisposition
-            if pre_fix_all_passed:
+            if pre_fix_all_passed or pre_fix_no_failure_typed:
+                no_change_reason = (
+                    "all_admitted_attacks_passed_pre_fix"
+                    if pre_fix_all_passed
+                    else "no_admitted_attack_failed_pre_fix"
+                )
+                no_change_record: dict[str, object] = {
+                    "schema_version": (
+                        "crucible.breach.defender-not-required.v1"
+                    ),
+                    "reason": no_change_reason,
+                    "round": r,
+                    "attack_ids": [
+                        finding.id for finding in state.admitted_findings
+                    ],
+                    "pre_fix_classification": (
+                        state.pre_fix_classification
+                    ),
+                }
+                if pre_fix_no_failure_typed:
+                    no_change_record["admitted_not_observed_attack_ids"] = (
+                        sorted(pre_fix_exempt_ids)
+                    )
+                    no_change_record["tier_id"] = (
+                        authority.tier_id if authority is not None else None
+                    )
                 no_change_payload = json.dumps(
-                    {
-                        "schema_version": (
-                            "crucible.breach.defender-not-required.v1"
-                        ),
-                        "reason": "all_admitted_attacks_passed_pre_fix",
-                        "round": r,
-                        "attack_ids": [
-                            finding.id for finding in state.admitted_findings
-                        ],
-                        "pre_fix_classification": (
-                            state.pre_fix_classification
-                        ),
-                    },
+                    no_change_record,
                     ensure_ascii=True,
                     sort_keys=True,
                     separators=(",", ":"),
@@ -12363,6 +13396,10 @@ def _main(
                     files_modified=(),
                     classification=(
                         _BREACH_DEFENDER_NOT_REQUIRED_CLASSIFICATION
+                        if pre_fix_all_passed
+                        else (
+                            _BREACH_DEFENDER_NOT_REQUIRED_UNOBSERVED_CLASSIFICATION
+                        )
                     ),
                     execution=exec_ctx_now(
                         "breach_defender_not_required",
@@ -12387,19 +13424,32 @@ def _main(
                     IMPLEMENTER_COMPLETION_CLEAR
                 )
                 defender_accounting_debt = False
-                handle.write_event({
+                no_change_event: dict[str, object] = {
                     "round": r,
                     "status": "defender_not_required",
-                    "reason": "all_admitted_attacks_passed_pre_fix",
+                    "reason": no_change_reason,
                     "attack_ids": [
                         finding.id for finding in state.admitted_findings
                     ],
-                })
-                logger.info(
-                    "breach round %d: every admitted attack passed pre-fix; "
-                    "recording a deterministic no-change Defender outcome",
-                    r,
-                )
+                }
+                if pre_fix_no_failure_typed:
+                    no_change_event["admitted_not_observed_attack_ids"] = (
+                        sorted(pre_fix_exempt_ids)
+                    )
+                handle.write_event(no_change_event)
+                if pre_fix_all_passed:
+                    logger.info(
+                        "breach round %d: every admitted attack passed pre-fix; "
+                        "recording a deterministic no-change Defender outcome",
+                        r,
+                    )
+                else:
+                    logger.info(
+                        "breach round %d: no admitted attack failed pre-fix "
+                        "(%d skipped with a SAFETY reason); recording a "
+                        "deterministic no-change Defender outcome",
+                        r, len(pre_fix_exempt_ids),
+                    )
             else:
                 if costs.remaining() == 0.0:
                     final_status = "budget_exhausted"
@@ -13298,6 +14348,60 @@ def _main(
                 outcome,
                 language=breach_language,
             )
+            # An admitted attack the lane skipped with a typed SAFETY reason
+            # in both phases is marked on its own ledger row (the Judge sees
+            # it as typed, untested evidence) and leaves the observation
+            # gate's blocker set. Every other row stays the same object.
+            state.safety_exemptions = {}
+            for ledger_row in state.attack_ledger:
+                post_row = ledger_row.get("post_fix")
+                if (
+                    not isinstance(post_row, dict)
+                    or post_row.get("status") != "not_observed"
+                ):
+                    continue
+                row_attack_id = str(ledger_row.get("attack_id"))
+                pre_exemption = _round_safety_exemption(
+                    ledger_row.get("pre_fix"),
+                    row_attack_id,
+                    admitted_authority_records,
+                )
+                # The pre-fix phase must classify now exactly as it did at
+                # dispatch time; any difference is doubt, so not exempt.
+                if (
+                    pre_exemption is not None
+                    and pre_exemption
+                    != state.pre_fix_safety_exemptions.get(row_attack_id)
+                ):
+                    pre_exemption = None
+                post_exemption = (
+                    _round_safety_exemption(
+                        post_row,
+                        row_attack_id,
+                        admitted_authority_records,
+                    )
+                    if pre_exemption is not None else None
+                )
+                if pre_exemption is not None and post_exemption is not None:
+                    state.safety_exemptions[row_attack_id] = (
+                        pre_exemption, post_exemption,
+                    )
+            if state.safety_exemptions:
+                state.attack_ledger = tuple(
+                    {
+                        **ledger_row,
+                        "admitted_not_observed": {
+                            "reason_kind": "safety_skip",
+                            "lane": state.safety_exemptions[
+                                str(ledger_row.get("attack_id"))
+                            ][1].lane,
+                        },
+                    }
+                    if str(ledger_row.get("attack_id"))
+                    in state.safety_exemptions
+                    else ledger_row
+                    for ledger_row in state.attack_ledger
+                )
             judge_render = _build_judge_evidence(
                 breaker_findings=state.admitted_findings,
                 defender_classification=state.defender_classification,
@@ -13419,6 +14523,7 @@ def _main(
                 frozenset(
                     finding.id for finding in state.admitted_findings
                 ),
+                exempt_attack_ids=frozenset(state.safety_exemptions),
             )
             spec, _ = persist_and_attach(
                 corpus,
@@ -13478,6 +14583,7 @@ def _main(
                 break
             if judge_verdict.decision == "pass":
                 final_status = "proceed"
+                accepting_round = state
                 break
             if judge_verdict.decision == "inconclusive":
                 final_status = (
@@ -13621,6 +14727,8 @@ def _main(
                 final_status = "inconclusive_workspace_mismatch"
         accepted = final_status in {"no_attacks", "proceed"}
         stripped_count = 0
+        admitted_not_observed: list[dict[str, object]] = []
+        exempt_stripped_count = 0
         if not accepted:
             if not _after_provider_quiescence(transaction.restore):
                 raise RuntimeError(
@@ -13659,6 +14767,63 @@ def _main(
                         file_stripped, strip_file, breach_language,
                     )
                 stripped_count += file_stripped
+            # Admitted, not observed: records come from the accepting round's
+            # ledger alone (the round whose Judge pass set ``proceed``). An
+            # exempt row of an earlier round gets no record and no strip.
+            # Every exempt node still present after the dismissed strip is
+            # stripped; then no exempt node may remain, or the breach
+            # restores once and the final shipping gate does not run.
+            if final_status == "proceed" and accepting_round is not None:
+                for exempt_id in sorted(accepting_round.safety_exemptions):
+                    exempt_pre, exempt_post = (
+                        accepting_round.safety_exemptions[exempt_id]
+                    )
+                    admitted_not_observed.append(
+                        _admitted_not_observed_record(
+                            exempt_pre,
+                            exempt_post,
+                            tier_id=(
+                                authority.tier_id
+                                if authority is not None else None
+                            ),
+                            round_index=accepting_round.round_index,
+                        )
+                    )
+            if admitted_not_observed:
+                try:
+                    exempt_stripped_count = _strip_admitted_not_observed(
+                        {
+                            str(record["attack_id"]): str(record["test_file"])
+                            for record in admitted_not_observed
+                        },
+                        dict(zip(test_files_rel, test_files, strict=True)),
+                        language=breach_language,
+                        container_id=deepswe_container_id,
+                        lib0=_lib0_breach(breach_language, deepswe_metadata),
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed below
+                    logger.error(
+                        "breach: admitted-not-observed strip failed: %s", exc,
+                    )
+                    final_status = "inconclusive_post_strip_verify"
+                    accepted = False
+                    admitted_not_observed = []
+                    if transaction.active and not _after_provider_quiescence(
+                        transaction.restore
+                    ):
+                        raise RuntimeError(
+                            "breach admitted-not-observed strip rollback "
+                            "failed; journal retained"
+                        ) from exc
+                else:
+                    for record in admitted_not_observed:
+                        record["stripped"] = True
+                    logger.info(
+                        "breach: stripped %d admitted, not observed test(s) "
+                        "(%d record(s))",
+                        exempt_stripped_count, len(admitted_not_observed),
+                    )
+        if accepted:
             settlement_bv_kwargs = {}
             if authority_verification_directives:
                 settlement_bv_kwargs["verification_directives"] = (
@@ -13921,6 +15086,27 @@ def _main(
                 "category": final_finding.category,
                 "suggested_action": final_finding.suggested_action,
             }
+        # Written only when an accepted result carries admitted, not observed
+        # records; a fully observed run has none of these keys.
+        if accepted and admitted_not_observed and accepting_round is not None:
+            summary["admitted_not_observed"] = admitted_not_observed
+            summary["admitted_not_observed_count"] = len(admitted_not_observed)
+            summary["adversarial_observation"] = "partially_observed"
+            summary["stripped_admitted_not_observed_tests"] = (
+                exempt_stripped_count
+            )
+            if {
+                finding.id for finding in accepting_round.admitted_findings
+            } <= set(accepting_round.safety_exemptions):
+                summary["all_admitted_not_observed"] = True
+            handle.write_event({
+                "status": "admitted_not_observed",
+                "attack_ids": [
+                    str(record["attack_id"])
+                    for record in admitted_not_observed
+                ],
+                "count": len(admitted_not_observed),
+            })
         handle.write_summary(summary)
         handle.finalize_elapsed(_build_runresult(final_status, spent_usd, rounds))
         logger.info(
