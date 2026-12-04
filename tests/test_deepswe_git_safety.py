@@ -94,12 +94,98 @@ def test_hermetic_container_path_drops_candidate_writable_entries():
         "/solution/bin:/tmp/crucible-rust-immutable/cargo-bin:"
         "/tmp/crucible-cargo-home/bin:/opt/tool/bin:/root/.cargo/bin:/usr/bin:/bin:"
         "/app/../app/other",
-    ))
+    ), runtime_uid=0)
 
     assert env["PATH"] == (
         "/tmp/crucible-rust-immutable/cargo-bin:/opt/tool/bin:"
         "/root/.cargo/bin:/usr/bin:/bin"
     )
+
+
+_IMAGE_PATH = (
+    "PATH=/root/.cargo/bin:/root/.local/bin:/root:/root/../usr/sbin:"
+    "/rootless/bin:/tmp/crucible-rust-immutable/cargo-bin:"
+    "/tmp/crucible-go-immutable/bin:/opt/tool/bin:/usr/bin:/bin"
+)
+
+
+def test_hermetic_environment_fits_a_non_root_runtime_uid():
+    env = git_safety.hermetic_container_git_environment(
+        (_IMAGE_PATH, "LANG=C.UTF-8"), runtime_uid=1234,
+    )
+
+    # Entries in or through root's home are dropped (resolving ``/root/..``
+    # searches it too); a lookalike prefix and the staged tool folders are
+    # kept in order.
+    assert env["PATH"] == (
+        "/rootless/bin:/tmp/crucible-rust-immutable/cargo-bin:"
+        "/tmp/crucible-go-immutable/bin:/opt/tool/bin:/usr/bin:/bin"
+    )
+    assert env["USER"] == git_safety.CONTAINER_USER_NAME
+    assert env["LOGNAME"] == git_safety.CONTAINER_USER_NAME
+    assert env["HOME"] == "/tmp/home"
+    assert env["LANG"] == "C.UTF-8"
+
+
+def test_hermetic_environment_replaces_an_image_user_name_for_non_root():
+    env = git_safety.hermetic_container_git_environment(
+        ("PATH=/usr/bin:/bin", "USER=root", "LOGNAME=root"), runtime_uid=1234,
+    )
+
+    assert env["USER"] == env["LOGNAME"] == git_safety.CONTAINER_USER_NAME
+
+
+def test_hermetic_environment_is_unchanged_for_a_root_runtime():
+    env = git_safety.hermetic_container_git_environment(
+        (_IMAGE_PATH, "LANG=C.UTF-8"), runtime_uid=0,
+    )
+
+    assert env == {
+        "PATH": (
+            "/root/.cargo/bin:/root/.local/bin:/root:/usr/sbin:"
+            "/rootless/bin:/tmp/crucible-rust-immutable/cargo-bin:"
+            "/tmp/crucible-go-immutable/bin:/opt/tool/bin:/usr/bin:/bin"
+        ),
+        "LANG": "C.UTF-8",
+        "HOME": "/tmp/home",
+    }
+
+
+def test_hermetic_environment_defaults_to_this_process_uid(monkeypatch):
+    monkeypatch.setattr(git_safety.os, "getuid", lambda: 1234)
+    env = git_safety.hermetic_container_git_environment((_IMAGE_PATH,))
+    assert env["USER"] == git_safety.CONTAINER_USER_NAME
+    assert "/root/.cargo/bin" not in env["PATH"].split(":")
+
+    monkeypatch.setattr(git_safety.os, "getuid", lambda: 0)
+    env = git_safety.hermetic_container_git_environment((_IMAGE_PATH,))
+    assert "USER" not in env
+    assert "/root/.cargo/bin" in env["PATH"].split(":")
+
+
+def test_runtime_user_path_keeps_every_other_entry_in_place():
+    value = (
+        "/app/node_modules/.bin:/root/.bun/bin://root/x:/./root:"
+        "relative::/usr/bin"
+    )
+
+    # Unlike the hermetic filter, the runtime filter drops only what the
+    # uid cannot search; the image's own workspace entries stay.
+    assert git_safety.runtime_user_path(value, runtime_uid=1234) == (
+        "/app/node_modules/.bin:relative::/usr/bin"
+    )
+    assert git_safety.runtime_user_path(value, runtime_uid=0) == value
+    assert git_safety.runtime_user_path(
+        "/root/.cargo/bin:/root/.local/bin", runtime_uid=1234,
+    ) == "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def test_runtime_user_environment_names_only_a_non_root_uid():
+    assert git_safety.runtime_user_environment(runtime_uid=1234) == {
+        "USER": git_safety.CONTAINER_USER_NAME,
+        "LOGNAME": git_safety.CONTAINER_USER_NAME,
+    }
+    assert git_safety.runtime_user_environment(runtime_uid=0) == {}
 
 
 def test_hermetic_container_path_keeps_the_staged_go_bin_only():

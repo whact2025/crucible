@@ -59,6 +59,7 @@ live under :mod:`crucible.common`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -86,6 +87,8 @@ from crucible.products.deepswe.git_safety import (
     hermetic_container_git_exec_prefix,
     hermetic_container_git_shell_function,
     inspect_docker_container_environment,
+    runtime_user_environment,
+    runtime_user_path,
     sanitize_copied_git_metadata,
     sanitized_git_env,
 )
@@ -427,6 +430,75 @@ def _image_has_go_module_cache(
             f"({answer[-200:]!r}) for {immutable_image}"
         )
     return answer == "present"
+
+
+def _image_path(immutable_image: str) -> str | None:
+    """Read the image's configured PATH without creating a container.
+
+    ``None`` when the image sets no PATH (Docker then supplies its default).
+    """
+
+    result = _run_docker(
+        [
+            "image", "inspect", "--format", "{{json .Config.Env}}",
+            immutable_image,
+        ],
+        step_name="image_environment",
+        timeout=60,
+    )
+    try:
+        payload = json.loads(result.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise InstanceContainerSetupError(
+            "deepswe_container: image environment inspect returned invalid "
+            f"JSON for {immutable_image}"
+        ) from exc
+    if payload is None:
+        return None
+    if not isinstance(payload, list) or not all(
+        isinstance(entry, str) and "=" in entry for entry in payload
+    ):
+        raise InstanceContainerSetupError(
+            "deepswe_container: image environment inspect returned an "
+            f"invalid shape for {immutable_image}"
+        )
+    path: str | None = None
+    for entry in payload:
+        key, value = entry.split("=", 1)
+        if key == "PATH":
+            path = value
+    return path
+
+
+def _runtime_user_environment_args(
+    immutable_image: str,
+    *,
+    runtime_uid: int,
+    path_staged: bool,
+) -> list[str]:
+    """``docker run --env`` arguments that fit the image to the runtime uid.
+
+    Every contained command, gates included, inherits the container's
+    environment, so the user name and the searchable PATH are fixed here;
+    hidden grading derives its environment from the same container.  A root
+    runtime gets none, and the image is not read.  A Rust or Go container
+    already replaces PATH with its staged one (``path_staged``).
+    """
+
+    environment = runtime_user_environment(runtime_uid=runtime_uid)
+    if not environment:
+        return []
+    if not path_staged:
+        image_path = _image_path(immutable_image)
+        if image_path is not None:
+            searchable = runtime_user_path(image_path, runtime_uid=runtime_uid)
+            if searchable != image_path:
+                environment["PATH"] = searchable
+    return [
+        argument
+        for key, value in environment.items()
+        for argument in ("--env", f"{key}={value}")
+    ]
 
 
 def _bootstrap_go_module_cache(
@@ -1425,6 +1497,11 @@ def setup_instance_container(
     )
     if stage_go_module_cache:
         run_args.extend(go_environment_args())
+    run_args.extend(_runtime_user_environment_args(
+        immutable_image,
+        runtime_uid=os.getuid(),
+        path_staged=rust_toolchain is not None or stage_go_module_cache,
+    ))
     if host_logs_dir is not None:
         run_args.extend(["-v", f"{host_logs_dir}:/logs:rw"])
     if host_workspace is not None:
