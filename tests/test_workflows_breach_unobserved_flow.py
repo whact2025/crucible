@@ -233,9 +233,19 @@ def _run(corpus, diff, authority_args, *, rounds: int = 1) -> int:
 
 
 def _defender_calls(scripted) -> list:
+    # The typed block-reason call quotes the Defender's directive, header
+    # included; it is not a Defender call.
     return [
         call for call in scripted.calls
         if "# BREACH DEFENDER — production fix" in call.user
+        and "defender_terminal_report" not in call.user
+    ]
+
+
+def _reason_calls(scripted) -> list:
+    return [
+        call for call in scripted.calls
+        if "defender_terminal_report" in call.user
     ]
 
 
@@ -506,9 +516,16 @@ def test_failed_unfixable_attack_beside_safety_skip_halts_as_today(
     tmp_path: Path, monkeypatch,
 ):
     """(g) A failed attack the Defender cannot fix ends the breach
-    ``incomplete`` before the post-fix gate and the Judge; no record."""
+    ``incomplete`` before the post-fix gate and the Judge; no record.
+
+    The BLOCKED Defender changed nothing, so its typed block reason is asked
+    once and recorded for the failed attack only; the halt is unchanged."""
 
     from .test_workflows_breach import _blocked_implementation_result
+    from .test_workflows_breach_block_reason import (
+        _reason_finding,
+        _reason_response,
+    )
 
     corpus, diff, authority_args, scripted, calls = _setup(
         tmp_path, monkeypatch,
@@ -516,6 +533,13 @@ def test_failed_unfixable_attack_beside_safety_skip_halts_as_today(
             *_admission("race_a", "race_b"),
             _implementation_response(),
             _implementation_response(),
+            _reason_response([
+                _reason_finding(
+                    "race_a",
+                    "cannot_fix",
+                    excerpt="concrete dependency is unavailable",
+                ),
+            ]),
         ],
         writes=[{PY_FILE: _python_source()}],
         gates=[
@@ -530,7 +554,10 @@ def test_failed_unfixable_attack_beside_safety_skip_halts_as_today(
     original_invoke = scripted.invoke
 
     def _blocked_defender(invocation):
-        if "# BREACH DEFENDER — production fix" not in invocation.user:
+        if (
+            "# BREACH DEFENDER — production fix" not in invocation.user
+            or "defender_terminal_report" in invocation.user
+        ):
             return original_invoke(invocation)
         scripted.calls.append(invocation)
         scripted._responses.pop(0)
@@ -548,6 +575,10 @@ def test_failed_unfixable_attack_beside_safety_skip_halts_as_today(
     assert _keys_anywhere(summary) == set()
     assert not [e for e in events if e.get("status") == "defender_not_required"]
     assert not (tmp_path / PY_FILE).exists()
+    assert len(_reason_calls(scripted)) == 1
+    reason = summary["rounds"][0]["defender_block_reason"]
+    assert [row["attack_id"] for row in reason["attack_reasons"]] == ["race_a"]
+    assert reason["attack_reasons"][0]["reason_kind"] == "cannot_fix"
 
 
 def test_failed_attack_beside_safety_skip_dispatches_the_defender(

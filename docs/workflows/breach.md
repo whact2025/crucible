@@ -25,6 +25,26 @@ failing test ids the gate runner parsed (bounded as for Tier's build-feedback
 retries) under `failing_tests`, ahead of the runner records. The Judge's
 evidence does not change.
 
+A Defender that ends with the terminal `BLOCKED` report, made no change (its
+own call observed an empty diff: no file it wrote, no scope escape, no
+authority-scope rejection, no transport failure) and faced at least one admitted attack whose pre-fix result is
+`failed` is asked once, in a separate typed call on its own route as a text
+session without tools (rubric `breach_defender_block_reason`), whether it
+could not fix each failed attack (`cannot_fix`) or disputes it
+(`disputes_attack`). The call is shown only the Defender's exact directive,
+its own final report and the failed attack ids. A dispute counts only with an
+exact excerpt of the report; every other answer, a transport failure, a
+missing backend, a spent budget or an input above the review chunk size is
+recorded as `cannot_fix`. The record is kept on the round
+(`defender_block_reason`, present only when the call was made) and on the
+persisted Defender record under the artifact key
+`breach_defender_block_reason`; its cost is booked to the Defender's role.
+The record is not read for control: the round still ends `incomplete` with no
+Judge call, or `incomplete_accounting` when the call's own usage is
+incomplete. Adding the rubric changes the rubric-set fingerprint and the
+manifest digest of every run's provenance, so a checkpoint taken before it
+does not resume under it.
+
 ### Admitted, not observed
 
 This reverses, for one case only, the rule that every admitted attack needs
