@@ -464,7 +464,13 @@ def test_tier_bench_mode_uses_frozen_spec_argv_without_test_args(
     cargo = bin_dir / "cargo"
     cargo.write_text(
         "#!/bin/sh\n"
-        "printf '%s\\n' \"$*\" >> \"$CARGO_ARGV_LOG\"\n",
+        "printf '%s\\n' \"$*\" >> \"$CARGO_ARGV_LOG\"\n"
+        "if [ \"$1\" = bench ]; then\n"
+        "  printf '%s\\n' "
+        "'{\"reason\":\"compiler-artifact\",\"profile\":{\"test\":true},"
+        "\"executable\":\"target/release/deps/runtime_update\"}' "
+        "'{\"reason\":\"build-finished\",\"success\":true}'\n"
+        "fi\n",
         encoding="utf-8",
     )
     cargo.chmod(0o755)
@@ -484,7 +490,7 @@ def test_tier_bench_mode_uses_frozen_spec_argv_without_test_args(
     assert argv_log.read_text(encoding="utf-8").splitlines() == [
         "build -p fabric-render-ovrtx --features ovrtx",
         "bench -p fabric-render-ovrtx --features ovrtx "
-        "--bench runtime_update",
+        "--bench runtime_update --message-format=json-render-diagnostics",
     ]
 
 
