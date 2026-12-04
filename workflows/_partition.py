@@ -395,7 +395,7 @@ def _manifest_dependency_implementations(
     corpus: "Corpus",
     spec: "Spec",
     tier: "Tier",
-    gate: str,
+    gate: str | None,
 ) -> tuple[tuple[str, Implementation], ...] | None:
     """Return the producer's canonical dependency closure, or fail closed."""
 
@@ -567,7 +567,7 @@ def partition_for_required_verification(
     tier: "Tier",
     *,
     spec: "Spec | None" = None,
-    gate: str = "verify",
+    gate: str | None = None,
     tool_authority_digests: Mapping[str, str | None] | None = None,
 ) -> VerificationResumePartition:
     """Partition resume work without turning a waived gate into a pass.
@@ -713,11 +713,15 @@ def partition_for_required_verification(
     verified_retained: dict[str, Implementation] = {}
     verification_pending: dict[str, Implementation] = {}
     runners = current_spec.project_context.runners or {}
-    if gate not in {"verify", "dev_verify"}:
-        raise ValueError(f"unknown verification gate {gate!r}")
-    has_verify_runner = (
-        runners.get("verify") or runners.get("test") if gate == "verify" else runners.get("dev_verify")
-    )
+    # A live Tier/Handoff supplies its effective gate. Historical readers
+    # compare manifests to their own recorded gate and do not invent a host
+    # verification obligation for a container run.
+    gate_roles = {
+        "verify": ("verify", "test"),
+        "dev_verify": ("dev_verify",),
+        None: ("verify", "test", "dev_verify"),
+    }
+    has_verify_runner = any(runners.get(role) for role in gate_roles[gate])
     for slice_ in tier.slices:
         implementation = retained.get(slice_.id)
         if implementation is None:

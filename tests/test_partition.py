@@ -137,6 +137,7 @@ def _tier_manifest_fixture(
     tmp_path: Path,
     *,
     disposition: str = "passed",
+    gate: str = "verify",
     handoff_obligation: bool = False,
     scoped_obligation: bool = False,
 ) -> tuple[Corpus, Spec, Tier, Implementation, Implementation, str]:
@@ -165,7 +166,7 @@ def _tier_manifest_fixture(
             base_commit="base",
             branch="main",
             submodule_path=None,
-            runners={},
+            runners={"dev_verify":"tests.fake_dev"} if gate == "dev_verify" else {},
         ),
         execution=None,
         intent="Prove atomic Tier verification resume authority.",
@@ -198,6 +199,10 @@ def _tier_manifest_fixture(
             ),
             verify=None,
         )
+        if gate == "dev_verify":
+            outcome = replace(outcome, build=None, dev_verify=replace(
+                outcome.build, role="dev_verify", runner="tests.fake_dev",
+            ))
         skipped_by_policy = False
     elif disposition == "unavailable":
         outcome = BuildVerifyOutcome(
@@ -228,6 +233,7 @@ def _tier_manifest_fixture(
         skipped_by_policy=skipped_by_policy,
         build_timeout_s=30.0,
         verify_timeout_s=30.0,
+        gate=gate,
         name_hint="a_tier_evidence",
     )
 
@@ -308,7 +314,7 @@ def _tier_manifest_fixture(
         candidate_diff_ref=candidate_ref,
         base_commit="base",
         files_modified=candidate_files,
-        gate="verify",
+        gate=gate,
         obligation_slice_ids=("a",),
         current_implementations=(a, b),
         dependency_implementations=(),
@@ -647,6 +653,18 @@ def test_legacy_writable_test_requirement_uses_its_gate(runners, gate, needs_rep
     assert set(partition.verification_pending) == ({"requested"} if needs_replay else set())
     assert set(partition.verified_retained) == ({"optional"} if needs_replay else {"requested","optional"})
     assert not partition.implementation_pending
+
+
+def test_historical_container_evidence_and_active_gate_obligations(tmp_path):
+    from crucible.workflows._partition import partition_for_required_verification
+
+    corpus, _, tier, *_ = _tier_manifest_fixture(tmp_path, gate="dev_verify")
+    for gate in (None, "dev_verify"):
+        view = partition_for_required_verification(corpus, tier, gate=gate)
+        assert view.tier_manifest_verified
+        assert not view.verification_pending
+    host = partition_for_required_verification(corpus, tier, gate="verify")
+    assert not host.tier_manifest_verified and set(host.verification_pending) == {"a"}
 
 
 def test_tier_manifest_authoritatively_promotes_handoff_pending_slice(
