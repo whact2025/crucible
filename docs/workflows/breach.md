@@ -25,6 +25,71 @@ failing test ids the gate runner parsed (bounded as for Tier's build-feedback
 retries) under `failing_tests`, ahead of the runner records. The Judge's
 evidence does not change.
 
+### Admitted, not observed
+
+This reverses, for one case only, the rule that every admitted attack needs
+a named, passing post-fix observation before a round can be accepted (which
+also halted a last tier on an attack the lane could not run). The case: the
+lane skipped the attack's test with a typed `SAFETY:` reason, before and after
+the fix. Code decides it per lane and returns today's path on any doubt: the
+runner's exact observer recorded one `not_observed` record for the canonical
+test id in each phase, its line has the lane's skip or ignore shape, the
+canonical node occurs exactly once in exactly one generated file and carries
+the lane's unconditional skip form with a reason starting `SAFETY:`, and the
+admission bound the attack to at least one requirement. In the python lane
+the runner line is the node id and in the mocha lane it is the reporter's
+record; both have one shape for a passed, a failed and a skipped test, so
+there the exemption rests on the runner's `not_observed` status and the node
+form alone. Code checks the form of the reason, never that it is true, and
+cannot tell a safety-rule reason from a runtime limitation; the text is kept
+verbatim (capped) as untrusted. Expected-failure marks, a skip without the
+reason, a conditional or aliased skip, a line that is not the lane's skip
+line, a runner error, a missing node and a node found more than once all keep
+today's path.
+
+- When no admitted attack failed before the fix (each passed or is such a
+  row), no Defender model is dispatched: the deterministic no-change Defender
+  is recorded with reason `no_admitted_attack_failed_pre_fix` and
+  classification `success_pre_fix_no_attack_failed`. Any `failed`,
+  `runner_error` or other `not_observed` row dispatches the Defender as
+  before; an attack that failed and cannot be fixed still ends the breach and
+  halts the tier, in the last tier too.
+- The row carries an `admitted_not_observed` marker in the Judge's ledger. The
+  Judge still runs and must pass. The observation gate drops only marked rows
+  from its blockers: a `failed` row still forces `revise`, every other
+  missing observation still forces `inconclusive`.
+- Only an accepted result is settled this way, and only from the round whose
+  Judge pass accepted it; a marked row of an earlier round gets no record.
+  Settlement records each marked row as a typed
+  `crucible.breach.admitted-not-observed.v1` record (attack, tier, bound
+  requirements, reason kind `safety_skip`, reason text, lane, file, runner
+  lines), runs the dismissed strip, then strips every marked node still
+  present, then checks that none is left. A failed strip or check restores
+  the workspace once and ends `inconclusive_post_strip_verify` without
+  running the final shipping gate, which is otherwise unchanged and still
+  must pass.
+- The strip removes the node, not what only it used: python re-renders the
+  module (imports stay); rust removes the `fn` with its attributes (an unused
+  import is a warning); go removes the `func` only, so an import used only by
+  the stripped body no longer compiles and the final shipping gate refuses
+  (restored); JavaScript and TypeScript remove the `.skip` call and its
+  `// SAFETY:` comment block (a type check that rejects unused locals refuses
+  the same way); lib0 removes the export and its comment block. A generated
+  file left with no test can fail the final shipping gate the same way.
+- The summary adds `admitted_not_observed` (the records),
+  `admitted_not_observed_count`, `adversarial_observation:
+  "partially_observed"`, `stripped_admitted_not_observed_tests` and, when
+  every admitted attack of the accepting round was such a row,
+  `all_admitted_not_observed: true`. The status stays `proceed`. Tier
+  validates the records (fail closed, `admitted_not_observed_contract`) and
+  carries the count into its summary; Architect totals it; the DeepSWE task
+  summary, lifecycle row and outer summary carry it. A fully observed run
+  writes none of these keys.
+
+The Test Author's prompt still says such a finding remains in scope as
+inconclusive evidence; that remains true up to the Judge, which sees the
+marked row, and the prompt text is unchanged.
+
 A mutation journal encloses repair. Failure restores the workspace only after
 writer settlement is proven; unresolved cleanup remains an exact blocking
 terminal. The workflow owns attack authoring and execution through language-aware
@@ -103,7 +168,7 @@ files; events, traces, and domain artifacts are conditional. Source:
 
 | Code | Meaning |
 |---|---|
-| `0` | Breaker found no attacks, or Judge emitted `decision=pass` and every required attack had a named, passing post-fix observation; in either case the final shipping build+verify also passed. |
+| `0` | Breaker found no attacks, or Judge emitted `decision=pass` and every required attack had a named, passing post-fix observation or was admitted, not observed (a typed `SAFETY:` skip in both phases, recorded and stripped; see above); in either case the final shipping build+verify also passed. |
 | `1` | `revise` remained at max rounds, the persistence-veto threshold was reached, or cumulative budget was exhausted; workspace restored. |
 | `2` | Judge emitted `decision=reject`, or setup/authority/runner preflight failed before a complete adversarial result; workspace restored when a transaction had begun. |
 | `3` | Breaker/Judge emitted `inconclusive`, a required post-fix observation was missing/errored, a schema/transport failure prevented adjudication, a positively quiesced mutation terminal prevented adjudication, a round gate or the final shipping build+verify could not run (`inconclusive_gate_unavailable`), the final shipping build+verify did not pass (`inconclusive_post_strip_verify`), or setup never produced a complete review; workspace restored. Unresolved cleanup raises the exact mutation terminal instead of returning a code. |

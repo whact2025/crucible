@@ -2161,10 +2161,23 @@ def _architect_outcome_fields(
                     ("phase_3_breach_reason", breach.get("reason")),
                 )
             })
-    return {
+    fields: dict[str, Any] = {
         "architect_tier_count": tier_count,
         "architect_tiers": tiers,
     }
+    # Admitted attacks accepted unobserved (typed SAFETY skip): carried only
+    # when the Architect run counts any.
+    unobserved = architect_summary.get("admitted_not_observed_count")
+    if (
+        isinstance(unobserved, int)
+        and not isinstance(unobserved, bool)
+        and unobserved > 0
+        and architect_summary.get("adversarial_observation")
+        == "partially_observed"
+    ):
+        fields["admitted_not_observed_count"] = unobserved
+        fields["adversarial_observation"] = "partially_observed"
+    return fields
 
 
 _TIER_SETTLEMENT_SCHEMA = "crucible.tier-mutation-settlement.v1"
@@ -4929,6 +4942,18 @@ def _emit_summary(
     if _cost_summary_has_pricing_extension(cost_summary):
         # Provider-free/legacy runs retain their exact historical shape.
         payload["costs"] = cost_summary
+    # Tasks whose adversarial phase accepted admitted attacks unobserved
+    # (typed SAFETY skip); absent when every task was fully observed.
+    partially_observed = [
+        s["admitted_not_observed_count"]
+        for s in task_summaries
+        if isinstance(s.get("admitted_not_observed_count"), int)
+        and not isinstance(s.get("admitted_not_observed_count"), bool)
+        and s["admitted_not_observed_count"] > 0
+    ]
+    if partially_observed:
+        payload["tasks_partially_observed"] = len(partially_observed)
+        payload["admitted_not_observed_total"] = sum(partially_observed)
     if getattr(args, "diagnostic_cost_policy", None) is not None:
         payload.update({
             "diagnostic_cost_policy": args.diagnostic_cost_policy,
@@ -5712,7 +5737,43 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
         and _cost_summary_has_pricing_extension(architect_costs)
     ):
         record["architect_costs"] = architect_costs
+    # Admitted attacks accepted unobserved: copied only when present, so a
+    # fully observed task's row is unchanged.
+    for field in _ADMITTED_NOT_OBSERVED_LIFECYCLE_KEYS:
+        if field in summary:
+            record[field] = summary[field]
     return record
+
+
+_ADMITTED_NOT_OBSERVED_LIFECYCLE_KEYS = (
+    "admitted_not_observed_count",
+    "adversarial_observation",
+)
+
+
+def _validate_admitted_not_observed_fields(
+    value: dict[str, Any], *, line_number: int,
+) -> None:
+    """Both keys or neither; a count above zero and ``partially_observed``."""
+
+    present = [
+        field for field in _ADMITTED_NOT_OBSERVED_LIFECYCLE_KEYS
+        if field in value
+    ]
+    if not present:
+        return
+    count = value.get("admitted_not_observed_count")
+    if (
+        len(present) != len(_ADMITTED_NOT_OBSERVED_LIFECYCLE_KEYS)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count <= 0
+        or value.get("adversarial_observation") != "partially_observed"
+    ):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has invalid admitted, not "
+            "observed fields"
+        )
 
 
 def _validate_lifecycle_record(
@@ -5846,6 +5907,7 @@ def _validate_lifecycle_record(
         raise ValueError(
             f"lifecycle JSONL line {line_number} has invalid zero-tier proof state"
         )
+    _validate_admitted_not_observed_fields(value, line_number=line_number)
     secondary_failures = value.get("secondary_failures")
     if (
         not isinstance(secondary_failures, list)

@@ -5170,6 +5170,19 @@ def run_architect(
                     "terminal_class": child_run["terminal_class"],
                     "run_dir": child_run["run_dir"],
                 }
+                # Admitted attacks the tier accepted unobserved (typed SAFETY
+                # skip); written only when the child summary counts any.
+                unobserved_count = (
+                    child_run.get("summary") or {}
+                ).get("admitted_not_observed_count")
+                if (
+                    isinstance(unobserved_count, int)
+                    and not isinstance(unobserved_count, bool)
+                    and unobserved_count > 0
+                ):
+                    tier_result["admitted_not_observed_count"] = (
+                        unobserved_count
+                    )
                 if (
                     child_run["run_dir"] is not None
                     and child_run["error_kind"] is not None
@@ -5788,11 +5801,24 @@ def run_architect(
                 },
             })
             cost_summary.pop("cost_bounds_by_call", None)
+        admitted_not_observed_total = sum(
+            int(result.get("admitted_not_observed_count", 0))
+            for result in tier_results
+        )
+        if admitted_not_observed_total > 0:
+            summary["admitted_not_observed_count"] = admitted_not_observed_total
+            summary["adversarial_observation"] = "partially_observed"
         handle.write_summary(summary)
         logger.info(
             "architect: status=%s tiers_executed=%d tiers_failed=%d",
             summary["status"], summary["tiers_executed"], summary["tiers_failed"],
         )
+        if admitted_not_observed_total > 0:
+            logger.info(
+                "architect: %d admitted attack(s) accepted unobserved; "
+                "adversarial phase partially observed",
+                admitted_not_observed_total,
+            )
         handle.finalize_elapsed(RunResult(
             status=summary["status"],
             cost_usd=authoritative_spent_usd,
