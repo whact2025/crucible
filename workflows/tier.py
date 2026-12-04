@@ -3235,8 +3235,9 @@ def _dependency_implementation_bindings(
     *,
     root_descriptor: int | None = None,
     gate: str = "verify",
+    verification_skipped: bool = False,
 ) -> tuple[tuple[str, Implementation], ...]:
-    """Return the exact composed predecessor records in canonical order."""
+    """Bind exact predecessor records for composition and the final recheck."""
 
     if spec.tier_dag is None:
         raise ValueError("Tier verification manifest requires a TierDAG")
@@ -3255,14 +3256,18 @@ def _dependency_implementation_bindings(
             spec=spec,
             gate=gate,
         )
-        retained = partition.verified_retained
-        if (
-            partition.implementation_pending
-            or partition.verification_pending
-            or set(retained) != {
-                slice_.id for slice_ in dependency.slices
-            }
-        ):
+        retained = dict(partition.verified_retained)
+        if verification_skipped:
+            # A fully waived run can compose the exact bytes of an ordinary
+            # writable predecessor. Handoff, conditional absence and shared
+            # manifest obligations still need their own bound authority.
+            retained.update(
+                (slice_id, implementation)
+                for slice_id, implementation in partition.verification_pending.items()
+                if slice_id not in partition.tier_manifest_obligations
+                and not _partition._is_handoff_candidate(implementation)
+            )
+        if set(retained) != {slice_.id for slice_ in dependency.slices}:
             raise ValueError(
                 "Tier verification manifest has an incomplete dependency "
                 f"closure at {dependency_id!r}"
@@ -7525,7 +7530,9 @@ def _run_tier_writer_frontier_locked(
                     spec
                 )
             )
-            else tuple(item.directive for item in tier.slices) if gate == "verify" else ()
+            else tuple(item.directive for item in tier.slices)
+            if gate == "verify" and len(tier.slices) > 1
+            else ()
         )
         build_kwargs: dict[str, float | None] = {}
         if args.build_timeout_s is not None:
@@ -10570,6 +10577,7 @@ def _run_tier_locked_body(
                     tier,
                     root_descriptor=workspace_root_descriptor,
                     gate=bv_gate,
+                    verification_skipped=_verification_skipped_by_policy(args),
                 )
             )
             dependency_bindings_at_composition = (
@@ -16031,6 +16039,7 @@ def _run_tier_locked_body(
                         tier,
                         root_descriptor=workspace_root_descriptor,
                         gate=bv_gate,
+                        verification_skipped=_verification_skipped_by_policy(args),
                     )
                 )
             )
@@ -16137,7 +16146,9 @@ def _run_tier_locked_body(
                 ignore_landed_later=bool(args.fresh_lineage),
             )
             if declared_verification_capable and not review_failed
-            else tuple(item.directive for item in tier.slices) if bv_gate == "verify" else ()
+            else tuple(item.directive for item in tier.slices)
+            if bv_gate == "verify" and len(tier.slices) > 1
+            else ()
         )
         accepted_checkpoint_ref: ContentHash | None = None
 
@@ -17289,6 +17300,7 @@ def _run_tier_locked_body(
                         tier,
                         root_descriptor=workspace_root_descriptor,
                         gate=bv_gate,
+                        verification_skipped=_verification_skipped_by_policy(args),
                     )
                 )
                 manifest_ref = (

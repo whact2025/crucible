@@ -2336,6 +2336,32 @@ def test_explicit_skipped_container_gate_lands_without_test_checkpoint(
         },
     ) == 0
 
+    # Neither tier gained test authority from the explicitly skipped run.
+    latest = corpus.latest_spec()
+    for skipped_tier in (tier, successor_tier):
+        partition = _partition.partition_for_required_verification(
+            corpus, skipped_tier, spec=latest, gate="dev_verify",
+        )
+        assert set(partition.verification_pending) == {
+            slice_.id for slice_ in skipped_tier.slices
+        }
+        assert all(
+            _build_verify.ACCEPTED_VERIFICATION_CHECKPOINT_ARTIFACT
+            not in implementation.artifacts
+            for implementation in partition.verification_pending.values()
+        )
+
+    # At a required host gate the same unverified predecessor cannot compose.
+    runs = corpus.spec_dir / "runs"
+    existing = set(runs.glob("*tier*/summary.json"))
+    assert _run_tier(
+        repo, corpus, successor_tier, skip_build=False,
+        breach_policy=BreachPolicy(enabled=False),
+    ) == 2
+    failure_path, = set(runs.glob("*tier*/summary.json")) - existing
+    failure = json.loads(failure_path.read_text())
+    assert failure["error_kind"] == "dependency_implementation_closure_invalid"
+
 
 def test_explicit_skipped_cumulative_gate_settles_implementation_epoch(
     tmp_path: Path,
