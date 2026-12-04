@@ -59,7 +59,10 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from assay.canonical import hash_record
 from assay.types.artifacts import Implementation
-from crucible.backends.cost_bounds import DIAGNOSTIC_COST_POLICY
+from crucible.backends.cost_bounds import (
+    DIAGNOSTIC_COST_POLICY,
+    SERVER_ERROR_BOUND_POLICY,
+)
 
 if TYPE_CHECKING:
     from assay.corpus.store import Corpus
@@ -173,10 +176,13 @@ def _is_skip_worthy(
 
     bounds = getattr(implementation, "cost_bounds", None)
     if bounds is not None and any(
-        segment.policy == DIAGNOSTIC_COST_POLICY for segment in bounds.segments
+        segment.policy in {DIAGNOSTIC_COST_POLICY, SERVER_ERROR_BOUND_POLICY}
+        for segment in bounds.segments
     ):
         # This fresh-run pilot is never cross-run or cross-tier authority,
         # including when a particular diagnostic call happened to be exact.
+        # A slice admitted in its own run with a recovered server-error bound
+        # is not resume authority either: its accounting stays incomplete.
         return False
     if classification == "success":
         return True

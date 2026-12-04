@@ -153,6 +153,13 @@ or `review_inconclusive`). One judged, contract-error, or untyped Tier keeps
 first. Neither status continues the walk, retries a Tier, or promotes a
 partial result.
 
+A call whose only accounting gap is a recovered server error, booked at its
+pre-send upper bound when a development budget ledger replays the call (see
+the [benchmark guide](../BENCHMARKS.md)), does not end the walk as incomplete
+accounting: its worst case is charged against the remaining budget and the walk
+goes on. The summary keeps raw `accounting_debt` true beside a
+`server_error_cost_bound` block with the range and the count of lost attempts.
+
 A validation-repair re-plan that nobody ruled on keeps its own typed status
 under exit `2` (for example `planner_infrastructure_failure` when the Planner
 backend was lost) instead of `replan_validate_failed`. Planning reports the

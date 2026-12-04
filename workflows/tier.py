@@ -141,6 +141,7 @@ from assay import (
     Implementation,
     LifecycleEvent,
     Usage,
+    UsageCostBounds,
     UsagePricingEvidence,
     UsagePricingSegment,
     Verdict,
@@ -179,6 +180,7 @@ from crucible.tools.profiles import (
     build_exact_create_recovery_profile,
     build_autonomous_implementer_profile,
 )
+from crucible.backends.server_error_bound import server_error_bound_call_covered
 from crucible.backends.tool_authority import (
     APPROVAL_POLICY_PER_CALL_EXACT,
     TOOL_AUTHORITY_BRIDGE_PROTOCOL,
@@ -215,6 +217,7 @@ from ._diagnostic_cost import (
     accounting_blocks_paid_work,
     diagnostic_call_covered,
     diagnostic_summary_bounds,
+    server_error_summary_covered,
     validate_diagnostic_cost_policy,
 )
 from ._development_budget import DevelopmentBudgetLedger
@@ -873,10 +876,16 @@ class _DeferredTierRunHandle:
         summary = self._latest_summary or {}
         costs = summary.get("costs")
         cost_fields = costs if isinstance(costs, dict) else {}
+        # Raw debt that is exactly a set of admitted recovered server-error
+        # bounds (recomputed from the summary's own call ledger) is not an
+        # accounting-debt terminal; every other cause still is.
+        cost_debt = bool(
+            cost_fields.get("accounting_debt") is True
+            or cost_fields.get("rollup_incomplete") is True
+        ) and server_error_summary_covered(cost_fields) is None
         accounting_debt = bool(
             self.pending_status == STATUS_INCOMPLETE_ACCOUNTING
-            or cost_fields.get("accounting_debt") is True
-            or cost_fields.get("rollup_incomplete") is True
+            or cost_debt
             or self._cleanup_failure_pending
             or self._checkpoint_cost_error is not None
         )
@@ -1283,10 +1292,24 @@ def _record_completed_call(
         costs.diagnostic_cost_policy is not None
         and costs.diagnostic_budget_covered
         and getattr(usage, "cost_bounds", None) is not None
-    ):
+    ) and not _server_error_record_admitted(costs, usage):
         costs.note_accounting_debt(role=role, missing=accounting_debt)
     summary["costs"] = costs.to_dict()
     handle.write_summary(summary)
+
+
+def _server_error_record_admitted(costs: CostAccumulator, record: Any) -> bool:
+    """Whether a record's only debt is an admitted recovered server error.
+
+    A record carries no trace; the accumulator admits the policy only when the
+    run owns a budget ledger that replayed every call against the price row.
+    """
+
+    return (
+        costs.diagnostic_cost_policy is None
+        and costs.server_error_admission is True
+        and server_error_bound_call_covered(record, require_replay=False)
+    )
 
 
 def _checkpoint_live_breach_cleanup(
@@ -7140,6 +7163,9 @@ def _run_tier_writer_frontier_locked(
     costs = CostAccumulator(
         max_cost_usd=args.budget_usd,
         diagnostic_cost_policy=args.diagnostic_cost_policy,
+        server_error_admission=(
+            getattr(args, "development_budget_ledger", None) is not None
+        ),
     )
     summary: dict = {
         "tier_id": args.tier_id,
@@ -7906,6 +7932,10 @@ def _run_tier_locked_body(
                     costs = CostAccumulator(
                         max_cost_usd=args.budget_usd,
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        server_error_admission=(
+                            getattr(args, "development_budget_ledger", None)
+                            is not None
+                        ),
                     )
                     summary = {
                         "tier_id": args.tier_id,
@@ -8019,6 +8049,11 @@ def _run_tier_locked_body(
         costs = CostAccumulator(
             max_cost_usd=args.budget_usd,
             diagnostic_cost_policy=args.diagnostic_cost_policy,
+            # A record-level recovered server-error bound is admitted only
+            # when a budget ledger replays every call against the price row.
+            server_error_admission=(
+                getattr(args, "development_budget_ledger", None) is not None
+            ),
         )
 
         summary: dict = {
@@ -8845,6 +8880,17 @@ def _run_tier_locked_body(
                     "diagnostic_accounting_covered": diagnostic_call_covered(
                         result, policy=args.diagnostic_cost_policy,
                     ),
+                    # Present only when the result's only debt is a recovered
+                    # server-error bound that replays against its own trace.
+                    **(
+                        {"server_error_bound_covered": True}
+                        if (
+                            args.diagnostic_cost_policy is None
+                            and costs.server_error_admission
+                            and server_error_bound_call_covered(result)
+                        )
+                        else {}
+                    ),
                     "pricing_evidence_complete": pricing_complete,
                     "transcript_ref": str(transcript_ref),
                     "stop_reason": result.stop_reason,
@@ -8964,6 +9010,7 @@ def _run_tier_locked_body(
                     if not (
                         finalization_state.get("accounting_complete")
                         or finalization_state.get("diagnostic_accounting_covered")
+                        or finalization_state.get("server_error_bound_covered")
                     ):
                         finalization_state.update({
                             "status": "skipped",
@@ -8973,6 +9020,7 @@ def _run_tier_locked_body(
                     if not (
                         finalization_state.get("execution_complete")
                         or finalization_state.get("diagnostic_accounting_covered")
+                        or finalization_state.get("server_error_bound_covered")
                     ):
                         finalization_state.update({
                             "status": "skipped",
@@ -8982,6 +9030,7 @@ def _run_tier_locked_body(
                     if not (
                         finalization_state.get("pricing_evidence_complete")
                         or finalization_state.get("diagnostic_accounting_covered")
+                        or finalization_state.get("server_error_bound_covered")
                     ):
                         finalization_state.update({
                             "status": "skipped",
@@ -9893,6 +9942,7 @@ def _run_tier_locked_body(
                     corpus,
                     retry_impl,
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=costs.server_error_admission,
                 )
             )
             if completion_disposition != _IMPLEMENTER_COMPLETION_CLEAR:
@@ -10951,6 +11001,7 @@ def _run_tier_locked_body(
                     _normalize_implementer_completion(
                         corpus, impl,
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        server_error_admission=costs.server_error_admission,
                     )
                 )
                 if completion_disposition != _IMPLEMENTER_COMPLETION_CLEAR:
@@ -13547,6 +13598,41 @@ def _run_tier_locked_body(
                 or breach_total_usd != summary_cost_usd
             ):
                 breach_cost_bounds = None
+            # A positively closed child whose valid call ledger explains every
+            # incomplete call by exactly one admitted recovered server-error
+            # bound (recomputed from that ledger, never from its labels) folds
+            # those calls with their bounds. Raw debt stays on the records;
+            # any other gap remains ordinary uncovered accounting debt.
+            breach_server_error_bounds: dict[int, UsageCostBounds] = {}
+            if (
+                breach_cost_bounds is None
+                and costs.server_error_admission
+                and args.diagnostic_cost_policy is None
+                and breach_pricing_rollup.ledger_valid
+                and breach_error is None
+                and breach_rc == 0
+                and typed_breach is not None
+                and typed_breach.terminal_class == _outcome.TerminalClass.SUCCEEDED
+                and child_status in {"no_attacks", "proceed"}
+                and not breach_unloaded_refs
+                and not breach_record_exceeds_summary
+                and not attached_cache_exceeds_summary
+                and breach_total_usd == summary_cost_usd
+                and server_error_summary_covered(breach_child_costs) is not None
+            ):
+                breach_server_error_bounds = {
+                    entry["call_index"]: UsageCostBounds.from_record(
+                        entry["cost_bounds"]
+                    )
+                    for entry in breach_child_costs["server_error_bounds_by_call"]
+                }
+                # The served tokens of every call are exact; the lost
+                # attempts are covered by their bounds, not by token counts.
+                breach_token_rollup_incomplete = bool(
+                    summary_input_tokens is None
+                    or summary_output_tokens is None
+                    or breach_record_exceeds_summary
+                )
             summary["phase_3_breach"] = {
                 "exit_code": breach_rc,
                 "run_dir": str(breach_run) if breach_run else None,
@@ -13680,16 +13766,43 @@ def _run_tier_locked_body(
                 # aggregate fallback below. Preserve its exact logical-call
                 # order and attribution instead of charging the subprocess a
                 # second time through one synthetic aggregate call.
-                for child_call in breach_pricing_rollup.calls:
+                for call_index, child_call in enumerate(
+                    breach_pricing_rollup.calls
+                ):
+                    child_bounds = breach_server_error_bounds.get(call_index)
                     _record_cost(
                         costs,
                         role=child_call.role,
-                        usage=child_call.usage,
+                        usage=(
+                            child_call.usage
+                            if child_bounds is None
+                            else _ObservedMutationTerminalUsage(
+                                cost_usd=child_call.usage.cost_usd,
+                                input_tokens=child_call.usage.input_tokens,
+                                output_tokens=child_call.usage.output_tokens,
+                                cache_creation_tokens=(
+                                    child_call.usage.cache_creation_tokens
+                                ),
+                                cache_read_tokens=(
+                                    child_call.usage.cache_read_tokens
+                                ),
+                                accounting_debt=(
+                                    "token_usage_complete",
+                                    "cost_complete",
+                                ),
+                                pricing_evidence=child_call.pricing_evidence,
+                                cost_bounds=child_bounds,
+                            )
+                        ),
                         backend_name=child_call.backend,
                         model=child_call.model,
                         pricing_evidence=child_call.pricing_evidence,
                     )
-                if breach_accounting_debt:
+                if breach_server_error_bounds:
+                    summary["phase_3_breach"]["cost_reconciliation"][
+                        "server_error_bound_calls"
+                    ] = len(breach_server_error_bounds)
+                elif breach_accounting_debt:
                     costs.note_accounting_debt(
                         role="breach_subprocess",
                         missing=tuple(sorted(breach_accounting_debt)),
@@ -13765,6 +13878,7 @@ def _run_tier_locked_body(
                 or (
                     breach_rc == 0 and breach_accounting_debt
                     and breach_cost_bounds is None
+                    and not breach_server_error_bounds
                 )
             ):
                 return _finalize_tier_failure(
@@ -14163,6 +14277,7 @@ def _run_tier_locked_body(
                     verdict = review(
                         artifacts[rubric_name], rubric,
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        server_error_admission=costs.server_error_admission,
                         backend=review_backend, corpus=corpus,
                         max_turns=args.max_turns,
                         budget_usd=costs.remaining(),
@@ -14484,6 +14599,7 @@ def _run_tier_locked_body(
                             corpus,
                             retry_impl,
                             diagnostic_cost_policy=args.diagnostic_cost_policy,
+                            server_error_admission=costs.server_error_admission,
                         )
                     )
                     if (
@@ -14950,6 +15066,7 @@ def _run_tier_locked_body(
                         conflict_artifact,
                         conflict_rubric,
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        server_error_admission=costs.server_error_admission,
                         backend=conflict_backend,
                         corpus=corpus,
                         max_turns=args.max_turns,
@@ -15207,6 +15324,7 @@ def _run_tier_locked_body(
                                 corpus,
                                 reconciliation_impl,
                                 diagnostic_cost_policy=args.diagnostic_cost_policy,
+                                server_error_admission=costs.server_error_admission,
                             )
                             if (
                                 completion_disposition
@@ -15541,6 +15659,7 @@ def _run_tier_locked_body(
                                 fresh_artifact,
                                 rubric,
                                 diagnostic_cost_policy=args.diagnostic_cost_policy,
+                                server_error_admission=costs.server_error_admission,
                                 backend=review_backend,
                                 corpus=corpus,
                                 max_turns=args.max_turns,
@@ -15795,6 +15914,7 @@ def _run_tier_locked_body(
                     fallback_artifact,
                     rubric,
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=costs.server_error_admission,
                     backend=review_backend,
                     corpus=corpus,
                     max_turns=args.max_turns,

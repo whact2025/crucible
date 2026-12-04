@@ -1,0 +1,2473 @@
+{
+ "chat_429_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16000,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16000,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16000,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   }
+  ],
+  "result": {
+   "completeness": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "DONE",
+   "pricing_evidence": {
+    "complete": true,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ],
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "tool_round_1_attempt_1"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "tool_call",
+      "lookup"
+     ],
+     [
+      3,
+      "tool_result",
+      "lookup"
+     ],
+     [
+      4,
+      "request",
+      "tool_round_2_attempt_1"
+     ],
+     [
+      5,
+      "retry",
+      "http_429"
+     ],
+     [
+      6,
+      "request",
+      "tool_round_2_attempt_2"
+     ],
+     [
+      7,
+      "usage",
+      "complete"
+     ],
+     [
+      8,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "[tool_call] lookup({})"
+    ],
+    [
+     "tool",
+     "result-of-lookup"
+    ],
+    [
+     "assistant",
+     "DONE"
+    ]
+   ],
+   "usage": [
+    20,
+    40,
+    0,
+    0,
+    0.00044,
+    true
+   ]
+  }
+ },
+ "finalization_429_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     },
+     {
+      "content": "Turn budget exhausted \u2014 no more tool calls are available. Based on everything you have already investigated, produce your final answer NOW in the exact format the system prompt requires. Do not ask for more information; commit to your best answer.",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     },
+     {
+      "content": "Turn budget exhausted \u2014 no more tool calls are available. Based on everything you have already investigated, produce your final answer NOW in the exact format the system prompt requires. Do not ask for more information; commit to your best answer.",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "error": [
+    "MaxTurnsExceeded",
+    "max_turns",
+    null,
+    false,
+    "OpenAI-compatible tool loop exhausted its turn budget"
+   ],
+   "final_message": "forced answer",
+   "pricing_evidence": {
+    "complete": true,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ],
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "max_turns",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "tool_round_1_attempt_1"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "tool_call",
+      "lookup"
+     ],
+     [
+      3,
+      "tool_result",
+      "lookup"
+     ],
+     [
+      4,
+      "limit",
+      "max_turns"
+     ],
+     [
+      5,
+      "request",
+      "forced_finalization_attempt_1"
+     ],
+     [
+      6,
+      "retry",
+      "http_429"
+     ],
+     [
+      7,
+      "request",
+      "forced_finalization_attempt_2"
+     ],
+     [
+      8,
+      "usage",
+      "complete"
+     ],
+     [
+      9,
+      "terminal",
+      "max_turns"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "[tool_call] lookup({})"
+    ],
+    [
+     "tool",
+     "result-of-lookup"
+    ],
+    [
+     "assistant",
+     "forced answer"
+    ]
+   ],
+   "usage": [
+    20,
+    40,
+    0,
+    0,
+    0.00044,
+    true
+   ]
+  }
+ },
+ "finalization_connection_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     },
+     {
+      "content": "Turn budget exhausted \u2014 no more tool calls are available. Based on everything you have already investigated, produce your final answer NOW in the exact format the system prompt requires. Do not ask for more information; commit to your best answer.",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     },
+     {
+      "content": "Turn budget exhausted \u2014 no more tool calls are available. Based on everything you have already investigated, produce your final answer NOW in the exact format the system prompt requires. Do not ask for more information; commit to your best answer.",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": [
+    "MaxTurnsExceeded",
+    "max_turns",
+    null,
+    false,
+    "OpenAI-compatible tool loop exhausted its turn budget"
+   ],
+   "final_message": "forced answer",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ],
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "max_turns",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "tool_round_1_attempt_1"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "tool_call",
+      "lookup"
+     ],
+     [
+      3,
+      "tool_result",
+      "lookup"
+     ],
+     [
+      4,
+      "limit",
+      "max_turns"
+     ],
+     [
+      5,
+      "request",
+      "forced_finalization_attempt_1"
+     ],
+     [
+      6,
+      "retry",
+      "transport"
+     ],
+     [
+      7,
+      "request",
+      "forced_finalization_attempt_2"
+     ],
+     [
+      8,
+      "usage",
+      "complete"
+     ],
+     [
+      9,
+      "terminal",
+      "max_turns"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "[tool_call] lookup({})"
+    ],
+    [
+     "tool",
+     "result-of-lookup"
+    ],
+    [
+     "assistant",
+     "forced answer"
+    ]
+   ],
+   "usage": [
+    20,
+    40,
+    0,
+    0,
+    0.00044,
+    true
+   ]
+  }
+ },
+ "single_400": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": [
+    "TransportError",
+    "transport",
+    400,
+    false,
+    "StatusError: Error code: 400"
+   ],
+   "final_message": "",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": []
+   },
+   "stop_reason": "error",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    null,
+    null,
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "terminal",
+      "error"
+     ]
+    ]
+   ],
+   "transcript": [],
+   "usage": [
+    0,
+    0,
+    0,
+    0,
+    0.0,
+    true
+   ]
+  }
+ },
+ "single_408_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "retry",
+      "transport"
+     ],
+     [
+      2,
+      "request",
+      "single_shot"
+     ],
+     [
+      3,
+      "usage",
+      "complete"
+     ],
+     [
+      4,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "single_409_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "retry",
+      "transport"
+     ],
+     [
+      2,
+      "request",
+      "single_shot"
+     ],
+     [
+      3,
+      "usage",
+      "complete"
+     ],
+     [
+      4,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "single_429_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": true,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "retry",
+      "http_429"
+     ],
+     [
+      2,
+      "request",
+      "single_shot"
+     ],
+     [
+      3,
+      "usage",
+      "complete"
+     ],
+     [
+      4,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "single_connection_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "retry",
+      "transport"
+     ],
+     [
+      2,
+      "request",
+      "single_shot"
+     ],
+     [
+      3,
+      "usage",
+      "complete"
+     ],
+     [
+      4,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "single_connection_unrecovered": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": [
+    "TransportError",
+    "transport",
+    null,
+    true,
+    "ConnectionError: refused"
+   ],
+   "final_message": "",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": []
+   },
+   "stop_reason": "error",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    null,
+    null,
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "retry",
+      "transport"
+     ],
+     [
+      2,
+      "request",
+      "single_shot"
+     ],
+     [
+      3,
+      "retry",
+      "transport"
+     ],
+     [
+      4,
+      "request",
+      "single_shot"
+     ],
+     [
+      5,
+      "terminal",
+      "error"
+     ]
+    ]
+   ],
+   "transcript": [],
+   "usage": [
+    0,
+    0,
+    0,
+    0,
+    0.0,
+    true
+   ]
+  }
+ },
+ "single_empty_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "retry",
+      "transport"
+     ],
+     [
+      3,
+      "request",
+      "single_shot"
+     ],
+     [
+      4,
+      "usage",
+      "complete"
+     ],
+     [
+      5,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "single_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": true,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "single_served_without_usage": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": []
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "usage",
+      "incomplete"
+     ],
+     [
+      2,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    0,
+    0,
+    0,
+    0,
+    0.0,
+    true
+   ]
+  }
+ },
+ "single_status_without_reply_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "retry",
+      "transport"
+     ],
+     [
+      2,
+      "request",
+      "single_shot"
+     ],
+     [
+      3,
+      "usage",
+      "complete"
+     ],
+     [
+      4,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "single_two_429_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model"
+   }
+  ],
+  "result": {
+   "completeness": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "answer",
+   "pricing_evidence": {
+    "complete": true,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "single_shot"
+     ],
+     [
+      1,
+      "retry",
+      "http_429"
+     ],
+     [
+      2,
+      "request",
+      "single_shot"
+     ],
+     [
+      3,
+      "retry",
+      "http_429"
+     ],
+     [
+      4,
+      "request",
+      "single_shot"
+     ],
+     [
+      5,
+      "usage",
+      "complete"
+     ],
+     [
+      6,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "answer"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ },
+ "tool_loop_429_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   }
+  ],
+  "result": {
+   "completeness": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "DONE",
+   "pricing_evidence": {
+    "complete": true,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ],
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "tool_round_1_attempt_1"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "tool_call",
+      "lookup"
+     ],
+     [
+      3,
+      "tool_result",
+      "lookup"
+     ],
+     [
+      4,
+      "request",
+      "tool_round_2_attempt_1"
+     ],
+     [
+      5,
+      "retry",
+      "http_429"
+     ],
+     [
+      6,
+      "request",
+      "tool_round_2_attempt_2"
+     ],
+     [
+      7,
+      "usage",
+      "complete"
+     ],
+     [
+      8,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "[tool_call] lookup({})"
+    ],
+    [
+     "tool",
+     "result-of-lookup"
+    ],
+    [
+     "assistant",
+     "DONE"
+    ]
+   ],
+   "usage": [
+    20,
+    40,
+    0,
+    0,
+    0.00044,
+    true
+   ]
+  }
+ },
+ "tool_loop_connection_then_served": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": null,
+   "final_message": "DONE",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ],
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "end_turn",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "tool_round_1_attempt_1"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "tool_call",
+      "lookup"
+     ],
+     [
+      3,
+      "tool_result",
+      "lookup"
+     ],
+     [
+      4,
+      "request",
+      "tool_round_2_attempt_1"
+     ],
+     [
+      5,
+      "retry",
+      "transport"
+     ],
+     [
+      6,
+      "request",
+      "tool_round_2_attempt_2"
+     ],
+     [
+      7,
+      "usage",
+      "complete"
+     ],
+     [
+      8,
+      "terminal",
+      "end_turn"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "[tool_call] lookup({})"
+    ],
+    [
+     "tool",
+     "result-of-lookup"
+    ],
+    [
+     "assistant",
+     "DONE"
+    ]
+   ],
+   "usage": [
+    20,
+    40,
+    0,
+    0,
+    0.00044,
+    true
+   ]
+  }
+ },
+ "tool_loop_unrecovered": {
+  "requests": [
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "max_tokens": 16384,
+    "messages": [
+     {
+      "content": "s",
+      "role": "system"
+     },
+     {
+      "content": "u",
+      "role": "user"
+     },
+     {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "lookup"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result-of-lookup",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "golden-priced-model",
+    "tools": [
+     {
+      "function": {
+       "name": "lookup",
+       "parameters": {}
+      },
+      "type": "function"
+     }
+    ]
+   }
+  ],
+  "result": {
+   "completeness": [
+    false,
+    false,
+    true,
+    true
+   ],
+   "error": [
+    "TransportError",
+    "transport",
+    null,
+    true,
+    "ConnectionError: refused"
+   ],
+   "final_message": "",
+   "pricing_evidence": {
+    "complete": false,
+    "segments": [
+     [
+      10,
+      20,
+      0,
+      0,
+      0.00022
+     ]
+    ]
+   },
+   "stop_reason": "error",
+   "trace": [
+    "openai_compat",
+    "golden-priced-model",
+    "golden-priced-model",
+    "request-1",
+    [
+     [
+      0,
+      "request",
+      "tool_round_1_attempt_1"
+     ],
+     [
+      1,
+      "usage",
+      "complete"
+     ],
+     [
+      2,
+      "tool_call",
+      "lookup"
+     ],
+     [
+      3,
+      "tool_result",
+      "lookup"
+     ],
+     [
+      4,
+      "request",
+      "tool_round_2_attempt_1"
+     ],
+     [
+      5,
+      "retry",
+      "transport"
+     ],
+     [
+      6,
+      "request",
+      "tool_round_2_attempt_2"
+     ],
+     [
+      7,
+      "retry",
+      "transport"
+     ],
+     [
+      8,
+      "request",
+      "tool_round_2_attempt_3"
+     ],
+     [
+      9,
+      "terminal",
+      "error"
+     ]
+    ]
+   ],
+   "transcript": [
+    [
+     "user",
+     "u"
+    ],
+    [
+     "assistant",
+     "[tool_call] lookup({})"
+    ],
+    [
+     "tool",
+     "result-of-lookup"
+    ]
+   ],
+   "usage": [
+    10,
+    20,
+    0,
+    0,
+    0.00022,
+    true
+   ]
+  }
+ }
+}

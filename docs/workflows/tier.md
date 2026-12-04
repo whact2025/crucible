@@ -58,7 +58,12 @@ Before final acceptance, Tier recaptures exact shipping bytes and checks their
 plan binding, adversarial state, scope, and final gate evidence. Budget, model
 transport, incomplete accounting, failed review, or unresolved writer settlement
 cannot authorize a partial tier. A failed run restores only after exact
-settlement and retains its typed terminal reason.
+settlement and retains its typed terminal reason. A recovered server error
+booked at its pre-send upper bound under a development budget ledger (see the
+[benchmark guide](../BENCHMARKS.md)) is not incomplete accounting here: its
+worst case counts against the budget and the tier goes on. Inside a review
+whose sources are too large for one prompt, so that they are reviewed in
+chunks, such an error still stops that review on accounting.
 
 Programmatic `run_tier(..., cwd=...)` requires an explicit source root. Its
 optional `writer_frontier` binds one exact directive per lane, independent

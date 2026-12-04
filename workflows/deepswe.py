@@ -81,6 +81,8 @@ from assay import (
     LifecycleEvent,
     Measurement,
     Spec,
+    UsageCostBounds,
+    UsageCostBoundSegment,
     UsagePricingEvidence,
     UsagePricingSegment,
 )
@@ -94,6 +96,10 @@ from crucible.backends.config import (
     routing_feature_fingerprint,
     routing_fingerprint,
     routing_source_fingerprint,
+)
+from crucible.backends.cost_bounds import (
+    EXACT_COST_BOUND_POLICY,
+    SERVER_ERROR_BOUND_POLICY,
 )
 from crucible.backends.pricing import load_pricing, pricing_for_model
 from crucible.common.cost import CostAccumulator, PRICING_EVIDENCE_SCHEMA
@@ -210,6 +216,10 @@ from crucible.workflows._backend_recipe import backend_recipe_identity
 from crucible.workflows._development_budget import (
     DevelopmentBudgetPolicy,
     RoleAllocation,
+)
+from crucible.workflows._diagnostic_cost import (
+    server_error_excess_usd,
+    server_error_summary_covered,
 )
 from crucible.workflows._plan_competition import (
     DEFAULT_PLANNER_COUNT,
@@ -1924,6 +1934,10 @@ def _persist_dataset_outcome(
         # Measurement freezes its values at construction; persist the same
         # restriction beside the real oracle reward, not only in a report.
         measurement = dataclasses.replace(measurement, values=values)
+    elif checkpoint.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY:
+        # A graded task whose cost is a range is not rankable.
+        values["rankable"] = 0.0
+        measurement = dataclasses.replace(measurement, values=values)
     lifecycle_kind = (
         "diagnostic_completed" if diagnostic and status == "resolved"
         else "landed" if status == "resolved" else "abandoned"
@@ -2869,6 +2883,47 @@ def _implement_child_declares_accounting_debt(run_dir: Path | None) -> bool:
     return False
 
 
+def _server_error_call_bounds(
+    costs: dict[str, Any],
+) -> dict[int, UsageCostBounds] | None:
+    """Per-call recovered server-error bounds of a child cost summary.
+
+    ``None`` unless ``server_error_summary_covered`` recomputes that every
+    incomplete call of the summary is a recovered server error with its
+    bound; report labels grant nothing.
+    """
+
+    if server_error_summary_covered(costs) is None:
+        return None
+    return {
+        entry["call_index"]: UsageCostBounds.from_record(entry["cost_bounds"])
+        for entry in costs["server_error_bounds_by_call"]
+    }
+
+
+def _server_error_row_fields(
+    costs: dict[str, Any], cost_usd: float,
+) -> dict[str, Any] | None:
+    """The cost range of a task whose only gap is recovered server errors.
+
+    ``cost_usd`` stays the observed spend (the lower bound); the row adds the
+    upper bound and the count of lost attempts, and is not rankable.
+    """
+
+    bounds = server_error_summary_covered(costs)
+    if bounds is None:
+        return None
+    return {
+        "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
+        "cost_upper_bound_usd": cost_usd + server_error_excess_usd(bounds),
+        "server_error_lost_attempts": sum(
+            1 for segment in bounds.segments
+            if segment.policy == SERVER_ERROR_BOUND_POLICY
+        ),
+        "rankable": False,
+    }
+
+
 def _rollup_architect_cost(
     cost: CostAccumulator, arch_costs: dict[str, Any], *, task_id: str
 ) -> float:
@@ -2879,15 +2934,23 @@ def _rollup_architect_cost(
         total = _pricing_summary_cost(
             arch_costs.get("total_usd"), field="total_usd",
         )
-        for role, backend, model, usage, evidence in calls:
+        # A summary whose every incomplete call is a recovered server error
+        # replays those calls with their bounds instead of an unloaded ref;
+        # an accumulator that does not admit them books them as debt.
+        call_bounds = (
+            _server_error_call_bounds(arch_costs) if force_incomplete else None
+        )
+        for index, (role, backend, model, usage, evidence) in enumerate(calls):
+            bounds = None if call_bounds is None else call_bounds.get(index)
             cost.record(
                 role=role,
                 usage=usage,
                 backend_name=backend,
                 model=model,
                 pricing_evidence=evidence,
+                **({} if bounds is None else {"cost_bounds": bounds}),
             )
-        if force_incomplete:
+        if force_incomplete and call_bounds is None:
             cost.note_unloaded_ref()
         return total
 
@@ -3344,9 +3407,14 @@ def _run_single_call_authoring(
             summary["cost_usd"] = _rollup_architect_cost(
                 cost, call_costs, task_id=inst.task_id,
             )
+            server_error_fields = _server_error_row_fields(
+                call_costs, summary["cost_usd"],
+            )
             summary["cost_incomplete"] = bool(
                 call_costs.get("rollup_incomplete", False)
-            )
+            ) and server_error_fields is None
+            if server_error_fields is not None:
+                summary.update(server_error_fields)
             # Debt the child declares beside its cost record makes the
             # recorded dollars a lower bound for the task and the sweep.
             if _implement_child_declares_accounting_debt(child_run_dir):
@@ -4115,9 +4183,14 @@ def _run_task_cascade(
                     summary["cost_usd"] = _rollup_architect_cost(
                         cost, arch_costs, task_id=inst.task_id
                     )
+                    server_error_fields = _server_error_row_fields(
+                        arch_costs, summary["cost_usd"],
+                    )
                     summary["cost_incomplete"] = bool(
                         arch_costs.get("rollup_incomplete", False)
-                    )
+                    ) and server_error_fields is None
+                    if server_error_fields is not None:
+                        summary.update(server_error_fields)
                     if _cost_summary_has_pricing_extension(arch_costs):
                         # Retain validated physical calls so checkpoint resume
                         # does not collapse them back to dollars alone.
@@ -4934,7 +5007,7 @@ def _emit_summary(
             if args.budget_usd is None
             else 0.0
             if cost_incomplete
-            else max(0.0, args.budget_usd - total_cost)
+            else max(0.0, args.budget_usd - cost.budget_cost_usd)
         ),
         "cost_incomplete": cost_incomplete,
         "tasks": task_summaries,
@@ -4954,6 +5027,12 @@ def _emit_summary(
     if partially_observed:
         payload["tasks_partially_observed"] = len(partially_observed)
         payload["admitted_not_observed_total"] = sum(partially_observed)
+    server_error_bound = cost_summary.get("server_error_cost_bound")
+    if isinstance(server_error_bound, dict):
+        # The headline range: observed spend, its upper bound and the count
+        # of lost attempts booked at their bound.
+        payload["cost_upper_bound_usd"] = server_error_bound["cost_upper_usd"]
+        payload["server_error_lost_attempts"] = server_error_bound["lost_attempts"]
     if getattr(args, "diagnostic_cost_policy", None) is not None:
         payload.update({
             "diagnostic_cost_policy": args.diagnostic_cost_policy,
@@ -5661,6 +5740,38 @@ def _restore_checkpoint_cost(
                 "checkpoint Architect cost summary does not match cost_usd"
             )
         return
+    if record.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY:
+        # A row without a call ledger keeps its range: the observed spend is
+        # exact and the rest is restored at its bound, one segment per lost
+        # attempt, so the resumed sweep debits the same worst case.
+        excess = max(0.0, float(record["cost_upper_bound_usd"]) - amount)
+        lost = record["server_error_lost_attempts"]
+        cost.record(
+            role=f"deepswe_resume:{task_id}",
+            usage=_CostShim(amount),
+            backend_name="checkpoint",
+            model="checkpoint",
+            pricing_evidence=UsagePricingEvidence(
+                segments=(UsagePricingSegment(0, 0, 0, 0, amount),),
+                complete=False,
+            ),
+            cost_bounds=UsageCostBounds(
+                segments=(
+                    UsageCostBoundSegment(
+                        0, 0, 0, 0, amount, amount, EXACT_COST_BOUND_POLICY,
+                    ),
+                    *(
+                        UsageCostBoundSegment(
+                            0, 0, 0, 0, 0.0, excess if index == 0 else 0.0,
+                            SERVER_ERROR_BOUND_POLICY,
+                        )
+                        for index in range(lost)
+                    ),
+                ),
+                coverage_complete=True,
+            ),
+        )
+        return
     cost.record(
         role=f"deepswe_resume:{task_id}",
         usage=_CostShim(amount),
@@ -5728,6 +5839,10 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
             "rankable": False,
             "promotable": False,
         })
+    if summary.get("cost_bound_policy") is not None:
+        record.update({
+            field: summary.get(field) for field in _SERVER_ERROR_ROW_FIELDS
+        })
     if summary.get("execution_mode") is not None:
         record.update({
             field: summary.get(field) for field in _SINGLE_CALL_LIFECYCLE_KEYS
@@ -5773,6 +5888,60 @@ def _validate_admitted_not_observed_fields(
         raise ValueError(
             f"lifecycle JSONL line {line_number} has invalid admitted, not "
             "observed fields"
+        )
+
+
+_SERVER_ERROR_ROW_FIELDS = (
+    "cost_bound_policy",
+    "cost_upper_bound_usd",
+    "server_error_lost_attempts",
+    "rankable",
+)
+
+
+def _validate_server_error_row(value: dict[str, Any], *, line_number: int) -> None:
+    """A graded row whose cost is a range of recovered server errors.
+
+    Its marks are exact: the one bound policy, at least one lost attempt, an
+    upper bound not below the observed cost, ``rankable`` false, complete
+    cost accounting otherwise, and no diagnostic mark beside them. With an
+    Architect cost summary the range is recomputed from it.
+    """
+
+    lost = value.get("server_error_lost_attempts")
+    upper = value.get("cost_upper_bound_usd")
+    cost_usd = value.get("cost_usd")
+    valid = (
+        value.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY
+        and type(lost) is int
+        and lost >= 1
+        and type(upper) in (int, float)
+        and math.isfinite(upper)
+        and type(cost_usd) in (int, float)
+        and math.isfinite(cost_usd)
+        and upper >= cost_usd
+        and value.get("rankable") is False
+        and value.get("cost_incomplete") is False
+        and not {"diagnostic_cost_policy", "diagnostic_only", "promotable"}.intersection(value)
+        and value.get("status_policy") != "diagnostic_only"
+    )
+    architect_costs = value.get("architect_costs")
+    if valid and type(architect_costs) is dict:
+        try:
+            fields = _server_error_row_fields(architect_costs, cost_usd)
+        except (TypeError, ValueError, KeyError):
+            fields = None
+        valid = (
+            fields is not None
+            and fields["server_error_lost_attempts"] == lost
+            and math.isclose(
+                fields["cost_upper_bound_usd"], upper, rel_tol=1e-12, abs_tol=1e-12,
+            )
+        )
+    if not valid:
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has a missing or "
+            "contradictory server-error cost range"
         )
 
 
@@ -5857,7 +6026,9 @@ def _validate_lifecycle_record(
             f"lifecycle JSONL line {line_number} has invalid status_policy"
         )
     diagnostic_fields = {"diagnostic_cost_policy", "diagnostic_only", "rankable", "promotable"}
-    if diagnostic_fields.intersection(value) or status_policy == "diagnostic_only":
+    if set(_SERVER_ERROR_ROW_FIELDS[:-1]).intersection(value):
+        _validate_server_error_row(value, line_number=line_number)
+    elif diagnostic_fields.intersection(value) or status_policy == "diagnostic_only":
         from ._diagnostic_cost import DIAGNOSTIC_COST_POLICY
 
         if (
@@ -6892,7 +7063,11 @@ def _implement_serial(
                 )
 
     run_dir = handle.run_dir
-    cost = CostAccumulator()
+    # Recovered server-error bounds reach this ledger only from a child cost
+    # summary whose every incomplete call ``server_error_summary_covered``
+    # explains (or a validated checkpoint row); the budget checks below use
+    # the worst case.
+    cost = CostAccumulator(server_error_admission=True)
     task_summaries: list[dict[str, Any]] = []
     halt_reason: str | None = None
     completed: dict[str, dict[str, Any]] = {}
@@ -6946,7 +7121,7 @@ def _implement_serial(
             "deepswe: [%d/%d] task=%s repo=%s lang=%s",
             i, len(filtered), inst.task_id, inst.repo, inst.language,
         )
-        if args.budget_usd is not None and cost.total_cost_usd >= args.budget_usd:
+        if args.budget_usd is not None and cost.budget_cost_usd >= args.budget_usd:
             logger.warning(
                 "deepswe: aggregate budget $%.2f reached at task %d/%d — "
                 "halting before remaining %d tasks",
@@ -6964,7 +7139,7 @@ def _implement_serial(
         child_budget = _resolve_child_budget(
             args.budget_usd_per_instance,
             args.budget_usd,
-            cost.total_cost_usd,
+            cost.budget_cost_usd,
         )
         tasks_handed += 1
         try:
@@ -7062,7 +7237,7 @@ def _implement_serial(
                 break
             if (
                 args.budget_usd is not None
-                and cost.total_cost_usd > args.budget_usd
+                and cost.budget_cost_usd > args.budget_usd
             ):
                 halt_reason = "aggregate_budget_exceeded"
                 handle.write_event({
@@ -7082,7 +7257,7 @@ def _implement_serial(
                 break
             if (
                 args.budget_usd is not None
-                and cost.total_cost_usd >= args.budget_usd
+                and cost.budget_cost_usd >= args.budget_usd
                 and i < len(filtered)
             ):
                 halt_reason = "aggregate_budget_reached"
@@ -7112,7 +7287,7 @@ def _implement_serial(
             break
         if (
             args.budget_usd is not None
-            and cost.total_cost_usd > args.budget_usd
+            and cost.budget_cost_usd > args.budget_usd
         ):
             logger.error(
                 "deepswe: task %s overshot aggregate budget "

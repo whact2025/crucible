@@ -41,6 +41,10 @@ from assay.corpus.store import Corpus
 from assay.primitives.implement import implement
 
 from crucible.backends.openai_compat import output_limit_continuation
+from crucible.backends.server_error_bound import (
+    server_error_bound_call_covered,
+    server_error_segments,
+)
 from crucible.common.cost import CostAccumulator, CostLimitExceeded
 from crucible.tools import ToolMutationIndeterminate
 from crucible.tools._context import ToolContext
@@ -53,6 +57,7 @@ from ._args import (
 )
 from ._atomic_persistence import persist_and_attach
 from ._backends import backend_pool
+from ._diagnostic_cost import call_accounting_covered
 from ._implementer_completion import normalize_implementer_completion
 from ._mutation_journal import (
     MutationTransaction,
@@ -252,6 +257,9 @@ class _ObservedInvocationUsage:
     accounting_debt: tuple[str, ...]
     pricing_evidence: Any
     projection_error: BaseException | None = None
+    # Only a recovered server-error bound is carried; the cost ledger admits
+    # it when the run owns a budget ledger, else books it as debt.
+    cost_bounds: Any = None
 
 
 def _observed_invocation_usage(result: Any) -> _ObservedInvocationUsage:
@@ -395,6 +403,17 @@ def _observed_invocation_usage(result: Any) -> _ObservedInvocationUsage:
         # untrusted evidence into proof of completeness.
         pricing_evidence = None
 
+    try:
+        cost_bounds = getattr(usage, "cost_bounds", None)
+    except BaseException:  # noqa: BLE001 - an unreadable bound is no bound
+        cost_bounds = None
+    # The returned call carries its trace: the bound must replay against it
+    # and the price row here, whatever any ledger concluded.
+    if not server_error_segments(cost_bounds) or not (
+        server_error_bound_call_covered(result)
+    ):
+        cost_bounds = None
+
     return _ObservedInvocationUsage(
         cost_usd=cost_usd,
         input_tokens=input_tokens,
@@ -411,6 +430,7 @@ def _observed_invocation_usage(result: Any) -> _ObservedInvocationUsage:
         ),
         pricing_evidence=pricing_evidence,
         projection_error=projection_error,
+        cost_bounds=cost_bounds,
     )
 
 
@@ -549,7 +569,9 @@ class _ImplementFailureState:
                 "cost_complete",
                 "token_usage_complete",
             ]
-        if bool(costs.get("accounting_debt")):
+        if bool(costs.get("accounting_debt")) and not (
+            self.costs.server_error_budget_covered
+        ):
             debt_by_role = costs.get("accounting_debt_by_role")
             role_debt = (
                 debt_by_role.get("implementer", ())
@@ -1229,7 +1251,17 @@ def run_implement(
     # release have completed. Its pre-yield failure selector also closes the
     # workspace before ``open_run_with_capture`` can publish a capture-entry
     # failure.
-    costs = CostAccumulator(max_cost_usd=args.budget_usd)
+    # A recovered server-error bound is admitted only when a budget ledger
+    # replays every provider call of this run against the price row.
+    costs = CostAccumulator(
+        max_cost_usd=args.budget_usd,
+        server_error_admission=development_budget_ledger is not None,
+    )
+    server_error_admission = (
+        {"server_error_admission": True}
+        if costs.server_error_admission
+        else {}
+    )
     failure_state = _ImplementFailureState(costs=costs)
     run_boundary = _ImplementRunBoundary(
         corpus=corpus,
@@ -1746,7 +1778,9 @@ def run_implement(
                     # Completion evidence remains useful attribution, but it
                     # cannot replace the stronger mutation terminal.
                     impl, completion_disposition = (
-                        normalize_implementer_completion(corpus, impl)
+                        normalize_implementer_completion(
+                            corpus, impl, **server_error_admission,
+                        )
                     )
                     transaction.prepare(impl, keep=False)
                     committed_spec, implementation_ref = persist_and_attach(
@@ -1814,7 +1848,20 @@ def run_implement(
                     impl,
                     classification="hard_fail_budget_exhausted",
                 )
-            if impl.accounting_debt or costs.to_dict()["accounting_debt"]:
+            if (
+                impl.accounting_debt or costs.to_dict()["accounting_debt"]
+            ) and not (
+                # Debt that is exactly a recovered server error, admitted by
+                # this run's cost ledger, is a bounded cost, not missing
+                # evidence.
+                costs.server_error_budget_covered
+                and (
+                    not impl.accounting_debt
+                    or call_accounting_covered(
+                        impl, policy=None, require_replay=False,
+                    )
+                )
+            ):
                 # Missing provider token/cost evidence makes the observed
                 # spend only a lower bound. Preserve the diagnostic
                 # Implementation, but never let its nominal classification
@@ -1826,6 +1873,7 @@ def run_implement(
             impl, completion_disposition = normalize_implementer_completion(
                 corpus,
                 impl,
+                **server_error_admission,
             )
             keep_workspace = impl.classification.startswith("success")
             transaction.prepare(impl, keep=keep_workspace)
