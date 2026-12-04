@@ -133,7 +133,11 @@ the exec supervisor's own verdicts: a signalled command, a closed execution
 window, descendants left behind, no usable containment) stops the task with
 `failure_kind` `dev_verify_unavailable` in the same phase, without a model
 call, ungraded, and is not a refusal. Each tier's prediction of the breach
-target and each breach run read the placement again from the clean base.
+target and each breach run read the placement again from the clean base. Any
+other JavaScript or TypeScript attack file copies the folder and naming of an
+existing test file: one in or below the folder of the diff's first source
+file, else one the tier's gate ran in this run, else the shallowest in the
+tree.
 
 A Go gate entry is a runner-owned form, not a command string: the runner
 renders the gate from it, and the exact observation of an attack runs `go
