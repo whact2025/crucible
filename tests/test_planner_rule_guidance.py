@@ -40,11 +40,9 @@ _GUIDANCE_SNAPSHOT = (
     "`creates_paths` in any form: not by path, module name or file name, and not "
     "as context, ownership, contrast or negation (such as which slice owns a "
     "file, or that the slice leaves a file alone). Name another slice by its "
-    "slice id only, and read-only evidence by its `reference_id` only. For this "
-    "rule a file inside a directory of the write scope still counts as outside "
-    "unless the file is listed itself; yet no file of the write scope, listed or "
-    "inside a listed directory, may be a read-only reference of that slice. When "
-    "a slice must edit a file, put that file in its write scope.\n"
+    "slice id only, and read-only evidence by its `reference_id` only. A directory "
+    "in `files_in_scope` covers files under its real subdirectories. Keep read-only "
+    "references outside all files and directories of that slice's write scope.\n"
     "- Every `files_in_scope` entry is an existing project path (a file, or a "
     "directory for a recursive scope), or a file that a slice in a tier this "
     "slice depends on creates. Every `creates_paths` "
@@ -52,9 +50,10 @@ _GUIDANCE_SNAPSHOT = (
     "that has read-only references writes each `files_in_scope` and "
     "`creates_paths` entry in exact project-relative form: relative, with no "
     "`\\`, no empty, `.` or `..` part, no repeated or trailing separator "
-    "(`src`, not `src/`), and neither equal to the name of the project's own "
-    "root directory nor starting with that name followed by a separator. Write "
-    "paths stay inside the project, and `Slice.id` equals `directive.slice_id`.\n"
+    "(`src`, not `src/`). A path beneath a package named like the checkout uses "
+    "its literal project-relative path with an existing parent directory. Omit "
+    "redundant checkout prefixes. Write paths stay inside the project, and "
+    "`Slice.id` equals `directive.slice_id`.\n"
     "- No two slices create the same file; a later slice that changes a file an "
     "earlier slice creates lists it in `files_in_scope`.\n"
     "- Sibling slices of one tier share no write path.\n"
@@ -229,17 +228,15 @@ def test_the_reference_rule_names_every_kind_of_file_the_policy_refuses(tmp_path
         read_only_sources._read_file(tmp_path, "a.py", None)
 
 
-def test_a_file_inside_a_directory_scope_is_stated_as_outside(tmp_path):
+def test_directory_scope_authorizes_the_file_named_in_the_intent(tmp_path):
     from assay import RuleContext
 
     from crucible.rules.scope_covers_intent import scope_covers_intent
 
     stated = dict(workflow._PLANNER_VALIDATION_RULES)["scope_covers_intent"]
     assert (
-        "For this rule a file inside a directory of the write scope still counts "
-        "as outside unless the file is listed itself; yet no file of the write "
-        "scope, listed or inside a listed directory, may be a read-only reference "
-        "of that slice." in stated
+        "A directory in `files_in_scope` covers files under its real "
+        "subdirectories." in stated
     )
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "bar.py").write_text("")
@@ -264,7 +261,8 @@ def test_a_file_inside_a_directory_scope_is_stated_as_outside(tmp_path):
             )
         ]
 
-    assert findings(("src/",)) == ["scope_omits_referenced_path"]
+    assert findings(("src/",)) == []
+    assert findings(("src",)) == []
     assert findings(("src/", "src/bar.py")) == []
 
 
@@ -298,13 +296,10 @@ def test_a_plan_that_keeps_the_directory_scope_sentences_passes_the_validator(
         ),)),))
 
     validator = build_pre_review_candidate_validator(spec=_spec(), project_root=tmp_path)
-    assert "may be a read-only reference of that slice" in (
-        workflow.planner_rule_guidance()
-    )
-    # Keeps every stated sentence: the edited file is listed, and the evidence
-    # lies outside the write scope and is named by its reference_id.
+    assert "Keep read-only references outside" in workflow.planner_rule_guidance()
+    # The directory authorizes the named edit. Its evidence is outside that scope.
     kept = plan(
-        "Edit src/bar.py; see ref-baz.", ("src", "src/bar.py"),
+        "Edit src/bar.py; see ref-baz.", ("src",),
         (reference("lib/baz.py"),),
     )
     assert validator(kept) == ()
@@ -405,7 +400,7 @@ def test_write_paths_in_the_stated_exact_form_pass_and_other_forms_are_refused(
         "no `\\`",
         "no empty, `.` or `..` part",
         "no repeated or trailing separator (`src`, not `src/`)",
-        "the name of the project's own root directory",
+        "uses its literal project-relative path with an existing parent directory",
     ):
         assert words in stated, words
     # A checkout whose package directory has the checkout's own name.
@@ -417,6 +412,8 @@ def test_write_paths_in_the_stated_exact_form_pass_and_other_forms_are_refused(
     # Written as the sentence states, the plan passes the real validator.
     assert validator(_referencing_plan(root, ("lib/api.py",))) == ()
     assert validator(_referencing_plan(root, ("lib",))) == ()
+    assert validator(_referencing_plan(root, ("toolkit",))) == ()
+    assert validator(_referencing_plan(root, ("toolkit/api.py",))) == ()
     refused = "docs/notes.py: source references require canonical project-relative write scopes"
     for scope in (
         "lib/",
@@ -425,8 +422,8 @@ def test_write_paths_in_the_stated_exact_form_pass_and_other_forms_are_refused(
         "lib/../lib/api.py",
         "lib\\api.py",
         str(root / "lib/api.py"),
-        "toolkit",
-        "toolkit/api.py",
+        "toolkit/toolkit/api.py",
+        "toolkit/missing/api.py",
     ):
         assert refused in _reference_excerpts(
             validator, _referencing_plan(root, (scope,))

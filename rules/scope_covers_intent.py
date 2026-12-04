@@ -65,7 +65,7 @@ _PATH_RE = re.compile(
     r"\b([\w][\w./-]*?/[\w./-]*?"
     r"\.(?:h|hpp|hh|hxx|cpp|cc|cxx|c|cu|cuh|"
     r"hlsl|hlsli|slang|slangh|inl|"
-    r"py|rs|js|jsx|ts|tsx|go|java|kt|swift))\b"
+    r"py|rs|cs|js|jsx|ts|tsx|go|java|kt|swift))\b"
 )
 # The trailing ``\b`` ends the match at any non-word boundary, so
 # sentence punctuation (``.`` ``,`` ``;`` ``)``) never makes it into
@@ -128,6 +128,23 @@ def _is_canonical(path: str) -> bool:
     return pure.as_posix() == path and not {".", ".."} & set(pure.parts)
 
 
+def _within_directory_scope(base: Path, ref: str, scope: set[str]) -> bool:
+    """Existing files inherit scope only through real directory ancestors."""
+    relative = PurePosixPath(ref)
+    if not _is_canonical(ref):
+        return False
+    if not any(parent.as_posix() in scope for parent in relative.parents if parent.parts):
+        return False
+    parent = base / relative.parent
+    try:
+        # A link under an authorized directory can lead to an unrelated
+        # sibling or checkout. The recursive mutation journal does not
+        # descend through symlinks.
+        return parent.resolve(strict=True) == parent
+    except (OSError, RuntimeError):
+        return False
+
+
 def _verified_plan_created_paths(
     spec: Spec,
     ctx: RuleContext,
@@ -161,6 +178,7 @@ def scope_covers_intent(spec: Spec, ctx: RuleContext) -> tuple[Finding, ...]:
     if ctx.submodule_path:
         base = base / ctx.submodule_path
 
+    base = base.resolve()
     verified_created_paths = _verified_plan_created_paths(spec, ctx)
 
     findings: list[Finding] = []
@@ -171,9 +189,10 @@ def scope_covers_intent(spec: Spec, ctx: RuleContext) -> tuple[Finding, ...]:
             scope = tuple(d.files_in_scope or ())
             creates = tuple(d.creates_paths or ())
             in_scope = set(scope) | set(creates)
+            directory_roots = {entry.removesuffix("/") for entry in scope}
 
             for ref in sorted(_extract_referenced_paths(d.intent or "")):
-                if ref in in_scope:
+                if ref in in_scope or _within_directory_scope(base, ref, directory_roots):
                     continue
                 # A proven create of this plan was absent when the plan was
                 # accepted; the reference keeps the verdict it had then.
