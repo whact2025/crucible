@@ -441,9 +441,14 @@ transform and the language projection, before the deterministic gates. A
 requirement reference that fails the exact source check, but is one root span
 (intent, constraint or done criterion) with only whole backtick pairs or whole
 double-quote pairs inside single-backtick code spans dropped, is replaced by
-that span. The match must be unique across all root sources and must not reach
-markup the parser does not interpret; a backslash, a changed word or letter
-case, an addition, or a dropped quote outside a code span is never repaired.
+that span. The match must be unique across all root sources. Backticks are
+read as maximal runs: a fence or multi-backtick span (a run of two or more up
+to the next run of exactly the same length) is opaque, nothing inside it is
+repaired, and single-backtick pairing resumes after it. A placement that
+overlaps an opaque span, or reaches an unclosed run, an escaped or unpaired
+backtick or any text after one, counts as a match and is not repaired; a
+backslash, a changed word or letter case, an addition, or a dropped quote
+outside a code span is never repaired.
 Assay's exact check then runs unchanged on the result, so a reference that is
 still not an excerpt fails as before. A candidate with nothing to repair is
 unchanged and records nothing. Within Assay's `plan` a replacement hint still
@@ -543,7 +548,11 @@ keep the model's text as written; candidate
 artifacts, digests, reviews, the comparison packet, and the published DAG hold
 the plan that was judged, with canonical scope paths. Losing drafts never
 become canonical Spec versions. Each repaired candidate leaves one
-`plan_reference_repairs` artifact: the candidate label, every substitution
+`plan_reference_repairs` artifact: the policy name
+(`runner_markup_only_reference_repair_v2`; a record named
+`runner_markup_only_reference_repair` was made under the earlier rule, which
+repaired nothing after the first fence or multi-backtick span of a source),
+the candidate label, every substitution
 (tier, slice and reference position, original, span, source id, offsets), the
 candidate as it entered the repair (after any caller transform, the language
 projection and, in a competition, canonical scope paths; recorded under

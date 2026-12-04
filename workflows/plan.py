@@ -2050,7 +2050,11 @@ def _compose_plan_candidate_transform(
     return apply_crucible_plan_policy
 
 
-_REFERENCE_REPAIR_POLICY = "runner_markup_only_reference_repair"
+# Versioned so that a record names the rule it was made under. ``_v2``: a
+# fenced or multi-backtick span is opaque and single-backtick pairing resumes
+# after it. Records without a version were made under the earlier rule, which
+# repaired nothing after the first fence or multi-backtick span of a source.
+_REFERENCE_REPAIR_POLICY = "runner_markup_only_reference_repair_v2"
 
 
 def _compose_reference_repair(

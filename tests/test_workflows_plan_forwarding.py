@@ -509,7 +509,7 @@ def test_run_plan_repairs_markup_only_references_and_records_each(
             / (entry["record_ref"].split(":", 1)[1] + ".bin")
         ).read_text()
     )
-    assert record["policy"] == "runner_markup_only_reference_repair"
+    assert record["policy"] == "runner_markup_only_reference_repair_v2"
     assert record["candidate"] == "candidate_1"
     raw_ref = record["raw_candidate_ref"]
     raw = (
@@ -591,6 +591,7 @@ def test_reference_repair_without_an_inner_transform_repairs_the_candidate(
 
 def _review_fixed_or_planned(
     monkeypatch, tmp_path, *refs, planner=False, label=None, corrections=0,
+    intent=_REPAIR_INTENT,
 ):
     corpus = Corpus(tmp_path / "corpus")
     reviews: list[str] = []
@@ -616,7 +617,7 @@ def _review_fixed_or_planned(
         )
 
     monkeypatch.setattr(plan_workflow, "strict_review", passing_review)
-    spec = replace(_spec(), intent=_REPAIR_INTENT)
+    spec = replace(_spec(), intent=intent)
     payload = _candidate_payload()
     payload["tiers"][0]["slices"][0]["directive"]["requirement_refs"] = list(refs)
     planner_backend = _Backend(json.dumps(payload)) if planner else None
@@ -669,6 +670,44 @@ def test_run_plan_markup_slip_reaches_review_without_a_correction(
     ]
     if planner:
         assert len(backend.invocations) == 1
+
+
+_FENCED_INTENT = (
+    "Configure the tool as shown:\n\n"
+    "```\ntool --mode `fast`\n```\n\n"
+    "Then call `start()` before `stop()` runs."
+)
+_FENCED_SPAN = "Then call `start()` before `stop()` runs."
+
+
+def test_run_plan_repairs_a_reference_after_a_fenced_block(
+    monkeypatch, tmp_path,
+):
+    """Pairing resumes after a fence: the slip is repaired to the root span."""
+
+    outcome, repairs, reviews, _ = _review_fixed_or_planned(
+        monkeypatch, tmp_path, "Then call start() before stop() runs.",
+        label="draft_f", intent=_FENCED_INTENT,
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason)
+    assert outcome.spec.tier_dag.tiers[0].slices[0].directive.requirement_refs == (
+        _FENCED_SPAN,
+    )
+    assert reviews == ["critic", "judge"]
+    (entry,) = repairs
+    assert (entry["candidate"], entry["substitutions"]) == ("draft_f", 1)
+    (record_path,) = (tmp_path / "corpus").rglob(
+        entry["record_ref"].split(":", 1)[1] + ".bin"
+    )
+    assert record_path.parent.name == "plan_reference_repairs"
+    record = json.loads(record_path.read_text())
+    assert record["policy"] == "runner_markup_only_reference_repair_v2"
+    (row,) = record["substitutions"]
+    source = " ".join(_FENCED_INTENT.split())
+    assert (row["source_id"], row["span"]) == ("intent", _FENCED_SPAN)
+    assert source[row["start"]:row["end"]] == _FENCED_SPAN
+    assert row["end"] == len(source)
 
 
 @pytest.mark.parametrize("reference", _NOT_REPAIRED[:-1])
