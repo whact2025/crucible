@@ -21,6 +21,7 @@ Coverage:
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import subprocess
@@ -50,6 +51,11 @@ def _isolate_disk_check_override(monkeypatch):
     )
     # Every test reads the Rust toolchain pin afresh.
     monkeypatch.setattr(ic, "_RUST_TOOLCHAIN_PINS", {})
+    # The image's PATH is read only where a test asks for it.
+    monkeypatch.setattr(ic, "_image_path", lambda image: None)
+
+
+_READ_IMAGE_PATH = ic._image_path
 
 
 def _instance(
@@ -278,6 +284,196 @@ def test_setup_happy_path(tmp_path: Path, monkeypatch):
     # Resource limits
     assert "--cpus" in run_args and "2" in run_args
     assert "--memory" in run_args and "8192m" in run_args
+
+
+_IMAGE_ENV = [
+    "PATH=/app/node_modules/.bin:/root/.cargo/bin:/root/.local/bin:"
+    "/usr/local/bin:/usr/bin:/bin",
+    "LANG=C.UTF-8",
+]
+
+
+def _image_env_subprocess(image_env: object = _IMAGE_ENV):
+    """A docker fake that also answers the image environment inspect."""
+
+    calls: list[list[str]] = []
+
+    def _fake(args, **kwargs):  # noqa: ARG001
+        calls.append(list(args))
+        stdout = "abc123\n"
+        if args[:3] == ["docker", "image", "inspect"]:
+            stdout = (
+                image_env if isinstance(image_env, str)
+                else json.dumps(image_env)
+            ) + "\n"
+        elif args[:2] == ["docker", "inspect"]:
+            stdout = "true\n"
+        elif args[:3] == ["docker", "start", "-a"]:
+            stdout = "1.92.0-x86_64-unknown-linux-gnu (default)\n"
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout=stdout, stderr="",
+        )
+
+    _fake.calls = calls  # type: ignore[attr-defined]
+    return _fake
+
+
+def _run_environment(run_args: list[str]) -> dict[str, str]:
+    return dict(
+        run_args[index + 1].split("=", 1)
+        for index, argument in enumerate(run_args[:-1])
+        if argument == "--env"
+    )
+
+
+def _start(kind: str, tmp_path: Path, **instance) -> str:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / ".git").mkdir()
+    logs = tmp_path / "logs"
+    if kind == "authoring":
+        return ic.start_authoring_container(
+            _instance(**instance), host_workspace=ws, host_logs_dir=logs,
+        )
+    if kind == "verifier":
+        tests = tmp_path / "hidden"
+        tests.mkdir()
+        return ic.start_verifier_container(
+            _instance(**instance), host_workspace=ws, host_logs_dir=logs,
+            host_tests_dir=tests,
+        )
+    return ic.start_patch_render_container(
+        _instance(**instance), host_workspace=ws,
+    )
+
+
+@pytest.mark.parametrize("kind", ["authoring", "verifier", "render"])
+def test_non_root_container_names_the_user_and_drops_unsearchable_path(
+    tmp_path: Path, monkeypatch, kind: str,
+):
+    monkeypatch.setattr(ic.os, "getuid", lambda: 1234)
+    monkeypatch.setattr(ic, "_image_path", _READ_IMAGE_PATH)
+    fake = _image_env_subprocess()
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    assert _start(kind, tmp_path) == "abc123"
+
+    actions = [call[1] for call in fake.calls]
+    assert actions[:3] == ["pull", "image", "run"]
+    inspect = fake.calls[1]
+    assert inspect == [
+        "docker", "image", "inspect", "--format", "{{json .Config.Env}}",
+        "public.ecr.aws/d3j8x8q7/swe-bench-202605@sha256:" + "a" * 64,
+    ]
+    run_args = fake.calls[2]
+    environment = _run_environment(run_args)
+    assert environment["USER"] == "crucible"
+    assert environment["LOGNAME"] == "crucible"
+    # Only the entries under root's home go; the image's own order stays.
+    assert environment["PATH"] == (
+        "/app/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
+    )
+    assert environment["HOME"] == "/tmp/home"
+    # The isolation is unchanged: non-root, offline, read-only, no caps.
+    assert run_args[run_args.index("--user") + 1] == f"1234:{ic.os.getgid()}"
+    assert "--network=none" in run_args
+    assert "--read-only" in run_args
+    assert run_args[run_args.index("--cap-drop") + 1] == "ALL"
+    assert "no-new-privileges" in run_args
+    # The grading and rendering lanes derive the same values from it.
+    hermetic = hermetic_container_git_environment(
+        [f"{key}={value}" for key, value in environment.items()],
+        runtime_uid=1234,
+    )
+    assert hermetic["USER"] == hermetic["LOGNAME"] == "crucible"
+    assert "/root/.cargo/bin" not in hermetic["PATH"].split(":")
+
+
+def test_root_container_is_started_as_before(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(ic.os, "getuid", lambda: 0)
+
+    def _no_image_read(image):
+        raise AssertionError("a root container reads no image environment")
+
+    monkeypatch.setattr(ic, "_image_path", _no_image_read)
+    fake = _image_env_subprocess()
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    _start("authoring", tmp_path)
+
+    assert [call[1] for call in fake.calls] == ["pull", "run", "inspect"]
+    environment = _run_environment(fake.calls[1])
+    assert set(environment) == {"HOME", "PYTHONDONTWRITEBYTECODE"}
+
+
+def test_non_root_container_keeps_a_searchable_image_path(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.setattr(ic.os, "getuid", lambda: 1234)
+    monkeypatch.setattr(ic, "_image_path", _READ_IMAGE_PATH)
+    fake = _image_env_subprocess(["PATH=/usr/local/bin:/usr/bin:/bin"])
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    _start("authoring", tmp_path)
+
+    environment = _run_environment(fake.calls[2])
+    # Docker keeps the image's PATH as it is; only the user name is added.
+    assert "PATH" not in environment
+    assert environment["USER"] == environment["LOGNAME"] == "crucible"
+
+
+def test_non_root_container_without_image_env_adds_only_the_user_name(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.setattr(ic.os, "getuid", lambda: 1234)
+    monkeypatch.setattr(ic, "_image_path", _READ_IMAGE_PATH)
+    fake = _image_env_subprocess("null")
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    _start("authoring", tmp_path)
+
+    environment = _run_environment(fake.calls[2])
+    assert "PATH" not in environment
+    assert environment["USER"] == "crucible"
+
+
+@pytest.mark.parametrize("answer", ["not json", '{"PATH": "/usr/bin"}', '["PATH"]'])
+def test_unreadable_image_environment_fails_setup(
+    tmp_path: Path, monkeypatch, answer: str,
+):
+    monkeypatch.setattr(ic.os, "getuid", lambda: 1234)
+    monkeypatch.setattr(ic, "_image_path", _READ_IMAGE_PATH)
+    fake = _image_env_subprocess(answer)
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(ic.InstanceContainerSetupError, match="image environment"):
+        _start("authoring", tmp_path)
+    assert not any(call[1] == "run" for call in fake.calls)
+
+
+def test_non_root_rust_container_keeps_its_staged_path(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.setattr(ic.os, "getuid", lambda: 1234)
+    monkeypatch.setattr(ic, "_image_path", _READ_IMAGE_PATH)
+    fake = _image_env_subprocess()
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    _start("verifier", tmp_path, language="rust")
+
+    # The staged PATH already leaves root's home out: no image read.
+    assert not any(call[1] == "image" for call in fake.calls)
+    run_args = next(call for call in fake.calls if call[1] == "run")
+    paths = [
+        run_args[index + 1]
+        for index, argument in enumerate(run_args[:-1])
+        if argument == "--env" and run_args[index + 1].startswith("PATH=")
+    ]
+    assert paths == [
+        "PATH=/tmp/crucible-rust-immutable/cargo-bin:"
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ]
+    assert _run_environment(run_args)["USER"] == "crucible"
 
 
 def test_setup_registers_run_before_readiness_via_authoring_wrapper(

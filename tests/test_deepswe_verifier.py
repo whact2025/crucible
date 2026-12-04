@@ -288,9 +288,20 @@ def test_verify_happy_path(tmp_path: Path, monkeypatch):
     ]
     assert "CUDA_HOME=/opt/cuda" in command
     assert "HOME=/tmp/home" in command
-    assert (
-        "PATH=/tmp/crucible-rust-immutable/cargo-bin:/root/.cargo/bin:/usr/bin:/bin"
-    ) in command
+    # Graded as the host's uid: root's home is not searchable for a non-root
+    # uid, and that uid gets a user name.
+    if os.getuid() == 0:
+        assert (
+            "PATH=/tmp/crucible-rust-immutable/cargo-bin:/root/.cargo/bin:"
+            "/usr/bin:/bin"
+        ) in command
+        assert not any(arg.startswith(("USER=", "LOGNAME=")) for arg in command)
+    else:
+        assert (
+            "PATH=/tmp/crucible-rust-immutable/cargo-bin:/usr/bin:/bin"
+        ) in command
+        assert "USER=crucible" in command
+        assert "LOGNAME=crucible" in command
     assert "CARGO_HOME=/tmp/crucible-cargo-home" in command
     assert "RUSTUP_HOME=/tmp/crucible-rust-immutable/rustup" in command
     assert "CARGO_TARGET_DIR=/app/target" in command

@@ -101,6 +101,65 @@ _WRITABLE_OR_AUTHORITY_MOUNTS = (
     "/tmp",
     RUST_BUILD_TARGET_DIR,
 )
+# Task images are built as root, while managed containers run as the host's
+# non-root uid, which has no entry in the image's user database.  Tools that
+# ask for the current user's name (``getpass.getuser``) read these variables
+# first, so a fixed name keeps them working.
+CONTAINER_USER_NAME = "crucible"
+# Root's home is not searchable by another uid in the task images, and a PATH
+# lookup that meets an unsearchable directory reports EACCES instead of
+# ENOENT for a program that does not exist anywhere.
+_RUNTIME_UNSEARCHABLE_HOME = "/root"
+
+
+def _under_runtime_unsearchable_home(entry: str) -> bool:
+    """Whether a lookup in ``entry`` searches root's home on the way.
+
+    Lexical, as the kernel resolves it: ``/root/../usr/bin`` also needs
+    search permission on ``/root``.
+    """
+
+    if not entry.startswith("/"):
+        return False
+    home = _RUNTIME_UNSEARCHABLE_HOME.strip("/").split("/")
+    current: list[str] = []
+    for part in entry.split("/"):
+        if part in ("", "."):
+            continue
+        if current == home:
+            return True
+        if part == "..":
+            current = current[:-1]
+        else:
+            current.append(part)
+    return current == home
+
+
+def runtime_user_path(value: str, *, runtime_uid: int) -> str:
+    """Drop the PATH entries a non-root runtime uid cannot search.
+
+    Entries under root's home are left out; every other entry keeps its
+    place.  A root runtime keeps ``value`` unchanged.
+    """
+
+    if runtime_uid == 0:
+        return value
+    kept = [
+        entry for entry in value.split(":")
+        if not _under_runtime_unsearchable_home(entry)
+    ]
+    return ":".join(kept) or _DEFAULT_CONTAINER_PATH
+
+
+def runtime_user_environment(*, runtime_uid: int) -> dict[str, str]:
+    """Return the user-name variables for a non-root runtime uid.
+
+    A root runtime has its own user database entry and gets none.
+    """
+
+    if runtime_uid == 0:
+        return {}
+    return {"USER": CONTAINER_USER_NAME, "LOGNAME": CONTAINER_USER_NAME}
 
 
 def _hermetic_container_path(value: str) -> str:
@@ -159,6 +218,8 @@ def _container_environment_mapping(
 
 def hermetic_container_git_environment(
     inherited: Mapping[str, str] | Iterable[str],
+    *,
+    runtime_uid: int | None = None,
 ) -> dict[str, str]:
     """Return the shared safe environment for in-container Git authority.
 
@@ -168,8 +229,15 @@ def hermetic_container_git_environment(
     and Git configuration are deliberately *not* exported here: the trusted
     harness receives those only through a non-exported ``git()`` wrapper, so
     nested project tests retain normal Git semantics for their own temp repos.
+
+    ``runtime_uid`` is the uid the command runs as, by default this
+    process's uid, which managed containers are started with.  For a
+    non-root uid the user-name variables are set and PATH entries it cannot
+    search are left out (``runtime_user_environment``, ``runtime_user_path``).
     """
 
+    if runtime_uid is None:
+        runtime_uid = os.getuid()
     source = _container_environment_mapping(inherited)
     env = {
         key: value
@@ -178,10 +246,11 @@ def hermetic_container_git_environment(
         and not key.startswith("BASH_FUNC_")
         and key not in _UNSAFE_SHELL_ENV
     }
-    env["PATH"] = _hermetic_container_path(
-        env.get("PATH", _DEFAULT_CONTAINER_PATH)
-    )
+    env["PATH"] = _hermetic_container_path(runtime_user_path(
+        env.get("PATH", _DEFAULT_CONTAINER_PATH), runtime_uid=runtime_uid,
+    ))
     env["HOME"] = "/tmp/home"
+    env.update(runtime_user_environment(runtime_uid=runtime_uid))
     return env
 
 
@@ -419,6 +488,7 @@ def sanitize_copied_git_metadata(workspace: Path) -> Path:
 
 __all__ = [
     "CONTAINER_GIT_CONFIG",
+    "CONTAINER_USER_NAME",
     "ContainerGitEnvironmentError",
     "GIT_SAFE_OPTIONS",
     "GitMetadataSafetyError",
@@ -427,6 +497,8 @@ __all__ = [
     "hermetic_container_git_exec_prefix",
     "hermetic_container_git_shell_function",
     "inspect_docker_container_environment",
+    "runtime_user_environment",
+    "runtime_user_path",
     "sanitize_copied_git_metadata",
     "sanitized_git_env",
 ]

@@ -43,6 +43,13 @@ mounts, non-root task execution, and resource limits. Image dependencies must
 already support public development checks without network installation. Hidden
 test material stays outside authoring containers and model tools.
 
+DeepSWE task images are built for root, while their containers (authoring,
+gate, rendering and hidden grading alike) run as the host's non-root uid. For
+that uid, each container sets `USER` and `LOGNAME` to the fixed name `crucible`
+and leaves out of the image's `PATH` the entries in or through `/root`, which
+that uid cannot search; the staged Rust and Go tool folders stay. A container
+that runs as root is started unchanged.
+
 Use the exact suite [SWE-bench profile catalog](../products/swebench/backend_profile_catalog.yaml)
 or [DeepSWE profile catalog](../products/deepswe/backend_profile_catalog.yaml).
 Worker installation and diagnostic status are part of the route, not automatic
