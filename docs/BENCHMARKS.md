@@ -237,6 +237,14 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   denominator). The per-task summaries and lifecycle rows show these endings in
   `single_call_classification`; `graded_by_single_call_classification` in
   `summary.json` counts graded tasks only.
+- Policy change: in this mode only, a reply cut at the reply limit without a
+  tool call no longer ends the call on the OpenAI-compatible backend. It costs
+  one turn, the call is told its reply was cut and goes on while turns and
+  budget remain (also after the one write-only completion that follows a cut),
+  and the third consecutive cut reply ends it as a turn stop, as before. The
+  cascade's calls keep ending at the first cut. Each request's finish reason
+  is in the call's `sdk_<seq>_openai_compat.json` record as
+  `result.finish_reasons`.
 - `--lifecycle-out` is required in this mode. Resuming does not repeat a call:
   a task whose one invocation was made and settled is kept as recorded,
   failures included. A row that cannot prove the call was never made, a call

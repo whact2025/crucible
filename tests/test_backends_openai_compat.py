@@ -4213,3 +4213,283 @@ def test_a_draft_nested_too_deep_to_read_is_forced_and_recorded_without_ids(tmp_
             }
         ],
     }
+
+
+# ----------------------------------------------------------------------
+# Output-limit continuation (per-call opt-in of the single-call path)
+# ----------------------------------------------------------------------
+
+
+class _CutToolSet(_StubToolSet):
+    """One read tool and one source-edit tool that always succeeds."""
+
+    write_names = {"apply_patch"}
+
+    def to_openai_tools(self):
+        return [
+            {"type": "function", "function": {"name": "lookup", "parameters": {}}},
+            {
+                "type": "function",
+                "function": {"name": "apply_patch", "parameters": {}},
+            },
+        ]
+
+    def dispatch(self, name, args):
+        self.dispatched.append((name, args))
+        return "context" if name == "lookup" else "OK: applied"
+
+
+def _cut_reply():
+    return _stub_response("", out_tokens=64, finish_reason="length")
+
+
+def _patch_reply(call_id: str):
+    return _stub_response(
+        "",
+        tool_calls=[_tool_call(call_id, "apply_patch", '{"patch":"p"}')],
+        finish_reason="tool_calls",
+    )
+
+
+def _lookup_reply(call_id: str):
+    return _stub_response(
+        "",
+        tool_calls=[_tool_call(call_id, "lookup", "{}")],
+        finish_reason="tool_calls",
+    )
+
+
+def _scripted_cut_backend(replies, *, log_dir=None):
+    toolset = _CutToolSet()
+    backend = OpenAIBackend(
+        model="x", capability="workspace_write", log_dir=log_dir,
+    )
+    backend.attach_toolset(toolset)
+    calls: list[dict] = []
+    script = iter(replies)
+
+    def _create(**kwargs):
+        calls.append(copy.deepcopy(kwargs))
+        return next(script)
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    return backend, toolset, calls
+
+
+def _invoke_cut_script(backend, *, opt_in: bool, max_turns: int):
+    invocation = Invocation(
+        system="s", user="u", tools=None, max_turns=max_turns, budget_usd=None,
+    )
+    if opt_in:
+        with openai_compat.output_limit_continuation():
+            return backend.invoke(invocation)
+    return backend.invoke(invocation)
+
+
+@pytest.mark.parametrize("opt_in", [True, False])
+def test_output_limit_write_continuation_returns_to_the_loop_when_opted_in(
+    opt_in: bool,
+):
+    """Path (a): a successful write after the length continuation goes on."""
+
+    backend, toolset, calls = _scripted_cut_backend([
+        _lookup_reply("r1"),
+        _cut_reply(),
+        _patch_reply("w1"),
+        _stub_response("DONE"),
+    ])
+
+    result = _invoke_cut_script(backend, opt_in=opt_in, max_turns=8)
+
+    # The cut reply still gets today's one write-only continuation.
+    assert calls[2]["tool_choice"] == "required"
+    assert {t["function"]["name"] for t in calls[2]["tools"]} == {"apply_patch"}
+    assert "Bounded implementation completion" in (
+        calls[2]["messages"][-1]["content"]
+    )
+    assert toolset.dispatched == [
+        ("lookup", {}), ("apply_patch", {"patch": "p"}),
+    ]
+    if opt_in:
+        assert len(calls) == 4
+        assert "tool_choice" not in calls[3]
+        assert result.stop_reason == "end_turn"
+        assert result.error is None
+        assert result.final_message == "DONE"
+    else:
+        # Today: the call ends after the write with the max-turns signal.
+        assert len(calls) == 3
+        assert result.stop_reason == "max_turns"
+        assert isinstance(result.error, MaxTurnsExceeded)
+        assert result.error.turns_used == 8
+
+
+@pytest.mark.parametrize("opt_in", [True, False])
+def test_output_limit_cut_after_an_edit_goes_on_when_opted_in(opt_in: bool):
+    """Path (b): a tool-less cut after a successful edit costs one turn."""
+
+    backend, toolset, calls = _scripted_cut_backend([
+        _patch_reply("w1"),
+        _cut_reply(),
+        _patch_reply("w2"),
+        _stub_response("DONE"),
+    ])
+
+    result = _invoke_cut_script(backend, opt_in=opt_in, max_turns=8)
+
+    if opt_in:
+        assert len(calls) == 4
+        nudge = calls[2]["messages"][-1]
+        assert nudge["role"] == "user"
+        assert "cut at its output limit" in nudge["content"]
+        assert "tool call" in nudge["content"]
+        assert calls[2]["messages"][-2] == {"role": "assistant", "content": ""}
+        # The continuation keeps the call's normal tool catalog.
+        assert {t["function"]["name"] for t in calls[2]["tools"]} == {
+            "lookup", "apply_patch",
+        }
+        assert "tool_choice" not in calls[2]
+        assert toolset.dispatched == [
+            ("apply_patch", {"patch": "p"}), ("apply_patch", {"patch": "p"}),
+        ]
+        assert result.stop_reason == "end_turn"
+        assert result.error is None
+    else:
+        assert len(calls) == 2
+        assert result.stop_reason == "max_turns"
+        assert isinstance(result.error, MaxTurnsExceeded)
+        assert result.error.turns_used == 8
+
+
+@pytest.mark.parametrize("opt_in", [True, False])
+def test_output_limit_bound_ends_with_the_max_turns_signal(opt_in: bool):
+    """Three consecutive cut replies end the call with today's terminal."""
+
+    assert openai_compat.OUTPUT_LIMIT_CUT_BOUND == 3
+    backend, _toolset, calls = _scripted_cut_backend([
+        _patch_reply("w1"),
+        _cut_reply(),
+        _cut_reply(),
+        _cut_reply(),
+    ])
+
+    result = _invoke_cut_script(backend, opt_in=opt_in, max_turns=10)
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert result.error.turns_limit == 10
+    if opt_in:
+        assert len(calls) == 4
+        # The turns the call really used, not the maximum.
+        assert result.error.turns_used == 4
+    else:
+        assert len(calls) == 2
+        assert result.error.turns_used == 10
+
+
+def test_output_limit_counter_resets_after_a_reply_that_is_not_cut():
+    """Only consecutive cut replies count toward the bound."""
+
+    backend, toolset, calls = _scripted_cut_backend([
+        _patch_reply("w1"),
+        _cut_reply(),
+        _cut_reply(),
+        _lookup_reply("r1"),
+        _cut_reply(),
+        _cut_reply(),
+        _stub_response("DONE"),
+    ])
+
+    result = _invoke_cut_script(backend, opt_in=True, max_turns=12)
+
+    assert len(calls) == 7
+    assert result.stop_reason == "end_turn"
+    assert result.error is None
+    assert toolset.dispatched == [
+        ("apply_patch", {"patch": "p"}), ("lookup", {}),
+    ]
+
+
+def test_output_limit_continuation_respects_the_budget():
+    """The budget check before a continuation still ends the call."""
+
+    toolset = _CutToolSet()
+    backend = OpenAIBackend(model="gpt-5.5", capability="workspace_write")
+    backend.attach_toolset(toolset)
+    replies = iter([
+        _patch_reply("w1"),
+        _stub_response(
+            "", in_tokens=10_000_000, out_tokens=10_000_000,
+            finish_reason="length",
+        ),
+    ])
+    calls = 0
+
+    def _create(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return next(replies)
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    with openai_compat.output_limit_continuation():
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=8, budget_usd=0.01,
+        ))
+
+    assert calls == 2
+    assert result.stop_reason == "budget_exhausted"
+    assert result.error is not None
+    assert result.error.kind == "budget_exhausted"
+
+
+def test_output_limit_opt_in_is_scoped_to_its_block():
+    assert openai_compat._OUTPUT_LIMIT_CONTINUATION.get() is False
+    with openai_compat.output_limit_continuation():
+        assert openai_compat._OUTPUT_LIMIT_CONTINUATION.get() is True
+    assert openai_compat._OUTPUT_LIMIT_CONTINUATION.get() is False
+
+
+@pytest.mark.parametrize("opt_in", [True, False])
+def test_each_request_finish_reason_is_in_the_backend_record(
+    tmp_path, opt_in: bool,
+):
+    backend, _toolset, _calls = _scripted_cut_backend(
+        [
+            _patch_reply("w1"),
+            _cut_reply(),
+            _patch_reply("w2"),
+            _stub_response("DONE"),
+        ],
+        log_dir=tmp_path,
+    )
+
+    _invoke_cut_script(backend, opt_in=opt_in, max_turns=8)
+
+    (record_path,) = tmp_path.glob("sdk_*_openai_compat.json")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    expected = (
+        ["tool_calls", "length", "tool_calls", "stop"]
+        if opt_in
+        else ["tool_calls", "length"]
+    )
+    assert record["result"]["finish_reasons"] == expected
+    assert len(record["result"]["pricing_evidence"]["segments"]) == len(
+        expected
+    )
+
+
+def test_single_shot_finish_reason_is_in_the_backend_record(tmp_path):
+    backend = OpenAIBackend(model="x", log_dir=tmp_path)
+    backend._client = _stub_client(_stub_response("answer"))
+
+    backend.invoke(Invocation(
+        system="s", user="u", tools=None, max_turns=1, budget_usd=None,
+    ))
+
+    (record_path,) = tmp_path.glob("sdk_*_openai_compat.json")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["result"]["finish_reasons"] == ["stop"]

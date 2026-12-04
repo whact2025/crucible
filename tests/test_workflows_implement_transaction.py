@@ -2994,3 +2994,154 @@ def test_run_implement_one_budgeted_call_settles_directory_roots(
     assert child_summary["classification"].startswith("success")
     assert child_summary["costs"]["total_usd"] == pytest.approx(0.25)
     assert ledger.to_summary()["roles"]["implementer"]["usage"]["calls"] == 1
+
+
+# ---------- output-limit continuation opt-in (single-call path only) ----------
+
+
+class _OptInProbeBackend(_DirectoryScopeBackend):
+    """Record whether the backend call runs inside the output-limit opt-in."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.opt_in_seen: list[bool] = []
+
+    def invoke(self, invocation):
+        from crucible.backends import openai_compat
+
+        self.opt_in_seen.append(openai_compat._OUTPUT_LIMIT_CONTINUATION.get())
+        return super().invoke(invocation)
+
+
+def _run_single_call_entry(tmp_path: Path, monkeypatch, args_for) -> list[bool]:
+    repo, corpus = _plan_less_setup(tmp_path)
+    backend = _OptInProbeBackend(repo, raise_after_write=False, cost_usd=0.25)
+    _patch_backend(monkeypatch, backend)
+    monkeypatch.chdir(tmp_path)
+
+    from crucible.backends import openai_compat
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.workflows import _outcome, deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+
+    parent = tmp_path / "parent-run"
+    parent.mkdir()
+    _outcome.begin_run(parent, workflow="deepswe")
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    operation_id = deepswe._single_call_operation_id("task")
+    with _outcome.child_operation(
+        parent,
+        operation_id=operation_id,
+        workflow="implement",
+    ):
+        rc = implement_workflow.run_implement(
+            args_for(corpus),
+            cwd=repo,
+            directive=_plan_less_directive(),
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+    assert rc == 0
+    assert openai_compat._OUTPUT_LIMIT_CONTINUATION.get() is False
+    return backend.opt_in_seen
+
+
+def test_single_call_args_carry_the_output_limit_opt_in_to_the_backend(
+    tmp_path: Path,
+    monkeypatch,
+):
+    import argparse
+
+    from crucible.workflows import deepswe
+
+    def _single_call_args(corpus: Corpus):
+        sweep = argparse.Namespace(
+            backend_config=None,
+            max_turns=7,
+            backend_limit_mode=None,
+            backend_limit_deadline_seconds=None,
+        )
+        args = deepswe._single_call_implement_args(
+            sweep, instance_spec_dir=corpus.spec_dir, budget_usd=5.0,
+        )
+        assert args.output_limit_continuation is True
+        return args
+
+    assert _run_single_call_entry(
+        tmp_path, monkeypatch, _single_call_args,
+    ) == [True]
+
+
+def test_implement_sets_no_output_limit_opt_in_of_its_own(
+    tmp_path: Path,
+    monkeypatch,
+):
+    seen = _run_single_call_entry(
+        tmp_path,
+        monkeypatch,
+        lambda corpus: _entry_args(corpus, slice_id="single-call"),
+    )
+    assert seen == [False]
+
+
+def test_output_limit_opt_in_starts_only_in_the_single_call_arguments():
+    """No tier, breach, planner or review module can set the opt-in."""
+
+    import ast
+
+    from crucible.workflows import deepswe
+    from crucible.workflows import implement as implement_workflow
+
+    import os
+
+    root = Path(implement_workflow.__file__).resolve().parents[1]
+    users = []
+    for top in ("backends", "common", "products", "tools", "workflows"):
+        for directory, subdirs, files in os.walk(root / top):
+            subdirs[:] = [
+                name for name in subdirs
+                if not name.startswith(".") and name != "__pycache__"
+            ]
+            for name in files:
+                path = Path(directory) / name
+                if name.endswith(".py") and "output_limit_continuation" in (
+                    path.read_text(encoding="utf-8")
+                ):
+                    users.append(path.relative_to(root).as_posix())
+    users.sort()
+    assert users == [
+        "backends/openai_compat.py",
+        "workflows/deepswe.py",
+        "workflows/implement.py",
+    ]
+    # deepswe sets it in exactly one place: the single-call implement args.
+    deepswe_source = Path(deepswe.__file__).read_text(encoding="utf-8")
+    assert deepswe_source.count("output_limit_continuation") == 1
+    assert "output_limit_continuation=True" in inspect.getsource(
+        deepswe._single_call_implement_args
+    )
+    # implement forwards only what its caller's arguments say, and enters the
+    # backend opt-in in exactly one place.
+    tree = ast.parse(
+        Path(implement_workflow.__file__).read_text(encoding="utf-8")
+    )
+    entered = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and getattr(item.context_expr.func, "id", None)
+            == "output_limit_continuation"
+            for item in node.items
+        )
+    ]
+    assert len(entered) == 1
+    assert (
+        'getattr(args, "output_limit_continuation", False) is True'
+        in inspect.getsource(implement_workflow.run_implement)
+    )
