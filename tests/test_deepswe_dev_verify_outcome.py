@@ -3364,6 +3364,10 @@ def test_baseline_checkout_that_cannot_be_restored_is_unavailable(
     assert values["dev_verify_infrastructure_unavailable"] == 1.0
     if declared:
         assert values["dev_verify_declared_probe_unavailable"] == 1.0
+        # Residue keeps its own path: one clean-base play, no per-file
+        # clean-base booking.
+        assert checkouts.kinds("baseline").count("focused") == 1
+        assert "status=clean_base_unavailable" not in payload["raw_output"]
     else:
         assert values["dev_verify_baseline_unavailable"] == 1.0
     assert "clean-base checkout was not restored" in payload["raw_output"]

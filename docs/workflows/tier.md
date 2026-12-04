@@ -246,6 +246,39 @@ stays a timeout. The DeepSWE option `--go-test-file-deps off` turns the
 check off; with fewer than two added test files in a directory nothing is
 read and the record is unchanged.
 
+A DeepSWE declared existing test file of a Python, JavaScript, TypeScript or
+Rust gate is played on the clean base and the candidate's play is compared
+with that play. When the clean base's play gives an outcome the parse finds
+invalid, the gate plays the clean base once more, but only while the
+remaining deadline covers twice the first play's wall time. A valid second
+play is compared as usual. Otherwise the candidate's valid play is judged
+alone against the floor of the invalid plays: it must run at least the
+highest test count they parsed, have no more skipped or non-passing tests
+than the lowest of theirs, and fail no test, since no failure is forgiven
+without a valid clean-base play; it must also have been played with the
+focused command the clean base derives for itself. A floor that is met
+passes the file, and a floor that is missed is the candidate's
+`dev_verify_failed`, which the model may retry. A clean-base fact that leaves
+the file without a usable comparison makes the gate `dev_verify_unavailable`,
+so the slice halts inconclusive and no model retry is spent on it: the clean
+base's plays parsed no test count, a play was cut off by the gate's deadline,
+the focused command derived on the clean base differs from the one played,
+the baseline cache failed or held an outcome this play did not produce, the
+accepted predecessor's focused command for the file changed, or the file's
+clean-base path could not be read. A deadline that runs out during these
+plays ends the probes as a timeout. The gate output writes a
+`clean_base=unusable` record of both plays and the floor, a note that names
+the clean base, and for an unavailable file `status=clean_base_unavailable`
+with its kind. A candidate's own invalid play, including one that left
+processes behind, stays `dev_verify_failed`. A clean-base checkout that a play
+left unrestored ends the probes unavailable as before. Go keeps the rule
+above; a declared non-Go file is judged on its own valid play only against
+the counts of the clean base's invalid plays, because the probe already
+judges a file absent at the base on the candidate alone. The main suite's
+clean-base comparison keeps its unavailable answer; only a declared file's
+focused probe gets the second play and the floor, because only that probe
+already has a candidate-alone rule.
+
 Three statuses record work that nothing judged. `outcome.json` classifies
 them as `inconclusive`, never as a permanent failure, and none of them
 continues the run, retries, or lands anything:
