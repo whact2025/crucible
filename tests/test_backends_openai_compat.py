@@ -579,6 +579,71 @@ def test_omitted_keywords_leave_every_depth_and_nothing_else():
     assert sent["schema"]["$defs"]["name"]["maxLength"] == 64
 
 
+@pytest.mark.parametrize(("predicate", "value"), [
+    ({"oneOf": [{"type": "integer", "maximum": 0}, {"type": "integer", "minimum": 1}]}, 0),
+    ({"oneOf": [{"$ref": "#/$defs/bound"}, {"type": "integer", "minimum": 1}]}, 1),
+    ({"not": {"$ref": "#/$defs/bound"}}, 1),
+    ({"if": {"$ref": "#/$defs/bound"}, "then": {"const": 0}}, 1),
+    ({"contains": {"$ref": "#/$defs/bound"}, "minContains": 0, "maxContains": 0}, [1]),
+])
+def test_schema_omissions_preserve_valid_responses_in_exact_predicates(predicate, value):
+    from jsonschema import Draft202012Validator
+
+    schema = {
+        "type": "object",
+        "properties": {"result": predicate, "label": {"type": "string", "minLength": 3}},
+        "$defs": {
+            "bound": {"allOf": [{"$ref": "#/$defs/range~1int"}]},
+            "range/int": {"type": "integer", "maximum": 0},
+        },
+    }
+    original = copy.deepcopy(schema)
+    backend = OpenAIBackend(model="x", provider_schema_omit_keywords=["minimum", "maximum", "minLength"])
+    request, removed = backend._structured_output_request(schema)
+    sent = request["response_format"]["json_schema"]["schema"]
+    assert schema == original
+    assert sent["properties"]["result"] == predicate
+    if "$ref" in json.dumps(predicate):
+        assert sent["$defs"] == original["$defs"]
+    response = {"result": value, "label": "yes"}
+    assert Draft202012Validator(schema).is_valid(response)
+    assert Draft202012Validator(sent).is_valid(response)
+    assert "minLength" in removed
+    assert not Draft202012Validator(schema).is_valid({"result": value, "label": ""})
+    assert Draft202012Validator(sent).is_valid({"result": value, "label": ""})
+
+
+def test_schema_omissions_preserve_shared_predicates_and_recursive_references():
+    bound = {"type": "integer", "maximum": 0}
+    schema = {
+        "$defs": {"recursive": {"anyOf": [
+            {"$ref": "#/$defs/recursive"}, bound,
+        ]}},
+        "not": {"$ref": "#/$defs/recursive"},
+        "properties": {"same": bound, "other": {"type": "integer", "minimum": 1}},
+    }
+    reduced, removed = openai_compat._schema_without_keywords(schema, frozenset({"minimum", "maximum"}))
+    assert reduced["$defs"] == schema["$defs"]
+    assert reduced["properties"]["same"] == bound
+    assert reduced["properties"]["other"] == {"type": "integer"}
+    assert removed == ("minimum",)
+
+
+@pytest.mark.parametrize("other", [
+    {"not": {"$ref": "#anchor"}},
+    {"$dynamicRef": "#node"},
+    {"$recursiveRef": "#"},
+    {"$ref": "https://example.invalid/external"},
+    {"$defs": {"nested": {"$id": "nested", "$ref": "#"}}},
+    {"$ref": "#/uniqueItems", "uniqueItems": True},
+])
+def test_schema_reference_outside_local_schema_pointers_preserves_input(other):
+    schema = {"maxLength": 2, **other}
+    reduced, removed = openai_compat._schema_without_keywords(schema, frozenset({"maxLength", "uniqueItems"}))
+    assert reduced == schema
+    assert removed == ()
+
+
 def test_omissions_record_the_keywords_left_out_and_keep_the_full_schema():
     """The trace names the keywords; the reply comes back as the provider sent it.
 

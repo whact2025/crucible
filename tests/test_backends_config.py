@@ -354,6 +354,24 @@ def test_missing_explicit_config_fails_instead_of_falling_back(
         load_routing(config_path=tmp_path / "missing-arm.yaml")
 
 
+def test_missing_environment_route_cannot_change_the_reviewer(tmp_path, monkeypatch):
+    spec_dir = tmp_path / "spec"
+    spec_config = spec_dir / ".crucible/backends.yaml"
+    _write_yaml(spec_config, {"default": {"model": "spec-model"}})
+    env_config = tmp_path / "review.yaml"
+    _write_yaml(env_config, {"default": {"model": "selected-reviewer"}})
+    monkeypatch.setenv("CRUCIBLE_BACKEND_CONFIG", str(env_config))
+    routing = load_routing(spec_dir=spec_dir)
+    assert routing.default.model == "selected-reviewer"
+
+    env_config.unlink()
+    with pytest.raises(ValueError, match="explicit backend routing config is not a file"):
+        load_routing(spec_dir=spec_dir)
+    with bind_routing_snapshot(routing):
+        assert load_routing(spec_dir=spec_dir) is routing
+    assert load_routing(config_path=spec_config).default.model == "spec-model"
+
+
 def test_discovery_config_path_arg_wins_over_spec_local(tmp_path, monkeypatch):
     """Explicit --backend-config beats <spec>/.crucible/backends.yaml."""
     monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)

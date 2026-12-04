@@ -166,8 +166,9 @@ read-only or isolated-writer fan-out.
 
 Routing uses the closed `crucible.backend-routing.v1` schema. Discovery checks
 explicit `--backend-config`, `CRUCIBLE_BACKEND_CONFIG`, Spec-local routing,
-workspace routing, then the built-in default, in that order. A missing explicit
-file is an error. The resolved route is frozen across a benchmark cascade.
+workspace routing, then the built-in default, in that order. A file named by
+the CLI or the environment must exist. The resolved route is frozen across
+a benchmark cascade.
 
 ```yaml
 schema_version: crucible.backend-routing.v1
@@ -198,11 +199,13 @@ decoder would ignore `uniqueItems`). Only validation keywords may be named:
 `multipleOf`, `minProperties`, and `maxProperties`. Any other name, a structural
 keyword such as `type`, `properties`, `required`, `items`, `enum`, or `$ref`
 included, is refused when the routing file is loaded or linted. The keywords
-are removed at every depth of the copy sent, except under `not` and `if`,
-whose subschemas are sent unchanged; a property that has a keyword's name
-stays. The caller's schema is unchanged and the caller's own reply checks run
-as before, so an omitted keyword is enforced only where those checks enforce
-it. They are hand-written parsers, not a general JSON Schema validator:
+can be removed wherever doing so preserves every valid answer. The adapter
+keeps the predicates of `not`, `if`, multi-branch `oneOf`, and `contains`
+with `maxContains` intact, including definitions they reference. It follows
+document-local JSON Pointers. For other reference forms, unresolved targets
+or nested resource IDs with references, it sends the original schema.
+Property names and literal values stay intact. The caller keeps its original
+schema and enforces omitted keywords through its existing reply checks. They are hand-written parsers, not a general JSON Schema validator:
 `uniqueItems` is checked for the review string lists and for a plan slice's
 `blast_radius.languages`, while other keywords such as `minLength` or
 `pattern` may go unchecked. Each request sent with a reduced schema, retries
