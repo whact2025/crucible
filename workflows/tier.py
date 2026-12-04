@@ -194,6 +194,7 @@ from . import (
     _outcome,
     _partition,
     _reaper,
+    _review_diff,
     _rollback,
     _workspace_evidence,
     _worktree,
@@ -2614,6 +2615,19 @@ def _finalize_tier_failure(
     return return_code
 
 
+def _tier_capture_scope(tier) -> tuple[str, ...]:
+    """Return the tier's write surface in declaration order, de-duplicated."""
+
+    return tuple(dict.fromkeys(
+        path
+        for slice_ in tier.slices
+        for path in (
+            *slice_.directive.files_in_scope,
+            *slice_.directive.creates_paths,
+        )
+    ))
+
+
 def _capture_current_tier_candidate(
     cwd: str,
     tier,
@@ -2622,14 +2636,7 @@ def _capture_current_tier_candidate(
 ) -> tuple[bytes, tuple[str, ...], str]:
     """Capture the exact current candidate over the tier's mutation surface."""
 
-    scope = tuple(dict.fromkeys(
-        path
-        for slice_ in tier.slices
-        for path in (
-            *slice_.directive.files_in_scope,
-            *slice_.directive.creates_paths,
-        )
-    ))
+    scope = _tier_capture_scope(tier)
     if not scope:
         # Assay treats an empty scope as whole-repository authority. A tier with
         # no mutation surface instead owns an explicit empty candidate.
@@ -4007,6 +4014,45 @@ def _review_conflict_gate_diagnostic(
     }
 
 
+def _review_retry_gate_verification(
+    *,
+    corpus,
+    spec,
+    tier,
+    bv_gate: str,
+    accepted_predecessor_reference: dict[str, object] | None,
+    ignore_landed_later: bool,
+) -> dict[str, object]:
+    """Return the final gate's accepted-reference keywords for a retry gate.
+
+    The slice gate after a review-feedback retry applies the accepted declared
+    verification reference, together with the cumulative verification
+    directives, exactly as the final tier gates do. Without a reference there
+    is no accepted predecessor checkpoint to protect, so the retry gate keeps
+    its per-slice surface: the empty mapping leaves today's call unchanged.
+    Passing the cumulative surface alone would add sibling slices' tests to a
+    retry gate, a rule the final gates do not impose on a slice gate.
+    """
+
+    if (
+        accepted_predecessor_reference is None
+        or bv_gate != "dev_verify"
+        or not _build_verify.supports_declared_verification_checkpoints(spec)
+    ):
+        return {}
+    return {
+        "verification_directives": (
+            _build_verify.accepted_plan_verification_directives(
+                corpus,
+                spec,
+                current_tier_id=tier.tier_id,
+                ignore_landed_later=ignore_landed_later,
+            )
+        ),
+        "accepted_verification_reference": accepted_predecessor_reference,
+    }
+
+
 _SCOPE_ESCAPE_FEEDBACK_BLOCK = (
     "\n\n## SCOPE-ESCAPE RETRY (attempt {attempt})\n"
     "Your previous attempt wrote files OUTSIDE this slice's declared "
@@ -4193,15 +4239,32 @@ def _build_review_conflict_authority_artifact(
     gate_rejections: tuple[dict[str, object], ...],
     indexed_findings: tuple[tuple[str, str, object], ...],
     authority_input_errors: tuple[str, ...] = (),
+    candidate_review_view: _review_diff.ReviewDiffView | None = None,
 ) -> tuple[bytes, str, dict[str, object]]:
-    """Hash-bind authority, allegations, rejected bytes, and gate evidence."""
+    """Hash-bind authority, allegations, rejected bytes, and gate evidence.
 
-    evidence_blobs = (candidate_diff, *retry_diffs)
+    ``candidate_review_view`` is the predecessor-relative diff the gating
+    reviewers saw. When given, it joins the packet beside the base-relative
+    candidate under the same size and encoding checks; otherwise the packet
+    is unchanged.
+    """
+
+    review_diff = (
+        candidate_review_view.review_diff
+        if candidate_review_view is not None
+        else None
+    )
+    evidence_blobs = (
+        candidate_diff,
+        *retry_diffs,
+        *((review_diff,) if review_diff is not None else ()),
+    )
     input_errors: list[str] = list(authority_input_errors)
     oversized = any(
         len(blob) > _REVIEW_CONFLICT_MAX_EVIDENCE_BYTES
         for blob in evidence_blobs
     )
+    review_text: str | None = None
     if oversized:
         input_errors.append(
             "review-conflict diff evidence exceeds size limit"
@@ -4212,10 +4275,13 @@ def _build_review_conflict_authority_artifact(
         try:
             candidate_text = candidate_diff.decode("utf-8")
             retry_texts = tuple(blob.decode("utf-8") for blob in retry_diffs)
+            if review_diff is not None:
+                review_text = review_diff.decode("utf-8")
         except UnicodeDecodeError:
             input_errors.append("review-conflict diff evidence is not UTF-8")
             candidate_text = None
             retry_texts = tuple(None for _ in retry_diffs)
+            review_text = None
     if len(gate_rejections) != 1 or len(retry_diffs) != 1:
         input_errors.append(
             "review-conflict causal attribution requires exactly one "
@@ -4260,6 +4326,18 @@ def _build_review_conflict_authority_artifact(
             for authority_id, rubric_name, finding in indexed_findings
         ],
     }
+    if candidate_review_view is not None:
+        candidate_payload = packet["candidate"]
+        assert isinstance(candidate_payload, dict)
+        candidate_payload["review_diff"] = {
+            "base": "accepted_predecessor_state",
+            "predecessor_state_sha256": (
+                candidate_review_view.predecessor_state_sha256
+            ),
+            "sha256": candidate_review_view.review_diff_sha256,
+            "diff": review_text,
+            "cite_as": "candidate.review_diff",
+        }
     artifact, digest = _render_review_conflict_authority_artifact(packet)
     return artifact, digest, packet
 
@@ -4700,6 +4778,32 @@ def _validate_review_conflict_authority_verdict(
                     "excerpt": excerpt,
                 })
                 continue
+            candidate = packet.get("candidate")
+            review_view = (
+                candidate.get("review_diff")
+                if isinstance(candidate, dict) else None
+            )
+            if (
+                location == "candidate.review_diff"
+                and isinstance(review_view, dict)
+            ):
+                # Only a packet that carries the reviewers' predecessor-
+                # relative view admits this location; elsewhere it stays an
+                # invalid location below.
+                if not _review_conflict_field_contains_excerpt(
+                    review_view.get("diff"),
+                    excerpt,
+                ):
+                    errors.append(
+                        f"review conflict {authority_id!r} candidate review "
+                        "diff citation is not verbatim"
+                    )
+                    continue
+                citations.append({
+                    "source": "candidate.review_diff",
+                    "excerpt": excerpt,
+                })
+                continue
             if location.startswith("rejected_retry:"):
                 try:
                     retry_index_text = location.split(":", 1)[1]
@@ -4946,12 +5050,18 @@ def _render_tier_completeness_artifact(
     union_diff: bytes,
     *,
     verification_evidence: tuple[dict[str, object], ...] = (),
+    review_view: _review_diff.ReviewDiffView | None = None,
 ) -> bytes:
     """Build the complete evidence surface for ``tier_completeness``.
 
     A verification-only slice intentionally has no diff. Only closed evidence
     records bound to the exact reviewed union-diff digest are rendered; stale
     Phase 1 results are omitted after Breach or another gate changes bytes.
+
+    With ``review_view`` the tier's own change relative to its accepted
+    predecessors precedes the union diff, which is then labelled as the
+    cumulative background. Evidence still binds to the union-diff digest.
+    Without it the output is unchanged.
     """
     union_diff_digest = "sha256:" + hashlib.sha256(union_diff).hexdigest()
     bound_verification_evidence: list[dict[str, object]] = []
@@ -5058,8 +5168,17 @@ def _render_tier_completeness_artifact(
             suffix = " (verification-only)" if verification_only else ""
             lines.append(f"**creates_paths:** none{suffix}")
             lines.append("")
+    if review_view is not None:
+        lines.extend(_review_diff.tier_change_section(review_view))
+        lines.append("")
     lines.append("## UNION DIFF")
     lines.append("")
+    if review_view is not None:
+        lines.append(
+            f"candidate_diff_sha256: {union_diff_digest}; background: "
+            "cumulative change versus the project base, including content "
+            "accepted from earlier tiers."
+        )
     lines.append("```diff")
     lines.append(union_diff.decode("utf-8", errors="replace").rstrip())
     lines.append("```")
@@ -5079,6 +5198,195 @@ def _render_tier_completeness_artifact(
             ]
         )
     return "\n".join(lines).encode("utf-8")
+
+
+def _gating_review_artifacts(
+    rubric_names,
+    *,
+    tier,
+    candidate_diff: bytes,
+    review_view: _review_diff.ReviewDiffView | None,
+    verification_evidence: tuple[dict[str, object], ...],
+    diff_scope_context: dict[str, str],
+) -> tuple[dict[str, bytes], dict[str, dict[str, object]]]:
+    """Render the ``diff_scope`` and ``tier_completeness`` review inputs.
+
+    Without a view both inputs are exactly today's. With one, each rubric is
+    shown its two-section input only when that review still fits one prompt;
+    otherwise it falls back to today's input. The second mapping records, per
+    rubric, the input's size and which form it took (empty without a view).
+    """
+
+    def base_relative(name: str) -> bytes:
+        if name == "diff_scope":
+            return candidate_diff
+        return _render_tier_completeness_artifact(
+            tier,
+            candidate_diff,
+            verification_evidence=verification_evidence,
+        )
+
+    artifacts: dict[str, bytes] = {}
+    shown: dict[str, dict[str, object]] = {}
+    for name in ("diff_scope", "tier_completeness"):
+        if name not in rubric_names:
+            continue
+        if review_view is None:
+            artifacts[name] = base_relative(name)
+            continue
+        if name == "diff_scope":
+            artifact = _review_diff.render_diff_scope_artifact(
+                review_view,
+                candidate_diff,
+            )
+            context: dict[str, str] | None = diff_scope_context
+        else:
+            artifact = _render_tier_completeness_artifact(
+                tier,
+                candidate_diff,
+                verification_evidence=verification_evidence,
+                review_view=review_view,
+            )
+            context = None
+        if _review_diff.fits_single_review_call(artifact, context):
+            form = "predecessor_relative"
+        else:
+            artifact = base_relative(name)
+            form = "base_relative_fallback"
+        artifacts[name] = artifact
+        shown[name] = {
+            "artifact_chars": len(artifact.decode("utf-8", errors="replace")),
+            "view": form,
+        }
+    return artifacts, shown
+
+
+def _expected_admission_bindings(
+    dependency_implementations,
+    *,
+    tier,
+    landed_impls,
+) -> dict[tuple[str, str], str]:
+    """Return the exact bindings an admission proof must select."""
+
+    expected = {
+        (dependency_id, implementation.slice_id): hash_record(implementation)
+        for dependency_id, implementation in dependency_implementations
+    }
+    expected.update({
+        (tier.tier_id, slice_.id): hash_record(landed_impls[slice_.id])
+        for slice_ in tier.slices
+        if slice_.id in landed_impls
+    })
+    return expected
+
+
+def _admission_evidence_ok(
+    workspace_evidence,
+    *,
+    expected_selected: dict[tuple[str, str], str],
+    dependency_ids: set[str],
+    partial_current_tier: bool,
+) -> bool:
+    """Admit a workspace only on the exact accepted dependency closure."""
+
+    observed_selected = {
+        (tier_id, slice_id): implementation_hash
+        for tier_id, slice_id, implementation_hash
+        in workspace_evidence.selected_implementation_hashes
+    }
+    return bool(
+        workspace_evidence.workspace_evidence_passed
+        and len(observed_selected)
+        == len(workspace_evidence.selected_implementation_hashes)
+        and observed_selected == expected_selected
+        and dependency_ids.issubset(workspace_evidence.accepted_tier_ids)
+        and not partial_current_tier
+    )
+
+
+def _review_predecessor_requested(
+    *,
+    review_policy,
+    skip_review: bool,
+    tier,
+    spec,
+) -> bool:
+    """Whether the gating reviews could use a predecessor-relative view."""
+
+    return bool(
+        getattr(review_policy, "predecessor_relative_review", False)
+        and not skip_review
+        and {"diff_scope", "tier_completeness"} & set(review_policy.rubrics)
+        and _tier_capture_scope(tier)
+        and _dependency_closure(spec.tier_dag, tier.tier_id)
+    )
+
+
+def _review_predecessor_setup(
+    *,
+    review_policy,
+    skip_review: bool,
+    tier,
+    spec,
+    cwd: str,
+    workspace_evidence,
+    workspace_mode: str,
+    unproven_errors: tuple[str, ...] = (),
+) -> tuple[_review_diff.ReviewPredecessorState | None, dict[str, object] | None]:
+    """Resolve the accepted predecessor state for the gating reviews.
+
+    Returns ``(None, None)`` off the new path: the policy switch is off, no
+    gating rubric would use the view, or no accepted dependency wrote a path
+    of this tier's surface. The overlap is read from the admission proof,
+    never from parsed diff headers. Otherwise the record names the state;
+    a ``None`` state with a record means it could not be proven.
+    """
+
+    if not _review_predecessor_requested(
+        review_policy=review_policy,
+        skip_review=skip_review,
+        tier=tier,
+        spec=spec,
+    ):
+        return None, None
+    scope = _tier_capture_scope(tier)
+    dependency_ids = tuple(_dependency_closure(spec.tier_dag, tier.tier_id))
+    errors: tuple[str, ...] = ()
+    state = None
+    project_base = _review_diff.resolve_commit(
+        cwd,
+        getattr(spec.project_context, "base_commit", ""),
+    )
+    if unproven_errors:
+        errors = tuple(unproven_errors)
+    elif workspace_evidence is None:
+        errors = ("accepted predecessor state was not proven",)
+    elif project_base is None:
+        errors = ("declared project base does not resolve in the checkout",)
+    else:
+        state, errors = _review_diff.predecessor_state_from_evidence(
+            workspace_evidence,
+            tier=tier,
+            project_base=project_base,
+            scope=scope,
+            dependency_tier_ids=dependency_ids,
+        )
+        if state is not None and not state.overlap_paths:
+            return None, None
+    return state, {
+        "schema_version": _review_diff.REVIEW_DIFF_BASE_SCHEMA,
+        "status": "proven" if state is not None else "unproven",
+        "workspace_mode": workspace_mode,
+        "overlap_paths": list(state.overlap_paths) if state else [],
+        "dependency_tier_ids": list(dependency_ids),
+        "binding_hashes": (
+            [list(item) for item in state.binding_hashes] if state else []
+        ),
+        "project_base": project_base,
+        "predecessor_state_sha256": state.state_sha256 if state else None,
+        "errors": list(errors),
+    }
 
 
 def _render_tier_breach_intent(tier) -> str:
@@ -10184,44 +10492,26 @@ def _run_tier_locked_body(
                     admission_tier=tier,
                 )
             )
-            expected_selected = {
-                (dependency_id, implementation.slice_id): hash_record(
-                    implementation
-                )
-                for dependency_id, implementation
-                in dependency_implementations_at_composition
-            }
-            expected_selected.update({
-                (tier.tier_id, slice_.id): hash_record(
-                    landed_impls[slice_.id]
-                )
-                for slice_ in tier.slices
-                if slice_.id in landed_impls
-            })
+            expected_selected = _expected_admission_bindings(
+                dependency_implementations_at_composition,
+                tier=tier,
+                landed_impls=landed_impls,
+            )
             observed_selected = {
                 (tier_id, slice_id): implementation_hash
                 for tier_id, slice_id, implementation_hash
                 in workspace_evidence.selected_implementation_hashes
             }
-            selected_rows_are_unique = (
-                len(observed_selected)
-                == len(workspace_evidence.selected_implementation_hashes)
-            )
-            dependency_ids = set(
-                _dependency_closure(spec.tier_dag, tier.tier_id)
-            )
             partial_current_tier = bool(landed_impls) and bool(
                 slices_to_implement
             )
-            dependency_acceptance_complete = dependency_ids.issubset(
-                workspace_evidence.accepted_tier_ids
-            )
-            persistent_evidence_ok = bool(
-                workspace_evidence.workspace_evidence_passed
-                and selected_rows_are_unique
-                and observed_selected == expected_selected
-                and dependency_acceptance_complete
-                and not partial_current_tier
+            persistent_evidence_ok = _admission_evidence_ok(
+                workspace_evidence,
+                expected_selected=expected_selected,
+                dependency_ids=set(
+                    _dependency_closure(spec.tier_dag, tier.tier_id)
+                ),
+                partial_current_tier=partial_current_tier,
             )
             summary["persistent_workspace_evidence"] = {
                 "passed": persistent_evidence_ok,
@@ -10266,6 +10556,79 @@ def _run_tier_locked_body(
                 "the worktree: %s",
                 args.tier_id, len(composed), composed,
             )
+
+        # The gating reviews see this tier's change against the accepted
+        # state its dependencies left, when the policy asks for it and an
+        # accepted dependency wrote this tier's surface. The state comes from
+        # the admission proof; an unprovable state fails before paid work.
+        # A fresh worktree has no admission proof yet: run the persistent
+        # proof's exact predicate over the composed worktree.
+        review_workspace_evidence = (
+            workspace_evidence if persistent_workspace else None
+        )
+        review_unproven: tuple[str, ...] = ()
+        if not persistent_workspace and _review_predecessor_requested(
+            review_policy=args.review_policy,
+            skip_review=bool(args.skip_review),
+            tier=tier,
+            spec=spec,
+        ):
+            fresh_evidence = (
+                _workspace_evidence.reconstruct_plan_workspace_evidence(
+                    corpus=corpus,
+                    spec=spec,
+                    source_root=Path(cwd),
+                    admission_tier=tier,
+                )
+            )
+            if _admission_evidence_ok(
+                fresh_evidence,
+                expected_selected=_expected_admission_bindings(
+                    dependency_implementations_at_composition,
+                    tier=tier,
+                    landed_impls=landed_impls,
+                ),
+                dependency_ids=set(
+                    _dependency_closure(spec.tier_dag, tier.tier_id)
+                ),
+                partial_current_tier=(
+                    bool(landed_impls) and bool(slices_to_implement)
+                ),
+            ):
+                review_workspace_evidence = fresh_evidence
+            else:
+                review_unproven = (
+                    "composed worktree does not exactly match the accepted "
+                    "dependency/current Implementation closure",
+                    *fresh_evidence.errors,
+                )
+        review_predecessor_state, review_diff_base = _review_predecessor_setup(
+            review_policy=args.review_policy,
+            skip_review=bool(args.skip_review),
+            tier=tier,
+            spec=spec,
+            cwd=cwd,
+            workspace_evidence=review_workspace_evidence,
+            workspace_mode="persistent" if persistent_workspace else "fresh",
+            unproven_errors=review_unproven,
+        )
+        if review_diff_base is not None:
+            summary["review_diff_base"] = review_diff_base
+            if review_predecessor_state is None:
+                unproven = review_diff_base["errors"]
+                assert isinstance(unproven, list)
+                return _finalize_tier_failure(
+                    handle,
+                    run_dir,
+                    summary,
+                    corpus,
+                    cur_spec,
+                    STATUS_SETUP_ERROR,
+                    return_code=2,
+                    costs=costs,
+                    error_kind="review_predecessor_state_unproven",
+                    error_message="; ".join(str(item) for item in unproven),
+                )
 
         paid_work_terminal = _paid_work_terminal_status(costs)
         if slices_to_implement and paid_work_terminal is not None:
@@ -13433,6 +13796,12 @@ def _run_tier_locked_body(
         review_conflict_pending: dict[str, object] | None = None
         review_conflict_attempted = False
         review_retry_terminal = False
+        # The final gate's accepted-reference keywords for a review-retry
+        # slice gate; resolved once, before the first retry's paid call.
+        review_retry_gate_verification: dict[str, object] | None = None
+        # Base-relative candidate digest -> the predecessor-relative view
+        # digest a gating reviewer was shown for those exact bytes.
+        reviewed_view_sha_by_candidate: dict[str, str] = {}
         if not args.skip_review:
             # Resolve the rubric set from policy (already validated at
             # the run_tier entry). Mandatory gates always run before optional
@@ -13461,6 +13830,77 @@ def _run_tier_locked_body(
                 ),
                 "directive_intent": _render_tier_breach_intent(tier),
             }
+
+            def _prepare_gating_review(
+                candidate: bytes,
+                *,
+                review_tier,
+                rubric_names,
+                attempt: int,
+                label: str,
+            ) -> tuple[dict[str, bytes], dict[str, str], int | None]:
+                """Render the gating review inputs for one exact candidate.
+
+                Returns the ``diff_scope``/``tier_completeness`` inputs, the
+                review-diff digest per rubric shown the two-section input,
+                and a terminal return code when the view cannot be computed.
+                """
+
+                view = None
+                if review_predecessor_state is not None and (
+                    {"diff_scope", "tier_completeness"} & set(rubric_names)
+                ):
+                    try:
+                        view = _review_diff.compute_review_diff(
+                            cwd=cwd,
+                            state=review_predecessor_state,
+                            candidate_diff=candidate,
+                        )
+                    except _review_diff.ReviewDiffError as exc:
+                        return {}, {}, _finalize_tier_failure(
+                            handle,
+                            run_dir,
+                            summary,
+                            corpus,
+                            cur_spec,
+                            STATUS_REVIEW_FAILED,
+                            costs=costs,
+                            error_kind="review_diff_unavailable",
+                            error_message=str(exc),
+                        )
+                gating, shown = _gating_review_artifacts(
+                    rubric_names,
+                    tier=review_tier,
+                    candidate_diff=candidate,
+                    review_view=view,
+                    verification_evidence=tuple(summary["phase_1_slices"]),
+                    diff_scope_context=review_context,
+                )
+                view_digests: dict[str, str] = {}
+                if view is not None:
+                    record = _review_diff.review_view_record(
+                        view,
+                        review_attempt=attempt,
+                        candidate=label,
+                        rubrics=shown,
+                    )
+                    summary.setdefault("phase_4_review_inputs", []).append(
+                        record
+                    )
+                    handle.write_event({"phase": 4, "review_input": record})
+                    (run_dir / "tier_review.diff").write_bytes(
+                        view.review_diff
+                    )
+                    view_digests = {
+                        name: view.review_diff_sha256
+                        for name, item in shown.items()
+                        if item["view"] == "predecessor_relative"
+                    }
+                    if view_digests:
+                        reviewed_view_sha_by_candidate[
+                            _diff_sha256(candidate)
+                        ] = view.review_diff_sha256
+                return gating, view_digests, None
 
             # Review-feedback retry loop. When a GATING rubric fails, feed
             # the reviewer's findings back to the implementer, re-implement
@@ -13493,17 +13933,20 @@ def _run_tier_locked_body(
                         )
                 # Render artifacts from the CURRENT union_diff (a retry's
                 # re-implement changes it).
-                artifacts: dict[str, bytes] = {}
-                if "diff_scope" in policy_rubrics:
-                    artifacts["diff_scope"] = union_diff
+                gating_artifacts, review_view_digests, view_terminal = (
+                    _prepare_gating_review(
+                        union_diff,
+                        review_tier=tier,
+                        rubric_names=policy_rubrics,
+                        attempt=review_attempt,
+                        label="review",
+                    )
+                )
+                if view_terminal is not None:
+                    return view_terminal
+                artifacts: dict[str, bytes] = dict(gating_artifacts)
                 if "spec_clarity" in policy_rubrics:
                     artifacts["spec_clarity"] = _render_spec_for_clarity(cur_spec)
-                if "tier_completeness" in policy_rubrics:
-                    artifacts["tier_completeness"] = _render_tier_completeness_artifact(
-                        tier,
-                        union_diff,
-                        verification_evidence=tuple(summary["phase_1_slices"]),
-                    )
                 if "api_contract_fidelity" in policy_rubrics:
                     # Reviews the model's edit (union diff) for public-API
                     # deviations vs the issue; the issue text rides in via
@@ -13599,14 +14042,19 @@ def _run_tier_locked_body(
                         attachment="verdict",
                     )
                     cur_spec_digest = _persisted_spec_digest(corpus, cur_spec)
-                    summary["phase_4_reviews"].append({
+                    review_row: dict[str, object] = {
                         "rubric": rubric_name,
                         "passed": verdict.passed,
                         "infrastructure_failure": infrastructure_failure,
                         "finding_count": len(verdict.findings),
                         "cost_usd": verdict.cost_usd,
                         "review_attempt": review_attempt,
-                    })
+                    }
+                    if rubric_name in review_view_digests:
+                        review_row["review_diff_sha256"] = (
+                            review_view_digests[rubric_name]
+                        )
+                    summary["phase_4_reviews"].append(review_row)
                     handle.write_event({
                         "phase": 4,
                         "rubric": rubric_name,
@@ -13758,6 +14206,38 @@ def _run_tier_locked_body(
                     bv_kwargs_r["verify_timeout"] = (
                         args.verify_timeout_s if args.verify_timeout_s > 0 else None
                     )
+                if (
+                    not args.skip_build_verify
+                    and review_retry_gate_verification is None
+                ):
+                    try:
+                        review_retry_gate_verification = (
+                            _review_retry_gate_verification(
+                                corpus=corpus,
+                                spec=cur_spec,
+                                tier=tier,
+                                bv_gate=bv_gate,
+                                accepted_predecessor_reference=(
+                                    accepted_predecessor_reference
+                                ),
+                                ignore_landed_later=bool(args.fresh_lineage),
+                            )
+                        )
+                    except ValueError as exc:
+                        return _finalize_tier_failure(
+                            handle,
+                            run_dir,
+                            summary,
+                            corpus,
+                            cur_spec,
+                            STATUS_SETUP_ERROR,
+                            return_code=2,
+                            costs=costs,
+                            error_kind=(
+                                "invalid_cumulative_verification_authority"
+                            ),
+                            error_message=str(exc),
+                        )
                 prior_by_id = {i.slice_id: i for i in slice_impls}
                 # Re-implement every slice in declaration order. The
                 # "fix in place" directive makes an already-sound slice a
@@ -13974,6 +14454,7 @@ def _run_tier_locked_body(
                                 writer_epoch_members=_writer_epoch_family(
                                     checkpoint
                                 ),
+                                **(review_retry_gate_verification or {}),
                                 **bv_kwargs_r,
                             )
                             retry_observed = _capture_plan_slice_delta(
@@ -14039,6 +14520,23 @@ def _run_tier_locked_body(
                                         ),
                                         "diagnostic": gate_diagnostic,
                                     })
+                            if review_retry_gate_verification:
+                                directives = review_retry_gate_verification[
+                                    "verification_directives"
+                                ]
+                                assert isinstance(directives, tuple)
+                                summary.setdefault(
+                                    "phase_4_review_retry_gates",
+                                    [],
+                                ).append({
+                                    "review_attempt": review_attempt,
+                                    "slice_id": s.id,
+                                    "accepted_reference_applied": True,
+                                    "declared_slice_count": len(directives),
+                                    "classification": (
+                                        retry_impl.classification
+                                    ),
+                                })
                         if checkpoint is not None:
                             if checkpoint.active:
                                 retry_impl = (
@@ -14157,6 +14655,11 @@ def _run_tier_locked_body(
                         "gating_failures": list(gating_failures),
                         "retry_diffs": tuple(retry_rejected_diffs),
                         "gate_rejections": tuple(retry_gate_rejections),
+                        "review_view_sha256": (
+                            reviewed_view_sha_by_candidate.get(
+                                retry_preimage_sha256
+                            )
+                        ),
                     }
                     handle.write_event({
                         "phase": 4,
@@ -14199,6 +14702,38 @@ def _run_tier_locked_body(
                         != _diff_sha256(candidate_diff)
                     ) else ()
                 )
+                # The authority sees the same predecessor-relative view the
+                # reviewers saw, recomputed and checked against its recorded
+                # digest; any difference is a deterministic input error.
+                reviewed_view_sha256 = review_conflict_pending.get(
+                    "review_view_sha256"
+                )
+                authority_review_view = None
+                if (
+                    review_predecessor_state is not None
+                    and reviewed_view_sha256 is not None
+                ):
+                    try:
+                        authority_review_view = (
+                            _review_diff.compute_review_diff(
+                                cwd=cwd,
+                                state=review_predecessor_state,
+                                candidate_diff=candidate_diff,
+                            )
+                        )
+                    except _review_diff.ReviewDiffError:
+                        authority_review_view = None
+                    if (
+                        authority_review_view is None
+                        or authority_review_view.review_diff_sha256
+                        != reviewed_view_sha256
+                    ):
+                        authority_review_view = None
+                        authority_input_errors = (
+                            *authority_input_errors,
+                            "review-conflict review diff does not match the "
+                            "reviewed view",
+                        )
                 conflict_artifact, conflict_digest, conflict_packet = (
                     _build_review_conflict_authority_artifact(
                         issue_text=cur_spec.intent or "",
@@ -14208,6 +14743,7 @@ def _run_tier_locked_body(
                         gate_rejections=gate_rejections,
                         indexed_findings=indexed_findings,
                         authority_input_errors=authority_input_errors,
+                        candidate_review_view=authority_review_view,
                     )
                 )
                 conflict_summary: dict[str, object] = {
@@ -14218,6 +14754,10 @@ def _run_tier_locked_body(
                     "gate_rejection_count": len(gate_rejections),
                     "status": "adjudicating",
                 }
+                if authority_review_view is not None:
+                    conflict_summary["review_diff_sha256"] = (
+                        authority_review_view.review_diff_sha256
+                    )
                 summary["phase_4_review_conflict_authority"] = (
                     conflict_summary
                 )
@@ -14791,6 +15331,17 @@ def _run_tier_locked_body(
                                     ),
                                     error_message=evidence_error,
                                 )
+                        fresh_gating, fresh_view_digests, fresh_terminal = (
+                            _prepare_gating_review(
+                                union_diff,
+                                review_tier=effective_tier,
+                                rubric_names=mandatory_rubrics,
+                                attempt=fresh_attempt,
+                                label="review_conflict_reconciliation",
+                            )
+                        )
+                        if fresh_terminal is not None:
+                            return fresh_terminal
                         for rubric_name in mandatory_rubrics:
                             paid_work_terminal = _paid_work_terminal_status(
                                 costs
@@ -14808,7 +15359,7 @@ def _run_tier_locked_body(
                                     costs=costs,
                                 )
                             if rubric_name == "diff_scope":
-                                fresh_artifact = union_diff
+                                fresh_artifact = fresh_gating["diff_scope"]
                                 fresh_context = review_context
                             elif rubric_name == "spec_clarity":
                                 fresh_artifact = _render_spec_for_clarity(
@@ -14816,13 +15367,9 @@ def _run_tier_locked_body(
                                 )
                                 fresh_context = None
                             elif rubric_name == "tier_completeness":
-                                fresh_artifact = _render_tier_completeness_artifact(
-                                    effective_tier,
-                                    union_diff,
-                                    verification_evidence=tuple(
-                                        summary["phase_1_slices"]
-                                    ),
-                                )
+                                fresh_artifact = fresh_gating[
+                                    "tier_completeness"
+                                ]
                                 fresh_context = None
                             elif rubric_name == "api_contract_fidelity":
                                 fresh_artifact = union_diff
@@ -14889,6 +15436,10 @@ def _run_tier_locked_body(
                                     "review_conflict_reconciliation"
                                 ),
                             }
+                            if rubric_name in fresh_view_digests:
+                                review_record["review_diff_sha256"] = (
+                                    fresh_view_digests[rubric_name]
+                                )
                             summary["phase_4_reviews"].append(review_record)
                             handle.write_event({
                                 "phase": 4,
@@ -15045,6 +15596,17 @@ def _run_tier_locked_body(
                         error_kind="final_candidate_verification_failed",
                         error_message=evidence_error,
                     )
+            fallback_gating, fallback_view_digests, fallback_terminal = (
+                _prepare_gating_review(
+                    restored_diff,
+                    review_tier=tier,
+                    rubric_names=mandatory_rubrics,
+                    attempt=fallback_review_attempt,
+                    label="pre_breach_fallback",
+                )
+            )
+            if fallback_terminal is not None:
+                return fallback_terminal
             for rubric_name in mandatory_rubrics:
                 paid_work_terminal = _paid_work_terminal_status(costs)
                 if paid_work_terminal is not None:
@@ -15060,17 +15622,13 @@ def _run_tier_locked_body(
                         costs=costs,
                     )
                 if rubric_name == "diff_scope":
-                    fallback_artifact = restored_diff
+                    fallback_artifact = fallback_gating["diff_scope"]
                     fallback_context = review_context
                 elif rubric_name == "spec_clarity":
                     fallback_artifact = _render_spec_for_clarity(cur_spec)
                     fallback_context = None
                 elif rubric_name == "tier_completeness":
-                    fallback_artifact = _render_tier_completeness_artifact(
-                        tier,
-                        restored_diff,
-                        verification_evidence=tuple(summary["phase_1_slices"]),
-                    )
+                    fallback_artifact = fallback_gating["tier_completeness"]
                     fallback_context = None
                 elif rubric_name == "api_contract_fidelity":
                     fallback_artifact = restored_diff
@@ -15123,6 +15681,10 @@ def _run_tier_locked_body(
                     "review_attempt": fallback_review_attempt,
                     "candidate": "pre_breach_fallback",
                 }
+                if rubric_name in fallback_view_digests:
+                    review_record["review_diff_sha256"] = (
+                        fallback_view_digests[rubric_name]
+                    )
                 summary["phase_4_reviews"].append(review_record)
                 handle.write_event({
                     "phase": 4,

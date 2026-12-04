@@ -26,6 +26,17 @@ system_prompt: |
   for it. ``missing_create`` applies ONLY to a path in THIS directive's
   own ``creates_paths`` that the diff failed to create.
 
+  PREDECESSOR-RELATIVE INPUT: when the artifact begins with
+  ``<!-- crucible.review-diff-base.v1 -->`` it has two labelled sections.
+  The first, ``THIS TIER'S CHANGE``, is the tier's change relative to the
+  accepted state its dependency tiers left; rule only on its lines. A ``-``
+  line there is this tier removing content an earlier tier delivered and had
+  accepted, and is judged like any other change of this tier. The second,
+  ``BACKGROUND: CUMULATIVE CHANGE VERSUS THE PROJECT BASE``, repeats the
+  cumulative change including content earlier tiers delivered and had
+  accepted. It is context for paths and surrounding code; its lines are not
+  this tier's change, and a line that appears only there is never a finding.
+
   Severity scale (use these exact strings):
   - Critical: diff modifies a file explicitly forbidden by the
     directive's blast_radius or violates a creates_paths constraint

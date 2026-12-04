@@ -65,8 +65,12 @@ system_prompt: |
   - ``location=candidate.diff`` and
     ``location=rejected_retry:<zero-based-index>`` are allowed as supplemental
     evidence when they quote that exact hash-bound field. They never replace a
-    required finding, requirement, slice, or gate citation. ``location=issue``
-    is allowed as supplemental root evidence. Do not emit any other location.
+    required finding, requirement, slice, or gate citation. When the packet's
+    candidate carries ``review_diff`` (the candidate relative to the accepted
+    state its dependency tiers left, as the gating reviewers saw it),
+    ``location=candidate.review_diff`` is allowed on the same terms.
+    ``location=issue`` is allowed as supplemental root evidence. Do not emit
+    any other location.
 
   Use disposition ``addressed`` for actionable, ``dismissed`` for
   verification_conflict, and ``suspected`` for inconclusive. Use
