@@ -97,10 +97,14 @@ class _Backend:
         omit_evidence_prefix: str | None = None,
         replacement_for: Callable[[dict[str, Any]], str] | None = None,
         null_replacement: bool = False,
+        evidence_for: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]]
+        | None = None,
     ) -> None:
         self.changes = changes
         self.raw_replacement = raw_replacement
         self.omit_evidence_prefix = omit_evidence_prefix
+        # ``evidence_for`` rewrites the path evidence from the source text.
+        self.evidence_for = evidence_for
         # ``replacement_for`` builds the replacement text from the decoded
         # packet; ``null_replacement`` answers with a JSON null replacement.
         self.replacement_for = replacement_for
@@ -155,6 +159,8 @@ class _Backend:
                 item for item in evidence
                 if not item["location"].startswith(self.omit_evidence_prefix)
             ]
+        if self.evidence_for is not None:
+            evidence = self.evidence_for(source, evidence)
         replacement: str | None
         if self.null_replacement:
             replacement = None
@@ -640,3 +646,142 @@ def test_null_replacement_fails_closed_and_repair_names_the_string_shape(
     line = _REQUIRED_REPLACEMENT_REPAIR_LINE.strip()
     assert line not in backend.invocations[0].system
     assert all(line in item.system for item in backend.invocations[1:])
+
+
+def _three_candidates(corpus: Corpus) -> tuple[PlanSelectionCandidate, ...]:
+    """Return three accepted drafts: root plus three labels each, ten labels."""
+
+    return tuple(_candidate(corpus, name) for name in ("a", "b", "c"))
+
+
+def _stored_policy(corpus: Corpus, rubric_ref: str) -> dict[str, Any]:
+    policy = json.loads(corpus.get_artifact(rubric_ref))["response_repair_policy"]
+    assert isinstance(policy, dict)
+    return policy
+
+
+def _anchor_location(source: str, excerpt: str) -> str:
+    """Cite the fixed source window that holds ``excerpt``, as Assay builds it."""
+
+    from assay.primitives.review import _source_anchors
+
+    start = source.index(excerpt)
+    for anchor in _source_anchors("artifact", source, max_chars=512):
+        if anchor.char_start <= start < anchor.char_end:
+            return f"anchor:{anchor.anchor_id}"
+    raise AssertionError("excerpt is outside every window")
+
+
+def _anchor_only(source: str, evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {**item, "location": _anchor_location(source, item["excerpt"])}
+        for item in evidence
+    ]
+
+
+def _paths_and_one_anchor(
+    source: str, evidence: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return [*evidence, *_anchor_only(source, evidence[:1])]
+
+
+def test_plan_comparison_policy_offers_paths_and_no_source_anchors() -> None:
+    from crucible.workflows._review import _assay_response_repair_policy
+
+    anchors = _assay_response_repair_policy(
+        backend=None, rollout="anchors", chunk_protocol=False,
+    )
+    paths = _assay_response_repair_policy(
+        backend=None, rollout="paths_only", chunk_protocol=False,
+    )
+
+    assert anchors is not None and paths is not None
+    assert paths == replace(anchors, materialize_source_anchors=False)
+    assert paths.materialize_source_anchors is False
+    assert paths.materialize_json_paths is True
+    assert paths.require_source_anchors is False
+
+
+def test_path_reply_grounds_every_comparison_label(tmp_path, monkeypatch) -> None:
+    corpus = Corpus(tmp_path)
+    review_kwargs: dict[str, Any] = {}
+    labels: list[tuple[str, ...]] = []
+    real_review = _plan_selection.review
+    real_parse = _plan_selection._parse_selection
+
+    def recording_review(*args: Any, **kwargs: Any) -> Verdict:
+        review_kwargs.update(kwargs)
+        return real_review(*args, **kwargs)
+
+    def recording_parse(*args: Any, **kwargs: Any) -> Any:
+        parsed = real_parse(*args, **kwargs)
+        labels.append(tuple(label for label, _ in kwargs["required_evidence"]))
+        return parsed
+
+    monkeypatch.setattr(_plan_selection, "review", recording_review)
+    monkeypatch.setattr(_plan_selection, "_parse_selection", recording_parse)
+    backend = _Backend()
+
+    result = select_plan_candidate(
+        _spec(), _three_candidates(corpus), backend=backend, corpus=corpus,
+    )
+
+    assert result.error is None
+    assert result.mode == "select" and result.selected_id == "a"
+    assert len(backend.invocations) == 1
+    assert review_kwargs["review_anchor_policy"] == "paths_only"
+    # The parser accepted the reply, so every one of the ten labels has a
+    # cited span wholly inside its field.
+    assert labels and all(len(item) == 10 for item in labels)
+    # No anchor catalog or anchor id reaches the reviewer.
+    user = backend.invocations[0].user
+    assert "EVIDENCE ANCHOR CATALOG" not in user
+    assert "anchor:sha256:" not in user
+    assert result.verdict.rubric_ref is not None
+    policy = _stored_policy(corpus, str(result.verdict.rubric_ref))
+    assert policy["materialize_source_anchors"] is False
+    assert policy["materialize_json_paths"] is True
+
+
+@pytest.mark.parametrize("evidence_for", [_anchor_only, _paths_and_one_anchor])
+def test_anchor_citation_is_refused_on_every_attempt_and_never_dropped(
+    tmp_path, monkeypatch, evidence_for,
+) -> None:
+    corpus = Corpus(tmp_path)
+    review_kwargs: dict[str, Any] = {}
+    real_review = _plan_selection.review
+
+    def recording_review(*args: Any, **kwargs: Any) -> Verdict:
+        review_kwargs.update(kwargs)
+        return real_review(*args, **kwargs)
+
+    monkeypatch.setattr(_plan_selection, "review", recording_review)
+    backend = _Backend(evidence_for=evidence_for)
+
+    result = select_plan_candidate(
+        _spec(), _three_candidates(corpus), backend=backend, corpus=corpus,
+    )
+
+    attempts = 1 + review_kwargs["response_retry_budget"]
+    assert result.mode == "none" and result.candidate_dag is None
+    assert result.selected_id is None
+    assert result.error == "selector review failed"
+    assert result.verdict.decision == "inconclusive"
+    assert len(backend.invocations) == attempts
+    manifest = _retry_manifest(corpus, result.verdict)
+    assert manifest["terminal_reason"] == "retries_exhausted"
+    assert len(manifest["attempts"]) == attempts
+    for attempt in manifest["attempts"]:
+        assert attempt["validation_error"].endswith(
+            "unresolved deterministic evidence reference"
+        )
+        policy = _stored_policy(corpus, attempt["rubric_ref"])
+        assert policy["materialize_source_anchors"] is False
+        assert policy["materialize_json_paths"] is True
+    # Every retry names the refused reference, and no attempt was offered
+    # an anchor catalog to copy from.
+    assert all(
+        "EVIDENCE ANCHOR CATALOG" not in item.user for item in backend.invocations
+    )
+    persisted = json.loads(corpus.get_artifact(result.selection_ref))
+    assert persisted["mode"] == "none" and persisted["response"] is None
