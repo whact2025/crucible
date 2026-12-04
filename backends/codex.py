@@ -2091,6 +2091,34 @@ def _usage_observed(result: InvocationResult) -> bool:
 
 _COST_UPPER_BOUND_EVENT_NAME = "cost_upper_bound"
 
+# Typed reason for one exact zero segment: the app-server answered the
+# ``thread/start`` request itself with a protocol error, so no thread id was
+# returned, no turn was sent and no response evidence was captured. The
+# request carries no input and no turn is sent, so the attempt is booked as
+# complete zero usage. Any other failure keeps its unknown usage.
+_UNBILLED_THREAD_START_EVENT_NAME = "unbilled_thread_start"
+
+
+def _attempt_proven_unbilled(result: InvocationResult) -> bool:
+    """Whether a physical attempt carries the typed unbilled thread-start zero."""
+
+    trace = result.execution_trace
+    evidence = result.pricing_evidence
+    return (
+        trace is not None
+        and any(
+            event.kind == "usage"
+            and event.name == _UNBILLED_THREAD_START_EVENT_NAME
+            for event in trace.events
+        )
+        and result.completeness.token_usage_complete
+        and result.completeness.cost_complete
+        and result.usage == Usage()
+        and evidence is not None
+        and evidence.complete
+        and evidence.usage == Usage()
+    )
+
 
 def _cost_accounting_is_budget_safe(result: InvocationResult) -> bool:
     """Whether a physical attempt has exact cost or a traced upper bound."""
@@ -5647,13 +5675,17 @@ class CodexBackend:
                     result,
                     request_name=f"codex_app_server_attempt_{attempt + 1}",
                 )
+                # Only an attempt carrying the typed unbilled thread-start
+                # zero is exempt from the retry-boundary debt below: it had no
+                # thread and sent no turn, so there is no paid response to miss.
+                unbilled_attempt = _attempt_proven_unbilled(result)
                 prior_usage = _usage_sum(prior_usage, result.usage)
                 prior_pricing_evidence = _pricing_evidence_sum(
                     prior_pricing_evidence,
                     result.pricing_evidence,
                     # Interrupted retry boundaries retain segments but cannot
                     # prove that every paid response reached local capture.
-                    force_incomplete=True,
+                    force_incomplete=not unbilled_attempt,
                 )
                 prior_token_usage_complete = (
                     prior_token_usage_complete
@@ -5662,13 +5694,16 @@ class CodexBackend:
                 prior_cost_complete = (
                     prior_cost_complete and result.completeness.cost_complete
                 )
-                # Each physical attempt now excludes a qualified replay
-                # baseline, but an interrupted retry chain still cannot attest
-                # that every provider response reached one and only one local
-                # terminal result. Preserve the existing aggregate debt.
-                prior_token_usage_complete = False
-                prior_cost_complete = False
-                recovery = True
+                if not unbilled_attempt:
+                    # Each physical attempt now excludes a qualified replay
+                    # baseline, but an interrupted retry chain still cannot
+                    # attest that every provider response reached one and only
+                    # one local terminal result. Preserve the aggregate debt.
+                    prior_token_usage_complete = False
+                    prior_cost_complete = False
+                    # The recovery nudge says earlier work is preserved; after
+                    # an unbilled start nothing ran, so the task stays verbatim.
+                    recovery = True
                 if thread_id_holder:
                     resume_thread_id = thread_id_holder[0]
                 elif resume_thread_id is not None and resume_failed_holder:
@@ -5909,6 +5944,10 @@ class CodexBackend:
         current_turn_id: str | None = None
         result_thread_id: str | None = None
         result_identity_complete = False
+        # Set only when the fresh ``thread/start`` request itself was answered
+        # with a protocol error; client start, sign-in, resume and turn
+        # failures never set it.
+        thread_start_rejected = False
         _append_event(events, "request", name="codex_app_server")
 
         # The Codex SDK is async-context-managed; entering the `async
@@ -6088,10 +6127,18 @@ class CodexBackend:
                             resume_failed_holder.append(True)
                         raise
                 if handle is None:
-                    handle = await _start_codex_thread_with_exact_usage(
-                        client,
-                        cfg,
-                    )
+                    try:
+                        handle = await _start_codex_thread_with_exact_usage(
+                            client,
+                            cfg,
+                        )
+                    except Exception as exc:
+                        thread_start_rejected = (
+                            resume_thread_id is None
+                            and type(_unwrap_exception_group(exc)).__name__
+                            == "CodexProtocolError"
+                        )
+                        raise
                 # Capture the thread id BEFORE the turn runs, so a
                 # transport drop during chat_once still lets the retry loop
                 # resume this exact thread.
@@ -6532,6 +6579,42 @@ class CodexBackend:
                 err = ExternalCancellation(
                     cause=type(exc).__name__, message=str(exc), retriable=False
                 )
+            if (
+                thread_start_rejected
+                and not reraise
+                and not interrupted
+                and getattr(err, "kind", None) == "transport"
+                and handle_thread_id is None
+                and not thread_id_holder
+                and not chat_once_completed
+                and not captured_raw_events
+                and not forbidden_delegation_events
+            ):
+                # The thread/start request was refused before any thread
+                # existed, so no turn reached the model. Book one exact zero
+                # segment under a typed reason and let the bounded retry start
+                # a fresh thread.
+                usage = Usage()
+                pricing_evidence = UsagePricingEvidence(
+                    segments=(
+                        UsagePricingSegment(
+                            input_tokens=0,
+                            output_tokens=0,
+                            cache_creation_tokens=0,
+                            cache_read_tokens=0,
+                            cost_usd=0.0,
+                        ),
+                    ),
+                    complete=True,
+                )
+                usage_complete = True
+                cost_complete = True
+                _append_event(
+                    events,
+                    "usage",
+                    name=_UNBILLED_THREAD_START_EVENT_NAME,
+                )
+                err = _replace(err, retriable=True)
             result_stop_reason = (
                 "cancelled"
                 if getattr(err, "kind", None) == "cancellation"
