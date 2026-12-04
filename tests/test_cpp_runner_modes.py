@@ -151,14 +151,17 @@ def test_unsupported_requests_fail_before_command_execution(
     (['<testcase status="notrun"><skipped/></testcase>', '<testcase status="disabled"/>'], 2, (0, 2)),
     (['<testcase status="notrun"><skipped/></testcase>', '<testcase status="run"/>'], 0, (1, 1)),
     ([], 2, (0, 0)),
+    (['<testcase status="fail"><failure/></testcase>'], 1, (0, 0)),
 ))
 def test_ctest_counts_only_executed_cases(tmp_path, monkeypatch, rows, expected_rc, expected_counts):
     build = tmp_path / "build"
     build.mkdir()
 
     def run(command, **_kwargs):
-        assert command[-2:] == ["--output-junit", "my-report.xml"]
-        (build / "my-report.xml").write_text(
+        assert command[-2] == "--output-junit"
+        report = Path(command[-1])
+        assert report != build / "my-report.xml"
+        report.write_text(
             f'<testsuite tests="{len(rows)}">{"".join(rows)}</testsuite>'
         )
         return SimpleNamespace(returncode=0, stdout="100% tests passed", stderr="")
@@ -169,6 +172,7 @@ def test_ctest_counts_only_executed_cases(tmp_path, monkeypatch, rows, expected_
         "ctest_args": ["--output-junit", "my-report.xml"],
     })
     assert rc == expected_rc
+    assert (build / "my-report.xml").is_file()
     assert (payload["values"]["cpp_tests_passed"], payload["values"]["cpp_tests_skipped"]) == expected_counts
     assert payload["values"]["cpp_ctest_returncode"] == 0
 
@@ -182,6 +186,26 @@ def test_absent_or_stale_ctest_report_cannot_pass(tmp_path, monkeypatch, preexis
     rc, payload = _invoke({
         "skip_build": True, "build_dir": ".", "working_dir": str(tmp_path),
         "ctest_args": ["--output-junit=old.xml"],
+    })
+    assert rc == 2
+    assert "fresh JUnit report" in payload["raw_output"]
+
+@pytest.mark.parametrize("argument", ["--output-junit=shared.xml", "--output-junit"])
+def test_concurrent_ctest_report_cannot_supply_another_gates_evidence(tmp_path, monkeypatch, argument):
+    target = tmp_path / "shared.xml"
+
+    def another_run_finished(command, **kwargs):
+        # The other invocation published a passing report while our CTest
+        # exited without producing its own (e.g. a discovery-only request).
+        target.write_text('<testsuite tests="1"><testcase status="run"/></testsuite>')
+        assert str(target) != command[-1]
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cpp.subprocess, "run", another_run_finished)
+    options = [argument, "shared.xml"] if argument == "--output-junit" else [argument]
+    rc, payload = _invoke({
+        "skip_build": True, "build_dir": ".", "working_dir": str(tmp_path),
+        "ctest_args": options,
     })
     assert rc == 2
     assert "fresh JUnit report" in payload["raw_output"]

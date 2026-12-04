@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -115,12 +116,16 @@ def _ctest_counts(report: Path) -> dict[str, float]:
     }
 
 
-def _report_identity(report: Path) -> tuple[int, int, int, int] | None:
-    try:
-        stat = report.stat()
-    except FileNotFoundError:
-        return None
-    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+def _publish_ctest_report(report: Path, destination: Path) -> None:
+    destination = destination.resolve()
+    if destination.exists() and not destination.is_file():
+        raise ValueError("CTest report destination must be a regular file")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Stage beside the destination so replacement is atomic across filesystems.
+    with tempfile.TemporaryDirectory(prefix=".crucible-ctest-", dir=destination.parent) as stage:
+        copy = Path(stage) / "report.xml"
+        shutil.copyfile(report, copy)
+        os.replace(copy, destination)
 
 
 def _run(cmd: list[str], cwd: str, env: dict[str, str]) -> tuple[int, str, float]:
@@ -218,32 +223,31 @@ def main(stdin: object = None, stdout: object = None) -> int:
     extra = parameters.get("ctest_args") or []
     if isinstance(extra, list):
         ctest_cmd.extend(str(a) for a in extra)
-    # Preserve explicit report destinations. A previous report at that path
-    # cannot attest this invocation if CTest exits without writing a new one.
+    # A user-selected destination may be shared by concurrent runs. Each gate
+    # reads its own report before publishing a copy to the requested location.
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     options.add_argument("--output-junit", type=Path)
     options.add_argument("--test-dir", type=Path)
     with tempfile.TemporaryDirectory(prefix="crucible-ctest-") as temp:
         try:
-            selected, _ = options.parse_known_args(ctest_cmd[1:])
-            if selected.output_junit is None:
-                report = Path(temp) / "report.xml"
-                ctest_cmd.extend(["--output-junit", str(report)])
-            else:
-                report = Path(working_dir) / selected.test_dir / selected.output_junit
-            previous = _report_identity(report)
-        except (argparse.ArgumentError, OSError) as exc:
+            selected, other_args = options.parse_known_args(ctest_cmd[1:])
+        except argparse.ArgumentError as exc:
             stdout_obj.write(json.dumps({"values": {"returncode": 2.0}, "raw_output": str(exc)}))
             return 2
+        report = Path(temp) / "report.xml"
+        ctest_cmd = ["ctest", "--test-dir", str(selected.test_dir), *other_args, "--output-junit", str(report)]
         rc, output, dur = _run(ctest_cmd, working_dir, env)
         combined_output.append(output)
         values["cpp_ctest_returncode"] = float(rc)
         values["cpp_ctest_duration_s"] = float(dur)
         summary = {}
         try:
-            if _report_identity(report) == previous:
+            if not report.is_file():
                 raise ValueError("CTest did not write a fresh JUnit report")
             summary = _ctest_counts(report)
+            if selected.output_junit is not None:
+                destination = Path(working_dir) / selected.test_dir / selected.output_junit
+                _publish_ctest_report(report, destination)
             if not summary["tests_passed"] and not summary["tests_failed"]:
                 raise ValueError("CTest did not execute any tests")
             if summary["tests_failed"]:
