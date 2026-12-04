@@ -736,6 +736,17 @@ def test_deepswe_policy_opts_into_review_retry():
     assert DEEPSWE_REVIEW_POLICY.retry_budget == 2
 
 
+def test_only_the_deepswe_policy_opts_into_predecessor_relative_review():
+    from crucible.products.deepswe.spec_synthesis import DEEPSWE_REVIEW_POLICY
+    from crucible.products.swebench.spec_synthesis import (
+        SWEBENCH_REVIEW_POLICY,
+    )
+
+    assert ReviewPolicy().predecessor_relative_review is False
+    assert SWEBENCH_REVIEW_POLICY.predecessor_relative_review is False
+    assert DEEPSWE_REVIEW_POLICY.predecessor_relative_review is True
+
+
 # ---------------------------------------------------------------------------
 # Behavioral e2e
 # ---------------------------------------------------------------------------
@@ -1559,6 +1570,7 @@ def _run_public_export_conflict(
     backend_type=_ConflictResolutionBackend,
     budget_usd: float | None = None,
     response_retry_budget: int = _DEFAULT_TIER_RESPONSE_RETRY_BUDGET,
+    predecessor_relative_review: bool = False,
 ):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1645,6 +1657,11 @@ def _run_public_export_conflict(
         review_policy=ReviewPolicy(
             rubrics=("diff_scope", "tier_completeness"),
             retry_budget=1,
+            **(
+                {"predecessor_relative_review": True}
+                if predecessor_relative_review
+                else {}
+            ),
         ),
         response_retry_budget=response_retry_budget,
     )
@@ -2750,3 +2767,205 @@ def test_exact_cap_between_review_retry_slices_starts_no_second_retry(
     assert summary["status"] == "budget_exhausted"
     assert backend.implement_calls == 3
     assert backend.review_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# The authority packet carries the predecessor-relative view reviewers saw
+# ---------------------------------------------------------------------------
+
+
+def _review_view(review_diff: bytes):
+    from crucible.workflows import _review_diff
+
+    return _review_diff.ReviewDiffView(
+        predecessor_state_sha256="sha256:" + "1" * 64,
+        predecessor_tree="2" * 40,
+        candidate_tree="3" * 40,
+        candidate_diff_sha256="4" * 64,
+        review_diff=review_diff,
+        review_diff_sha256=hashlib.sha256(review_diff).hexdigest(),
+    )
+
+
+def _packet_with_view(review_diff: bytes):
+    slice_ = Slice(
+        id="s0",
+        directive=ImplementationDirective(
+            slice_id="s0",
+            intent=(
+                "Implement behavior. Remove PublicSymbol from export surface. "
+                "Preserve compatibility."
+            ),
+            files_in_scope=("file_0.py",),
+            creates_paths=(),
+            verify_mode="tests",
+            blast_radius={"max_files": 1},
+        ),
+    )
+    _clause, _artifact, _digest, plain = _conflict_fixture()
+    indexed = _review_conflict_index([(
+        "tier_completeness",
+        (Finding(
+            id="remove_public_symbol",
+            severity="Medium",
+            category="partial_delivery",
+            evidence=(Evidence(
+                source_id="artifact",
+                kind="slice_directive",
+                location="s0",
+                excerpt="Remove PublicSymbol from export surface.",
+            ),),
+            suggested_action="generated reviewer prose must not be authority",
+            source="llm",
+            criterion_id="slice_delivery",
+            confidence=0.99,
+            disposition="confirmed",
+        ),),
+    )])
+    artifact, digest, packet = _build_review_conflict_authority_artifact(
+        issue_text="Change behavior while preserving the public API.",
+        tier=Tier(tier_id="t0", slices=(slice_,), depends_on=()),
+        candidate_diff=b"diff --git a/file_0.py b/file_0.py\n+PublicSymbol\n",
+        retry_diffs=(b"diff --git a/file_0.py b/file_0.py\n-PublicSymbol\n",),
+        gate_rejections=tuple(plain["gate_rejections"]),
+        indexed_findings=indexed,
+        candidate_review_view=_review_view(review_diff),
+    )
+    return artifact, digest, packet, plain
+
+
+def test_review_conflict_packet_without_a_view_is_unchanged():
+    _clause, artifact, digest, packet = _conflict_fixture()
+
+    assert set(packet["candidate"]) == {"sha256", "diff"}
+    assert b"review_diff" not in artifact
+    rendered, rendered_digest = _render_review_conflict_authority_artifact(
+        packet
+    )
+    assert (rendered, rendered_digest) == (artifact, digest)
+
+
+def test_review_conflict_packet_binds_the_reviewed_view_beside_the_candidate():
+    review_diff = b"diff --git a/file_0.py b/file_0.py\n+PublicSymbol reordered\n"
+    artifact, digest, packet, plain = _packet_with_view(review_diff)
+
+    view = packet["candidate"]["review_diff"]
+    assert view == {
+        "base": "accepted_predecessor_state",
+        "predecessor_state_sha256": "sha256:" + "1" * 64,
+        "sha256": hashlib.sha256(review_diff).hexdigest(),
+        "diff": review_diff.decode(),
+        "cite_as": "candidate.review_diff",
+    }
+    # The base-relative candidate stays beside it, and both are hash-bound.
+    assert packet["candidate"]["sha256"] == plain["candidate"]["sha256"]
+    assert digest != _render_review_conflict_authority_artifact(plain)[1]
+    assert b"candidate.review_diff" in artifact
+
+    verbatim = _validate_review_conflict_authority_verdict(
+        packet=packet,
+        verdict=_conflict_verdict(packet, extra_evidence=(Evidence(
+            source_id="artifact",
+            kind="candidate_review_diff",
+            location="candidate.review_diff",
+            excerpt="+PublicSymbol reordered",
+        ),)),
+    )
+    assert verbatim["status"] == "admitted", verbatim["errors"]
+
+    forged = _validate_review_conflict_authority_verdict(
+        packet=packet,
+        verdict=_conflict_verdict(packet, extra_evidence=(Evidence(
+            source_id="artifact",
+            kind="candidate_review_diff",
+            location="candidate.review_diff",
+            excerpt="-PublicSymbol was never here",
+        ),)),
+    )
+    assert forged["status"] == "inconclusive"
+    assert any(
+        "candidate review diff citation is not verbatim" in item
+        for item in forged["errors"]
+    )
+
+
+def test_review_conflict_review_diff_location_needs_a_view():
+    _clause, _artifact, _digest, packet = _conflict_fixture()
+
+    outcome = _validate_review_conflict_authority_verdict(
+        packet=packet,
+        verdict=_conflict_verdict(packet, extra_evidence=(Evidence(
+            source_id="artifact",
+            kind="candidate_review_diff",
+            location="candidate.review_diff",
+            excerpt="+PublicSymbol",
+        ),)),
+    )
+
+    assert outcome["status"] == "inconclusive"
+    assert any("invalid location" in item for item in outcome["errors"])
+
+
+def test_review_conflict_oversized_view_is_an_input_error():
+    review_diff = b"+" + b"x" * 200_000 + b"\n"
+    _artifact, _digest, packet, _plain = _packet_with_view(review_diff)
+
+    assert "review-conflict diff evidence exceeds size limit" in (
+        packet["input_errors"]
+    )
+    assert packet["candidate"]["review_diff"]["diff"] is None
+    assert packet["candidate"]["diff"] is None
+
+
+def test_tier_completeness_view_section_keeps_evidence_on_the_union_digest():
+    slice_ = Slice(
+        id="s0",
+        directive=ImplementationDirective(
+            slice_id="s0",
+            intent="Extend the shared value.",
+            files_in_scope=("file_0.py",),
+            creates_paths=(),
+            verify_mode="tests",
+            blast_radius={"max_files": 1},
+        ),
+    )
+    tier = Tier(tier_id="t1", slices=(slice_,), depends_on=())
+    union = b"diff --git a/file_0.py b/file_0.py\n+accepted = 1\n+own = 2\n"
+    view = _review_view(b"diff --git a/file_0.py b/file_0.py\n+own = 2\n")
+    union_digest = "sha256:" + hashlib.sha256(union).hexdigest()
+    evidence = tuple(
+        {
+            "slice_id": "s0",
+            "classification": "success",
+            "build_verify": "success",
+            "candidate_diff_sha256": digest,
+        }
+        for digest in (union_digest, "sha256:" + view.review_diff_sha256)
+    )
+
+    plain = _render_tier_completeness_artifact(
+        tier, union, verification_evidence=evidence,
+    )
+    assert _render_tier_completeness_artifact(
+        tier, union, verification_evidence=evidence, review_view=None,
+    ) == plain
+    viewed = _render_tier_completeness_artifact(
+        tier, union, verification_evidence=evidence, review_view=view,
+    ).decode("utf-8")
+
+    own = viewed.index("## THIS TIER'S CHANGE")
+    background = viewed.index("## UNION DIFF")
+    assert own < background
+    assert "+own = 2" in viewed[own:background]
+    assert "+accepted = 1" not in viewed[own:background]
+    assert f"candidate_diff_sha256: {union_digest}" in viewed[background:]
+    assert f"review_diff_sha256: sha256:{view.review_diff_sha256}" in viewed
+    # Only evidence bound to the base-relative digest is rendered.
+    rendered = json.loads(
+        viewed.split("## WORKFLOW-RECORDED VERIFICATION EVIDENCE", 1)[1]
+        .split("```json", 1)[1]
+        .split("```", 1)[0]
+    )
+    assert [item["candidate_diff_sha256"] for item in rendered] == [
+        union_digest
+    ]

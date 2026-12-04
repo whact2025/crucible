@@ -70,15 +70,25 @@ def test_breach_policy_field_surface_matches_consumed_set():
 def test_review_policy_defaults():
     p = ReviewPolicy()
     assert p.rubrics == ("diff_scope", "spec_clarity", "tier_completeness")
+    # Off in the core: only a product's own policy opts into the
+    # predecessor-relative review input.
+    assert p.predecessor_relative_review is False
 
 
 def test_review_policy_field_surface_matches_consumed_set():
     names = {f.name for f in dataclasses.fields(ReviewPolicy)}
     # Every field is consumed in workflows/tier.py: `rubrics` selects the
     # Phase-4 review rubrics, `advisory_rubrics` marks which record-but-don't-
-    # gate, and `retry_budget` bounds the review-feedback retry loop
-    # (tier.py:2121/2133). Keep this pin in sync when a field is added/wired.
-    assert names == {"rubrics", "advisory_rubrics", "retry_budget"}, (
+    # gate, `retry_budget` bounds the review-feedback retry loop
+    # (tier.py:2121/2133), and `predecessor_relative_review` selects the
+    # gating reviews' predecessor-relative input. Keep this pin in sync when a
+    # field is added/wired.
+    assert names == {
+        "rubrics",
+        "advisory_rubrics",
+        "retry_budget",
+        "predecessor_relative_review",
+    }, (
         "ReviewPolicy field set drift — every field must be consumed "
         f"in workflows/tier.py. Current: {sorted(names)}"
     )

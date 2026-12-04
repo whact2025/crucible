@@ -31,6 +31,29 @@ every metric it compares. There is no product registry or inferred metric
 direction. Missing direction is a setup failure, not permission to ignore a
 regression. Source and metric gates retain separate evidence.
 
+A review policy with `predecessor_relative_review` (off by default; the
+DeepSWE policy turns it on) shows the gating `diff_scope` and
+`tier_completeness` reviews the tier's change relative to the accepted state
+its dependency tiers left, whenever an accepted dependency wrote a path of
+the tier's surface. That state is the last accepted dependency writer's
+postimage from the workspace admission proof; it is never read from disk or
+from stored dependency diffs, and a state that cannot be proven ends the tier
+`setup_error` (`review_predecessor_state_unproven`) before paid work. The
+review input then has two labelled sections: the tier's own change, where a
+removed line is the tier deleting accepted content, and the base-relative
+candidate as background. A view that does not reproduce the candidate ends
+the tier `review_failed` (`review_diff_unavailable`). A rubric whose
+two-section input would not fit one review prompt, counting each source at
+its anchored frame size, gets today's input instead;
+`phase_4_review_inputs` records what each rubric was shown. Candidate
+identity, verification-evidence bindings, `api_contract_fidelity` and the
+conflict authority's live checks stay on the base-relative candidate; the
+review-conflict authority packet carries the same view beside it, checked
+against the digest recorded at review time. The slice gate after a
+review-feedback retry applies the accepted declared-test reference with the
+cumulative verification directives, as the final gates do, whenever the tier
+has such a reference (`phase_4_review_retry_gates`).
+
 Before final acceptance, Tier recaptures exact shipping bytes and checks their
 plan binding, adversarial state, scope, and final gate evidence. Budget, model
 transport, incomplete accounting, failed review, or unresolved writer settlement
