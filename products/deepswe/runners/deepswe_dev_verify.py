@@ -141,7 +141,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 from crucible.common.runners.breach_observation import (
     BREACH_OBSERVATION_FAILURE_KEY,
@@ -178,11 +178,14 @@ from crucible.common.runners.container_exec import (
 )
 from crucible.products.deepswe.runners.dev_verify_outcome import (
     BaselineComparison,
+    CleanBaseFloor,
     TestOutcome,
     baseline_identity,
     cached_baseline_outcome,
+    clean_base_floor,
     compare_lib0_breach_outcomes,
     compare_outcomes,
+    compare_to_clean_base_floor,
     GoFileFacts,
     GoPackageClauseError,
     GoScanError,
@@ -2124,6 +2127,367 @@ def _remove_gate_created_paths(
         deadline=deadline,
     )
     return sum(state == "removed" for state in states)
+
+
+# The gate output's note on a declared file the clean base left unjudged; it
+# is the retry feedback's wording too, so it names the clean base.
+_CLEAN_BASE_UNAVAILABLE_NOTE = (
+    "the clean base (the unchanged checkout, not your change) gave no usable "
+    "play of this file; nothing about your change was judged on this file "
+    "and no retry can change it"
+)
+# The clean-base counts of the declared-file probes, in output order.  Each
+# appears in the values only when it is above zero.
+_CLEAN_BASE_COUNT_KEYS = (
+    "dev_verify_declared_test_baseline_files_unusable",
+    "dev_verify_declared_test_baseline_second_plays",
+    "dev_verify_declared_test_baseline_second_plays_valid",
+    "dev_verify_declared_test_baseline_second_plays_skipped_deadline",
+    "dev_verify_declared_test_baseline_floor_judged",
+    "dev_verify_declared_test_baseline_files_unavailable",
+)
+
+
+class _CleanBaseRecord(Protocol):
+    """The typed record of a declared file whose clean-base play was unusable."""
+
+    def line(self) -> str: ...
+
+
+class _DeclaredBaseUnavailable(Exception):
+    """A clean-base fact about one declared file: nothing about the
+    candidate was judged on it, and no model retry can change it.
+
+    Deliberately not a ``ValueError``: the per-file handler that books a
+    runner error against the candidate must never catch it.  ``record`` and
+    ``counts`` (a ``_CLEAN_BASE_COUNT_KEYS`` key to its increment) carry
+    what was observed before the raise, so the booking writes them on every
+    raising path.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        reason: str,
+        *,
+        record: _CleanBaseRecord | None = None,
+        counts: dict[str, int] | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.kind = kind
+        self.reason = reason
+        self.record = record
+        self.counts = dict(counts or {})
+
+
+# The exec supervisor's verdicts, named in the clean-base record.  A verdict
+# alone never makes a play invalid: validity comes from the parse.
+_CLEAN_BASE_VERDICT_BY_RC = {
+    125: "supervisor_descendants",
+    124: "supervisor_timeout",
+    120: "child_signal",
+    123: "child_large_status",
+    126: "supervisor_failure",
+}
+
+
+def _clean_base_verdict_class(process_rc: int, outcome: TestOutcome) -> str:
+    """Name what made one clean-base play of a declared file (in)valid."""
+
+    if outcome.structurally_valid:
+        return "valid"
+    if process_rc in _CLEAN_BASE_VERDICT_BY_RC:
+        return _CLEAN_BASE_VERDICT_BY_RC[process_rc]
+    if outcome.tests_run is None:
+        return "no_summary"
+    return "inconsistent_status"
+
+
+@dataclasses.dataclass(frozen=True)
+class _CleanBasePlay:
+    """One produced clean-base play of a declared file."""
+
+    process_rc: int
+    outcome: TestOutcome
+    seconds: float
+    # The gate's deadline, not the command's own cap, ended the play.
+    cut_off: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class _CleanBaseUnusable:
+    """The typed record of a declared file whose first clean-base play was
+    invalid: both plays, the floor used, and how the file was judged."""
+
+    path: str
+    first_play: str
+    first_process_rc: int
+    first_tests_run: int | None
+    second_play: str
+    second_process_rc: int | None
+    second_tests_run: int | None
+    floor: CleanBaseFloor | None
+    judged: str
+    unavailable_kind: str = ""
+
+    def line(self) -> str:
+        def number(value: int | None) -> str:
+            return "none" if value is None else str(value)
+
+        floor_non_passing = (
+            ",".join(f"{key}:{count}" for key, count in self.floor.non_passing)
+            if self.floor is not None else "none"
+        )
+        return (
+            f"path={self.path} clean_base=unusable "
+            f"first_play={self.first_play} "
+            f"first_rc={self.first_process_rc} "
+            f"first_tests_run={number(self.first_tests_run)} "
+            f"second_play={self.second_play} "
+            f"second_rc={number(self.second_process_rc)} "
+            f"second_tests_run={number(self.second_tests_run)} "
+            "floor_tests_run="
+            f"{number(self.floor.tests_run if self.floor else None)} "
+            f"floor_non_passing={floor_non_passing} "
+            f"judged={self.judged} "
+            f"unavailable_kind={self.unavailable_kind or 'none'}"
+        )
+
+
+_CLEAN_BASE_SECOND_PLAY_NOTE = (
+    "the clean base's first play of this file (the unchanged checkout, not "
+    "your change) was invalid; its second play was valid and your play was "
+    "compared with it as usual"
+)
+
+
+def _clean_base_floor_note(
+    record: _CleanBaseUnusable,
+    candidate: TestOutcome,
+) -> str:
+    """Word the retry feedback of a file judged against the floor."""
+
+    floor = record.floor
+    assert floor is not None
+    if record.second_play == "skipped_deadline":
+        plays = (
+            "the clean base's play of this file (the unchanged checkout, not "
+            "your change) was invalid and the gate's deadline left no time "
+            "for a second play"
+        )
+        parsed_by = "it"
+    else:
+        plays = (
+            "both plays of this file on the clean base (the unchanged "
+            "checkout, not your change) were invalid"
+        )
+        parsed_by = "they"
+    judged = (
+        f"{plays}, so your play was judged against the counts {parsed_by} "
+        "parsed: "
+    )
+    tests_run = candidate.tests_run or 0
+    if candidate.parser_kind != floor.parser_kind:
+        return (
+            judged + f"your play's output was read as {candidate.parser_kind}, "
+            f"not as the clean base's {floor.parser_kind}"
+        )
+    if tests_run < floor.tests_run:
+        return (
+            judged + f"your play ran {tests_run} tests, fewer than the "
+            f"{floor.tests_run} the clean base's plays ran; keep the file's "
+            "existing tests"
+        )
+    summary = dict(candidate.summary)
+    for key, bound in floor.non_passing:
+        if summary.get(key, 0) > bound:
+            return (
+                judged + f"your play has {summary.get(key, 0)} {key}, more "
+                f"than the {bound} of the clean base's plays; do not skip or "
+                "deselect the file's existing tests"
+            )
+    if candidate.returncode != 0:
+        return (
+            judged + "your play of this file has failing tests, and no "
+            "failure is forgiven without a valid clean-base play; fix them"
+        )
+    return (
+        f"{plays}; your play was judged alone: it ran {tests_run} tests with "
+        f"no failure, at least the {floor.tests_run} the clean base's plays "
+        "ran, and no more skipped or non-passing tests than they had"
+    )
+
+
+def _judge_after_invalid_clean_base(
+    test_file: str,
+    *,
+    command: str,
+    candidate_outcome: TestOutcome,
+    identity: dict[str, str],
+    cache_key: str,
+    producer: Callable[[], TestOutcome | None],
+    plays: list[_CleanBasePlay],
+    residue_errors: list[str],
+    baseline: dict[str, str],
+    language: str,
+    parser_kind: str,
+    metadata: dict[str, Any],
+    parameters: dict[str, Any],
+    deadline: _RunnerDeadline | None,
+) -> tuple[BaselineComparison, _CleanBaseUnusable, dict[str, int], int]:
+    """Judge a declared file whose first clean-base play was invalid.
+
+    The clean base is played once more when the remaining deadline covers
+    twice the first play's wall time.  A valid second play gives the normal
+    comparison.  Otherwise the candidate's valid play is judged against the
+    floor of the invalid plays' parsed counts, and only while the focused
+    command derived on the clean base is the command played.  Returns the
+    comparison, the record, the count increments and the second play's
+    cache hits; raises ``_DeclaredBaseUnavailable`` (with the record and the
+    counts) when no usable judgment exists.  The deadline is asked after
+    each play and before the floor judgment, so a gate whose deadline ran
+    out ends as a timeout, never as this file's evidence.
+    """
+
+    first = plays[-1]
+    counts = {"dev_verify_declared_test_baseline_files_unusable": 1}
+    second: _CleanBasePlay | None = None
+    second_play = "skipped_deadline"
+    second_tests_run: int | None = None
+    floor: CleanBaseFloor | None = None
+
+    def record(judged: str, unavailable_kind: str = "") -> _CleanBaseUnusable:
+        return _CleanBaseUnusable(
+            path=test_file,
+            first_play=_clean_base_verdict_class(
+                first.process_rc, first.outcome,
+            ),
+            first_process_rc=first.process_rc,
+            first_tests_run=first.outcome.tests_run,
+            second_play=second_play,
+            second_process_rc=(
+                second.process_rc if second is not None else None
+            ),
+            second_tests_run=second_tests_run,
+            floor=floor,
+            judged=judged,
+            unavailable_kind=unavailable_kind,
+        )
+
+    def unavailable(kind: str, reason: str) -> _DeclaredBaseUnavailable:
+        return _DeclaredBaseUnavailable(
+            kind,
+            reason,
+            record=record("unavailable", kind),
+            counts=counts,
+        )
+
+    left = deadline.remaining() if deadline is not None else None
+    second_hits = 0
+    if left is None or left >= 2.0 * first.seconds:
+        counts["dev_verify_declared_test_baseline_second_plays"] = 1
+        residue_before = len(residue_errors)
+        plays_before = len(plays)
+        (
+            second_outcome,
+            second_hit,
+            _second_key,
+            second_error,
+        ) = cached_baseline_outcome(identity, producer)
+        second_hits = int(second_hit)
+        if len(residue_errors) > residue_before:
+            # Residue keeps its own path: the whole probe ends unavailable.
+            raise ValueError(
+                second_error or "focused clean-base outcome is invalid"
+            )
+        if deadline is not None:
+            deadline.remaining()
+        if len(plays) > plays_before:
+            second = plays[-1]
+        if second_outcome is None:
+            second_play = "cache_unavailable"
+            raise unavailable(
+                "cache",
+                second_error or "clean-base runner did not produce an outcome",
+            )
+        second_tests_run = second_outcome.tests_run
+        if second_outcome.structurally_valid:
+            second_play = "valid"
+            counts["dev_verify_declared_test_baseline_second_plays_valid"] = 1
+            comparison = compare_outcomes(
+                candidate_outcome,
+                second_outcome,
+                expected_extra_tests=0,
+                cache_hit=second_hit,
+                cache_key=cache_key,
+            )
+            return (
+                comparison,
+                record("second_play_comparison"),
+                counts,
+                second_hits,
+            )
+        if second_hit or second is None or second.outcome is not second_outcome:
+            second_play = "cache_unavailable"
+            raise unavailable(
+                "cache",
+                "invalid clean-base outcome was not produced by this play",
+            )
+        second_play = _clean_base_verdict_class(
+            second.process_rc, second.outcome,
+        )
+    else:
+        counts[
+            "dev_verify_declared_test_baseline_second_plays_skipped_deadline"
+        ] = 1
+    used = [first] if second is None else [first, second]
+    if any(play.cut_off for play in used):
+        raise unavailable(
+            "deadline",
+            "a clean-base play of this file was cut off by the gate's "
+            "deadline",
+        )
+    floor = clean_base_floor(play.outcome for play in used)
+    if floor is None:
+        raise unavailable(
+            "no_base_count",
+            "the clean base's plays of this file parsed no test count",
+        )
+    # The command the candidate's checkout shaped (a JavaScript or Rust
+    # work directory) must be the command the clean base derives itself.
+    try:
+        base_command = _declared_test_probe_command(
+            baseline["baseline_container_id"],
+            test_file,
+            language=language,
+            parser_kind=parser_kind,
+            metadata=metadata,
+            parameters=parameters,
+            baseline_container_id=baseline["baseline_container_id"],
+            deadline=deadline,
+        )
+    except (OSError, ValueError) as exc:
+        raise unavailable(
+            "base_command_differs",
+            f"the clean base could not derive the focused command: {exc}",
+        ) from exc
+    if base_command != command:
+        raise unavailable(
+            "base_command_differs",
+            "the focused command derived on the clean base differs from the "
+            "command played",
+        )
+    if deadline is not None:
+        deadline.remaining()
+    counts["dev_verify_declared_test_baseline_floor_judged"] = 1
+    return (
+        compare_to_clean_base_floor(
+            candidate_outcome, floor, cache_key=cache_key,
+        ),
+        record("candidate_against_floor"),
+        counts,
+        second_hits,
+    )
 
 
 def _invalid_baseline_outcome(parser_kind: str, reason: str) -> TestOutcome:
@@ -4889,6 +5253,8 @@ def _run_declared_test_probes(
     baseline_compared = baseline_absent = baseline_cache_hits = 0
     preexisting_failures = 0
     accepted_compared = 0
+    base_unavailable = 0
+    clean_base_counts: dict[str, int] = {}
     effective_rc = 0
     wall_seconds = 0.0
     diagnostics = ["[crucible declared-test verification]", *not_selected]
@@ -4945,11 +5311,13 @@ def _run_declared_test_probes(
                 ))
             comparison: BaselineComparison | None = None
             baseline_state = "unavailable"
+            clean_base_lines: list[str] = []
             accepted = accepted_outcomes.get(test_file)
             if accepted is not None:
                 accepted_command_sha256, accepted_outcome = accepted
                 if accepted_command_sha256 != command_sha256:
-                    raise ValueError(
+                    raise _DeclaredBaseUnavailable(
+                        "accepted_command_changed",
                         "accepted verification focused command changed for "
                         f"path={test_file!r}"
                     )
@@ -4962,11 +5330,16 @@ def _run_declared_test_probes(
                 accepted_compared += 1
                 preexisting_failures += comparison.preexisting_failures
             elif baseline is not None and candidate_outcome.structurally_valid:
-                baseline_state = _declared_container_path_state(
-                    baseline["baseline_container_id"],
-                    test_file,
-                    deadline=deadline,
-                )
+                try:
+                    baseline_state = _declared_container_path_state(
+                        baseline["baseline_container_id"],
+                        test_file,
+                        deadline=deadline,
+                    )
+                except (OSError, ValueError) as exc:
+                    raise _DeclaredBaseUnavailable(
+                        "base_path_state", str(exc),
+                    ) from exc
                 if baseline_state == "safe":
                     identity = baseline_identity(
                         image_digest=baseline["image_digest"],
@@ -4976,9 +5349,21 @@ def _run_declared_test_probes(
                         parser_hint=parser_kind,
                     )
 
+                    # The plays this file's clean-base producer parsed, so an
+                    # invalid outcome is told apart from a cached one.
+                    produced: list[_CleanBasePlay] = []
+                    residue_before = len(baseline_residue_errors)
+
                     def _produce_focused_baseline(
                         command: str = command,
+                        produced: list[_CleanBasePlay] = produced,
                     ) -> TestOutcome | None:
+                        play_start = time.monotonic()
+                        deadline_bounded = (
+                            deadline is not None
+                            and deadline.expires_at - play_start
+                            < float(_DEV_VERIFY_TIMEOUT_SEC)
+                        )
                         baseline_rc, baseline_stdout, baseline_stderr = (
                             _run_started_docker_exec(
                                 baseline["baseline_container_id"],
@@ -4997,7 +5382,7 @@ def _run_declared_test_probes(
                                 parser_kind,
                                 residue_error,
                             )
-                        return _parse_declared_probe_outcome(
+                        parsed = _parse_declared_probe_outcome(
                             command,
                             language=language,
                             parser_kind=parser_kind,
@@ -5005,6 +5390,13 @@ def _run_declared_test_probes(
                             stdout=baseline_stdout,
                             stderr=baseline_stderr,
                         )
+                        produced.append(_CleanBasePlay(
+                            process_rc=baseline_rc,
+                            outcome=parsed,
+                            seconds=time.monotonic() - play_start,
+                            cut_off=deadline_bounded and baseline_rc == 124,
+                        ))
+                        return parsed
 
                     (
                         baseline_outcome,
@@ -5021,17 +5413,79 @@ def _run_declared_test_probes(
                         baseline_outcome is None
                         or not baseline_outcome.structurally_valid
                     ):
-                        raise ValueError(
-                            cache_error
-                            or "focused clean-base outcome is invalid"
+                        if len(baseline_residue_errors) > residue_before:
+                            # Residue keeps its own path: the whole probe
+                            # ends unavailable after the loop.
+                            raise ValueError(
+                                cache_error
+                                or "focused clean-base outcome is invalid"
+                            )
+                        if baseline_outcome is None:
+                            raise _DeclaredBaseUnavailable(
+                                "cache",
+                                cache_error
+                                or "clean-base runner did not produce an "
+                                "outcome",
+                            )
+                        if (
+                            cache_hit
+                            or not produced
+                            or produced[-1].outcome is not baseline_outcome
+                        ):
+                            raise _DeclaredBaseUnavailable(
+                                "cache",
+                                "invalid clean-base outcome was not produced "
+                                "by this play",
+                            )
+                        # The clean base's own play of the file was invalid:
+                        # one more play, else the floor of the invalid plays.
+                        (
+                            comparison,
+                            clean_base_record,
+                            judged_counts,
+                            second_hits,
+                        ) = _judge_after_invalid_clean_base(
+                            test_file,
+                            command=command,
+                            candidate_outcome=candidate_outcome,
+                            identity=identity,
+                            cache_key=cache_key,
+                            producer=_produce_focused_baseline,
+                            plays=produced,
+                            residue_errors=baseline_residue_errors,
+                            baseline=baseline,
+                            language=language,
+                            parser_kind=parser_kind,
+                            metadata=metadata,
+                            parameters=parameters,
+                            deadline=deadline,
                         )
-                    comparison = compare_outcomes(
-                        candidate_outcome,
-                        baseline_outcome,
-                        expected_extra_tests=0,
-                        cache_hit=cache_hit,
-                        cache_key=cache_key,
-                    )
+                        baseline_cache_hits += second_hits
+                        for key, count in judged_counts.items():
+                            clean_base_counts[key] = (
+                                clean_base_counts.get(key, 0) + count
+                            )
+                        baseline_state = "unusable"
+                        clean_base_lines.append(clean_base_record.line())
+                        clean_base_lines.append(
+                            f"path={test_file} note="
+                            + (
+                                _CLEAN_BASE_SECOND_PLAY_NOTE
+                                if clean_base_record.judged
+                                == "second_play_comparison"
+                                else _clean_base_floor_note(
+                                    clean_base_record, candidate_outcome,
+                                )
+                            )
+                        )
+                    else:
+                        comparison = compare_outcomes(
+                            candidate_outcome,
+                            baseline_outcome,
+                            expected_extra_tests=0,
+                            cache_hit=cache_hit,
+                            cache_key=cache_key,
+                        )
                     preexisting_failures += comparison.preexisting_failures
                 else:
                     baseline_absent += 1
@@ -5071,6 +5525,7 @@ def _run_declared_test_probes(
                 f"comparison={comparison.mode if comparison else 'none'} "
                 f"reason={reason[:500]}"
             )
+            diagnostics.extend(clean_base_lines)
             if probe_rc != 0:
                 output_tail = (probe_stdout + probe_stderr)[-1_500:]
                 if output_tail:
@@ -5081,6 +5536,22 @@ def _run_declared_test_probes(
             # Neither is evidence about this file: the caller ends the
             # probes as a timeout or as unavailable.
             raise
+        except _DeclaredBaseUnavailable as exc:
+            # A clean-base fact: unavailable infrastructure for this file,
+            # never a failure the model can act on.
+            failed += 1
+            structural += 1
+            effective_rc = max(effective_rc, 2)
+            base_unavailable += 1
+            for key, count in exc.counts.items():
+                clean_base_counts[key] = clean_base_counts.get(key, 0) + count
+            if exc.record is not None:
+                diagnostics.append(exc.record.line())
+            diagnostics.append(
+                f"path={test_file} status=clean_base_unavailable "
+                f"kind={exc.kind} reason={exc.reason[:500]} "
+                f"note={_CLEAN_BASE_UNAVAILABLE_NOTE}"
+            )
         except (OSError, TypeError, ValueError) as exc:
             failed += 1
             structural += 1
@@ -5115,6 +5586,17 @@ def _run_declared_test_probes(
             accepted_compared
         ),
     }
+    # Only when nonzero: a run whose every clean-base play is usable keeps
+    # exactly the values above.
+    clean_base_counts["dev_verify_declared_test_baseline_files_unavailable"] = (
+        base_unavailable
+    )
+    for key in _CLEAN_BASE_COUNT_KEYS:
+        if clean_base_counts.get(key, 0) > 0:
+            values[key] = float(clean_base_counts[key])
+    if base_unavailable:
+        values["dev_verify_declared_probe_unavailable"] = 1.0
+        values["dev_verify_infrastructure_unavailable"] = 1.0
     reference = accepted_verification_reference_payload(
         predecessor_surface=parameters[DECLARED_VERIFICATION_SURFACE_KEY],
         language=language,
