@@ -183,6 +183,9 @@ _DECLARED_JS_TS_TEST_RE = re.compile(
     r"(?:\.test|\.spec|_test|_tests)\.(?:tsx?|jsx?|mjs|cjs)$",
     re.IGNORECASE,
 )
+# A type-test file of the ``tsd`` convention is checked by a type checker,
+# not run by the test runner, so it has no per-file runner probe.
+_DECLARED_TYPE_TEST_RE = re.compile(r"\.test-d\.tsx?$", re.IGNORECASE)
 _DECLARED_TEST_DIRS = frozenset({"test", "tests", "testing"})
 _DECLARED_TEST_HELPER_DIRS = frozenset({
     "data",
@@ -1005,7 +1008,38 @@ def _rust_test_modules_not_selected(raw_surface: object) -> tuple[str, ...]:
     ))
 
 
-def _is_declared_native_test_path(path: str, language: str) -> bool:
+def _type_test_files_not_selected(
+    raw_surface: object,
+    language: str,
+) -> tuple[str, ...]:
+    """Name the declared type-test files the selector no longer probes.
+
+    Only those the JavaScript and TypeScript rule would select but for their
+    type-test name are named, so that every other path keeps its handling.
+    """
+
+    if raw_surface is None or language not in {"javascript", "typescript"}:
+        return ()
+    paths = (
+        path
+        for item in parse_declared_verification_surface(raw_surface)
+        for path in (*item.files_in_scope, *item.creates_paths)
+    )
+    return tuple(dict.fromkeys(
+        path for path in paths
+        if _DECLARED_TYPE_TEST_RE.search(PurePosixPath(path).name)
+        and _is_declared_native_test_path(
+            path, language, include_type_tests=True,
+        )
+    ))
+
+
+def _is_declared_native_test_path(
+    path: str,
+    language: str,
+    *,
+    include_type_tests: bool = False,
+) -> bool:
     """Recognize only strong, language-native test path conventions.
 
     DeepSWE explicitly permits production files whose names contain ``test``
@@ -1044,6 +1078,11 @@ def _is_declared_native_test_path(path: str, language: str) -> bool:
         helper_subtree = any(
             part in _DECLARED_TEST_HELPER_DIRS for part in directories
         )
+        if (
+            not include_type_tests
+            and _DECLARED_TYPE_TEST_RE.search(filename) is not None
+        ):
+            return False
         return strong_convention or (
             in_test_tree
             and not helper_subtree
@@ -3616,6 +3655,11 @@ def _run_declared_test_probes(
     """
 
     test_files = _declared_test_files(parameters, language)
+    type_test_files = _type_test_files_not_selected(
+        parameters.get(DECLARED_VERIFICATION_SURFACE_KEY), language,
+    )
+    if len(test_files) + len(type_test_files) > _MAX_DECLARED_TEST_FILES:
+        raise ValueError("declared verification selected too many test files")
     accepted_outcomes = _accepted_predecessor_outcomes(
         parameters,
         language=language,
@@ -3633,6 +3677,23 @@ def _run_declared_test_probes(
             if language == "rust" else ()
         )
     ]
+    for path in type_test_files:
+        # A present type-test file is named, never probed; an absent or
+        # unsafe one stays an obligation, which the loop below fails.
+        try:
+            present = _declared_container_path_state(
+                container_id, path, deadline=deadline,
+            ) == "safe"
+        except (OSError, TypeError, ValueError):
+            present = False
+        if present:
+            not_selected.append(
+                f"path={path} status=not_selected reason=a type-test file "
+                "is checked by a type checker, not by the test runner; the "
+                "full suite alone verifies the slice"
+            )
+        else:
+            test_files += (path,)
     if not test_files:
         reference = accepted_verification_reference_payload(
             predecessor_surface=parameters[DECLARED_VERIFICATION_SURFACE_KEY],

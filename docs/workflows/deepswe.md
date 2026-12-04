@@ -113,6 +113,12 @@ gate run leaves outside the slice's scope, and a recorded path whose bytes,
 target, kind, mode, xattrs or link count differ from the baseline, still
 fails the slice.
 
+A slice's declared JavaScript or TypeScript test file is probed on its own
+beside the full suite, except a type-test file (`*.test-d.ts` or
+`*.test-d.tsx`), which the gate output names as `status=not_selected` without
+probing it, as it names an in-crate Rust test module; an absent one still
+fails the gate as any absent declared test file does.
+
 With the adversarial phase on, the tier's breach admission runs once more
 after the preflight and before Architect, with the parameters and checkout
 Architect passes to each tier; for JavaScript and TypeScript it reads the
