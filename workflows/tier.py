@@ -10662,6 +10662,7 @@ def _run_tier_locked_body(
         # loop catches any non-success classification and exits the
         # tier; build_lock (inside _build_verify) keeps siblings and
         # unrelated concurrent runs from racing on the build tree.
+        breach_executed_test_paths: list[str] = []
         for s in slices_to_implement:
             no_surface = (
                 not s.directive.files_in_scope
@@ -11823,6 +11824,10 @@ def _run_tier_locked_body(
                         impl,
                         classification=bv_outcome.classification,
                     )
+                # Where a JS/TS attack file is placed (Phase 3).
+                breach_executed_test_paths.extend(
+                    breach_workflow.executed_declared_test_paths(bv_outcome)
+                )
 
             if gate_checkpoint is not None:
                 # Build/test runners execute repository code. Recheck the
@@ -12670,6 +12675,7 @@ def _run_tier_locked_body(
                             if isinstance(breach_metadata, dict) else None
                         ),
                         rust_mapped=rust_mapped,
+                        executed_test_paths=breach_executed_test_paths,
                     )
                 if breach_language == "rust" and not predicted_rust_targets:
                     # Kept for the final binding's sealed Rust selection.
@@ -13007,6 +13013,10 @@ def _run_tier_locked_body(
                 ])
             if args.breach_tests is not None:
                 breach_argv.extend(["--breach-tests", str(args.breach_tests)])
+            if breach_language in ("typescript", "javascript"):
+                # The child places the attack file as predicted above.
+                for executed_path in dict.fromkeys(breach_executed_test_paths):
+                    breach_argv.extend(["--executed-test-path", executed_path])
             # Keep nested Breach build and verification calls under the
             # same explicit timeout caps as the owning Tier.
             if args.build_timeout_s is not None:

@@ -2837,6 +2837,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=argparse.SUPPRESS,
     )
+    # Tier names the test files its gate ran, so a JS/TS attack file is
+    # placed as Tier predicted it (``_mirror_js_ts_test_file``).
+    p.add_argument(
+        "--executed-test-path",
+        action="append",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     p.add_argument("--build-timeout-s", type=float, default=None,
                    help="Per-round build-phase subprocess timeout in "
                         "seconds. Default matches "
@@ -3257,7 +3265,43 @@ _SCAN_SKIP_DIRS = frozenset({
 })
 
 
-def _mirror_js_ts_test_file(cwd: str, src_dir: "str | None") -> "Path | None":
+def executed_declared_test_paths(outcome: object) -> tuple[str, ...]:
+    """Repository paths of the declared test files a gate outcome ran.
+
+    Read from the development verifier's declared-verification reference,
+    which lists only files whose focused run parsed and ran at least one
+    test. Anything unreadable gives no path; the paths are only a placement
+    preference, checked again against the tree by the resolver.
+    """
+    from crucible.common.runners.declared_verification import (  # noqa: PLC0415
+        DECLARED_VERIFICATION_REFERENCE_OUTPUT_KEY,
+        parse_accepted_verification_reference,
+    )
+
+    raw = getattr(getattr(outcome, "dev_verify", None), "raw_output", None)
+    if not isinstance(raw, bytes):
+        return ()
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            return ()
+        reference = parse_accepted_verification_reference(
+            payload.get(DECLARED_VERIFICATION_REFERENCE_OUTPUT_KEY)
+        )
+    except (RecursionError, TypeError, ValueError):
+        return ()
+    return tuple(
+        item.path for item in reference.outcomes
+        if type(item.outcome.get("tests_run")) is int
+        and item.outcome["tests_run"] > 0
+    )
+
+
+def _mirror_js_ts_test_file(
+    cwd: str,
+    src_dir: "str | None",
+    executed_test_paths: Sequence[str] = (),
+) -> "Path | None":
     """Find an existing JS/TS test file and return a breach-test path that
     mirrors its directory AND naming convention.
 
@@ -3268,11 +3312,20 @@ def _mirror_js_ts_test_file(cwd: str, src_dir: "str | None") -> "Path | None":
     no-ops even with the right language. Co-locating a file that copies a
     REAL test file's dir + suffix guarantees the project's own runner
     discovers it (it already discovers that sibling). Prefer a test file
-    under ``src_dir``; otherwise the shallowest one in the tree. Returns
-    ``None`` when the project has no recognizable JS/TS test file (caller
-    falls back to the jest/vitest default)."""
+    under ``src_dir``; then one the tier's gate executed
+    (``executed_test_paths``), since a test file the tree merely holds can
+    sit in a folder the configured runner never collects; otherwise the
+    shallowest one in the tree. An executed path counts only when this walk
+    finds it as a test file. Returns ``None`` when the project has no
+    recognizable JS/TS test file (caller falls back to the jest/vitest
+    default)."""
     import os  # noqa: PLC0415
+    import posixpath  # noqa: PLC0415
 
+    executed = {
+        posixpath.normpath(str(path).replace("\\", "/"))
+        for path in executed_test_paths
+    }
     root = Path(cwd)
     best: tuple[tuple, Path] | None = None
     scanned = 0
@@ -3291,7 +3344,10 @@ def _mirror_js_ts_test_file(cwd: str, src_dir: "str | None") -> "Path | None":
             if not m:
                 continue
             near = src_dir is not None and (rel == src_dir or rel.startswith(src_dir + os.sep))
-            score = (0 if near else 1, depth, rel, fn)
+            ran = (
+                fn if rel == "." else f"{rel.replace(os.sep, '/')}/{fn}"
+            ) in executed
+            score = (0 if near else 1 if ran else 2, depth, rel, fn)
             if best is None or score < best[0]:
                 best = (score, Path(dirpath) / f"breach{m.group('sep')}.{m.group('ext')}")
             if near:  # a test beside the diff is the best possible match
@@ -3335,6 +3391,7 @@ def _resolve_test_file(
     rust_crate: str | None = None,
     deepswe_metadata: dict | None = None,
     rust_mapped: _RustDiffPackages | None = None,
+    executed_test_paths: Sequence[str] = (),
 ) -> Path:
     """Resolve the per-run breach test file path, anchored at cwd.
 
@@ -3357,7 +3414,11 @@ def _resolve_test_file(
       - javascript → ``<src_dir>/breach.test.js`` (same as typescript)
 
     For go/ts/js, when the diff has no source file of that language we
-    fall back to a repo-root / ``tests/`` path (best-effort).
+    fall back to a repo-root / ``tests/`` path (best-effort). For ts/js,
+    ``executed_test_paths`` names the test files the tier's gate ran; when
+    the source directory holds no test file, the mirrored directory is one
+    of theirs before any other (see ``_mirror_js_ts_test_file``). Other
+    languages ignore it.
     """
     if language == "dotnet":
         raise ValueError("breach has no exact per-test observation adapter for 'dotnet'")
@@ -3429,7 +3490,7 @@ def _resolve_test_file(
         # own runner (jest/vitest *.test.*, mocha *_tests.*, …) discovers
         # the breach test. Falls through to the jest/vitest default only
         # when the project has no recognizable test file to copy.
-        mirrored = _mirror_js_ts_test_file(cwd, d)
+        mirrored = _mirror_js_ts_test_file(cwd, d, executed_test_paths)
         if mirrored is not None:
             return mirrored
         name = f"breach.test.{ext}"
@@ -4174,6 +4235,9 @@ def _prepare_breach_execution(
             rust_crate=rust_selection.crate,
             deepswe_metadata=deepswe_metadata,
             rust_mapped=rust_mapped,
+            executed_test_paths=tuple(
+                getattr(args, "executed_test_path", None) or ()
+            ),
         )
         rust_mapped = None
     try:
