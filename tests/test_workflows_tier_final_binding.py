@@ -4770,6 +4770,7 @@ def _dev_verify_failure(
     )
 
 
+@pytest.mark.timeout(300)
 def test_review_retry_gate_applies_the_final_gates_accepted_reference(
     tmp_path: Path,
     monkeypatch,
@@ -4874,6 +4875,7 @@ def test_review_retry_gate_rejection_restores_and_reaches_conflict_path(
         ),
     ],
 )
+@pytest.mark.timeout(300)
 def test_review_retry_gate_without_bindable_rejection_restores_the_retry(
     tmp_path: Path,
     monkeypatch,

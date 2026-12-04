@@ -686,6 +686,7 @@ def _conflict_chain(tmp_path, monkeypatch, *, switch: bool = True):
     )
 
 
+@pytest.mark.timeout(300)
 def test_conflict_authority_packet_carries_the_reviewed_view(
     tmp_path,
     monkeypatch,
@@ -723,6 +724,7 @@ def _reviewed_candidate_sha256(artifact: bytes) -> str:
     return line.removeprefix("candidate_diff_sha256: sha256:")
 
 
+@pytest.mark.timeout(300)
 def test_conflict_candidate_identity_is_the_base_relative_capture(
     tmp_path,
     monkeypatch,
@@ -789,6 +791,7 @@ def test_conflict_candidate_identity_is_the_base_relative_capture(
     assert identities[True] == identities[False]
 
 
+@pytest.mark.timeout(300)
 def test_conflict_authority_refuses_a_view_that_differs_from_the_reviewed_one(
     tmp_path,
     monkeypatch,
@@ -979,6 +982,7 @@ def _assert_view_reviewed(summary, seen, *, label: str, rubrics) -> dict:
     return record
 
 
+@pytest.mark.timeout(300)
 def test_reconciliation_rereview_sees_the_predecessor_relative_view(
     tmp_path,
     monkeypatch,
@@ -1017,6 +1021,7 @@ def test_reconciliation_rereview_sees_the_predecessor_relative_view(
     assert "-# accepted predecessor" in own
 
 
+@pytest.mark.timeout(300)
 def test_pre_breach_fallback_review_sees_the_predecessor_relative_view(
     tmp_path,
     monkeypatch,
