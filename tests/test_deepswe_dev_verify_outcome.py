@@ -240,6 +240,24 @@ def test_clean_base_rejects_test_count_loss_but_allows_proved_breach_delta():
     assert comparison.effective_returncode == 0
 
 
+def test_clean_base_refuses_one_skip_above_the_base_and_matches_an_equal_count():
+    # A skipped test left in a shipped generated file is one skip above the
+    # clean base: refused. The same skips as the base with one more passing
+    # test match the base.
+    baseline = _parse("python", "3 passed, 3 skipped in 0.10s")
+    one_more_skip = _parse("python", "3 passed, 4 skipped in 0.10s")
+    equal_skips = _parse("python", "4 passed, 3 skipped in 0.10s")
+    assert baseline.structurally_valid
+
+    refused = outcome.compare_outcomes(one_more_skip, baseline)
+    assert refused.mode == "regressed"
+    assert refused.worsened_failures == 1
+    assert refused.effective_returncode == 1
+    matched = outcome.compare_outcomes(equal_skips, baseline)
+    assert matched.mode == "baseline_match"
+    assert matched.effective_returncode == 0
+
+
 def test_libtest_requires_nonzero_observed_tests_and_consistent_result():
     zero = _parse(
         "rust",
