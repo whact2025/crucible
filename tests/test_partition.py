@@ -719,8 +719,8 @@ def test_manifest_dependency_bindings_follow_producer_dfs_and_slice_order(
         for candidate in (root, left, right)
     }
 
-    def partition(_corpus, candidate, *, spec):
-        assert spec is not None
+    def partition(_corpus, candidate, *, spec, gate):
+        assert spec is not None and gate == "dev_verify"
         return _partition.VerificationResumePartition(
             verified_retained=retained[candidate.tier_id],
             verification_pending={},
@@ -733,9 +733,7 @@ def test_manifest_dependency_bindings_follow_producer_dfs_and_slice_order(
         partition,
     )
     bindings = _partition._manifest_dependency_implementations(
-        MagicMock(),
-        spec,
-        current,
+        MagicMock(), spec, current, "dev_verify",
     )
 
     assert bindings is not None

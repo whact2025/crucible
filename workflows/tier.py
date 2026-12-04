@@ -10373,7 +10373,6 @@ def _run_tier_locked_body(
                     corpus,
                     tier,
                     spec=spec,
-                    gate=bv_gate,
                     tool_authority_digests=tool_authority_digests,
                 )
             )
@@ -10389,6 +10388,7 @@ def _run_tier_locked_body(
                     corpus,
                     tier,
                     spec=spec,
+                    gate=bv_gate,
                     tool_authority_digests=tool_authority_digests,
                 )
             )
