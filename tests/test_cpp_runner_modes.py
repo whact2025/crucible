@@ -77,6 +77,8 @@ def test_verification_runs_selected_ctest_and_reports_its_failure(
         calls.append(command)
         if command[0] == "cmake":
             return SimpleNamespace(returncode=0, stdout="built\n", stderr="")
+        report = Path(command[command.index("--output-junit") + 1])
+        report.write_text('<testsuite tests="2"><testcase status="run"/><testcase status="fail"/></testsuite>')
         return SimpleNamespace(
             returncode=8,
             stdout="50% tests passed, 1 tests failed out of 2\n",
@@ -98,7 +100,9 @@ def test_verification_runs_selected_ctest_and_reports_its_failure(
         "ctest", "--test-dir", "out/native", "--output-on-failure",
         "-R", "closed_loop",
     ])
-    assert calls == expected
+    assert calls[:-1] == expected[:-1]
+    assert calls[-1][:-2] == expected[-1]
+    assert calls[-1][-2] == "--output-junit"
     assert rc == 8
     assert payload["runner_mode"] == "tests"
     assert payload["values"]["tests_passed"] == 1.0
@@ -141,3 +145,43 @@ def test_unsupported_requests_fail_before_command_execution(
     rc, payload = _invoke(parameters)
     assert rc == 2
     assert payload["values"]["returncode"] == 2.0
+
+
+@pytest.mark.parametrize(("rows", "expected_rc", "expected_counts"), (
+    (['<testcase status="notrun"><skipped/></testcase>', '<testcase status="disabled"/>'], 2, (0, 2)),
+    (['<testcase status="notrun"><skipped/></testcase>', '<testcase status="run"/>'], 0, (1, 1)),
+    ([], 2, (0, 0)),
+))
+def test_ctest_counts_only_executed_cases(tmp_path, monkeypatch, rows, expected_rc, expected_counts):
+    build = tmp_path / "build"
+    build.mkdir()
+
+    def run(command, **_kwargs):
+        assert command[-2:] == ["--output-junit", "my-report.xml"]
+        (build / "my-report.xml").write_text(
+            f'<testsuite tests="{len(rows)}">{"".join(rows)}</testsuite>'
+        )
+        return SimpleNamespace(returncode=0, stdout="100% tests passed", stderr="")
+
+    monkeypatch.setattr(cpp.subprocess, "run", run)
+    rc, payload = _invoke({
+        "skip_build": True, "working_dir": str(tmp_path),
+        "ctest_args": ["--output-junit", "my-report.xml"],
+    })
+    assert rc == expected_rc
+    assert (payload["values"]["cpp_tests_passed"], payload["values"]["cpp_tests_skipped"]) == expected_counts
+    assert payload["values"]["cpp_ctest_returncode"] == 0
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_absent_or_stale_ctest_report_cannot_pass(tmp_path, monkeypatch, preexisting):
+    if preexisting:
+        (tmp_path / "old.xml").write_text('<testsuite tests="1"><testcase status="run"/></testsuite>')
+    monkeypatch.setattr(cpp.subprocess, "run", lambda *args, **kwargs:
+        SimpleNamespace(returncode=0, stdout="100% tests passed", stderr=""))
+    rc, payload = _invoke({
+        "skip_build": True, "build_dir": ".", "working_dir": str(tmp_path),
+        "ctest_args": ["--output-junit=old.xml"],
+    })
+    assert rc == 2
+    assert "fresh JUnit report" in payload["raw_output"]

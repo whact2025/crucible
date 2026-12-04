@@ -35,8 +35,8 @@ Emitted ``values``:
 - ``cpp_build_returncode``   — cmake exit code.
 - ``cpp_ctest_returncode``   — ctest exit code (or -1 when skipped
   due to build failure); absent for a successful build-only invocation.
-- ``cpp_tests_passed``       — parsed from ctest summary.
-- ``cpp_tests_failed``       — parsed.
+- ``cpp_tests_passed``       — executed passing cases in the CTest JUnit report.
+- ``cpp_tests_failed`` / ``cpp_tests_skipped`` — failed and skipped cases.
 - ``cpp_build_duration_s``   — cmake wall time.
 - ``cpp_ctest_duration_s``   — ctest wall time.
 - ``tests_passed`` / ``tests_failed`` / ``returncode`` — language-
@@ -45,23 +45,19 @@ Emitted ``values``:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
-import re
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from crucible.common.runners.parameters import (
     for_language,
     resolve_project_working_dir,
-)
-
-
-_CTEST_SUMMARY_RE = re.compile(
-    r"(\d+)%\s+tests passed,\s+(\d+)\s+tests failed out of\s+(\d+)",
-    re.IGNORECASE,
 )
 
 
@@ -93,19 +89,38 @@ def verify_command(repo_root: Path) -> str:
     return "ctest --test-dir build --output-on-failure"
 
 
-def _parse_ctest_summary(text: str) -> dict[str, float]:
-    """Pull ``X% tests passed, Y tests failed out of Z`` from ctest output."""
-    m = _CTEST_SUMMARY_RE.search(text)
-    if not m:
-        return {}
-    failed = int(m.group(2))
-    total = int(m.group(3))
-    passed = total - failed
+def _ctest_counts(report: Path) -> dict[str, float]:
+    suite = ET.parse(report).getroot()
+    if suite.tag != "testsuite":
+        raise ValueError("invalid CTest JUnit report")
+    passed = failed = skipped = 0
+    for case in suite.findall("testcase"):
+        status = case.get("status")
+        if case.find("failure") is not None or case.find("error") is not None or status == "fail":
+            failed += 1
+        elif case.find("skipped") is not None or status in {"disabled", "notrun"}:
+            skipped += 1
+        elif status == "run":
+            passed += 1
+        else:
+            raise ValueError(f"unknown CTest testcase status {status!r}")
+    total = passed + failed + skipped
+    if suite.get("tests") != str(total):
+        raise ValueError("CTest JUnit testcase count disagrees with the suite")
     return {
         "tests_passed": float(passed),
         "tests_failed": float(failed),
+        "tests_skipped": float(skipped),
         "tests_total": float(total),
     }
+
+
+def _report_identity(report: Path) -> tuple[int, int, int, int] | None:
+    try:
+        stat = report.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def _run(cmd: list[str], cwd: str, env: dict[str, str]) -> tuple[int, str, float]:
@@ -203,11 +218,39 @@ def main(stdin: object = None, stdout: object = None) -> int:
     extra = parameters.get("ctest_args") or []
     if isinstance(extra, list):
         ctest_cmd.extend(str(a) for a in extra)
-    rc, output, dur = _run(ctest_cmd, working_dir, env)
-    combined_output.append(output)
-    values["cpp_ctest_returncode"] = float(rc)
-    values["cpp_ctest_duration_s"] = float(dur)
-    summary = _parse_ctest_summary(output)
+    # Preserve explicit report destinations. A previous report at that path
+    # cannot attest this invocation if CTest exits without writing a new one.
+    options = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    options.add_argument("--output-junit", type=Path)
+    options.add_argument("--test-dir", type=Path)
+    with tempfile.TemporaryDirectory(prefix="crucible-ctest-") as temp:
+        try:
+            selected, _ = options.parse_known_args(ctest_cmd[1:])
+            if selected.output_junit is None:
+                report = Path(temp) / "report.xml"
+                ctest_cmd.extend(["--output-junit", str(report)])
+            else:
+                report = Path(working_dir) / selected.test_dir / selected.output_junit
+            previous = _report_identity(report)
+        except (argparse.ArgumentError, OSError) as exc:
+            stdout_obj.write(json.dumps({"values": {"returncode": 2.0}, "raw_output": str(exc)}))
+            return 2
+        rc, output, dur = _run(ctest_cmd, working_dir, env)
+        combined_output.append(output)
+        values["cpp_ctest_returncode"] = float(rc)
+        values["cpp_ctest_duration_s"] = float(dur)
+        summary = {}
+        try:
+            if _report_identity(report) == previous:
+                raise ValueError("CTest did not write a fresh JUnit report")
+            summary = _ctest_counts(report)
+            if not summary["tests_passed"] and not summary["tests_failed"]:
+                raise ValueError("CTest did not execute any tests")
+            if summary["tests_failed"]:
+                rc = rc or 1
+        except (ET.ParseError, ValueError, OSError) as exc:
+            combined_output.append(f"CTest verification: {exc}")
+            rc = rc or 2
     for key, val in summary.items():
         values[f"cpp_{key}"] = val
         values[key] = val
