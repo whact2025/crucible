@@ -395,6 +395,7 @@ def _manifest_dependency_implementations(
     corpus: "Corpus",
     spec: "Spec",
     tier: "Tier",
+    gate: str | None,
 ) -> tuple[tuple[str, Implementation], ...] | None:
     """Return the producer's canonical dependency closure, or fail closed."""
 
@@ -432,6 +433,7 @@ def _manifest_dependency_implementations(
             corpus,
             dependency,
             spec=spec,
+            gate=gate,
         )
         retained = partition.verified_retained
         if (
@@ -525,30 +527,26 @@ def _verification_matches_handoff_authority(
     if obligation is None:
         return False
     expected_gate, expected_output_paths = obligation
+    from ._directive_table import authored_pair
     from ._gate_evidence import (
         handoff_authoring_finalization_matches,
         verification_matches_implementation,
     )
 
-    if expected_output_paths is None:
-        matches = verification_matches_implementation(
-            corpus,
-            implementation,
-            tier_id=tier_id,
-            slice_id=slice_id,
-            spec_execution_authority_hash=spec_execution_authority_hash,
-            require_gate=require_gate,
-        )
-    else:
-        matches = verification_matches_implementation(
-            corpus,
-            implementation,
-            tier_id=tier_id,
-            slice_id=slice_id,
-            spec_execution_authority_hash=spec_execution_authority_hash,
-            require_gate=require_gate,
-            expected_gate=expected_gate,
-        )
+    try:
+        _, slice_ = authored_pair(spec, slice_id)
+    except KeyError:
+        return False
+    matches = verification_matches_implementation(
+        corpus,
+        implementation,
+        tier_id=tier_id,
+        slice_id=slice_id,
+        spec_execution_authority_hash=spec_execution_authority_hash,
+        require_gate=require_gate,
+        expected_gate=expected_gate,
+        verify_mode=slice_.directive.verify_mode,
+    )
     if not matches:
         return False
     if expected_output_paths is None:
@@ -569,6 +567,7 @@ def partition_for_required_verification(
     tier: "Tier",
     *,
     spec: "Spec | None" = None,
+    gate: str | None = None,
     tool_authority_digests: Mapping[str, str | None] | None = None,
 ) -> VerificationResumePartition:
     """Partition resume work without turning a waived gate into a pass.
@@ -713,12 +712,27 @@ def partition_for_required_verification(
 
     verified_retained: dict[str, Implementation] = {}
     verification_pending: dict[str, Implementation] = {}
+    runners = current_spec.project_context.runners or {}
+    # A live Tier/Handoff supplies its effective gate. Historical readers
+    # compare manifests to their own recorded gate and do not invent a host
+    # verification obligation for a container run.
+    gate_roles = {
+        "verify": ("verify", "test"),
+        "dev_verify": ("dev_verify",),
+        None: ("verify", "test", "dev_verify"),
+    }
+    has_verify_runner = any(runners.get(role) for role in gate_roles[gate])
     for slice_ in tier.slices:
         implementation = retained.get(slice_.id)
         if implementation is None:
             continue
         if not _is_handoff_candidate(implementation):
-            verified_retained[slice_.id] = implementation
+            if not has_verify_runner and slice_.directive.verify_mode in {"tests", "bench"}:
+                # A legacy writable implementation could record success using
+                # its build alone. Preserve the code and replay verification.
+                verification_pending[slice_.id] = implementation
+            else:
+                verified_retained[slice_.id] = implementation
             continue
         if _verification_matches_handoff_authority(
             corpus,
@@ -789,6 +803,7 @@ def partition_for_required_verification(
             corpus,
             current_spec,
             tier,
+            gate,
         )
         if (
             tier_manifest_obligations
@@ -812,6 +827,8 @@ def partition_for_required_verification(
                     tier_manifest_obligations
                 ),
                 require_gate=True,
+                verify_modes={slice_.id: slice_.directive.verify_mode for slice_ in tier.slices},
+                expected_gate=gate,
             )
         for slice_id in tier_manifest_obligations:
             implementation = retained.get(slice_id)

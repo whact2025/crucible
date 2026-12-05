@@ -1665,11 +1665,9 @@ _PLANNER_VALIDATION_RULES: tuple[tuple[str, str], ...] = (
         "name, and not as context, ownership, contrast or negation (such as "
         "which slice owns a file, or that the slice leaves a file alone). Name "
         "another slice by its slice id only, and read-only evidence by its "
-        "`reference_id` only. For this rule a file inside a directory of the "
-        "write scope still counts as outside unless the file is listed itself; "
-        "yet no file of the write scope, listed or inside a listed directory, "
-        "may be a read-only reference of that slice. When a slice must edit a "
-        "file, put that file in its write scope.",
+        "`reference_id` only. A directory in `files_in_scope` covers files "
+        "under its real subdirectories. Keep read-only references outside "
+        "all files and directories of that slice's write scope.",
     ),
     (
         "cited_path_exists",
@@ -1680,10 +1678,11 @@ _PLANNER_VALIDATION_RULES: tuple[tuple[str, str], ...] = (
         "directory. A slice that has read-only references writes each "
         "`files_in_scope` and `creates_paths` entry in exact project-relative "
         "form: relative, with no `\\`, no empty, `.` or `..` part, no "
-        "repeated or trailing separator (`src`, not `src/`), and neither equal "
-        "to the name of the project's own root directory nor starting with "
-        "that name followed by a separator. Write paths stay inside the "
-        "project, and `Slice.id` equals `directive.slice_id`.",
+        "repeated or trailing separator (`src`, not `src/`). A path beneath "
+        "a package named like the checkout uses its literal project-relative "
+        "path with an existing parent directory. Omit redundant checkout "
+        "prefixes. Write paths stay inside the project, and `Slice.id` equals "
+        "`directive.slice_id`.",
     ),
     (
         "creates_paths",

@@ -526,6 +526,12 @@ class VerificationEvidence:
 
         return self.disposition == "passed"
 
+    def satisfies_verify_mode(self, mode: str | None) -> bool:
+        """Match stored evidence to the current slice's execution requirement."""
+        return self.satisfies_required_gate and (
+            self.gate != "verify" or mode not in {"tests", "bench"} or self.verify is not None
+        )
+
     def to_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "schema_version": self.schema_version,
@@ -1162,6 +1168,7 @@ def verification_matches_implementation(
     spec_execution_authority_hash: str,
     require_gate: bool,
     expected_gate: str = "verify",
+    verify_mode: str | None = None,
 ) -> bool:
     """Validate a Handoff record's exact verification/resume authority."""
 
@@ -1188,7 +1195,7 @@ def verification_matches_implementation(
         or evidence.gate != expected_gate
     ):
         return False
-    return not require_gate or evidence.satisfies_required_gate
+    return not require_gate or evidence.satisfies_verify_mode(verify_mode)
 
 
 def handoff_authoring_finalization_matches(
@@ -1798,6 +1805,8 @@ def tier_verification_manifest_matches(
     dependency_implementations: tuple[tuple[str, "Implementation"], ...],
     expected_obligation_slice_ids: tuple[str, ...],
     require_gate: bool,
+    verify_modes: Mapping[str, str] | None = None,
+    expected_gate: str | None = None,
 ) -> bool:
     """Validate one atomic Tier manifest against the exact retained closure."""
 
@@ -1816,7 +1825,8 @@ def tier_verification_manifest_matches(
     ):
         return False
     if (
-        manifest.tier_id != tier_id
+        (expected_gate is not None and manifest.gate != expected_gate)
+        or manifest.tier_id != tier_id
         or manifest.spec_execution_authority_hash
         != spec_execution_authority_hash
         or manifest.project_base_commit != expected_project_base_commit
@@ -1859,6 +1869,13 @@ def tier_verification_manifest_matches(
         )
     ):
         return False
+    if require_gate and verify_modes is not None:
+        if any(
+            item.slice_id not in verify_modes
+            or not item.satisfies_verify_mode(verify_modes[item.slice_id])
+            for item in loaded
+        ):
+            return False
     return not require_gate or manifest.satisfies_required_gate
 
 

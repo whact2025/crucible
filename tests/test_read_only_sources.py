@@ -87,6 +87,42 @@ def test_redundant_project_prefix_scope_is_rejected(tmp_path):
         )
 
 
+@pytest.mark.parametrize("checkout", ["logistics", "checkout-b"])
+def test_literal_package_scope_and_disjoint_evidence_work_in_both_checkouts(tmp_path, checkout):
+    from crucible.tools._context import ToolContext
+    from crucible.tools.write import build_write_tools
+
+    project = tmp_path / checkout
+    evidence = _write(project)
+    package = project / "logistics"
+    package.mkdir()
+    literal_file = package / "actor.py"
+    literal_file.write_text("before\n")
+    twin = project / "actor.py"
+    twin.write_text("twin\n")
+    writes = ("logistics/actor.py",)
+    captured = sources.capture_read_only_sources(_dag(_reference(), writes=writes), workspace_root=project)
+    assert json.loads(captured)["references"][0]["path"] == "src/evidence.py"
+    ctx = ToolContext(workspace_root=project, repo_root=project, write_scope=writes)
+    result = build_write_tools(ctx).dispatch("write_source", {
+        "file_path": writes[0], "content": "after\n",
+        "expected_sha256": hashlib.sha256(literal_file.read_bytes()).hexdigest(),
+    })
+    assert result.startswith("OK:")
+    assert literal_file.read_text() == "after\n"
+    assert twin.read_text() == "twin\n"
+    assert evidence.read_bytes() == b"first\r\nsecond\nlast"
+
+    literal_ref = replace(
+        _reference(), path=writes[0], start_line=1, end_line=1,
+        sha256="sha256:" + hashlib.sha256(literal_file.read_bytes()).hexdigest(),
+    )
+    with pytest.raises(sources.SourceReferenceError, match="overlap"):
+        sources.capture_read_only_sources(
+            _dag(literal_ref, writes=("logistics",)), workspace_root=project,
+        )
+
+
 def test_readonly_field_does_not_waive_mutation_intent_scan(tmp_path):
     _write(tmp_path)
     spec = SimpleNamespace(tier_dag=_dag(_reference(), intent="Modify src/evidence.py"))

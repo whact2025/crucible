@@ -464,30 +464,30 @@ repaired and recorded without a correction call, and a fixed candidate or
 competition draft with such a slip now reaches review instead of ending before
 it.
 
-Every Planner request (a single-track reply or correction, each independent
-draft) states, before any product guidance, the Crucible rules whose
-Critical or High findings reject a plan before review and that a Planner can
-break: a slice intent names no file outside that slice's write scope in any
-form, other slices only by slice id and evidence only by `reference_id`, and
-for that rule a file inside a directory of the write scope counts as outside
-unless it is listed itself, while no file of the write scope, listed or inside
-a listed directory, may be a read-only reference of that slice; write-scope
-existence (a file, or a directory for a recursive scope) and creation; for a
-slice that has read-only references, each write path in this exact
-project-relative form, which the check accepts (relative, with no backslash, no
-empty, `.` or `..` part, no repeated or trailing separator, `src` and not
-`src/`, and neither equal to the name of the project's own root directory nor
-starting with that name followed by a separator); unique creations; disjoint
-siblings; an acyclic DAG; the verify mode; the allowed edit area; and the
-read-only reference limits (never a link of any kind, symbolic or hard, nor a
-file inside a version-control or credential directory, an agent instruction
-file or an environment file, and never a path that contains `*`, `?`, `[`,
-`]`, a backslash or a control character). It then states, separately and as
-flagged for review
-rather than rejected, that a slice's `max_files` covers its write paths. The
-rules are stated as what a slice may say and declare, not as the shape of each
-check, and the checks are unchanged. The root Spec and its plan policy are not
-changed by this text.
+Every Planner request states the blocking validation rules before product
+guidance. A slice can name files in its write scope, including files beneath
+its declared recursive directories. Directory scopes cover real
+subdirectories. Name other slices by slice id and outside evidence by
+`reference_id`. Read-only evidence must stay outside the slice's write scope.
+
+For a slice with read-only evidence, use exact project-relative write paths.
+Use forward slashes and omit empty, `.` and `..` components, repeated
+separators and trailing slashes. A real package may share the checkout's
+name. For a path beneath that package, its literal parent directory must
+already exist so that the in-process writer and journal agree on its
+location. Omit redundant checkout prefixes. Execution also checks the
+selected writer. An isolated host writer that cannot distinguish the
+package from the checkout refuses an ambiguous root at setup. For a
+project-relative plan, Tier and Architect support a separate worktree.
+
+The request also states the rules for existing write paths, new file
+creation, disjoint sibling scopes, acyclic dependencies, verification mode
+and the allowed edit area. Read-only references must be regular, unaliased
+files outside version-control and credential directories. Agent
+instructions, environment files, and paths containing `*`, `?`, `[`, `]`,
+a backslash or a control character cannot serve as reference evidence.
+The request describes a slice's `max_files` coverage as advisory. These
+instructions leave the root Spec and its plan policy intact.
 
 A plan may record `build_settings` beside `tiers`: the compile-time build
 settings (Go build tags) under which the root intent requires new code to be

@@ -214,6 +214,23 @@ def _workflow_outcome(
     )
 
 
+def test_historical_build_only_evidence_cannot_satisfy_an_explicit_test(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    diff_ref = corpus.put_artifact(b"candidate", kind="diffs")
+    evidence_ref = persist_verification_evidence(
+        corpus, tier_id="t0", slice_id="s0", spec_execution_authority_hash=_AUTHORITY,
+        candidate_diff_ref=diff_ref, base_commit="base", files_modified=("src/a.py",),
+        outcome=replace(_outcome(), verify=None), skipped_by_policy=False,
+        build_timeout_s=None, verify_timeout_s=None,
+    )
+    implementation = _implementation(corpus, diff_ref=diff_ref, evidence_ref=evidence_ref)
+    identity = dict(tier_id="t0", slice_id="s0", spec_execution_authority_hash=_AUTHORITY, require_gate=True)
+    assert verification_matches_implementation(corpus, implementation, **identity)
+    assert not verification_matches_implementation(
+        corpus, implementation, **identity, verify_mode="tests",
+    )
+
+
 def test_verification_evidence_round_trips_and_binds_exact_candidate(
     tmp_path: Path,
 ) -> None:

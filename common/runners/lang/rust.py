@@ -365,8 +365,65 @@ def _build_cmd(parameters: dict) -> list[str]:
                 "breach observations require runner_mode='tests'; "
                 "benchmark harness output is not libtest evidence"
             )
+        # Cargo and its benchmark harness parse separate argument lists.
+        # Both can exit successfully after compiling, listing or printing help.
+        separator = (
+            cargo_bench_args.index("--") if "--" in cargo_bench_args
+            else len(cargo_bench_args)
+        )
+        cargo_options = cargo_bench_args[:separator]
+        harness_options = cargo_bench_args[separator + 1:]
+        info_options = {"--help", "-h", "--version", "-V"}
+        nonexecuting = (
+            set(cargo_options) & (info_options | {"--no-run", "--unit-graph", "--build-plan"})
+            | set(harness_options) & (info_options | {"--list"})
+        )
+        if nonexecuting:
+            raise ValueError(
+                f"benchmark verification requires execution; incompatible arguments: {sorted(nonexecuting)}"
+            )
         cmd.extend(cargo_bench_args)
     return cmd
+
+
+def _bench_report_command(cmd: list[str], *, compile_only: bool = False) -> list[str]:
+    """Select Cargo's JSON artifact stream without changing harness arguments."""
+    end = cmd.index("--") if "--" in cmd else len(cmd)
+    cargo_args = iter(cmd[:end])
+    result = []
+    for arg in cargo_args:
+        if arg == "--message-format":
+            next(cargo_args, None)
+        elif not arg.startswith("--message-format="):
+            result.append(arg)
+    if compile_only:
+        result.append("--no-run")
+    result.append("--message-format=json-render-diagnostics")
+    return result if compile_only else result + cmd[end:]
+
+
+def _bench_executable_reported(stdout: str) -> bool:
+    """Cargo identifies built and cached harnesses, including harness=false targets."""
+    executable = False
+    for line in stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("reason") == "build-finished":
+            return executable and row.get("success") is True
+        if (
+            row.get("reason") == "compiler-artifact"
+            and isinstance(row.get("profile"), dict)
+            and row["profile"].get("test") is True
+            and row.get("executable")
+        ):
+            executable = True
+    return False
 
 
 def main(stdin: object = None, stdout: object = None) -> int:
@@ -404,6 +461,14 @@ def main(stdin: object = None, stdout: object = None) -> int:
         return 2
     env = {**os.environ, **(cfg.get("env") or {})}
 
+    # Cargo reports an unmatched --bins/--examples filter as success. Its
+    # ordinary warning disappears in quiet mode. Prefer the machine-readable
+    # stream in the original invocation whenever the caller has not selected
+    # a diagnostic format.
+    cargo_options = cmd[:cmd.index("--")] if "--" in cmd else cmd
+    explicit_format = any(arg == "--message-format" or arg.startswith("--message-format=") for arg in cargo_options)
+    if executed_mode == "bench" and not explicit_format:
+        cmd = _bench_report_command(cmd)
     start = time.monotonic()
     completed = subprocess.run(
         cmd,
@@ -416,11 +481,27 @@ def main(stdin: object = None, stdout: object = None) -> int:
     duration = time.monotonic() - start
 
     combined = completed.stdout + completed.stderr
+    rc = completed.returncode
+    if executed_mode == "bench" and rc == 0:
+        has_harness = _bench_executable_reported(completed.stdout)
+        if explicit_format and not has_harness:
+            # Keep custom human/short diagnostics, including a silent custom
+            # harness. Query the same target selection without executing it
+            # again when the chosen format supplied no artifact record.
+            discovery = subprocess.run(
+                _bench_report_command(cmd, compile_only=True),
+                cwd=str(Path(working_dir)), env=env, capture_output=True, text=True, check=False,
+            )
+            has_harness = discovery.returncode == 0 and _bench_executable_reported(discovery.stdout)
+            duration = time.monotonic() - start
+        if not has_harness:
+            rc = 2
+            combined += "\nCargo did not report a selected benchmark executable"
     summary = _parse_cargo_summary(combined)
     values: dict[str, float] = {
-        "rust_returncode": float(completed.returncode),
+        "rust_returncode": float(rc),
         "rust_duration_s": float(duration),
-        "returncode": float(completed.returncode),
+        "returncode": float(rc),
         "duration_s": float(duration),
     }
     for key, val in summary.items():
@@ -430,9 +511,9 @@ def main(stdin: object = None, stdout: object = None) -> int:
     payload = {
         "values": values,
         "raw_output": combined[-4_000:],
-        "runner_mode": executed_mode,
+        **({"runner_mode": executed_mode} if rc == 0 or executed_mode != "bench" else {}),
     }
-    result_returncode = completed.returncode
+    result_returncode = rc
     # Build and verify receive the same breach envelope. Exact libtest
     # discovery is meaningful only for the test-mode verify command; appending
     # `-- --list` to the preceding `cargo build` command is invalid Cargo CLI.
