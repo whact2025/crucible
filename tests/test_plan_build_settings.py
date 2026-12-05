@@ -113,6 +113,26 @@ def test_setting_that_is_not_one_tag_token_is_refused(tag):
     assert _categories(findings) == ["build_setting_invalid"]
 
 
+@pytest.mark.parametrize(
+    ("tag", "admitted"),
+    [
+        ("", False),
+        ("w", True),
+        ("w" * 64, True),
+        ("w" * 65, False),
+        ("wid-gets", False),
+        ("widgets\n", False),
+        ("w" * 63 + "\n", False),
+        ("w" * 64 + "\n", False),
+    ],
+)
+def test_setting_length_and_character_boundaries(tag, admitted):
+    """The rule alone decides admission, whatever the response schema sent."""
+
+    findings = build_settings(_spec((tag,), intent=f"Use {tag} here."))
+    assert _categories(findings) == ([] if admitted else ["build_setting_invalid"])
+
+
 @pytest.mark.parametrize("tag", ["linux", "amd64", "ignore", "cgo", "go1.21"])
 def test_toolchain_word_is_refused(tag):
     findings = build_settings(_spec((tag,), intent=f"Build with {tag} only."))
