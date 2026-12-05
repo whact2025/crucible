@@ -30,6 +30,7 @@ from assay.primitives.review import (
     MAX_CHUNK_RESPONSE_RETRY_BUDGET,
     _MAX_ARTIFACT_CHARS,
     ReviewResponseRepairPolicy,
+    _contained_artifact_chars,
     review as _assay_review,
 )
 
@@ -484,16 +485,30 @@ def _requires_assay_chunk_protocol(
     context: dict[str, str],
     evidence_sources: dict[str, str],
 ) -> bool:
-    """Mirror Assay's retained-source size gate for required-source handling."""
+    """Mirror Assay's retained-source size gate for required-source handling.
+
+    A retained artifact that the distinct prompt envelope shows verbatim is
+    counted once, by the library's ``_contained_artifact_chars``.
+    """
 
     source_texts = _retained_review_source_texts(
         prompt_artifact_text=prompt_artifact_text,
         context=context,
         evidence_sources=evidence_sources,
     )
+    retained_artifact = source_texts["artifact"]
+    contained_chars = _contained_artifact_chars(
+        artifact_text=retained_artifact,
+        prompt_envelope_text=(
+            prompt_artifact_text
+            if retained_artifact != prompt_artifact_text
+            else None
+        ),
+    )
     return (
         any(len(text) > _MAX_ARTIFACT_CHARS for text in source_texts.values())
-        or sum(len(text) for text in source_texts.values()) > _MAX_ARTIFACT_CHARS
+        or sum(len(text) for text in source_texts.values()) - contained_chars
+        > _MAX_ARTIFACT_CHARS
     )
 
 
