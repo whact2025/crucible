@@ -140,7 +140,11 @@ from ._analysis_handoff import (
     verdict_payload,
 )
 from ._backends import backend_pool
-from ._diagnostic_cost import accounting_blocks_paid_work, diagnostic_call_covered
+from ._diagnostic_cost import (
+    accounting_blocks_paid_work,
+    call_accounting_covered,
+    diagnostic_call_covered,
+)
 from ._development_budget import DevelopmentBudgetLedger
 from ._implementer_completion import (
     IMPLEMENTER_BLOCKED_CLASSIFICATION,
@@ -10973,8 +10977,24 @@ def _main(
         costs = CostAccumulator(
             max_cost_usd=args.budget_usd,
             diagnostic_cost_policy=args.diagnostic_cost_policy,
+            # A record-level recovered server-error bound is admitted only
+            # when a budget ledger replays every call against the price row.
+            server_error_admission=development_budget_ledger is not None,
         )
         failure_accounting.bind_costs(costs)
+
+        def _role_accounting_covered(record) -> bool:
+            """Diagnostic coverage, or an admitted recovered server error."""
+
+            if costs.server_error_admission:
+                return call_accounting_covered(
+                    record,
+                    policy=args.diagnostic_cost_policy,
+                    require_replay=False,
+                )
+            return diagnostic_call_covered(
+                record, policy=args.diagnostic_cost_policy,
+            )
 
         impl_breaker = load_rubric(args.breaker_rubric)
         impl_breaker_contract = rubric_contract(args.breaker_rubric)
@@ -11132,9 +11152,7 @@ def _main(
                 _is_incomplete_terminal_implementation(impl)
                 or (
                     bool(impl.accounting_debt)
-                    and not diagnostic_call_covered(
-                        impl, policy=args.diagnostic_cost_policy,
-                    )
+                    and not _role_accounting_covered(impl)
                 )
                 or is_terminal_implementer_disposition(
                     completion_disposition
@@ -11243,7 +11261,7 @@ def _main(
                 *debt,
             )))
             if (
-                diagnostic_call_covered(usage, policy=args.diagnostic_cost_policy)
+                _role_accounting_covered(usage)
                 and not accounting_blocks_paid_work(costs)
             ):
                 return False
@@ -12463,6 +12481,7 @@ def _main(
             breaker_verdict = review(
                 round_diff_artifact, impl_breaker,
                 diagnostic_cost_policy=args.diagnostic_cost_policy,
+                server_error_admission=costs.server_error_admission,
                 backend=active_breaker_backend, corpus=corpus,
                 max_turns=args.max_turns,
                 budget_usd=costs.remaining(),
@@ -12712,6 +12731,7 @@ def _main(
                     authority_artifact,
                     attack_authority_rubric,
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=costs.server_error_admission,
                     backend=active_judge_backend,
                     corpus=corpus,
                     max_turns=args.max_turns,
@@ -12860,6 +12880,7 @@ def _main(
                         entailment_artifact,
                         attack_entailment_rubric,
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        server_error_admission=costs.server_error_admission,
                         backend=active_judge_backend,
                         corpus=corpus,
                         max_turns=args.max_turns,
@@ -13075,6 +13096,7 @@ def _main(
                 ) = normalize_implementer_completion(
                     corpus, author_impl,
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=costs.server_error_admission,
                 )
                 _finalize_role_checkpoint(
                     author_checkpoint,
@@ -13935,6 +13957,7 @@ def _main(
                 ) = normalize_implementer_completion(
                     corpus, defender_impl,
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=costs.server_error_admission,
                 )
                 _finalize_role_checkpoint(
                     defender_checkpoint,
@@ -14158,6 +14181,7 @@ def _main(
                 ) = normalize_implementer_completion(
                     corpus, retry_impl,
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=costs.server_error_admission,
                 )
                 _finalize_role_checkpoint(
                     retry_checkpoint,
@@ -14522,6 +14546,7 @@ def _main(
                         corpus,
                         progress_impl,
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        server_error_admission=costs.server_error_admission,
                     )
                     _finalize_role_checkpoint(
                         progress_checkpoint,
@@ -14965,6 +14990,7 @@ def _main(
             judge_verdict = review(
                 judge_input, breach_judge,
                 diagnostic_cost_policy=args.diagnostic_cost_policy,
+                server_error_admission=costs.server_error_admission,
                 backend=active_judge_backend, corpus=corpus,
                 max_turns=args.max_turns,
                 budget_usd=final_judge_remaining_usd,

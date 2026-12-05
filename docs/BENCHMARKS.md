@@ -115,6 +115,27 @@ post-response spending guard. Do not disable pristine verification, scope,
 settlement, or quota requirements to get past a setup failure. DeepSWE's disk
 override bypasses only free-disk admission, never its quota requirement.
 
+A recovered server error on the OpenAI-compatible route is booked at a stated
+worst case instead of stopping the run. When a request gets a retriable 500,
+502, 503, 504 or 529 reply that carries no usage, and the adapter's own retry of
+that request is served, the lost attempt is booked at an upper bound computed
+before the send: the UTF-8 bytes of the request body plus an allowance of 8,192
+tokens at the route's uncached input rate, plus the sent `max_tokens` at its
+output rate. That worst case is debited from the task and aggregate budgets
+before the run goes on; if it exceeds what is left, the run ends on budget.
+Before this, any discarded attempt that may have been billed made the call's
+accounting incomplete and stopped the run; that rule is changed for this one
+case only, because such a reply to a stateless request whose output limit was
+sent has a grounded upper bound, which other unknown attempts do not. Every
+other unknown still stops the run on accounting: a 429, 408 or 409 reply, a
+connection or timeout error, a server-error reply that carries usage (that
+usage is booked as reported), an unrecovered or mixed retry chain, a served
+retry larger than the bound, and a missing price row or output limit. A
+recovered server error inside a review whose sources are too large for one
+prompt, so that they are reviewed in chunks, still stops that review on
+accounting. Under `--backend-limit-mode` such a call still revokes. On a zero-rate route the
+bound is 0 USD, so the count of lost attempts is the only signal.
+
 Both suites default to three independent complete plans per task. Drafts run
 concurrently, then each proposal receives deterministic checks and adversarial
 review. Comparison selects a plan or proposes a synthesis that must pass fresh
@@ -207,6 +228,17 @@ refusals) together with that table and `include_breach`; `tasks_ok` over
 the adversarial phase on, so compare runs with the phase on and off over the
 tasks both kept, or report both denominators. See the
 [DeepSWE reference](workflows/deepswe.md).
+
+A task whose only accounting gap is a recovered server error (see the budget
+paragraph above) is graded and keeps `cost_incomplete: false`. Its task summary
+and lifecycle row report the cost as a range: `cost_usd` (observed spend, the
+lower bound), `cost_upper_bound_usd` and `server_error_lost_attempts`, with
+`cost_bound_policy` naming the bound. Such a row is `rankable: false` and its
+hidden-verifier measurement carries `rankable` 0; report both bounds and the
+count beside the headline. `summary.json` reports the sweep's range the same way
+beside `cost_total_usd`. Both arms, `--single-call` included, book it alike. On
+resume such a row is reused like any graded row, and its upper bound is
+restored into the aggregate budget.
 
 ### Single-call comparison (`--single-call`)
 

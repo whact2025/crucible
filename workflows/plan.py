@@ -78,7 +78,11 @@ from crucible.backends.config import (
     routing_fingerprint,
 )
 from crucible.common.cost import CostAccumulator
-from ._diagnostic_cost import diagnostic_call_covered
+from crucible.backends.server_error_bound import (
+    server_error_bound_call_covered,
+    server_error_bound_debit,
+)
+from ._diagnostic_cost import costs_call_covered, diagnostic_call_covered
 from crucible.common.read_only_sources import (
     MAX_CONTEXT_BYTES,
     MAX_EXCERPT_BYTES,
@@ -171,6 +175,7 @@ class _CostTrackingBackend:
             ]
         ] | None = None,
         diagnostic_cost_policy: str | None = None,
+        server_error_admission: bool = False,
     ) -> None:
         self._backend = backend
         self.cost_usd = 0.0
@@ -178,6 +183,7 @@ class _CostTrackingBackend:
         self.accounting_debt: tuple[str, ...] = ()
         self._completed_calls = completed_calls
         self._diagnostic_cost_policy = diagnostic_cost_policy
+        self._server_error_admission = server_error_admission
 
     def invoke(self, invocation):
         result = self._backend.invoke(invocation)
@@ -195,8 +201,13 @@ class _CostTrackingBackend:
             for field_name in ("token_usage_complete", "cost_complete")
             if not bool(getattr(completeness, field_name, False))
         )
-        if self.accounting_debt and not diagnostic_call_covered(
-            result, policy=self._diagnostic_cost_policy,
+        if self.accounting_debt and not (
+            diagnostic_call_covered(result, policy=self._diagnostic_cost_policy)
+            or _server_error_admitted(
+                result,
+                admission=self._server_error_admission,
+                policy=self._diagnostic_cost_policy,
+            )
         ):
             raise _PlanAccountingIncomplete(
                 self.accounting_debt,
@@ -262,7 +273,12 @@ class _CompletedPlanCallBackend:
             )
             if result.pricing_evidence is None or not result.pricing_evidence.complete:
                 missing = tuple(dict.fromkeys((*missing, "cost_complete")))
-            if missing:
+            # A recovered server error is not debt only where these costs
+            # admit it (a run whose budget ledger replayed the call).
+            if missing and not (
+                self._costs.diagnostic_cost_policy is None
+                and costs_call_covered(result, self._costs)
+            ):
                 self._costs.note_accounting_debt(role=self._role, missing=missing)
         else:
             self._costs.note_accounting_debt(
@@ -321,6 +337,26 @@ def _plan_accounting_summary(
     if reference_repairs is not None:
         result["reference_repairs"] = _reference_repair_summary(reference_repairs)
     return result
+
+
+def _server_error_admitted(
+    value: Any,
+    *,
+    admission: bool,
+    policy: str | None,
+    require_replay: bool = True,
+) -> bool:
+    """A recovered server error, admitted only when the caller's run does.
+
+    A run admits it only when it owns a budget ledger that replayed every
+    call against the price row; a record without a trace relies on that.
+    """
+
+    return bool(
+        admission
+        and policy is None
+        and server_error_bound_call_covered(value, require_replay=require_replay)
+    )
 
 
 def _plan_failure_accounting(
@@ -513,6 +549,7 @@ def _plan_review(
         ]
     ] | None = None,
     source_context_ref=None,
+    server_error_admission: bool = False,
     **kwargs: Any,
 ):
     """Run one review and fail before Assay records invalid prior findings."""
@@ -533,6 +570,7 @@ def _plan_review(
         *args,
         response_retry_budget=_PLAN_RESPONSE_RETRY_BUDGET,
         **kwargs,
+        **({"server_error_admission": True} if server_error_admission else {}),
     )
     if source_context_ref is not None:
         verdict = replace(
@@ -549,8 +587,16 @@ def _plan_review(
     accounting_debt = tuple(
         dict.fromkeys(getattr(verdict, "accounting_debt", ()) or ())
     )
-    if accounting_debt and not diagnostic_call_covered(
-        verdict, policy=kwargs.get("diagnostic_cost_policy"),
+    if accounting_debt and not (
+        diagnostic_call_covered(
+            verdict, policy=kwargs.get("diagnostic_cost_policy"),
+        )
+        or _server_error_admitted(
+            verdict,
+            admission=server_error_admission,
+            policy=kwargs.get("diagnostic_cost_policy"),
+            require_replay=False,
+        )
     ):
         raise _PlanAccountingIncomplete(
             accounting_debt,
@@ -2293,6 +2339,7 @@ def run_plan(
     candidate_review_notes: (
         Callable[[TierDAG], tuple[Any, ...]] | None
     ) = None,
+    server_error_admission: bool = False,
 ):
     """Programmatic entry to ``assay.primitives.plan``.
 
@@ -2342,6 +2389,12 @@ def run_plan(
     ``planner_backend`` and ``candidate_dag`` is required. Fixed candidates
     receive the same language projection, deterministic validation, and
     independent Critic/Judge review, but no Planner call or repair loop.
+
+    ``server_error_admission`` is set only by a caller that owns a budget
+    ledger replaying every call against the price row. It then admits a
+    recovered server-error bound, by exact match only and without a
+    diagnostic policy, at the planner and review accounting checks and in the
+    plan step, which debits the bound's worst case.
 
     ``candidate_validator`` supplies Assay's pre-review deterministic candidate
     gate. Crucible admits zero or one ``max_candidate_validation_repairs`` and
@@ -2402,9 +2455,22 @@ def run_plan(
             planner_backend,
             completed_calls=completed_usage_calls,
             diagnostic_cost_policy=diagnostic_cost_policy,
+            server_error_admission=server_error_admission,
         )
         if planner_backend is not None
         else None
+    )
+    # The plan step's admission callback, handed over only when on, so a run
+    # without a ledger calls the plan step exactly as before. The step sees
+    # no trace; the ledger replayed each call before it returned.
+    cost_bound_admission = (
+        {
+            "cost_bound_admission": lambda value: server_error_bound_debit(
+                value, require_replay=False,
+            ),
+        }
+        if server_error_admission and diagnostic_cost_policy is None
+        else {}
     )
     completed_reviews: list[tuple[str, Any]] = []
     source_context_refs = []
@@ -2464,9 +2530,15 @@ def run_plan(
                 *args,
                 completed_calls=completed_usage_calls,
                 source_context_ref=(source_context_refs[-1] if source_context_refs else None),
+                **(
+                    {"server_error_admission": True}
+                    if server_error_admission else {}
+                ),
                 **kwargs,
             ),
+            **cost_bound_admission,
         )
+
         return _revalidate_plan_sources(outcome, spec=spec, corpus=corpus, cwd=cwd)
     except _PlanAccountingIncomplete as failure:
         return _planning_accounting_failure_outcome(

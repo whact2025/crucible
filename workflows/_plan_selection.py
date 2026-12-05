@@ -21,6 +21,7 @@ from assay.primitives.plan import (
     _validated_project_root,
 )
 
+from crucible.backends.server_error_bound import server_error_bound_call_covered
 from crucible.rubrics import load
 
 from ._review import is_review_infrastructure_failure, review
@@ -144,8 +145,17 @@ def _candidate_payload(candidate: PlanSelectionCandidate) -> dict[str, Any]:
     }
 
 
+def _server_error_admitted(verdict: Verdict, admission: bool) -> bool:
+    # A recovered server-error bound on a review record, by exact match, and
+    # only when the caller's run owns a budget ledger that replayed the call.
+    return bool(
+        admission and server_error_bound_call_covered(verdict, require_replay=False)
+    )
+
+
 def _review_evidence(
     candidate: PlanSelectionCandidate, corpus: Corpus,
+    *, server_error_admission: bool = False,
 ) -> list[dict[str, Any]]:
     evidence: list[dict[str, Any]] = []
     latest: dict[str, Verdict] = {}
@@ -163,11 +173,17 @@ def _review_evidence(
             raise ValueError(
                 f"candidate {candidate.id!r} final {role} reviewed another DAG"
             )
-        if not verdict.coverage.complete or verdict.accounting_debt:
+        admitted = _server_error_admitted(verdict, server_error_admission)
+        if not verdict.coverage.complete or (
+            verdict.accounting_debt and not admitted
+        ):
             raise ValueError(f"candidate {candidate.id!r} has incomplete {role} evidence")
         completeness = verdict.execution_completeness
         if completeness is None or not (
-            completeness.token_usage_complete and completeness.cost_complete
+            (
+                (completeness.token_usage_complete and completeness.cost_complete)
+                or admitted
+            )
             and completeness.terminal_complete
         ):
             raise ValueError(f"candidate {candidate.id!r} has incomplete {role} execution")
@@ -345,6 +361,7 @@ def select_plan_candidate(
     budget_usd: float | None = None,
     max_turns: int = 5,
     project_root: str | None = None,
+    server_error_admission: bool = False,
 ) -> PlanSelectionResult:
     """Return an exact reviewed candidate or an unaccepted synthesis proposal.
 
@@ -356,6 +373,11 @@ def select_plan_candidate(
     scope paths are canonicalized against, as for a draft; ``None`` always
     removes a leading project/submodule-name segment. An invalid root raises
     before any selector call.
+
+    ``server_error_admission`` is set only by a caller whose run owns a
+    budget ledger that replayed every call; it then admits a recovered
+    server-error bound, by exact match only, on a review record and on the
+    selector's own verdict.
     """
 
     if not isinstance(spec, Spec):
@@ -382,7 +404,9 @@ def select_plan_candidate(
     evidence_error: str | None = None
     try:
         for candidate, payload in zip(candidates, payloads, strict=True):
-            payload["reviews"] = _review_evidence(candidate, corpus)
+            payload["reviews"] = _review_evidence(
+                candidate, corpus, server_error_admission=server_error_admission,
+            )
     except (ValueError, TypeError, OSError) as exc:
         evidence_error = f"candidate evidence is invalid: {exc}"
         bundle["evidence_error"] = evidence_error
@@ -450,6 +474,7 @@ def select_plan_candidate(
             # source anchors rarely lie wholly inside one field, so none
             # are offered.
             review_anchor_policy="paths_only",
+            **({"server_error_admission": True} if server_error_admission else {}),
         )
     verdict = replace(
         verdict,
@@ -465,14 +490,19 @@ def select_plan_candidate(
         try:
             if is_review_infrastructure_failure(verdict):
                 raise ValueError("selector review failed")
-            if verdict.accounting_debt:
+            admitted = _server_error_admitted(verdict, server_error_admission)
+            if verdict.accounting_debt and not admitted:
                 raise ValueError("selector accounting is incomplete")
             completeness = verdict.execution_completeness
             if completeness is None or not (
-                completeness.token_usage_complete and completeness.cost_complete
+                (
+                    (completeness.token_usage_complete and completeness.cost_complete)
+                    or admitted
+                )
                 and completeness.terminal_complete
             ):
                 raise ValueError("selector execution evidence is incomplete")
+
             response, dag = _parse_selection(
                 verdict, spec=spec, project_root=project_root,
                 source_spec_hash=source_spec_hash,

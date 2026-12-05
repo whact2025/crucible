@@ -1,0 +1,4 @@
+Adapter projection of tests/server_error_adapter_golden.py captured from the
+code before recovered server-error attempts were booked at their bound.
+SPDX-FileCopyrightText: 2026 Whact Inc.
+SPDX-License-Identifier: MIT

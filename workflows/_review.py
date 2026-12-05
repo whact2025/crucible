@@ -43,7 +43,12 @@ from crucible.rubrics import (
 )
 
 from ._analysis_handoff import finding_ref_for_payload, parse_review_handoff
-from ._diagnostic_cost import diagnostic_budget_debit, diagnostic_call_covered
+from ._diagnostic_cost import (
+    accounting_budget_debit,
+    call_accounting_covered,
+    diagnostic_budget_debit,
+    diagnostic_call_covered,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -2976,6 +2981,13 @@ def review(*args: Any, **kwargs: Any):
     single-prompt canonicalization for one extra layer of JSON quote escaping
     in an evidence excerpt. It does not materialize source anchors or JSON
     paths, change the prompt, derive a decision, or authorize a fresh call.
+
+    ``server_error_admission`` (default ``False``) lets a verdict whose only
+    accounting debt is a recovered server-error bound
+    (``backends/server_error_bound.py``) be debited at its worst case and
+    repaired like a complete one. A verdict carries no trace, so a caller
+    sets it only when a budget ledger replayed every call of the run against
+    the price row. Every other debt still stops further paid repair.
     """
 
     if "response_repair_policy" in kwargs:
@@ -3022,6 +3034,9 @@ def review(*args: Any, **kwargs: Any):
     )
     if not isinstance(deterministic_source_evidence_repair, bool):
         raise TypeError("deterministic_source_evidence_repair must be a bool")
+    server_error_admission = kwargs.pop("server_error_admission", False)
+    if type(server_error_admission) is not bool:
+        raise TypeError("server_error_admission must be a bool")
     review_anchor_policy = kwargs.pop("review_anchor_policy", "auto")
     if review_anchor_policy not in {
         "auto",
@@ -3573,8 +3588,16 @@ def review(*args: Any, **kwargs: Any):
         # at its immutable current-map ledger seam.
         call_kwargs["chunk_response_retry_budget"] = response_retry_budget
         verdict = _assay_review(*call_args, **call_kwargs)
-        spent_usd += diagnostic_budget_debit(
-            verdict, policy=kwargs.get("diagnostic_cost_policy"),
+        spent_usd += (
+            accounting_budget_debit(
+                verdict,
+                policy=kwargs.get("diagnostic_cost_policy"),
+                require_replay=False,
+            )
+            if server_error_admission
+            else diagnostic_budget_debit(
+                verdict, policy=kwargs.get("diagnostic_cost_policy"),
+            )
         )
         if _verdict_used_assay_chunk_protocol(verdict):
             # Once Assay proves that this logical review used its chunk
@@ -3677,8 +3700,16 @@ def review(*args: Any, **kwargs: Any):
                 "source_payload_bytes": source_payload_bytes,
                 "source_payload_count": source_payload_count,
             })
-            if can_retry_output_length and verdict.accounting_debt and not diagnostic_call_covered(
-                verdict, policy=kwargs.get("diagnostic_cost_policy"),
+            if can_retry_output_length and verdict.accounting_debt and not (
+                call_accounting_covered(
+                    verdict,
+                    policy=kwargs.get("diagnostic_cost_policy"),
+                    require_replay=False,
+                )
+                if server_error_admission
+                else diagnostic_call_covered(
+                    verdict, policy=kwargs.get("diagnostic_cost_policy"),
+                )
             ):
                 return _finalize_retry_provenance(
                     corpus=corpus,
@@ -4082,8 +4113,16 @@ def review(*args: Any, **kwargs: Any):
                 terminal_reason=terminal_reason,
             )
 
-        if verdict.accounting_debt and not diagnostic_call_covered(
-            verdict, policy=kwargs.get("diagnostic_cost_policy"),
+        if verdict.accounting_debt and not (
+            call_accounting_covered(
+                verdict,
+                policy=kwargs.get("diagnostic_cost_policy"),
+                require_replay=False,
+            )
+            if server_error_admission
+            else diagnostic_call_covered(
+                verdict, policy=kwargs.get("diagnostic_cost_policy"),
+            )
         ):
             # Any unknown token/cost component revokes further paid authority,
             # regardless of terminal or trace completeness. Keep the current

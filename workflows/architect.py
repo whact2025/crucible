@@ -56,6 +56,7 @@ from assay import (
     Invocation,
     InvocationResult,
     Usage,
+    UsageCostBounds,
     UsagePricingEvidence,
 )
 from assay.corpus.runs import RunResult
@@ -75,7 +76,10 @@ from crucible.common.cost import (
     parse_token_count,
 )
 from crucible.common.policies import BreachPolicy
-from crucible.backends.cost_bounds import DIAGNOSTIC_COST_POLICY
+from crucible.backends.cost_bounds import (
+    DIAGNOSTIC_COST_POLICY,
+    SERVER_ERROR_BOUND_POLICY,
+)
 from crucible.backends.features import FeatureRequirement
 from crucible.rubrics import load as load_rubric
 from crucible.rules import available as _available_rules
@@ -98,8 +102,11 @@ from ._atomic_persistence import commit_staged_spec
 from ._backends import backend_pool
 from ._diagnostic_cost import (
     accounting_blocks_paid_work,
+    costs_call_covered,
     diagnostic_call_covered,
     diagnostic_summary_bounds,
+    server_error_excess_usd,
+    server_error_summary_covered,
     validate_diagnostic_cost_policy,
 )
 from ._development_budget import (
@@ -735,18 +742,16 @@ class _PlanningUsageBackend:
             for field_name in ("token_usage_complete", "cost_complete")
             if not bool(getattr(completeness, field_name, False))
         )
-        if debt and not diagnostic_call_covered(
-            result, policy=self._usage.diagnostic_cost_policy,
-        ):
+        # A recovered server error is covered only when this run's
+        # accumulator admits it (it owns a ledger that replayed the call).
+        if debt and not costs_call_covered(result, self._usage):
             self._usage.note_accounting_debt(
                 role=self._role,
                 missing=debt,
             )
         if getattr(getattr(result, "error", None), "kind", None) == "transport":
             self.transport_failure = True
-        if debt and not diagnostic_call_covered(
-            result, policy=self._usage.diagnostic_cost_policy,
-        ):
+        if debt and not costs_call_covered(result, self._usage):
             raise _PlanningAccountingIncomplete(
                 self._role,
                 debt,
@@ -941,6 +946,12 @@ class _PricingSummaryProjection:
     calls: tuple[dict[str, Any], ...] = ()
     segments: tuple[dict[str, Any], ...] = ()
     error: str | None = None
+    # Recovered server-error bounds that explain this summary's incomplete
+    # calls (``call_index`` indexes ``calls``); empty unless every incomplete
+    # call is explained by exactly one admitted bound.
+    server_error_bounds_by_call: tuple[dict[str, Any], ...] = ()
+    server_error_lost_attempts: int = 0
+    server_error_excess_usd: float = 0.0
 
 
 _CHILD_TERMINAL_ACCOUNTING_FLAGS = (
@@ -1587,7 +1598,10 @@ def _pricing_summary_projection(
             calls=tuple(calls),
             segments=tuple(aggregate_evidence["segments"]),
         )
-    if not aggregate_evidence["complete"]:
+    # Incomplete evidence is admitted only when every incomplete call is a
+    # recovered server error whose bound the summary's producer admitted.
+    server_error_bounds = server_error_summary_covered(summary)
+    if not aggregate_evidence["complete"] and server_error_bounds is None:
         return invalid(
             "aggregate pricing evidence is incomplete",
             cache_creation=cache_creation_tokens,
@@ -1595,7 +1609,9 @@ def _pricing_summary_projection(
             calls=tuple(calls),
             segments=tuple(aggregate_evidence["segments"]),
         )
-    if any(not call["pricing_evidence"]["complete"] for call in calls):
+    if server_error_bounds is None and any(
+        not call["pricing_evidence"]["complete"] for call in calls
+    ):
         return invalid(
             "one or more logical calls have incomplete evidence",
             cache_creation=cache_creation_tokens,
@@ -1618,6 +1634,19 @@ def _pricing_summary_projection(
         cache_read_tokens=cache_read_tokens,
         calls=tuple(calls),
         segments=tuple(aggregate_evidence["segments"]),
+        **({
+            "server_error_bounds_by_call": tuple(
+                dict(entry) for entry in summary["server_error_bounds_by_call"]
+            ),
+            "server_error_lost_attempts": sum(
+                1
+                for segment in server_error_bounds.segments
+                if segment.policy == SERVER_ERROR_BOUND_POLICY
+            ),
+            "server_error_excess_usd": server_error_excess_usd(
+                server_error_bounds
+            ),
+        } if server_error_bounds is not None else {}),
     )
 
 
@@ -1747,12 +1776,29 @@ def _require_plan_outcome_pricing_reconciliation(
                 for segment in call["pricing_evidence"]["segments"]
             ]
             completeness = getattr(outcome, "execution_completeness", None)
+            # An incomplete outcome is admitted only when every incomplete
+            # call it added is a recovered server error explained by the
+            # post-plan projection (whose producer admitted the bound).
+            explained = {
+                entry["call_index"]
+                for entry in after_projection.server_error_bounds_by_call
+            }
+            delta_incomplete = [
+                index
+                for index in range(before_calls, after_calls)
+                if not after_projection.calls[index]["pricing_evidence"][
+                    "complete"
+                ]
+            ]
+            server_error_delta = bool(delta_incomplete) and all(
+                index in explained for index in delta_incomplete
+            )
             if normalized_evidence is None or evidence_usage is None:
                 error = (
                     "PlanOutcome pricing evidence is absent or invalid: "
                     f"{evidence_error}"
                 )
-            elif not normalized_evidence["complete"]:
+            elif not normalized_evidence["complete"] and not server_error_delta:
                 error = "PlanOutcome pricing evidence is incomplete"
             elif normalized_evidence["segments"] != expected_segments:
                 error = "PlanOutcome segments contradict backend-call order"
@@ -1761,9 +1807,12 @@ def _require_plan_outcome_pricing_reconciliation(
                 normalized_outcome_usage,
             ):
                 error = "PlanOutcome evidence does not reconcile its usage"
-            elif completeness is None or not (
-                bool(getattr(completeness, "token_usage_complete", False))
-                and bool(getattr(completeness, "cost_complete", False))
+            elif completeness is None or (
+                not (
+                    bool(getattr(completeness, "token_usage_complete", False))
+                    and bool(getattr(completeness, "cost_complete", False))
+                )
+                and not server_error_delta
             ):
                 error = "PlanOutcome aggregate accounting is incomplete"
     if error is None:
@@ -1794,6 +1843,7 @@ def _authoritative_cost_summary(
     tier_token_rollup_incomplete: bool = False,
     pricing_rollup_incomplete: bool = False,
     accounting_incomplete: bool = False,
+    tier_server_error_bounds_by_call: tuple[dict[str, Any], ...] = (),
 ) -> dict:
     """Combine record attribution with the authoritative phase ledger.
 
@@ -1818,6 +1868,12 @@ def _authoritative_cost_summary(
     record_rollup_by_role = rollup["by_role"]
     record_rollup_by_backend = rollup["by_backend"]
     record_rollup_by_model = rollup["by_model"]
+    # Record debt is explained only when every incomplete record is a
+    # recovered server error whose bound the record accumulator admitted.
+    record_debt_explained = bool(
+        not rollup["rollup_incomplete"]
+        or server_error_summary_covered(rollup) is not None
+    )
     # Record-backed evidence is diagnostic only: it excludes discarded
     # retries and would double-count retained planning/tier calls. Replace it
     # below with the phase-authoritative ordered ledger.
@@ -1825,6 +1881,8 @@ def _authoritative_cost_summary(
     rollup.pop("total_cache_read_tokens", None)
     rollup.pop("pricing_evidence", None)
     rollup.pop("pricing_evidence_by_call", None)
+    rollup.pop("server_error_cost_bound", None)
+    rollup.pop("server_error_bounds_by_call", None)
     remaining = _remaining_budget(budget_usd, spent_usd)
     usage_rollup = (
         planning_usage.to_dict()
@@ -1851,6 +1909,8 @@ def _authoritative_cost_summary(
         # A later Tier/record enabled v2 pricing mode, but legacy planning
         # calls cannot be silently omitted from the logical-call ledger.
         pricing_rollup_incomplete = True
+    # Gaps that no recovered server-error bound can explain.
+    pricing_gap_unexplained = pricing_rollup_incomplete
     authoritative_pricing_calls = (
         tuple(planning_pricing.calls)
         + tuple(tier_pricing_evidence_by_call)
@@ -1914,12 +1974,15 @@ def _authoritative_cost_summary(
         call_usage = _pricing_usage_sum(tuple(
             call["usage"] for call in authoritative_pricing_calls
         ))
+        call_usage_matches = _pricing_usage_matches(
+            call_usage, authoritative_usage,
+        )
         if (
             any(
                 not call["pricing_evidence"]["complete"]
                 for call in authoritative_pricing_calls
             )
-            or not _pricing_usage_matches(call_usage, authoritative_usage)
+            or not call_usage_matches
         ):
             pricing_rollup_incomplete = True
             accounting_debt = True
@@ -1927,6 +1990,53 @@ def _authoritative_cost_summary(
             combined_accounting_debt_by_role.setdefault(
                 "pricing_evidence",
                 ["cost_complete", "token_usage_complete"],
+            )
+        if not call_usage_matches:
+            pricing_gap_unexplained = True
+    # Recovered server-error bounds of the authoritative ledger, indexed into
+    # ``authoritative_pricing_calls``. Raw debt and incompleteness flags stay
+    # as computed above; only the remaining budget is restored, net of the
+    # worst case, when every gap is such a bound and nothing else is owed.
+    server_error_entries = [
+        dict(entry) for entry in planning_pricing.server_error_bounds_by_call
+    ] + [
+        {**entry, "call_index": entry["call_index"] + len(planning_pricing.calls)}
+        for entry in tier_server_error_bounds_by_call
+    ]
+    server_error_covered = False
+    server_error_excess = 0.0
+    if server_error_entries:
+        explained = {entry["call_index"] for entry in server_error_entries}
+        server_error_excess = math.fsum(
+            server_error_excess_usd(
+                UsageCostBounds.from_record(entry["cost_bounds"])
+            )
+            for entry in server_error_entries
+        )
+        server_error_covered = bool(
+            pricing_active
+            and not pricing_gap_unexplained
+            and not accounting_incomplete
+            and not tier_token_rollup_incomplete
+            and not planning_accounting_debt
+            and record_debt_explained
+            and len(explained) == len(server_error_entries)
+            and all(
+                index in explained
+                for index, call in enumerate(authoritative_pricing_calls)
+                if not call["pricing_evidence"]["complete"]
+            )
+            and all(
+                0 <= index < len(authoritative_pricing_calls)
+                and not authoritative_pricing_calls[index]["pricing_evidence"][
+                    "complete"
+                ]
+                for index in explained
+            )
+        )
+        if server_error_covered:
+            remaining = _remaining_budget(
+                budget_usd, spent_usd + server_error_excess,
             )
     rollup.update({
         "total_usd": round(spent_usd, 6),
@@ -2048,6 +2158,23 @@ def _authoritative_cost_summary(
             "record_cache_read_tokens": record_cache_read_tokens,
             "pricing_rollup_incomplete": pricing_rollup_incomplete,
         })
+    if server_error_entries:
+        rollup["server_error_cost_bound"] = {
+            "policy": SERVER_ERROR_BOUND_POLICY,
+            "lost_attempts": sum(
+                1
+                for entry in server_error_entries
+                for segment in UsageCostBounds.from_record(
+                    entry["cost_bounds"]
+                ).segments
+                if segment.policy == SERVER_ERROR_BOUND_POLICY
+            ),
+            "server_error_excess_usd": server_error_excess,
+            "cost_lower_usd": spent_usd,
+            "cost_upper_usd": spent_usd + server_error_excess,
+            "covered": server_error_covered,
+        }
+        rollup["server_error_bounds_by_call"] = server_error_entries
     if usage_rollup.get("diagnostic_cost_policy") == DIAGNOSTIC_COST_POLICY:
         # Early planning failures do not reach the final Tier summary path.
         # Retain their call-side receipts independently of deterministic
@@ -2832,7 +2959,12 @@ def _validation_gate(
             ),
             reference_repairs=reference_repairs,
             candidate_label=f"validation_repair_{attempt + 1}",
+            **({"server_error_admission": True}
+               if planning_usage is not None
+               and planning_usage.server_error_admission else {}),
         )
+
+
         if repair_usage_before is not None and planning_usage is not None:
             _require_plan_outcome_pricing_reconciliation(
                 outcome=repair_outcome,
@@ -3786,11 +3918,14 @@ def run_architect(
         planner_tool_budget_terminal_callback[0] = (
             _finalize_planner_tool_budget
         )
+        # A recovered server-error bound on a record is admitted only in a
+        # run whose budget ledger replayed every call against the price row.
         planning_usage = CostAccumulator(
             max_cost_usd=(
                 args.budget_usd if args.diagnostic_cost_policy is not None else None
             ),
             diagnostic_cost_policy=args.diagnostic_cost_policy,
+            server_error_admission=development_budget_ledger is not None,
         )
         if pool is None:
             planner_backend = None
@@ -3885,19 +4020,27 @@ def run_architect(
         # phase below.
         costs = CostAccumulator(
             diagnostic_cost_policy=args.diagnostic_cost_policy,
+            server_error_admission=development_budget_ledger is not None,
         )
         authoritative_spent_usd = 0.0
+        # The worst case of admitted recovered server-error attempts of child
+        # Tiers (planning's own is on ``planning_usage``).
+        authoritative_tier_server_error_excess_usd = 0.0
 
         def _planning_remaining_budget() -> float | None:
             """Partition planning without changing the owning task's budget."""
-            total_remaining = _remaining_budget(args.budget_usd, authoritative_spent_usd)
+            total_remaining = _remaining_budget(
+                args.budget_usd,
+                authoritative_spent_usd + planning_usage.server_error_excess_usd,
+            )
             caps = [] if total_remaining is None else [total_remaining]
             if planning_policy is not None and planning_policy.planning_budget_share is not None:
                 assert args.budget_usd is not None
                 caps.append(max(
                     0.0,
                     args.budget_usd * planning_policy.planning_budget_share
-                    - planning_usage.total_cost_usd,
+                    - planning_usage.total_cost_usd
+                    - planning_usage.server_error_excess_usd,
                 ))
             if development_budget_ledger is not None:
                 caps.append(development_budget_ledger.group_dispatch_capacity("planning_review"))
@@ -4401,6 +4544,10 @@ def run_architect(
                         ),
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
                         reference_repairs=reference_repairs,
+                        # Passed only when on, so a run without a ledger
+                        # calls the plan step exactly as before.
+                        **({"server_error_admission": True}
+                           if planning_usage.server_error_admission else {}),
                     )
                 _require_plan_outcome_pricing_reconciliation(
                     outcome=plan_outcome,
@@ -4926,6 +5073,7 @@ def run_architect(
             authoritative_tier_cache_creation_tokens = 0
             authoritative_tier_cache_read_tokens = 0
             authoritative_tier_pricing_calls: list[dict[str, Any]] = []
+            authoritative_tier_server_error_bounds: list[dict[str, Any]] = []
             tier_pricing_evidence_active = False
             pricing_rollup_incomplete = False
             tier_token_rollup_incomplete = False
@@ -5002,6 +5150,8 @@ def run_architect(
                         planning_usage.budget_cost_usd
                         if args.diagnostic_cost_policy is not None
                         else authoritative_spent_usd
+                        + planning_usage.server_error_excess_usd
+                        + authoritative_tier_server_error_excess_usd
                     ),
                 )
                 spent_before_tier_usd = authoritative_spent_usd
@@ -5223,6 +5373,7 @@ def run_architect(
                 cur_spec = corpus.latest_spec() or cur_spec
                 tier_costs = CostAccumulator(
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=development_budget_ledger is not None,
                 )
                 reconciliation_failed = False
                 try:
@@ -5356,6 +5507,17 @@ def run_architect(
                     )
                     authoritative_tier_cache_read_tokens += (
                         child_pricing.cache_read_tokens
+                    )
+                    authoritative_tier_server_error_bounds.extend(
+                        {
+                            **entry,
+                            "call_index": entry["call_index"]
+                            + len(authoritative_tier_pricing_calls),
+                        }
+                        for entry in child_pricing.server_error_bounds_by_call
+                    )
+                    authoritative_tier_server_error_excess_usd += (
+                        child_pricing.server_error_excess_usd
                     )
                     authoritative_tier_pricing_calls.extend(
                         child_pricing.calls
@@ -5584,7 +5746,10 @@ def run_architect(
                     budget_exhausted = True
                 if (
                     args.budget_usd is not None
-                    and authoritative_spent_usd > args.budget_usd
+                    and authoritative_spent_usd
+                    + planning_usage.server_error_excess_usd
+                    + authoritative_tier_server_error_excess_usd
+                    > args.budget_usd
                 ):
                     budget_exhausted = True
                     logger.error(
@@ -5594,12 +5759,17 @@ def run_architect(
                         authoritative_spent_usd,
                         args.budget_usd,
                     )
+                # Debt explained only by admitted recovered server-error
+                # bounds does not halt the walk; any other cause still does.
+                tier_cost_summary = tier_costs.to_dict()
                 tier_rollup_incomplete = bool(
-                    tier_costs.to_dict()["rollup_incomplete"]
+                    tier_cost_summary["rollup_incomplete"]
+                    and server_error_summary_covered(tier_cost_summary) is None
                 )
                 if isinstance(child_costs, Mapping):
                     tier_rollup_incomplete = tier_rollup_incomplete or bool(
                         child_costs.get("rollup_incomplete", False)
+                        and server_error_summary_covered(child_costs) is None
                     )
                 if (
                     reconciliation_failed
@@ -5629,7 +5799,10 @@ def run_architect(
                         ),
                     },
                     "budget_remaining_usd": _remaining_budget(
-                        args.budget_usd, authoritative_spent_usd,
+                        args.budget_usd,
+                        authoritative_spent_usd
+                        + planning_usage.server_error_excess_usd
+                        + authoritative_tier_server_error_excess_usd,
                     ),
                     "cost_rollup_incomplete": tier_rollup_incomplete,
                 })
@@ -5709,7 +5882,11 @@ def run_architect(
             )
 
         failed_tiers = [r for r in tier_results if r["tier_rc"] != 0]
-        if costs.to_dict()["rollup_incomplete"]:
+        record_cost_summary = costs.to_dict()
+        if (
+            record_cost_summary["rollup_incomplete"]
+            and server_error_summary_covered(record_cost_summary) is None
+        ):
             accounting_incomplete = True
         cost_summary = _authoritative_cost_summary(
             costs,
@@ -5729,9 +5906,18 @@ def run_architect(
             tier_token_rollup_incomplete=tier_token_rollup_incomplete,
             pricing_rollup_incomplete=pricing_rollup_incomplete,
             accounting_incomplete=accounting_incomplete,
+            tier_server_error_bounds_by_call=tuple(
+                authoritative_tier_server_error_bounds
+            ),
         )
-        if cost_summary.get("pricing_rollup_incomplete", False):
+        # The raw flag stays; incompleteness explained only by admitted
+        # recovered server-error bounds does not end the walk as incomplete.
+        if (
+            cost_summary.get("pricing_rollup_incomplete", False)
+            and server_error_summary_covered(cost_summary) is None
+        ):
             accounting_incomplete = True
+
         status = _terminal_status(
             failed_tiers=failed_tiers,
             accounting_incomplete=accounting_incomplete,

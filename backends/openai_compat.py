@@ -73,6 +73,8 @@ from assay import (
     Message,
     TransportError,
     Usage,
+    UsageCostBounds,
+    UsageCostBoundSegment,
     UsagePricingEvidence,
     UsagePricingSegment,
 )
@@ -85,7 +87,16 @@ from crucible.tools._dispatch_budget import (
 from ._classify import ClassifiedError, RETRIABLE_HTTP_STATUSES
 from ._sdk_debug import SdkDebugSink
 from .capabilities import toolset_write_names
+from .cost_bounds import EXACT_COST_BOUND_POLICY, SERVER_ERROR_BOUND_POLICY
 from .pricing import compute_cost
+from .server_error_bound import (
+    SERVER_ERROR_BOUND_STATUSES,
+    PendingServerErrorBound,
+    pending_bound,
+    server_error_bounds_replay,
+    server_error_bounds_shape_valid,
+    server_error_event_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -444,6 +455,71 @@ def _record_forced_draft(
         pass
 
 
+@dataclass
+class _ServerErrorAttempt:
+    """One discarded attempt booked at its pre-send bound."""
+
+    status: int
+    bound: PendingServerErrorBound
+    request_key: str
+    served_segments_before: int
+    checked: bool = False
+    recovered: bool = False
+
+
+def _server_error_status(
+    exc: BaseException,
+    error: ClassifiedError | None,
+) -> int | None:
+    """Return the status of a retriable server-error reply, or ``None``.
+
+    As for an HTTP 429, only an SDK status error that carries the reply
+    itself counts: the classified status is one of the bounded server-error
+    statuses and the exception's ``response`` reports that same status.
+    """
+
+    if (
+        not isinstance(error, TransportError)
+        or error.http_status not in SERVER_ERROR_BOUND_STATUSES
+    ):
+        return None
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if type(status) is not int or status != error.http_status:
+        return None
+    return status
+
+
+def _reported_error_usage(exc: BaseException) -> tuple[int, int, bool] | None:
+    """Return the usage a server-error reply carries in its parsed body.
+
+    ``None`` when the body names no usage. Otherwise the counters it reports
+    (a missing or malformed counter reads as zero) and whether both were
+    reported. Only the body the SDK already parsed is read.
+    """
+
+    body = getattr(exc, "body", None)
+    if not isinstance(body, Mapping):
+        return None
+    usage = body.get("usage")
+    if usage is None and isinstance(body.get("error"), Mapping):
+        usage = body["error"].get("usage")
+    if usage is None:
+        return None
+    if isinstance(usage, Mapping):
+        raw_in = usage.get("prompt_tokens")
+        raw_out = usage.get("completion_tokens")
+    else:
+        raw_in = getattr(usage, "prompt_tokens", None)
+        raw_out = getattr(usage, "completion_tokens", None)
+    in_known = type(raw_in) is int and raw_in >= 0
+    out_known = type(raw_out) is int and raw_out >= 0
+    return (
+        raw_in if in_known else 0,
+        raw_out if out_known else 0,
+        in_known and out_known,
+    )
+
+
 class _InvocationControl:
     """One absolute wall deadline plus backend-lifetime cancellation.
 
@@ -479,6 +555,104 @@ class _InvocationControl:
         # The provider's finish reason of each served reply, in order
         # (``None`` where the reply reported none).
         self.finish_reasons: list[str | None] = []
+        # Recovered server-error accounting of this call (see
+        # ``backends/server_error_bound.py``). The pending bound belongs to
+        # the request whose ``request`` event was recorded last; a request
+        # that returns normally clears it, and a handler takes it.
+        self.pending_server_error_bound: PendingServerErrorBound | None = None
+        self.server_error_bounds: list[_ServerErrorAttempt] = []
+        # Discarded attempts and other gaps of this call that no bound
+        # explains; any one keeps the call unbounded.
+        self.unbounded_unknowns = 0
+        # Set where a result is built: whether every served reply of the
+        # call reported its usage and no attempt was discarded except
+        # bounded server errors.
+        self.served_usage_complete = False
+        # Usage that a server-error reply carried, booked as it is and never
+        # bounded; drained into the result of the call.
+        self.reported_error_usage: list[tuple[int, int, bool]] = []
+        self._request_keys = 0
+
+    def new_request_key(self) -> str:
+        """Name one logical request; its retries share the name."""
+
+        self._request_keys += 1
+        return f"request-{self._request_keys}"
+
+    def arm_server_error_bound(
+        self,
+        model: str,
+        request_kwargs: Mapping[str, Any],
+        max_tokens: Any,
+    ) -> None:
+        """Bound the request whose ``request`` event was just recorded."""
+
+        self.pending_server_error_bound = pending_bound(
+            model,
+            request_kwargs,
+            max_tokens,
+            request_sequence=len(self.events) - 1,
+        )
+
+    def take_server_error_bound(self) -> PendingServerErrorBound | None:
+        """Take the pending bound if it belongs to the last request sent."""
+
+        pending = self.pending_server_error_bound
+        self.pending_server_error_bound = None
+        if pending is None:
+            return None
+        last_request = next(
+            (
+                event.sequence
+                for event in reversed(self.events)
+                if event.kind == "request"
+            ),
+            None,
+        )
+        return pending if last_request == pending.request_sequence else None
+
+    def record_server_error(
+        self,
+        status: int,
+        bound: PendingServerErrorBound,
+        *,
+        request_key: str,
+        served_segments_before: int,
+    ) -> None:
+        """Book one discarded attempt at its bound; a ``retry`` event follows."""
+
+        self.server_error_bounds.append(_ServerErrorAttempt(
+            status=status,
+            bound=bound,
+            request_key=request_key,
+            served_segments_before=served_segments_before,
+        ))
+        self.record("usage", name=server_error_event_name(status, bound))
+
+    def check_served(self, request_key: str, response: Any) -> None:
+        """Check each bound of this request against its served retry."""
+
+        for attempt in self.server_error_bounds:
+            if attempt.request_key != request_key or attempt.checked:
+                continue
+            attempt.checked = True
+            input_tokens, output_tokens = _usage_tokens(response)
+            if not _usage_is_complete(response):
+                exceeded = "no usage"
+            elif input_tokens > attempt.bound.input_bound_tokens:
+                exceeded = "input tokens"
+            elif output_tokens > attempt.bound.output_limit_tokens:
+                exceeded = "output tokens"
+            else:
+                attempt.recovered = True
+                continue
+            self.unbounded_unknowns += 1
+            logger.warning(
+                "OpenAIBackend: the served retry after a %d reply does not "
+                "fit the attempt's bound (%s); the attempt stays unbounded",
+                attempt.status,
+                exceeded,
+            )
 
     def record(
         self,
@@ -885,6 +1059,17 @@ class OpenAIBackend:
             timeout_seconds=policy.timeout_seconds,
             close_event=self._close_event,
         )
+        return self._settle_server_errors(
+            self._invoke_attempts(invocation, policy, control),
+            control,
+        )
+
+    def _invoke_attempts(
+        self,
+        invocation: Invocation,
+        policy: BackendPolicy,
+        control: _InvocationControl,
+    ) -> InvocationResult:
         # ``attempt`` counts the attempts of the retry budget; a wait on an
         # HTTP 429 refusal of the single-shot request uses its own allowance
         # and leaves both the count and the accounting of the call as they
@@ -948,6 +1133,22 @@ class OpenAIBackend:
                         re_raised=True, attempt=attempt,
                     )
                     raise
+                # The bound of this attempt's request, if it was sent; a
+                # server-error reply of the single-shot request may be
+                # bounded, and usage it carries is booked as it is.
+                pending = control.take_server_error_bound()
+                server_error_status = (
+                    _server_error_status(exc, err)
+                    if self._toolset is None
+                    else None
+                )
+                reported_usage = (
+                    None
+                    if server_error_status is None
+                    else _reported_error_usage(exc)
+                )
+                if reported_usage is not None:
+                    control.reported_error_usage.append(reported_usage)
                 result = self._result_with_evidence(
                     final_message="",
                     transcript=(),
@@ -1004,6 +1205,19 @@ class OpenAIBackend:
                     "retrying in %.1fs",
                     attempt + 1, type(exc).__name__, backoff,
                 )
+                if (
+                    server_error_status is not None
+                    and reported_usage is None
+                    and pending is not None
+                ):
+                    control.record_server_error(
+                        server_error_status,
+                        pending,
+                        request_key="single_shot",
+                        served_segments_before=0,
+                    )
+                else:
+                    control.unbounded_unknowns += 1
                 control.record(
                     "retry",
                     name=getattr(err, "kind", type(exc).__name__),
@@ -1047,6 +1261,7 @@ class OpenAIBackend:
                     getattr(result.error, "kind", type(result.error).__name__),
                     backoff,
                 )
+                control.unbounded_unknowns += 1
                 control.record(
                     "retry",
                     name=getattr(
@@ -1072,11 +1287,18 @@ class OpenAIBackend:
                 attempt_discarded = True
                 attempt += 1
                 continue
-            return (
-                _mark_prior_attempts_incomplete(result)
-                if attempt_discarded
-                else result
-            )
+            if not attempt_discarded:
+                return result
+            if self._toolset is None:
+                # Whether the served reply itself was complete, before the
+                # discarded attempts make the call incomplete.
+                control.served_usage_complete = (
+                    result.completeness.token_usage_complete is True
+                    and result.completeness.cost_complete is True
+                    and result.pricing_evidence is not None
+                    and result.pricing_evidence.complete is True
+                )
+            return _mark_prior_attempts_incomplete(result)
         return self._result_with_evidence(
             final_message="",
             transcript=(),
@@ -1211,16 +1433,19 @@ class OpenAIBackend:
                 control=control,
             )
         max_turns = min(max(1, invocation.max_turns or 1), max_rounds)
-        return self._invoke_with_tools(
-            invocation,
-            policy,
-            toolset,
-            max_turns=max_turns,
-            max_response_tokens=min(
-                self._max_tokens,
-                max_response_tokens,
+        return self._settle_server_errors(
+            self._invoke_with_tools(
+                invocation,
+                policy,
+                toolset,
+                max_turns=max_turns,
+                max_response_tokens=min(
+                    self._max_tokens,
+                    max_response_tokens,
+                ),
+                control=control,
             ),
-            control=control,
+            control,
         )
 
     def close(self) -> None:
@@ -1361,7 +1586,14 @@ class OpenAIBackend:
 
         self._record_schema_omissions(control, omitted_keywords)
         control.record("request", name="single_shot")
+        control.arm_server_error_bound(
+            self.model, create_kwargs, create_kwargs["max_tokens"],
+        )
         response = client.chat.completions.create(**create_kwargs)
+        # Only a normal return clears the bound here; a raised error leaves
+        # it for the handler in ``invoke()`` to take.
+        control.pending_server_error_bound = None
+        control.check_served("single_shot", response)
         in_tokens, out_tokens = _usage_tokens(response)
         usage = self._usage(in_tokens, out_tokens)
         pricing_segments = _pricing_segments(
@@ -1499,6 +1731,139 @@ class OpenAIBackend:
             pricing_segments=pricing_segments,
             events=control.events,
         )
+
+    def _settle_server_errors(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        """Book what server-error replies of the call leave behind.
+
+        Usage a reply carried is booked as it is, and the call stays
+        incomplete. Attempts discarded after a server-error reply without
+        usage are attached as a typed bound only when the call has no other
+        gap; their completeness flags stay false. Every other result is
+        returned unchanged.
+        """
+
+        if control.reported_error_usage:
+            result = self._with_reported_error_usage(result, control)
+        if not control.server_error_bounds:
+            return result
+        return self._with_server_error_bounds(result, control)
+
+    def _with_reported_error_usage(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        reported = list(control.reported_error_usage)
+        control.reported_error_usage.clear()
+        input_tokens = result.usage.input_tokens
+        output_tokens = result.usage.output_tokens
+        cost_usd = result.usage.cost_usd
+        segments: list[UsagePricingSegment] = []
+        for reported_in, reported_out, both_reported in reported:
+            reported_cost = compute_cost(
+                self.model,
+                input_tokens=reported_in,
+                output_tokens=reported_out,
+            )
+            input_tokens += reported_in
+            output_tokens += reported_out
+            cost_usd += reported_cost
+            segments.extend(_pricing_segments(
+                both_reported,
+                input_tokens=reported_in,
+                output_tokens=reported_out,
+                cost_usd=reported_cost,
+            ))
+        served = (
+            () if result.pricing_evidence is None
+            else result.pricing_evidence.segments
+        )
+        return _replace(
+            result,
+            usage=_replace(
+                result.usage,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost_usd,
+            ),
+            completeness=_replace(
+                result.completeness,
+                token_usage_complete=False,
+                cost_complete=False,
+            ),
+            pricing_evidence=UsagePricingEvidence(
+                segments=(*segments, *served),
+                complete=False,
+            ),
+        )
+
+    def _with_server_error_bounds(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        attempts = control.server_error_bounds
+        completeness = result.completeness
+        evidence = result.pricing_evidence
+        if (
+            control.unbounded_unknowns
+            or control.served_usage_complete is not True
+            or not all(attempt.recovered for attempt in attempts)
+            or completeness.terminal_complete is not True
+            or completeness.trace_complete is not True
+            or evidence is None
+            or evidence.complete is not False
+            or result.usage.cost_bounds is not None
+        ):
+            return result
+        if completeness.token_usage_complete or completeness.cost_complete:
+            logger.error(
+                "OpenAIBackend: a call with discarded attempts reads complete; "
+                "its server-error bounds are not attached",
+            )
+            return result
+        segments: list[UsageCostBoundSegment] = []
+        for index, served in enumerate((*evidence.segments, None)):
+            segments.extend(
+                UsageCostBoundSegment(
+                    input_tokens=0,
+                    output_tokens=0,
+                    cache_creation_tokens=0,
+                    cache_read_tokens=0,
+                    lower_bound_usd=0.0,
+                    upper_bound_usd=attempt.bound.upper_bound_usd,
+                    policy=SERVER_ERROR_BOUND_POLICY,
+                )
+                for attempt in attempts
+                if min(attempt.served_segments_before, len(evidence.segments))
+                == index
+            )
+            if served is not None:
+                segments.append(UsageCostBoundSegment(
+                    input_tokens=served.input_tokens,
+                    output_tokens=served.output_tokens,
+                    cache_creation_tokens=served.cache_creation_tokens,
+                    cache_read_tokens=served.cache_read_tokens,
+                    lower_bound_usd=served.cost_usd,
+                    upper_bound_usd=served.cost_usd,
+                    policy=EXACT_COST_BOUND_POLICY,
+                ))
+        bounds = UsageCostBounds(segments=tuple(segments), coverage_complete=True)
+        usage = _replace(result.usage, cost_bounds=bounds)
+        if not (
+            server_error_bounds_shape_valid(usage, bounds)
+            and server_error_bounds_replay(result.execution_trace, bounds)
+        ):
+            logger.error(
+                "OpenAIBackend: server-error bounds do not reconcile with the "
+                "call's usage or trace; they are not attached",
+            )
+            return result
+        return _replace(result, usage=usage)
 
     def _control_result(
         self,
@@ -1725,9 +2090,51 @@ class OpenAIBackend:
         context_result_bytes = 0
         saw_response = False
         all_usage_complete = True
+        # ``all_usage_complete`` but for attempts booked at a server-error
+        # bound: every served reply reported its usage and no other attempt
+        # was discarded.
+        served_usage_complete = True
+        control.served_usage_complete = False
         served_model: str | None = None
         provider_request_id: str | None = None
         next_request_phase = "tool"
+
+        def usage_complete_now() -> bool:
+            """The result's usage completeness; also notes the served one."""
+
+            control.served_usage_complete = (
+                saw_response and served_usage_complete
+            )
+            return saw_response and all_usage_complete
+
+        def book_reported_usage(reported: tuple[int, int, bool]) -> None:
+            """Book usage a server-error reply carried; never bounded."""
+
+            nonlocal all_usage_complete
+            nonlocal served_usage_complete
+            nonlocal total_cost_usd
+            nonlocal total_in
+            nonlocal total_out
+
+            input_tokens, output_tokens, both_reported = reported
+            cost_usd = compute_cost(
+                self.model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            total_in += input_tokens
+            total_out += output_tokens
+            total_cost_usd += cost_usd
+            pricing_segments.extend(
+                _pricing_segments(
+                    both_reported,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost_usd=cost_usd,
+                )
+            )
+            all_usage_complete = False
+            served_usage_complete = False
 
         def stopped_result(stopped: str) -> InvocationResult:
             return self._control_result(
@@ -1756,10 +2163,14 @@ class OpenAIBackend:
             nonlocal all_usage_complete
             nonlocal provider_request_id
             nonlocal served_model
+            nonlocal served_usage_complete
             nonlocal total_cost_usd
             nonlocal total_in
             nonlocal total_out
 
+            # Usage a server-error reply of the finalization carried.
+            while control.reported_error_usage:
+                book_reported_usage(control.reported_error_usage.pop(0))
             if outcome is None:
                 # A classified failure can occur after the provider accepted
                 # and billed the request but before its response envelope
@@ -1768,6 +2179,7 @@ class OpenAIBackend:
                 # and therefore does not poison evidence.
                 if error is not None:
                     all_usage_complete = False
+                    served_usage_complete = False
                 return
             # The finalization is one more provider response: the aggregate
             # stays complete only if its reply reported its usage and no
@@ -1776,6 +2188,9 @@ class OpenAIBackend:
                 all_usage_complete
                 and outcome.usage_complete
                 and not outcome.retried
+            )
+            served_usage_complete = (
+                served_usage_complete and outcome.usage_complete
             )
             outcome_cost_usd = compute_cost(
                 self.model,
@@ -1904,6 +2319,7 @@ class OpenAIBackend:
             # it neither spends an attempt nor marks the usage incomplete,
             # because the provider refused the request before serving it.
             rate_limits = _RateLimitWaits(policy.retry_budget)
+            request_key = control.new_request_key()
             attempt = 1
             request_number = 0
             while attempt <= max(1, policy.retry_budget):
@@ -1917,8 +2333,12 @@ class OpenAIBackend:
                     f"{request_number}"
                 )
                 control.record("request", name=request_name)
+                control.arm_server_error_bound(
+                    self.model, request_kwargs, request_kwargs["max_tokens"],
+                )
                 try:
                     response = client.chat.completions.create(**request_kwargs)
+                    control.pending_server_error_bound = None
                     break
                 except BaseException as exc:  # noqa: BLE001
                     stopped = control.stopped()
@@ -1927,6 +2347,15 @@ class OpenAIBackend:
                     err = self._classify(exc)
                     if err is None:
                         raise
+                    pending = control.take_server_error_bound()
+                    server_error_status = _server_error_status(exc, err)
+                    reported_usage = (
+                        None
+                        if server_error_status is None
+                        else _reported_error_usage(exc)
+                    )
+                    if reported_usage is not None:
+                        book_reported_usage(reported_usage)
                     refused = _is_rate_limit_refusal(exc, err)
                     delay = rate_limits.next_wait(exc) if refused else None
                     if delay is not None:
@@ -1957,6 +2386,19 @@ class OpenAIBackend:
                             getattr(err, "kind", type(exc).__name__),
                             backoff, len(messages),
                         )
+                        if (
+                            server_error_status is not None
+                            and reported_usage is None
+                            and pending is not None
+                        ):
+                            control.record_server_error(
+                                server_error_status,
+                                pending,
+                                request_key=request_key,
+                                served_segments_before=len(pricing_segments),
+                            )
+                        else:
+                            served_usage_complete = False
                         control.record(
                             "retry",
                             name=getattr(err, "kind", type(exc).__name__),
@@ -1984,8 +2426,12 @@ class OpenAIBackend:
                         tool_authority_digest=tool_authority_digest,
                     )
             saw_response = True
+            control.check_served(request_key, response)
             all_usage_complete = (
                 all_usage_complete and _usage_is_complete(response)
+            )
+            served_usage_complete = (
+                served_usage_complete and _usage_is_complete(response)
             )
             observed_served_model, model_identity_error = (
                 self._served_model_identity(response)
@@ -2246,6 +2692,7 @@ class OpenAIBackend:
                         budget_usd=invocation.budget_usd,
                         response_schema=invocation.response_schema,
                         max_response_tokens=response_token_limit,
+                        served_segments_before=len(pricing_segments),
                         nudge=(
                             "Tool exploration is complete. Produce the final "
                             "answer now in the exact structured format the "
@@ -2403,9 +2850,7 @@ class OpenAIBackend:
                                     retriable=False,
                                 )
                             ),
-                            usage_complete=(
-                                saw_response and all_usage_complete
-                            ),
+                            usage_complete=usage_complete_now(),
                             served_model=served_model,
                             provider_request_id=provider_request_id,
                             events=control.events,
@@ -2439,7 +2884,7 @@ class OpenAIBackend:
                             ),
                             retriable=False,
                         ),
-                        usage_complete=saw_response and all_usage_complete,
+                        usage_complete=usage_complete_now(),
                         served_model=served_model,
                         provider_request_id=provider_request_id,
                         events=control.events,
@@ -2572,6 +3017,7 @@ class OpenAIBackend:
                 budget_usd=invocation.budget_usd,
                 response_schema=invocation.response_schema,
                 max_response_tokens=response_token_limit,
+                served_segments_before=len(pricing_segments),
                 control=control,
             )
             retain_forced_evidence(forced, final_error)
@@ -2666,7 +3112,7 @@ class OpenAIBackend:
             usage=final_usage,
             stop_reason=stop_reason,
             error=result_error,
-            usage_complete=saw_response and all_usage_complete,
+            usage_complete=usage_complete_now(),
             trace_complete=True,
             served_model=served_model,
             provider_request_id=provider_request_id,
@@ -2685,6 +3131,7 @@ class OpenAIBackend:
         response_schema: Any = None,
         nudge: str | None = None,
         max_response_tokens: int | None = None,
+        served_segments_before: int = 0,
         control: _InvocationControl,
     ) -> tuple[_ForcedFinalOutcome | None, ClassifiedError | None]:
         """One final completion with NO tools after the loop maxes out.
@@ -2719,6 +3166,12 @@ class OpenAIBackend:
         # As in the tool loop, an HTTP 429 refusal is waited on from its own
         # allowance and does not make the finalization's accounting partial.
         rate_limits = _RateLimitWaits(policy.retry_budget)
+        max_tokens = (
+            self._max_tokens
+            if max_response_tokens is None
+            else min(self._max_tokens, max_response_tokens)
+        )
+        request_key = control.new_request_key()
         attempt = 1
         request_number = 0
         while attempt <= max(1, policy.retry_budget):
@@ -2732,19 +3185,19 @@ class OpenAIBackend:
                 "request",
                 name=f"forced_finalization_attempt_{request_number}",
             )
+            # One keyword set, bound and sent.
+            final_kwargs: dict[str, Any] = {
+                "model": self.model,
+                "messages": final_messages,
+                "max_tokens": max_tokens,
+                "timeout": control.request_timeout(),
+                **self._reasoning_kwargs(),
+                **deepcopy(structured_kwargs),
+            }
+            control.arm_server_error_bound(self.model, final_kwargs, max_tokens)
             try:
-                response = client.chat.completions.create(
-                    model=self.model,
-                    messages=final_messages,
-                    max_tokens=(
-                        self._max_tokens
-                        if max_response_tokens is None
-                        else min(self._max_tokens, max_response_tokens)
-                    ),
-                    timeout=control.request_timeout(),
-                    **self._reasoning_kwargs(),
-                    **deepcopy(structured_kwargs),
-                )
+                response = client.chat.completions.create(**final_kwargs)
+                control.pending_server_error_bound = None
                 break
             except BaseException as exc:  # noqa: BLE001
                 stopped = control.stopped()
@@ -2759,6 +3212,16 @@ class OpenAIBackend:
                     # boundary instead of returning a plausibly complete
                     # lower-bound accounting result.
                     raise
+                pending = control.take_server_error_bound()
+                server_error_status = _server_error_status(exc, err)
+                reported_usage = (
+                    None
+                    if server_error_status is None
+                    else _reported_error_usage(exc)
+                )
+                if reported_usage is not None:
+                    # Booked by the caller with the finalization's evidence.
+                    control.reported_error_usage.append(reported_usage)
                 refused = _is_rate_limit_refusal(exc, err)
                 delay = rate_limits.next_wait(exc) if refused else None
                 if delay is not None:
@@ -2782,6 +3245,19 @@ class OpenAIBackend:
                         type(exc).__name__,
                         backoff,
                     )
+                    if (
+                        server_error_status is not None
+                        and reported_usage is None
+                        and pending is not None
+                    ):
+                        control.record_server_error(
+                            server_error_status,
+                            pending,
+                            request_key=request_key,
+                            served_segments_before=served_segments_before,
+                        )
+                    else:
+                        control.unbounded_unknowns += 1
                     control.record(
                         "retry",
                         name=getattr(err, "kind", type(exc).__name__),
@@ -2800,6 +3276,7 @@ class OpenAIBackend:
                 )
                 return None, err
         assert response is not None
+        control.check_served(request_key, response)
         fin_tok, fout_tok = _usage_tokens(response)
         served_model, model_identity_error = self._served_model_identity(
             response

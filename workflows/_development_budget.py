@@ -22,10 +22,12 @@ from assay import (
     Usage,
     UsagePricingEvidence,
 )
+from crucible.backends.server_error_bound import server_error_segments
+
 from ._diagnostic_cost import (
     DIAGNOSTIC_COST_POLICY,
-    diagnostic_budget_debit,
-    diagnostic_call_covered,
+    accounting_budget_debit,
+    call_accounting_covered,
 )
 
 
@@ -282,6 +284,10 @@ class DevelopmentBudgetLedger:
         self._implementation_phase_admitted = False
         self._released_planning_authority_usd = 0.0
         self._planning_spend_at_close_usd: float | None = None
+        # Recovered server-error attempts admitted at settle, and the worst
+        # case of those attempts (the sum of their segments' upper bounds).
+        self._server_error_lost_attempts = 0
+        self._server_error_excess_usd = 0.0
 
     def require_role(self, role: str) -> None:
         if role not in self._allocations:
@@ -539,9 +545,18 @@ class DevelopmentBudgetLedger:
                     or not completeness.cost_complete
                 ):
                     usage.accounting_debt = True
-                    if not diagnostic_call_covered(
+                    if call_accounting_covered(
                         result, policy=self.diagnostic_cost_policy,
                     ):
+                        if self.diagnostic_cost_policy is None:
+                            segments = server_error_segments(
+                                result.usage.cost_bounds
+                            )
+                            self._server_error_lost_attempts += len(segments)
+                            self._server_error_excess_usd += math.fsum(
+                                segment.upper_bound_usd for segment in segments
+                            )
+                    else:
                         self._authority_revoked = True
                         self._revocation_reason = (
                             f"{role} returned incomplete accounting"
@@ -558,7 +573,7 @@ class DevelopmentBudgetLedger:
                     self._revocation_reason = (
                         f"{role} returned malformed output-token accounting"
                     )
-                raw_cost = diagnostic_budget_debit(
+                raw_cost = accounting_budget_debit(
                     result, policy=self.diagnostic_cost_policy,
                 )
                 try:
@@ -913,6 +928,14 @@ class DevelopmentBudgetLedger:
                     "exact_cost_complete": False,
                     "rankable": False,
                 } if self.diagnostic_cost_policy is not None else {}),
+                **({
+                    "server_error_lost_attempts": (
+                        self._server_error_lost_attempts
+                    ),
+                    "server_error_excess_usd": round(
+                        self._server_error_excess_usd, 6,
+                    ),
+                } if self._server_error_lost_attempts else {}),
                 "policy_digest": self.policy.digest,
                 "task_budget_usd": self.policy.task_budget_usd,
                 "planning_review_cap_usd": (

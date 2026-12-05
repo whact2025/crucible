@@ -61,6 +61,7 @@ from crucible.backends.openai_compat import (
     planner_draft_finalization,
 )
 from crucible.rules import available as available_rules
+from crucible.backends.server_error_bound import server_error_bound_call_covered
 from crucible.common.cost import CostAccumulator
 from crucible.common.read_only_sources import SourceReferenceError, _read_file
 from crucible.tools._builder import ToolSetBuilder
@@ -73,6 +74,7 @@ from ._outcome import (
     workspace_state_digest,
 )
 from ._backends import BackendCleanupError
+from ._diagnostic_cost import accounting_budget_debit, server_error_excess_usd
 from ._plan_draft_notes import (
     draft_reference_ids,
     draft_slice_ids,
@@ -1039,6 +1041,9 @@ def run_plan_competition(
     # The as-written natural end of each draft whose fence was unwrapped.
     draft_as_written: dict[str, dict[str, str]] = {}
     calls: list[tuple[Any, Any, Any]] = []
+    # Per call, whether it is a recovered server error this run admits. Each
+    # flag is appended before its call, under the same lock.
+    calls_server_error: list[bool] = []
     physical_receipts: list[dict[str, Any]] = []
     initial_ledger = call_ledger.to_dict() if call_ledger is not None else {}
     initial_call_count = len(initial_ledger.get("pricing_evidence_by_call", ()))
@@ -1111,11 +1116,45 @@ def run_plan_competition(
             )
         )
 
-    def receipts_complete() -> bool:
-        return all(
+    # A recovered server-error bound is admitted only when the call ledger
+    # admits it: its run owns a budget ledger that replayed every call
+    # against the price row, and no diagnostic policy is set.
+    run_admits_server_error = bool(
+        call_ledger is not None
+        and getattr(call_ledger, "diagnostic_cost_policy", None) is None
+        and getattr(call_ledger, "server_error_admission", False) is True
+    )
+
+    def server_error_admitted(result: Any) -> bool:
+        # Exact match only, with the call's trace replayed.
+        return run_admits_server_error and server_error_bound_call_covered(result)
+
+
+    def receipt_complete(index: int) -> bool:
+        _usage, completeness, evidence = calls[index]
+        return bool(
             complete(completeness) and evidence is not None and evidence.complete
-            for _usage, completeness, evidence in calls
-        ) and (call_ledger is None or not call_ledger.to_dict()["rollup_incomplete"])
+        ) or calls_server_error[index]
+
+    def receipts_complete() -> bool:
+        return all(receipt_complete(index) for index in range(len(calls))) and (
+            call_ledger is None or not call_ledger.to_dict()["rollup_incomplete"]
+        )
+
+    def server_error_since(start: int) -> bool:
+        # Every call since ``start`` is complete or an admitted recovered
+        # server error, and at least one is such a server error.
+        count = len(calls)
+        return any(calls_server_error[start:count]) and all(
+            receipt_complete(index) for index in range(start, count)
+        )
+
+    def server_error_excess_since(start: int) -> float:
+        # The worst case of the lost attempts of the calls since ``start``.
+        return math.fsum(
+            server_error_excess_usd(getattr(call[0], "cost_bounds", None))
+            for call in calls[start:]
+        )
 
     def save_progress(authoritative_cost: float | None = None) -> None:
         physical_total = math.fsum(call[0].cost_usd for call in calls)
@@ -1181,6 +1220,7 @@ def run_plan_competition(
                         result = backend.invoke(invocation)
                 except BaseException:
                     with calls_lock:
+                        calls_server_error.append(False)
                         calls.append((Usage(), ExecutionCompleteness(), None))
                         report["calls"].append(
                             {
@@ -1193,7 +1233,9 @@ def run_plan_competition(
                 # Capture physical-call usage before a workflow wrapper or
                 # provider cleanup can fail. Never double-add the aggregate
                 # fixed-candidate/selection outcome to this call ledger.
+                admitted = server_error_admitted(result)
                 with calls_lock:
+                    calls_server_error.append(admitted)
                     calls.append(
                         (result.usage, result.completeness, result.pricing_evidence)
                     )
@@ -1340,7 +1382,15 @@ def run_plan_competition(
                     reference_repairs=repairs,
                     candidate_label=candidate_id,
                     candidate_review_notes=notes,
+                    # Handed over only when on, so a run without a budget
+                    # ledger reviews exactly as before.
+                    **(
+                        {"server_error_admission": True}
+                        if run_admits_server_error
+                        else {}
+                    ),
                 )
+
             finally:
                 # A recorded repair is counted even when review raises.
                 report["reference_repair_count"] += sum(
@@ -1567,10 +1617,12 @@ def run_plan_competition(
         typed_budget_denial: bool,
     ) -> tuple[Any, Callable[[Any], tuple[Finding, ...]], str] | str | None:
         entry["cost_usd"] = result.usage.cost_usd
-        if not complete(result.completeness) or not receipts_complete():
+        if not (
+            complete(result.completeness) or server_error_admitted(result)
+        ) or not receipts_complete():
             entry["status"] = "accounting_incomplete"
             return "a draft correction lacks complete execution evidence"
-        if result.usage.cost_usd > cap + 1e-12:
+        if accounting_budget_debit(result, policy=None) > cap + 1e-12:
             entry["status"] = "budget_exhausted"
             return None
         if result.error is not None:
@@ -1661,9 +1713,15 @@ def run_plan_competition(
         if cancelled():
             return "cancelled", "cancelled during synthesis review"
         if (
-            (len(calls) > before and not complete(outcome.execution_completeness))
+            (
+                len(calls) > before
+                and not (
+                    complete(outcome.execution_completeness)
+                    or server_error_since(before)
+                )
+            )
             or not receipts_complete()
-            or outcome.cost_usd > cap + 1e-12
+            or outcome.cost_usd + server_error_excess_since(before) > cap + 1e-12
         ):
             return (
                 "budget_exhausted",
@@ -1937,10 +1995,12 @@ def run_plan_competition(
         after: Any = None
         try:
             entry["cost_usd"] = result.usage.cost_usd
-            if not complete(result.completeness) or not receipts_complete():
+            if not (
+                complete(result.completeness) or server_error_admitted(result)
+            ) or not receipts_complete():
                 entry["status"] = "accounting_incomplete"
                 ended = incomplete
-            elif result.usage.cost_usd > cap + 1e-12:
+            elif accounting_budget_debit(result, policy=None) > cap + 1e-12:
                 entry["status"] = "budget_exhausted"
                 ended = (
                     "budget_exhausted",
@@ -2070,7 +2130,10 @@ def run_plan_competition(
             return revised, ("cancelled", "cancelled during the revised candidate's review")
         if (
             len(calls) > calls_before
-            and not complete(revised.execution_completeness)
+            and not (
+                complete(revised.execution_completeness)
+                or server_error_since(calls_before)
+            )
         ) or not receipts_complete():
             entry["status"] = "accounting_incomplete"
             return revised, (
@@ -2370,7 +2433,15 @@ def run_plan_competition(
                 "independent drafts reused provider state",
             )
         elif (
-            not all(child.evidence_complete for child in drafted.children)
+            not all(
+                child.evidence_complete
+                or (
+                    child.cleanup_complete
+                    and child.result is not None
+                    and server_error_admitted(child.result)
+                )
+                for child in drafted.children
+            )
             or not receipts_complete()
         ):
             status, reason = (
@@ -2495,7 +2566,10 @@ def run_plan_competition(
                         break
                     if (
                         len(calls) > calls_before_review
-                        and not complete(outcome.execution_completeness)
+                        and not (
+                            complete(outcome.execution_completeness)
+                            or server_error_since(calls_before_review)
+                        )
                     ) or not receipts_complete():
                         status, reason = (
                             "budget_accounting_incomplete",
@@ -2608,6 +2682,11 @@ def run_plan_competition(
                                 budget_usd=cap,
                                 max_turns=max_turns,
                                 project_root=str(root),
+                                **(
+                                    {"server_error_admission": True}
+                                    if run_admits_server_error
+                                    else {}
+                                ),
                             )
                         # Everything after the comparison, a revision and its
                         # review included, is paid from what the
@@ -2642,7 +2721,10 @@ def run_plan_competition(
                         if cancelled():
                             status, reason = "cancelled", "cancelled during comparison"
                         elif len(calls) > calls_before_comparison and (
-                            not complete(verdict.execution_completeness)
+                            not (
+                                complete(verdict.execution_completeness)
+                                or server_error_since(calls_before_comparison)
+                            )
                             or not receipts_complete()
                         ):
                             status, reason = (
@@ -2751,13 +2833,19 @@ def run_plan_competition(
                     )
         if winner is not None and winner.accepted:
             aggregate = plan_workflow._plan_failure_usage_fields(calls)
-            if not complete(aggregate["execution_completeness"]):
+            if not (
+                complete(aggregate["execution_completeness"])
+                or server_error_since(0)
+            ):
                 status, reason, winner = (
                     "budget_accounting_incomplete",
                     "complete competition accounting is required for acceptance",
                     None,
                 )
-            elif aggregate["cost_usd"] > budget_usd + 1e-12:
+            elif (
+                aggregate["cost_usd"] + server_error_excess_since(0)
+                > budget_usd + 1e-12
+            ):
                 status, reason, winner = (
                     "budget_exhausted",
                     "competition exceeded the shared total budget",
@@ -2871,15 +2959,26 @@ def run_plan_competition(
             )
         ):
             fields["pricing_evidence"] = evidence
+    # Incomplete accounting is published only when every call is complete or
+    # an admitted recovered server error and the ledger's reconciled evidence
+    # stands; its worst case is compared with the budget.
+    server_error_publication = bool(
+        server_error_since(0) and fields["pricing_evidence"] is not None
+    )
     if winner is not None and (
-        not complete(fields["execution_completeness"])
+        not (
+            complete(fields["execution_completeness"])
+            or server_error_publication
+        )
         or (
             fields["pricing_evidence"] is not None
             and not fields["pricing_evidence"].complete
+            and not server_error_publication
         )
-        or fields["cost_usd"] > budget_usd + 1e-12
+        or fields["cost_usd"] + server_error_excess_since(0) > budget_usd + 1e-12
         or (call_ledger is not None and call_ledger.to_dict()["rollup_incomplete"])
     ):
+
         winner = None
         status, reason = (
             "budget_accounting_incomplete",
