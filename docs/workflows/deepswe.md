@@ -324,6 +324,15 @@ planned tiers nor its tier records. It keeps its row and counts under
 `architect_tiers`), where that run recorded the task and wrote these fields;
 `resumed` marks the reused rows in a later run's summary, and a report takes
 their breakdown from the executing run.
+A task whose adversarial phase took its one transport re-ask of the Test
+Author (see [breach](breach.md)) carries `breach_transport_reask_count` and
+`breach_transport_reasks` in its task summary and lifecycle row: one entry per
+recorded re-ask, in tier order, with `tier_id`, `round`, `role`, `cause`,
+`failed_implementation_ref`, `reask_transport_failed` and `reask_completed`.
+Only an entry with `reask_completed: true` was rescued by the re-ask. The
+lifecycle validator requires both keys or neither, a count above zero equal
+to the number of entries, and an object per entry. Other tasks have neither
+key, and their rows are unchanged.
 `include_breach` says whether the adversarial phase was on; the table and each
 of its rows repeat it, so a run with the phase off is never pooled with one
 that had it on. With the phase off no tier records a breach, so `unknown` in

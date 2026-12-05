@@ -6907,7 +6907,12 @@ def test_breach_test_author_transport_write_is_restored_before_exit(
     tmp_path: Path,
     monkeypatch,
 ):
-    """A transport-failed author cannot leave a usable-looking test behind."""
+    """A transport-failed author cannot leave a usable-looking test behind.
+
+    The failure has complete usage and no status, so the attack phase asks
+    the author once more; the re-ask fails the same way and the phase ends
+    as before.
+    """
 
     from assay.types.invocation import TransportError
 
@@ -6915,6 +6920,7 @@ def test_breach_test_author_transport_write_is_restored_before_exit(
     scripted = ScriptedBackend([
         _breaker_with_attacks("race_a"),
         _implementation_response(),
+        _implementation_response(),  # the one transport re-ask
     ])
     original_invoke = scripted.invoke
 
@@ -6942,7 +6948,7 @@ def test_breach_test_author_transport_write_is_restored_before_exit(
         "--diff", str(diff),
         "--max-rounds", "1",
     ]) == 3
-    assert len(scripted.calls) == 2
+    assert len(scripted.calls) == 3
     assert not (tmp_path / "tests" / "test_breach.py").exists()
     run_dir = sorted((corpus.spec_dir / "runs").glob("*breach*"))[-1]
     summary = json.loads((run_dir / "summary.json").read_text())
@@ -6954,11 +6960,17 @@ def test_breach_test_author_transport_write_is_restored_before_exit(
         json.loads(line)
         for line in (run_dir / "events.jsonl").read_text().splitlines()
     ]
-    assert any(
+    assert sum(
         event.get("status") == "incomplete_role_mutation_restored"
         and event.get("role") == "breach_test_author"
         for event in events
-    )
+    ) == 2
+    round_summary = summary["rounds"][0]
+    assert round_summary["sdk_transport_failure"] is True
+    assert round_summary["transport_reask"]["cause"] == "no_status"
+    assert round_summary["transport_reask"]["reask_transport_failed"] is True
+    assert round_summary["transport_reask"]["reask_completed"] is False
+    assert summary["transport_failure_rounds"] == 1
 
 
 def test_breach_test_author_indeterminate_mutation_is_not_retried(

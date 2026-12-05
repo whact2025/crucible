@@ -96,6 +96,7 @@ from assay.primitives.implement import capture_workspace_delta, implement
 from assay.primitives.review import MAX_CHUNK_RESPONSE_RETRY_BUDGET
 from assay.types.dag import ImplementationDirective, MutationRegion, ReadOnlySourceReference
 
+from crucible.backends._classify import TERMINAL_EXCEPTION_NAMES
 from crucible.backends.evidence import bind_result_evidence_admission
 from crucible.common.cost import CostAccumulator, CostLimitExceeded
 from crucible.common.read_only_sources import MAX_REFERENCES
@@ -189,6 +190,7 @@ from ._provider_settlement import (
     ProviderSettlementExitStack,
 )
 from ._resilience import (
+    TRANSPORT_FAILURE_CLASSIFICATION,
     is_budget_failure_verdict,
     is_transport_failure_implementation,
     is_transport_failure_verdict,
@@ -1281,6 +1283,9 @@ class _MutationTerminalObservingBackend:
         self._stack = stack
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
+        # The returned result's typed error (in memory only), taken after the
+        # TMI latch for a result that is not an indeterminate tool mutation.
+        self.last_result_error: _ProviderErrorSnapshot | None = None
 
     @property
     def name(self) -> str:
@@ -1326,6 +1331,8 @@ class _MutationTerminalObservingBackend:
                     f"{type(accessor_error).__name__}: {accessor_error}"
                 )
                 raise
+        else:
+            self.last_result_error = _provider_error_snapshot(result)
         return result
 
     def __getattr__(self, name: str) -> Any:
@@ -1400,6 +1407,152 @@ _BREACH_INCOMPLETE_TERMINAL_CLASSES = frozenset({
     TOOL_MUTATION_INDETERMINATE_CLASSIFICATION,
     IMPLEMENTER_BLOCKED_CLASSIFICATION,
 })
+
+# The attack phase's one re-ask of a mutating role call that ended on a
+# transport failure. See ``_breach_transport_reask_cause`` for the rule.
+_BREACH_TRANSPORT_REASK_SCHEMA = "crucible.breach.transport-reask.v1"
+_BREACH_TRANSPORT_REASK_EXCLUDED_HTTP_STATUSES = frozenset({401, 403})
+# A 401 or 403 in a status form of the failure text (``unexpected status
+# NNN``, ``http_status=NNN``, ``status NNN``, ``error code: NNN``). Anchored to
+# those forms so that an identifier holding the digits does not match.
+_BREACH_TRANSPORT_REASK_EXCLUDED_STATUS_TEXT_RE = re.compile(
+    r"(?:unexpected status|http_status=|status[ =:]|error code:)"
+    r"\s*40[13](?![0-9])",
+    re.IGNORECASE,
+)
+_BREACH_TRANSPORT_REASK_MESSAGE_STATUS_RE = re.compile(
+    r"unexpected status ([1-5][0-9]{2})(?![0-9])",
+    re.IGNORECASE,
+)
+# Case-folded substrings of the failure text that keep a failure terminal:
+# refusals of the account or its sign-in, content policy, and the backends'
+# own sign-in and unconfirmed API-error messages.
+_BREACH_TRANSPORT_REASK_EXCLUDED_TEXT = (
+    "unauthorized",
+    "forbidden",
+    "authentication_failed",
+    "synthetic api-error assistant marker",
+    "lacked an exact integer api_error_status",
+    "cyberpolicy",
+    "auth status",
+    "auth file",
+    "codex login",
+)
+_BREACH_TRANSPORT_REASK_EXCLUDED_STOP_REASONS = frozenset({
+    "budget_exhausted",
+    "max_turns",
+    "max-turns",
+    "delegation_forbidden",
+    "tool_mutation_indeterminate",
+    "cancelled",
+    "interrupted",
+})
+
+
+@dataclasses.dataclass(frozen=True)
+class _ProviderErrorSnapshot:
+    """The typed error of one returned provider result, held in memory only."""
+
+    # ``transport`` or another error kind; ``unavailable`` when the error
+    # could not be read.
+    kind: str
+    # The structured HTTP status, 100 to 599, or None.
+    http_status: int | None
+    message: str
+
+
+_PROVIDER_ERROR_UNAVAILABLE = _ProviderErrorSnapshot(
+    kind="unavailable",
+    http_status=None,
+    message="",
+)
+
+
+def _provider_error_snapshot(result: object) -> _ProviderErrorSnapshot | None:
+    """Copy a returned result's typed error; None when it carries none.
+
+    A failing accessor or a malformed field gives kind ``unavailable``, which
+    is never re-asked.
+    """
+
+    try:
+        error = getattr(result, "error", None)
+        if error is None:
+            return None
+        kind = getattr(error, "kind", None)
+        http_status = getattr(error, "http_status", None)
+        message = getattr(error, "message", "")
+    except Exception:  # noqa: BLE001 - an unreadable error is never re-asked
+        return _PROVIDER_ERROR_UNAVAILABLE
+    if not isinstance(kind, str) or not isinstance(message, str):
+        return _PROVIDER_ERROR_UNAVAILABLE
+    if http_status is not None and (
+        isinstance(http_status, bool)
+        or not isinstance(http_status, int)
+        or not 100 <= http_status <= 599
+    ):
+        return _PROVIDER_ERROR_UNAVAILABLE
+    return _ProviderErrorSnapshot(
+        kind=kind,
+        http_status=http_status,
+        message=message,
+    )
+
+
+def _breach_transport_reask_cause(
+    impl: Implementation,
+    provider_error: _ProviderErrorSnapshot | None,
+    *,
+    disposition: ImplementerCompletionDisposition,
+) -> str | None:
+    """Return why a failed mutating call may get the one re-ask, or None.
+
+    Re-askable: a call typed ``hard_fail_transport`` whose returned error is
+    a transport error that names no refusal of the account. In words: a 5xx
+    is re-asked once, also a 503 whose detail says that authorization is
+    unavailable (a server status, not a 401 or 403); so is a transport
+    failure with no status. Terminal (never re-asked): an ``unauthorized``
+    error code; a 401 or 403, structured or in a status form of the failure
+    text; a message that begins with the name of a terminal exception class
+    of the backends (sign-in and permission errors among them); the sign-in
+    messages of the session backends and an API error whose category was not
+    confirmed; a content-policy rejection; cancellation and interruption; an
+    indeterminate tool mutation; budget and turn limits; a forbidden
+    delegation; a terminal ``BLOCKED`` or incomplete completion report; a
+    missing or unreadable error.
+    """
+
+    if impl.classification != TRANSPORT_FAILURE_CLASSIFICATION:
+        return None
+    if not is_transport_failure_implementation(impl):
+        return None
+    if impl.stop_reason in _BREACH_TRANSPORT_REASK_EXCLUDED_STOP_REASONS:
+        return None
+    if is_terminal_implementer_disposition(disposition):
+        return None
+    if provider_error is None or provider_error.kind != "transport":
+        return None
+    if (
+        provider_error.http_status
+        in _BREACH_TRANSPORT_REASK_EXCLUDED_HTTP_STATUSES
+    ):
+        return None
+    message = provider_error.message
+    if _BREACH_TRANSPORT_REASK_EXCLUDED_STATUS_TEXT_RE.search(message):
+        return None
+    if any(
+        message.startswith(f"{name}:") for name in TERMINAL_EXCEPTION_NAMES
+    ):
+        return None
+    folded = message.casefold()
+    if any(marker in folded for marker in _BREACH_TRANSPORT_REASK_EXCLUDED_TEXT):
+        return None
+    if provider_error.http_status is not None:
+        return f"http_status:{provider_error.http_status}"
+    match = _BREACH_TRANSPORT_REASK_MESSAGE_STATUS_RE.search(message)
+    if match is not None:
+        return f"message_status:{match.group(1)}"
+    return "no_status"
 
 
 def _is_closed_budget_terminal_implementation(
@@ -8617,6 +8770,10 @@ class _RoundState:
     # such a round is not a transport failure. ``None`` otherwise, and then
     # not rendered.
     round_cause: Literal["output_limit"] | None = None
+    # The attack phase's one transport re-ask, when this round took it
+    # (``crucible.breach.transport-reask.v1``). None otherwise, and then not
+    # rendered.
+    transport_reask: dict[str, object] | None = None
 
 
 def _round_state_summary(state: _RoundState) -> dict[str, object]:
@@ -8667,6 +8824,8 @@ def _round_state_summary(state: _RoundState) -> dict[str, object]:
         "sdk_transport_failure": state.sdk_transport_failure,
         "skip_reason": state.skip_reason,
     }
+    if state.transport_reask is not None:
+        summary["transport_reask"] = dict(state.transport_reask)
     if state.defender_block_reason is not None:
         summary["defender_block_reason"] = dict(state.defender_block_reason)
     if state.round_cause is not None:
@@ -11621,6 +11780,153 @@ def _main(
             )
             return True
 
+        def _transport_reask_admission(
+            *,
+            impl: Implementation,
+            disposition: ImplementerCompletionDisposition,
+            checkpoint: MutationTransaction,
+            provider_errors: Sequence[_ProviderErrorSnapshot | None],
+            round_state: _RoundState,
+            scope_rejected: bool = False,
+            call_accounting_debt: bool = False,
+        ) -> str | None:
+            """Return the cause when a failed call may get the one re-ask.
+
+            Once per attack phase; only for a re-askable transport failure
+            (``_breach_transport_reask_cause``) whose usage is complete, in a
+            run with no accounting debt, whose local writes were shown
+            restored to the call's own baseline, and when the remaining
+            budget and the ledger's dispatch preview each cover at least the
+            failed call's booked cost.
+            """
+
+            if transport_reasks:
+                return None
+            cause = _breach_transport_reask_cause(
+                impl,
+                provider_errors[-1] if provider_errors else None,
+                disposition=disposition,
+            )
+            if cause is None:
+                return None
+            if (
+                impl.accounting_debt
+                or round_state.accounting_debt
+                or call_accounting_debt
+                or accounting_blocks_paid_work(costs)
+            ):
+                return None
+            if (
+                impl.scope_escapes
+                or scope_rejected
+                or checkpoint.state not in {"rolled_back", "committed"}
+            ):
+                return None
+            floor_usd = impl.cost_usd
+            if not math.isfinite(floor_usd) or floor_usd < 0.0:
+                return None
+            remaining_usd = costs.remaining()
+            if remaining_usd is not None and (
+                remaining_usd <= 0.0 or remaining_usd < floor_usd
+            ):
+                return None
+            if args.budget_usd is not None and (
+                spent_usd >= args.budget_usd
+                or costs.budget_cost_usd >= args.budget_usd
+            ):
+                return None
+            if development_budget_ledger is not None:
+                # Both attack-phase mutating roles dispatch on this route.
+                capacity_usd = development_budget_ledger.role_dispatch_capacity(
+                    "breach_defender",
+                    requested_cost_usd=remaining_usd,
+                )
+                if capacity_usd <= 0.0 or capacity_usd < floor_usd:
+                    return None
+            return cause
+
+        def _begin_transport_reask(
+            *,
+            role: str,
+            cause: str,
+            failed_impl: Implementation,
+            failed_ref: ContentHash,
+            failed_slice_id: str,
+            restored_paths: Sequence[str],
+            round_state: _RoundState,
+            round_number: int,
+        ) -> dict[str, object]:
+            """Record the re-ask on the round and the phase before it runs."""
+
+            record: dict[str, object] = {
+                "schema_version": _BREACH_TRANSPORT_REASK_SCHEMA,
+                "round": round_number,
+                "role": role,
+                "reask_count": 1,
+                "failed_slice_id": failed_slice_id,
+                "failed_implementation_ref": str(failed_ref),
+                "failed_classification": failed_impl.classification,
+                "failed_cost_usd": failed_impl.cost_usd,
+                "cause": cause,
+                "restored_paths": list(restored_paths),
+                "reask_classification": None,
+                "reask_transport_failed": None,
+                "reask_completed": None,
+            }
+            round_state.transport_reask = record
+            transport_reasks.append(record)
+            handle.write_event({
+                "round": round_number,
+                "status": "transport_reask",
+                "role": role,
+                "cause": cause,
+                "failed_implementation_ref": str(failed_ref),
+            })
+            logger.warning(
+                "breach round %d: %s ended on a re-askable transport "
+                "failure (%s); asking it once more",
+                round_number,
+                role,
+                cause,
+            )
+            return record
+
+        def _settle_transport_reask(
+            record: dict[str, object],
+            *,
+            reask_impl: Implementation,
+            reask_disposition: ImplementerCompletionDisposition,
+            round_number: int,
+        ) -> None:
+            """Record how the re-ask ended; read by people, not for control."""
+
+            transport_failed = is_transport_failure_implementation(reask_impl)
+            completed = (
+                reask_impl.classification
+                not in _BREACH_INCOMPLETE_TERMINAL_CLASSES
+                and reask_disposition == IMPLEMENTER_COMPLETION_CLEAR
+            )
+            record["reask_classification"] = reask_impl.classification
+            record["reask_transport_failed"] = transport_failed
+            record["reask_completed"] = completed
+            handle.write_event({
+                "round": round_number,
+                "status": "transport_reask_result",
+                "role": record["role"],
+                "classification": reask_impl.classification,
+                "reask_transport_failed": transport_failed,
+                "reask_completed": completed,
+            })
+            logger.warning(
+                "breach round %d: %s re-ask ended classification=%s "
+                "(transport_failed=%s, completed=%s)",
+                round_number,
+                record["role"],
+                reask_impl.classification,
+                transport_failed,
+                completed,
+            )
+
         def _ask_defender_block_reason(
             *,
             round_state: _RoundState,
@@ -12316,6 +12622,9 @@ def _main(
             role: str,
             max_turns: int,
             budget_usd: float | None,
+            provider_error_out: (
+                list[_ProviderErrorSnapshot | None] | None
+            ) = None,
         ) -> Implementation:
             """Run one paid Breach mutation with exact TMI precedence."""
 
@@ -12647,6 +12956,8 @@ def _main(
                             role=role,
                             secondary_error=secondary_error,
                         )
+            if provider_error_out is not None:
+                provider_error_out.append(observed_backend.last_result_error)
             return candidate
 
         def _enforce_defender_constraints(
@@ -12732,6 +13043,8 @@ def _main(
 
         persistence: dict[str, int] = {}
         rounds: list[_RoundState] = []
+        # The attack phase's transport re-asks; at most one per phase.
+        transport_reasks: list[dict[str, object]] = []
         spent_usd = 0.0
         final_status = "incomplete"
         final_finding: Finding | None = None
@@ -13467,13 +13780,19 @@ def _main(
                 finding.id for finding in state.admitted_findings
             ]
 
-            def _run_test_author(
+            def _run_test_author_once(
                 author_directive: ImplementationDirective,
                 *,
                 round_state: _RoundState = state,
                 round_number: int = r,
                 turn_limit: int | None = None,
-            ) -> Implementation:
+                provider_errors: (
+                    list[_ProviderErrorSnapshot | None] | None
+                ) = None,
+            ) -> tuple[
+                Implementation, MutationTransaction, tuple[str, ...],
+                ContentHash,
+            ]:
                 """Run one journaled, test-file-only author attempt."""
 
                 nonlocal spec, spent_usd
@@ -13503,6 +13822,7 @@ def _main(
                         args.max_turns if turn_limit is None else turn_limit
                     ),
                     budget_usd=costs.remaining(),
+                    provider_error_out=provider_errors,
                 )
                 _quiesce_provider_generation()
                 author_impl = _validate_mutating_role_or_finalize(
@@ -13527,7 +13847,7 @@ def _main(
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
                     server_error_admission=costs.server_error_admission,
                 )
-                _finalize_role_checkpoint(
+                restored_paths = _finalize_role_checkpoint(
                     author_checkpoint,
                     author_impl,
                     role="breach_test_author",
@@ -13553,14 +13873,80 @@ def _main(
                     usage=author_impl,
                     backend=active_defender_backend,
                 )
-                _persist_owned_implementation(author_impl)
+                impl_ref = _persist_owned_implementation(author_impl)
                 if author_escapes:
                     logger.warning(
                         "breach round %d: restored test-author scope escapes "
                         "to the exact pre-role baseline: %s",
                         round_number, author_escapes,
                     )
-                return author_impl
+                return author_impl, author_checkpoint, restored_paths, impl_ref
+
+            def _run_test_author(
+                author_directive: ImplementationDirective,
+                *,
+                round_state: _RoundState = state,
+                round_number: int = r,
+                turn_limit: int | None = None,
+            ) -> Implementation:
+                """Run one author attempt, re-asked once on transport.
+
+                A call that ended on a re-askable transport failure
+                (``_transport_reask_admission``) is asked once more, with
+                the same directive and turn limit, from the workspace its
+                checkpoint restored. The round's transport flag, saved
+                before the failed call, is restored only when the re-ask
+                did not fail on transport.
+                """
+
+                transport_before_call = round_state.sdk_transport_failure
+                provider_errors: list[_ProviderErrorSnapshot | None] = []
+                (
+                    author_impl, author_checkpoint, restored_paths, impl_ref,
+                ) = _run_test_author_once(
+                    author_directive,
+                    round_state=round_state,
+                    round_number=round_number,
+                    turn_limit=turn_limit,
+                    provider_errors=provider_errors,
+                )
+                cause = _transport_reask_admission(
+                    impl=author_impl,
+                    disposition=round_state.test_author_terminal_disposition,
+                    checkpoint=author_checkpoint,
+                    provider_errors=provider_errors,
+                    round_state=round_state,
+                )
+                if cause is None:
+                    return author_impl
+                record = _begin_transport_reask(
+                    role="breach_test_author",
+                    cause=cause,
+                    failed_impl=author_impl,
+                    failed_ref=impl_ref,
+                    failed_slice_id=author_directive.slice_id,
+                    restored_paths=restored_paths,
+                    round_state=round_state,
+                    round_number=round_number,
+                )
+                reask_impl, _, _, _ = _run_test_author_once(
+                    author_directive,
+                    round_state=round_state,
+                    round_number=round_number,
+                    turn_limit=turn_limit,
+                    provider_errors=[],
+                )
+                _settle_transport_reask(
+                    record,
+                    reask_impl=reask_impl,
+                    reask_disposition=(
+                        round_state.test_author_terminal_disposition
+                    ),
+                    round_number=round_number,
+                )
+                if not is_transport_failure_implementation(reask_impl):
+                    round_state.sdk_transport_failure = transport_before_call
+                return reask_impl
 
             def _test_author_terminal_status(
                 author_impl: Implementation,
@@ -16142,6 +16528,13 @@ def _main(
                 ],
                 "count": len(admitted_not_observed),
             })
+        # Written only when the phase took its one transport re-ask; a phase
+        # without one has none of these keys.
+        if transport_reasks:
+            summary["transport_reask_count"] = len(transport_reasks)
+            summary["transport_reasks"] = [
+                dict(record) for record in transport_reasks
+            ]
         handle.write_summary(summary)
         handle.finalize_elapsed(_build_runresult(final_status, spent_usd, rounds))
         logger.info(

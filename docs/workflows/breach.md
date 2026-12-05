@@ -240,6 +240,60 @@ Breaker reply cut again after its re-ask skips the round as
 `inconclusive_breaker` (exit `3`, lifecycle `abandoned`), not
 `inconclusive_transport_failed`.
 
+### Transport re-ask of the Test Author
+
+A Test Author call (the round's first call, a missing-file completion or a
+repair) that ends on a transport failure is asked once more, once per attack
+phase, with the same directive and turn limit, on a fresh provider session,
+inside the same round: the Breaker is not asked again and the round's
+admitted attacks (attacks owed by an earlier tier included) and their rulings
+stay as they are. The round's `test_author_attempts` counts the re-ask as one
+more attempt. The rule, in words: a
+5xx is re-asked once, also a 503 whose detail says that authorization is
+unavailable (a server status, not a refusal); so is a transport failure with
+no status. Never re-asked: an `unauthorized` error code; a 401 or 403,
+structured or in a status form of the failure text (`unexpected status`,
+`http_status=`, `status`, `error code:`); a message that begins with the name
+of a terminal exception class of the backends; the session backends' sign-in
+messages and an API error whose category was not confirmed; a content-policy
+rejection; cancellation and interruption; an indeterminate tool mutation;
+budget and turn limits; a forbidden delegation; a terminal `BLOCKED` or
+incomplete completion report; a missing or unreadable error. The backends
+are unchanged: they do not retry such a failure themselves, and no booking is
+added.
+
+The re-ask is made only when the failed call's usage is complete and the run
+has no accounting debt (otherwise the phase ends `incomplete_accounting` as
+before); when the call wrote no file outside its scope and its local writes
+were restored to the call's own baseline by its checkpoint (for the round's
+first call that baseline is the round's start; for a completion or repair it
+keeps the tests written before it); and when the remaining budget is
+unlimited or at least the failed call's booked cost, and, under a
+development budget ledger, the ledger's dispatch preview for the route is
+positive and at least that cost. Otherwise the phase ends exactly as before.
+Both calls are booked by the existing rules. The round's transport flag,
+saved before the failed call, is restored only when the re-ask did not fail
+on transport; a second transport failure ends the round `incomplete` and the
+breach `inconclusive_transport_failed`, as before.
+
+The round records the re-ask as `transport_reask`
+(`crucible.breach.transport-reask.v1`: `round`, `role`, `reask_count`,
+`failed_slice_id`, `failed_implementation_ref` (the failed call's persisted
+record, also listed in `implementation_refs`), `failed_classification`,
+`failed_cost_usd`, `cause` (`http_status:NNN`, `message_status:NNN` or
+`no_status`), `restored_paths`, then `reask_classification`,
+`reask_transport_failed` and `reask_completed`). `reask_completed` is true
+only when the re-ask ended in no incomplete terminal class with a clear
+completion report: only such a result is "rescued by one re-ask". The summary
+adds `transport_reask_count` and `transport_reasks`; the events add
+`transport_reask` before the call and `transport_reask_result` after it. A
+phase without a re-ask writes none of these keys or events. The summaries of
+`concurrent_spec_change` and of a workspace mismatch at the end, which carry
+no `rounds`, carry no re-ask keys either; the re-ask then shows in the events
+only. Tier copies the rounds into `phase_3_breach.rounds`, and the DeepSWE
+task summary and lifecycle row carry the re-asks (see
+[deepswe](deepswe.md)).
+
 ## Exit codes
 
 | Code | Meaning |
