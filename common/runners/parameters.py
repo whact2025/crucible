@@ -25,6 +25,8 @@ PLAN_BUILD_SETTINGS_SCHEMA = "crucible.plan-build-settings.v1"
 WORKFLOW_CONTROL_KEYS = frozenset({
     "breach_attack_ids",
     "breach_observations",
+    "breach_rust_absence_probe",
+    "breach_rust_held_out_suite",
     "breach_rust_isolate_discovery",
     "breach_rust_packages",
     "breach_rust_targets",

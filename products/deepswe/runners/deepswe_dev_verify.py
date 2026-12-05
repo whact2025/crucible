@@ -1215,7 +1215,19 @@ def _rust_breach_command(parameters: dict[str, Any]) -> str:
         if features else ""
     )
     raw_test_args = _string_list("cargo_test_args")
-    if parameters.get("breach_observations"):
+    # A pre-fix play of a file whose every attack was held out observes the
+    # suite alone; it keeps the observed plays' single-thread command.
+    held_out_suite = "breach_rust_held_out_suite" in parameters
+    if held_out_suite and (
+        parameters["breach_rust_held_out_suite"] is not True
+        or parameters.get("breach_observations")
+        or packages is not None
+    ):
+        raise ValueError(
+            "Rust runner parameter 'breach_rust_held_out_suite' must be true "
+            "and excludes breach observations and several packages"
+        )
+    if parameters.get("breach_observations") or held_out_suite:
         forbidden = {"--nocapture", "--show-output"}.intersection(
             str(argument) for argument in raw_test_args
         )
@@ -2775,6 +2787,7 @@ def _rust_exact_observations(
     *,
     deadline: _RunnerDeadline | None = None,
     compile_failures: list[str] | None = None,
+    absence_diagnostics: list[dict[str, object]] | None = None,
 ) -> list[dict[str, str]]:
     """Observe each attack exactly in one package, or per generated target.
 
@@ -2782,12 +2795,29 @@ def _rust_exact_observations(
     listing that failed only on the generated file ``breach_test_file``
     becomes one ``runner_error`` record per attack, and its compiler output
     is appended to ``compile_failures``; every other failed listing fails
-    the observation.
+    the observation. With ``breach_rust_absence_probe`` that failure also
+    compiles the package once more with the compiler's JSON messages and
+    appends their bounded record to ``absence_diagnostics``; the records
+    returned are the same.
     """
 
+    from crucible.common.runners.absent_code import (
+        ABSENCE_PROBE_PARAMETER,
+        parse_cargo_json_diagnostics,
+    )
     from crucible.common.runners.lang.rust import _parse_libtest_observations
     from crucible.common.runners.observations import canonical_attack_test_ids
 
+    probe = parameters.get(ABSENCE_PROBE_PARAMETER)
+    if ABSENCE_PROBE_PARAMETER in parameters and (
+        probe is not True
+        or parameters.get("breach_rust_isolate_discovery") is not True
+        or parameters.get("breach_rust_targets") is not None
+    ):
+        raise ValueError(
+            "breach_rust_absence_probe requires one-package "
+            "breach_rust_isolate_discovery and must be true"
+        )
     if parameters.get("breach_rust_targets") is not None:
         return _rust_exact_observations_by_target(
             container_id, parameters, deadline=deadline,
@@ -2842,6 +2872,15 @@ def _rust_exact_observations(
         # is carried once, by the first record.
         if compile_failures is not None:
             compile_failures.append(listed)
+        if probe is True and absence_diagnostics is not None:
+            probe_rc, probe_stdout, _probe_stderr = _run_started_docker_exec(
+                container_id,
+                f"cd /app && {prefix} --no-run --message-format=json",
+                deadline=deadline,
+            )
+            absence_diagnostics.append(parse_cargo_json_diagnostics(
+                probe_stdout, probe_rc, test_file=str(attack_file),
+            ))
         excerpt = _errors_first_output(listed, _RUST_ATTACK_COMPILE_EXCERPT)
         first = identities[0][1]
         return [
@@ -5626,6 +5665,7 @@ def _emit_kpi(
     failing_test_ids: tuple[str, ...] = (),
     go_added_test_floor: dict[str, object] | None = None,
     go_test_file_dependencies: dict[str, object] | None = None,
+    breach_rust_absence_diagnostics: dict[str, object] | None = None,
 ) -> None:
     payload = {
         "values": values,
@@ -5655,6 +5695,10 @@ def _emit_kpi(
         payload[GO_ADDED_TEST_FLOOR_KEY] = go_added_test_floor
     if go_test_file_dependencies is not None:
         payload[GO_TEST_FILE_DEPS_KEY] = go_test_file_dependencies
+    if breach_rust_absence_diagnostics is not None:
+        from crucible.common.runners.absent_code import ABSENCE_DIAGNOSTICS_KEY
+
+        payload[ABSENCE_DIAGNOSTICS_KEY] = breach_rust_absence_diagnostics
     json.dump(payload, stdout)
     stdout.write("\n")
 
@@ -6512,6 +6556,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
     # records, not an observation failure; its gate output is still kept
     # compiler errors first for the repair turn.
     rust_compile_failures: list[str] = []
+    rust_absence_diagnostics: list[dict[str, object]] = []
     if breach_observations:
         from crucible.common.runners.observations import filter_test_observations
 
@@ -6524,6 +6569,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                 raw_observations = _rust_exact_observations(
                     str(container_id), parameters, deadline=deadline,
                     compile_failures=rust_compile_failures,
+                    absence_diagnostics=rust_absence_diagnostics,
                 )
             elif language == "go" and variant_builds:
                 raw_observations = _go_exact_observations(
@@ -6707,6 +6753,10 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         ),
         go_added_test_floor=floor_record,
         go_test_file_dependencies=deps_record,
+        breach_rust_absence_diagnostics=(
+            rust_absence_diagnostics[0]
+            if len(rust_absence_diagnostics) == 1 else None
+        ),
     )
 
     return effective_rc

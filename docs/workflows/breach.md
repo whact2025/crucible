@@ -154,6 +154,72 @@ The Test Author's prompt still says such a finding remains in scope as
 inconclusive evidence; that remains true up to the Judge, which sees the
 marked row, and the prompt text is unchanged.
 
+### Attack on code the tier has not built
+
+One lane only: one generated Rust file under the DeepSWE dev-verify runner in
+a task container (the lane whose pre-fix listing already turns a file that
+alone did not compile into repairable records). Host Rust, Rust over several
+packages, Go, JavaScript, TypeScript, lib0 and Python keep today's path; in
+Python a missing name is already a runtime failure. In this lane the Test
+Author's directive adds an absence form: an attack that needs a public item
+its bound requirement names and the repository lacks is written as an
+executable `#[test] fn <test_id>()` whose `use` of the item sits inside the
+body, with one line `// CRUCIBLE-ABSENT: <name>, <name>` at column 0 directly
+above its `#[test]` (at most 16 names; exactly one `#[test]` attribute, no
+`#[ignore]`). A marker above an earlier round's or tier's `#[test] fn` is
+ignored; any other malformed or stray marker refuses the form for the file.
+
+Code, never a model, decides the absence. When the file holds such a node the
+pre-fix play also asks the runner (key `breach_rust_absence_probe`, refused
+from every Spec, metadata and runner layer like the other workflow-owned Rust
+keys) to compile the package once more with `--message-format=json` after the
+listing failed only on that file, and to return the bounded error record
+(`crucible.breach.rust-absence-diagnostics.v1`). The node is proven only when
+the record is complete; every error is an unresolved-name error (`E0412`,
+`E0422`, `E0425`, `E0432`, `E0433`, `E0599`) in that file, inside exactly one
+node, naming only listed names, with no compiler note that an existing item is
+similar, private, unimported or configured out; every listed name is reported;
+no `.rs` file of the repository (outside `target`, `.git` and the generated
+file) contains the name, comments included (over 20,000 files or 128 MiB the
+proof is refused); and the attack's bound requirement text, from its one
+admitted authority record, names every listed name. Text the Breaker wrote
+never counts. Any doubt refuses (event `absent_code_refused` with a closed
+reason code; the repair turn sees `absence_form_refused`), and the rows keep
+today's path: one repair turn, then `test_author_repair_exhausted`.
+
+A proven node is held out: the generated file without it is written, the
+pre-fix gate plays again (`<pre-fix slice>_absent_held_out`) for the other
+attacks and the suite (with no other attack, a plain suite play under the key
+`breach_rust_held_out_suite`, which keeps the single-thread command), and the
+frozen bytes are written back and checked by sha256, also after an abort; a
+failed write or check ends `incomplete` with skip reason
+`absence_frozen_bytes_changed`. That second play is the round's pre-fix
+outcome. The attack's pre-fix row is `failed` with evidence source
+`absence_probe` and a `crucible.breach.absent-code.v1` record (names, node and
+file sha256, the two plays, the counted errors, bound requirements); it is
+never exempt and never an authoring blocker. The Defender model is dispatched
+as for any failed row, its directive names the attack, file and names, and the
+same sha256 is checked before every post-fix play of the round. The post-fix
+play runs every admitted attack on those bytes under the unchanged gate and
+Judge rubric: a test that still does not compile is a build-break recovery
+then `incomplete`; one that compiles and fails is a no-progress recovery and a
+forced `revise`. A blocked Defender with nothing changed reaches the reason
+call and the deferral above through the same failed row. A sibling that needs
+the repair turn drops the proof; the next play probes again, before any
+Defender call.
+
+In the same lane a `SAFETY:` skip whose node mentions, only in its comments or
+literals, a compound identifier that no code token of the file uses, that the
+bound requirement text names and that no repository source contains is not a
+SAFETY case: the row goes to the repair turn with `safety_form_refused`
+(event `safety_form_refused`); kept, it ends `test_author_repair_exhausted`.
+A row that cannot be checked keeps the SAFETY path (event
+`safety_refusal_skipped`). A SAFETY node that names no such identifier keeps
+the path above. The round and the summary add `absent_code_attacks` (and
+`absent_code_count`) only when a node was proven. A compile probe that hits
+the gate's deadline ends the play as an unavailable gate. The DeepSWE recipe
+binds the module (`absent_code_protocol`).
+
 A mutation journal encloses repair. Failure restores the workspace only after
 writer settlement is proven; unresolved cleanup remains an exact blocking
 terminal. The workflow owns attack authoring and execution through language-aware
