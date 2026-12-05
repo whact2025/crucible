@@ -5602,6 +5602,10 @@ def _deepswe_checkpoint_fingerprint(
                 name: file_digest(common_runner_root / name)
                 for name in ("pytest_observer.py", "observations.py")
             },
+            # The code that decides an attack's named items are absent.
+            "absent_code_protocol": file_digest(
+                common_runner_root / "absent_code.py"
+            ),
             # The project-suite command and its shared failure budget affect
             # both repair feedback and clean-base comparison.  They are
             # intentionally separate from the exact one-node observation

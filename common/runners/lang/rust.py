@@ -70,6 +70,8 @@ from crucible.common.runners.parameters import (
 
 
 _BREACH_SEVERAL_PACKAGE_KEYS = frozenset({
+    "breach_rust_absence_probe",
+    "breach_rust_held_out_suite",
     "breach_rust_isolate_discovery",
     "breach_rust_packages",
     "breach_rust_targets",
