@@ -94,6 +94,7 @@ from assay.canonical import hash_record
 from assay.corpus.store import Corpus
 from assay.corpus.runs import RunResult
 from assay.primitives.implement import capture_workspace_delta, implement
+from assay.primitives.plan import _root_requirement_sources
 from assay.primitives.review import MAX_CHUNK_RESPONSE_RETRY_BUDGET
 from assay.types.dag import ImplementationDirective, MutationRegion, ReadOnlySourceReference
 
@@ -1823,7 +1824,9 @@ def _apply_requirement_completion_ownership(
     when the same string occurs in a strict dependency descendant.  Reachable
     branches are considered independently: sibling tiers never defer one
     another, while a shared ancestor may defer to the terminal owner on each
-    descendant branch.
+    descendant branch.  A current clause that is a contained fragment of a
+    strict descendant's clause (``_contained_requirement_fragments``) is
+    deferred the same way, after the exact clauses.
     """
 
     dag = getattr(spec, "tier_dag", None)
@@ -1899,10 +1902,129 @@ def _apply_requirement_completion_ownership(
                 downstream_owners=downstream_owners,
                 completion_owners=completion_owners,
             ))
+    fragments = _contained_requirement_fragments(
+        authority,
+        spec,
+        owners_by_ref,
+        frozenset(seen),
+    )
+    for slice_authority in authority.slices:
+        for requirement_ref in slice_authority.requirement_refs:
+            key = (slice_authority.slice_id, requirement_ref)
+            fragment_owners = fragments.get(key, ())
+            if key in seen or not fragment_owners:
+                continue
+            seen.add(key)
+            deferred.append(BreachDeferredRequirement(
+                requirement_ref=requirement_ref,
+                source_slice_id=slice_authority.slice_id,
+                downstream_owners=fragment_owners,
+                completion_owners=tuple(
+                    owner
+                    for owner in fragment_owners
+                    if not any(
+                        candidate.tier_id in descendants(owner.tier_id)
+                        for candidate in fragment_owners
+                    )
+                ),
+            ))
     return dataclasses.replace(
         authority,
         deferred_requirements=tuple(deferred),
     )
+
+
+def _contained_requirement_fragments(
+    authority: BreachAuthority,
+    spec,
+    owners_by_ref: Mapping[str, list[BreachRequirementOwner]],
+    exact_deferred: frozenset[tuple[str, str]],
+) -> dict[tuple[str, str], tuple[BreachRequirementOwner, ...]]:
+    """Return current clauses that are contained fragments of later clauses.
+
+    ``owners_by_ref`` holds only the clauses of strict dependency descendants
+    of the authority tier, so siblings, ancestors and merely later tiers never
+    take part.  A current clause ``r`` qualifies when it is a strict
+    contiguous substring of such a clause ``R``, each occurs exactly once in
+    the whitespace-normalised root sources (the library's matching form), and
+    the occurrence of ``r`` lies inside the occurrence of ``R``.  One
+    direction only: a current clause that contains a later clause is never a
+    fragment.  A fragment inside a clause that stays active on the same slice
+    is kept active, so the generated-prose mask never cuts an active clause.
+    """
+
+    candidates: dict[tuple[str, str], list[str]] = {}
+    for slice_authority in authority.slices:
+        for requirement_ref in slice_authority.requirement_refs:
+            key = (slice_authority.slice_id, requirement_ref)
+            if key in exact_deferred or key in candidates:
+                continue
+            containers = [
+                later_ref
+                for later_ref in owners_by_ref
+                if later_ref != requirement_ref and requirement_ref in later_ref
+            ]
+            if containers:
+                candidates[key] = containers
+    if not candidates:
+        return {}
+
+    sources = _root_requirement_sources(spec)
+
+    def single_occurrence(requirement_ref: str) -> tuple[str, int, int] | None:
+        needle = " ".join(requirement_ref.split())
+        if not needle:
+            return None
+        found: list[tuple[str, int, int]] = []
+        for label, text in sources:
+            start = text.find(needle)
+            while start != -1:
+                found.append((label, start, start + len(needle)))
+                if len(found) > 1:
+                    return None
+                start = text.find(needle, start + 1)
+        return found[0] if found else None
+
+    fragments: dict[tuple[str, str], list[BreachRequirementOwner]] = {}
+    for key, containers in candidates.items():
+        inner = single_occurrence(key[1])
+        if inner is None:
+            continue
+        owners: list[BreachRequirementOwner] = []
+        for later_ref in containers:
+            outer = single_occurrence(later_ref)
+            if (
+                outer is None
+                or outer[0] != inner[0]
+                or not outer[1] <= inner[1] <= inner[2] <= outer[2]
+            ):
+                continue
+            for owner in owners_by_ref[later_ref]:
+                if owner not in owners:
+                    owners.append(owner)
+        if owners:
+            fragments[key] = owners
+
+    refs_by_slice: dict[str, list[str]] = {}
+    for slice_authority in authority.slices:
+        refs_by_slice.setdefault(slice_authority.slice_id, []).extend(
+            slice_authority.requirement_refs
+        )
+    changed = True
+    while changed:
+        changed = False
+        for key in tuple(fragments):
+            slice_id, requirement_ref = key
+            if any(
+                active_ref != requirement_ref
+                and requirement_ref in active_ref
+                and (slice_id, active_ref) not in exact_deferred
+                and (slice_id, active_ref) not in fragments
+                for active_ref in refs_by_slice[slice_id]
+            ):
+                del fragments[key]
+                changed = True
+    return {key: tuple(owners) for key, owners in fragments.items()}
 
 
 def _implementation_scope(
