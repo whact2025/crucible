@@ -294,7 +294,7 @@ tier failed and the walk was not stopped; a tier the adversarial phase skipped
 does not fail), `inconclusive_tier_failure`, `retryable_tier_failure`,
 `cancelled`, `budget_exhausted`, `budget_accounting_incomplete`,
 `partial_stopped` and `partial_failed`, and `other_or_unknown` for any other
-status or none: `checkpoint_failed`, the outcome's own `cost_incomplete`,
+status or none: `checkpoint_failed`, `pending_attack_unobserved`, the outcome's own `cost_incomplete`,
 `contract_error` and `process_lost`, and `unknown` for a missing status
 (`recorded_statuses` names them). The rows sum to `tasks_graded`. Each row
 gives `resolved` and `unresolved`, `tiers_executed` against `tiers_planned`
@@ -312,7 +312,9 @@ Go tier whose attack file falls in an excluded package is recorded as
 `breach_inconclusive` with `not_started/go_excluded_package`, not as judged.
 A task summary whose Architect run summary was read carries these tiers as
 `architect_tiers`, beside `architect_tier_count`; other task summaries have
-neither key. A task reused from a checkpoint is recounted from its lifecycle
+neither key. When the Architect run deferred a failed attack to a later tier, the task
+summary and its lifecycle row also carry `attack_deferrals_count` and
+`attack_deferrals_unobserved` (both or neither); other rows are unchanged. A task reused from a checkpoint is recounted from its lifecycle
 record, which carries its detail status and tiers executed but neither its
 planned tiers nor its tier records. It keeps its row and counts under
 `tasks_without_tier_counts`, so its tiers executed are not in

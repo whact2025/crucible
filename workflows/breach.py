@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import ast
 import dataclasses
+import functools
 import hashlib
 import json
 import logging
@@ -75,6 +76,7 @@ from typing import (
 )
 
 from assay import (
+    AttackSpec,
     ContentHash,
     Evidence,
     ExecutionCompleteness,
@@ -126,7 +128,7 @@ from crucible.tools.profiles import build_breach_defender_profile
 from crucible.rubrics import contract as rubric_contract
 from crucible.rubrics import load as load_rubric
 
-from . import _build_verify, _outcome
+from . import _attack_deferral, _build_verify, _outcome
 from ._args import (
     add_backend_config_arg, add_backend_limit_args, add_budget_arg,
     add_max_turns_arg, add_spec_arg, nonnegative_int_arg, positive_int_arg,
@@ -1537,6 +1539,11 @@ class BreachAuthority:
         "canonical_tier"
     )
     deferred_requirements: tuple[BreachDeferredRequirement, ...] = ()
+    # Attacks an earlier tier's breach admitted, saw fail before the fix, and
+    # owes to this tier (validated deferral records, status ``pending``).
+    # Present in the packet only when non-empty, so every other packet keeps
+    # its bytes and digest.
+    owed_attacks: tuple[dict[str, object], ...] = ()
 
     def payload(self) -> dict[str, object]:
         return json.loads(self.encoded)
@@ -1899,6 +1906,8 @@ def _parse_breach_authority_payload(
     }
     if schema_version == _BREACH_SELECTED_AUTHORITY_SCHEMA:
         expected_payload_fields.add("authority_kind")
+    if "owed_attacks" in payload and schema_version == _BREACH_AUTHORITY_SCHEMA:
+        expected_payload_fields.add("owed_attacks")
     if set(payload) != expected_payload_fields:
         raise ValueError("authority packet has unexpected or missing fields")
     authority_kind = payload.get("authority_kind", "canonical_tier")
@@ -2082,6 +2091,10 @@ def _parse_breach_authority_payload(
             raise ValueError(f"authority slices[{index}] directive is too large")
         seen_ids.add(slice_id)
         parsed.append(BreachAuthoritySlice(slice_id, dict(directive)))
+    owed_attacks = (
+        _parse_owed_attacks(payload["owed_attacks"], tier_id=tier_id)
+        if "owed_attacks" in payload else ()
+    )
     return BreachAuthority(
         digest=digest,
         tier_id=tier_id,
@@ -2089,7 +2102,245 @@ def _parse_breach_authority_payload(
         slices=tuple(parsed),
         encoded=encoded,
         authority_kind=authority_kind,
+        owed_attacks=owed_attacks,
     )
+
+
+def _parse_owed_attacks(
+    raw: object,
+    *,
+    tier_id: str,
+) -> tuple[dict[str, object], ...]:
+    """Validate the owed attacks of an authority packet, all or nothing."""
+
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("authority owed_attacks must be a non-empty list")
+    if len(raw) > _attack_deferral.MAX_OWED_PER_TIER:
+        raise ValueError("authority owes too many attacks to one tier")
+    records = tuple(_attack_deferral.validate_record(item) for item in raw)
+    attack_ids = [str(record["attack_id"]) for record in records]
+    if len(attack_ids) != len(set(attack_ids)):
+        raise ValueError("authority owes one attack id twice")
+    for record in records:
+        if record["destination_tier_id"] != tier_id:
+            raise ValueError("authority owed attack names another tier")
+        if record["status"] != "pending":
+            raise ValueError("authority owed attack is not pending")
+    return records
+
+
+def _validate_owed_attacks(authority: BreachAuthority, spec) -> None:
+    """Recompute each owed attack's destination against the current plan."""
+
+    dag = getattr(spec, "tier_dag", None)
+    if dag is None or authority.authority_kind != "canonical_tier":
+        raise ValueError("owed attacks require a canonical TierDAG authority")
+    tiers = _attack_deferral.tier_paths_from_dag(dag.topo_order())
+    digest = str(hash_record(dag))
+    for record in authority.owed_attacks:
+        source = str(record["source_tier_id"])
+        if record["tier_dag_digest"] != digest:
+            raise ValueError("owed attack was deferred under another plan")
+        if authority.tier_id not in _attack_deferral.strict_descendants(
+            tiers, source,
+        ):
+            raise ValueError("owed attack source is not an ancestor tier")
+        if _attack_deferral.destination_from_named(
+            tiers, source, record["named_paths"],
+        ) != authority.tier_id:
+            raise ValueError("owed attack destination does not recompute")
+
+
+def _owed_finding(record: Mapping[str, object]) -> Finding:
+    """Rebuild the admitted Breaker finding an owed record carries."""
+
+    payload = record["finding"]
+    assert isinstance(payload, dict)
+    attack = payload["attack_spec"]
+    return Finding(
+        id=str(payload["id"]),
+        severity=payload["severity"],
+        category=str(payload["category"]),
+        evidence=tuple(
+            Evidence(
+                kind=item["kind"],
+                location=item["location"],
+                excerpt=item["excerpt"],
+                source_id=item["source_id"],
+            )
+            for item in payload["evidence"]
+        ),
+        suggested_action=payload["suggested_action"],
+        source="llm",
+        criterion_id=str(payload["criterion_id"]),
+        disposition="confirmed",
+        attack_spec=AttackSpec(
+            setup=attack["setup"],
+            stimulus=attack["stimulus"],
+            oracle=attack["oracle"],
+        ),
+    )
+
+
+def _deferral_finding_payload(finding: Finding) -> dict[str, object]:
+    assert finding.attack_spec is not None
+    return {
+        "id": finding.id,
+        "severity": finding.severity,
+        "category": finding.category,
+        "criterion_id": finding.criterion_id,
+        "suggested_action": finding.suggested_action,
+        "evidence": [
+            {
+                "kind": item.kind,
+                "location": item.location,
+                "excerpt": item.excerpt,
+                "source_id": item.source_id,
+            }
+            for item in finding.evidence
+        ],
+        "attack_spec": {
+            "setup": finding.attack_spec.setup,
+            "stimulus": finding.attack_spec.stimulus,
+            "oracle": finding.attack_spec.oracle,
+        },
+    }
+
+
+def _dispute_takes_judge_route(
+    block_reason: Mapping[str, object] | None,
+) -> bool:
+    """Whether a typed dispute of a blocked Defender goes to the Judge.
+
+    False until the dispute route exists: until then a blocked report defers
+    whatever reason it recorded. The change that adds the route makes this
+    True for a typed ``disputes_attack`` and runs that route in the same
+    terminal branch, before the deferral.
+    """
+
+    return False
+
+
+def _generated_attack_test_text(test_files: Sequence[Path]) -> str:
+    """The generated attack test files on the host; unreadable reads empty."""
+
+    blobs: list[bytes] = []
+    for path in test_files:
+        try:
+            blobs.append(Path(path).read_bytes())
+        except OSError:
+            continue
+    return _attack_deferral.generated_test_text(blobs)
+
+
+def _blocked_attack_deferral(
+    *,
+    capability: bool,
+    authority: BreachAuthority | None,
+    spec,
+    round_number: int,
+    block_reason_ids: tuple[str, ...],
+    block_reason: Mapping[str, object] | None,
+    admitted_ids_all_rounds: frozenset[str],
+    owed_ids: frozenset[str],
+    finding: Finding | None,
+    admission_record: Mapping[str, object] | None,
+    load_report: Callable[[], str | None],
+    load_attack_test_text: Callable[[], str],
+    test_files_rel: tuple[str, ...],
+) -> dict[str, object] | None:
+    """Propose deferring the one failed attack of a blocked Defender.
+
+    ``None`` keeps today's halt. The texts are read only after every typed
+    check holds; they supply path tokens, and code picks the destination.
+    """
+
+    if not capability:
+        return None
+    dag = getattr(spec, "tier_dag", None)
+    if (
+        authority is None
+        or authority.authority_kind != "canonical_tier"
+        or dag is None
+    ):
+        return None
+    if not block_reason_ids:
+        return None
+    if _dispute_takes_judge_route(block_reason):
+        return None
+    if owed_ids:
+        return None
+    if (
+        len(block_reason_ids) != 1
+        or admitted_ids_all_rounds != frozenset(block_reason_ids)
+    ):
+        return None
+    attack_id = block_reason_ids[0]
+    if (
+        finding is None
+        or finding.id != attack_id
+        or finding.attack_spec is None
+        or admission_record is None
+        or admission_record.get("attack_id") != attack_id
+        or not admission_record.get("requirement_bindings")
+    ):
+        return None
+    reasons = (block_reason or {}).get("attack_reasons")
+    reason = (
+        reasons[0]
+        if isinstance(reasons, list) and len(reasons) == 1
+        and isinstance(reasons[0], dict)
+        and reasons[0].get("attack_id") == attack_id
+        else None
+    )
+    if reason is None:
+        return None
+    try:
+        report = load_report() or ""
+    except Exception:  # noqa: BLE001 - an unreadable report names nothing
+        report = ""
+    try:
+        attack_test_text = load_attack_test_text()
+    except Exception:  # noqa: BLE001 - an unreadable test names nothing
+        attack_test_text = ""
+    tiers = _attack_deferral.tier_paths_from_dag(dag.topo_order())
+    destination = _attack_deferral.deferral_destination(
+        tiers,
+        authority.tier_id,
+        {"defender_report": report, "attack_test": attack_test_text},
+        test_files_rel,
+    )
+    if destination is None:
+        return None
+    record = {
+        "schema_version": _attack_deferral.ATTACK_DEFERRAL_SCHEMA,
+        "attack_id": attack_id,
+        "source_tier_id": authority.tier_id,
+        "source_round": round_number,
+        "destination_tier_id": destination.tier_id,
+        "named_paths": list(destination.named_paths),
+        "name_sources": list(destination.name_sources),
+        "reason_kind": _attack_deferral.REASON_KIND,
+        "block_reason_kind": reason.get("reason_kind"),
+        "block_reason_source": reason.get("reason_source"),
+        "tier_dag_digest": str(hash_record(dag)),
+        "finding": _deferral_finding_payload(finding),
+        "admission_record": json.loads(json.dumps(dict(admission_record))),
+        "report_sha256": (
+            _attack_deferral.text_sha256(report) if report else None
+        ),
+        "attack_test_sha256": (
+            _attack_deferral.text_sha256(attack_test_text)
+            if attack_test_text else None
+        ),
+        "status": "proposed",
+        "status_reason": None,
+        "observed_by_run": None,
+    }
+    try:
+        return _attack_deferral.validate_record(record)
+    except ValueError:
+        return None
 
 
 def _breach_authority_directive_payload(
@@ -2112,6 +2363,7 @@ def encode_breach_authority(
     authority_kind: Literal["canonical_tier", "selected_slices"] = (
         "canonical_tier"
     ),
+    owed_attacks: Sequence[Mapping[str, object]] = (),
 ) -> tuple[bytes, str]:
     """Encode the canonical authority file consumed by ``breach``.
 
@@ -2139,6 +2391,12 @@ def encode_breach_authority(
     }
     if authority_kind == "selected_slices":
         payload["authority_kind"] = authority_kind
+    if owed_attacks:
+        if authority_kind != "canonical_tier":
+            raise ValueError("only a canonical tier authority owes attacks")
+        payload["owed_attacks"] = [
+            _attack_deferral.validate_record(record) for record in owed_attacks
+        ]
     encoded = json.dumps(
         payload,
         ensure_ascii=True,
@@ -4457,6 +4715,19 @@ def _authority_audit_view(
 
     if authority is None:
         return None
+    view = _authority_audit_view_base(authority)
+    if authority.owed_attacks:
+        view["owed_attacks"] = [
+            {
+                "attack_id": record["attack_id"],
+                "source_tier_id": record["source_tier_id"],
+            }
+            for record in authority.owed_attacks
+        ]
+    return view
+
+
+def _authority_audit_view_base(authority: BreachAuthority) -> dict[str, object]:
     return {
         "schema_version": "crucible.breach-authority-view.v1",
         "authority_digest": authority.digest,
@@ -8300,6 +8571,9 @@ class _RoundState:
     # Typed reason of a terminal BLOCKED Defender over an empty diff and a
     # failed pre-fix attack; recorded only, never read for control.
     defender_block_reason: dict[str, object] | None = None
+    # Proposal to defer this round's one failed attack to a later tier that
+    # owns the files it needs; the round still halts as today.
+    attack_deferral: dict[str, object] | None = None
     cost_usd: float = 0.0
     # Missing aggregate token/cost evidence from any completed paid role.
     # The terminal result remains persisted, but unknown spend forbids every
@@ -8397,6 +8671,8 @@ def _round_state_summary(state: _RoundState) -> dict[str, object]:
         summary["defender_block_reason"] = dict(state.defender_block_reason)
     if state.round_cause is not None:
         summary["round_cause"] = state.round_cause
+    if state.attack_deferral is not None:
+        summary["attack_deferral"] = dict(state.attack_deferral)
     return summary
 
 
@@ -10439,6 +10715,7 @@ def _main(
     *,
     fresh_lineage: bool = False,
     development_budget_ledger: DevelopmentBudgetLedger | None = None,
+    attack_deferral: bool = False,
 ) -> int:
     args = _parse_args(argv)
 
@@ -10646,6 +10923,8 @@ def _main(
                     authority,
                     spec,
                 )
+                if authority.owed_attacks:
+                    _validate_owed_attacks(authority, spec)
             authority_execution_binding = preflight.execution_binding
             observation_gate = (
                 "dev_verify"
@@ -10724,6 +11003,34 @@ def _main(
             )
             if multi else ()
         )
+        # Attacks an earlier tier owes this one join every round's admitted
+        # set; without owed attacks all three are empty and nothing changes.
+        owed_records_raw = (
+            authority.owed_attacks if authority is not None else ()
+        )
+        owed_findings: tuple[Finding, ...] = tuple(
+            _owed_finding(record) for record in owed_records_raw
+        )
+        owed_ids: frozenset[str] = frozenset(
+            finding.id for finding in owed_findings
+        )
+        owed_admission_records: tuple[dict[str, object], ...] = tuple(
+            {
+                **dict(record["admission_record"]),
+                "owed_from": {
+                    "tier_id": record["source_tier_id"],
+                    "round": record["source_round"],
+                },
+            }
+            for record in owed_records_raw
+        )
+        owed_source_tiers = {
+            str(record["attack_id"]): str(record["source_tier_id"])
+            for record in owed_records_raw
+        }
+        attack_deferral_capability = bool(
+            attack_deferral and authority is not None
+        )
 
         def _round_safety_exemption(
             observation: object,
@@ -10733,6 +11040,10 @@ def _main(
             """Classify one phase of one admitted attack against the
             round's generated files (``None``: today's path)."""
 
+            if attack_id in owed_ids:
+                # An owed attack must be observed; a SAFETY skip of it stays
+                # a blocker.
+                return None
             parser_kind = (
                 deepswe_metadata.get(DEEPSWE_CLEAN_PARSER_KIND_KEY)
                 if isinstance(deepswe_metadata, dict) else None
@@ -12632,14 +12943,14 @@ def _main(
             if breaker_verdict.decision not in {"pass", "revise"}:
                 final_status = "inconclusive_breaker"
                 break
-            if not state.breaker_findings:
+            if not state.breaker_findings and not owed_findings:
                 final_status = (
                     "no_attacks"
                     if breaker_verdict.decision == "pass"
                     else "inconclusive_breaker"
                 )
                 break
-            if breaker_verdict.decision == "pass":
+            if breaker_verdict.decision == "pass" and not owed_findings:
                 state.advisory_findings = _breaker_pass_advisories(
                     state.breaker_findings,
                     decision_floor=breaker_decision_floor,
@@ -12657,14 +12968,28 @@ def _main(
                 })
                 final_status = "no_attacks"
                 break
-            (
-                execution_candidates,
-                state.advisory_findings,
-            ) = _partition_breaker_execution_candidates(
-                state.breaker_findings,
-                execution_floor=attack_execution_floor,
-            )
-            if not execution_candidates:
+            if breaker_verdict.decision == "pass":
+                # Owed attacks stay required even when the Breaker passes;
+                # its findings stay advisory and are not executed.
+                state.advisory_findings = _breaker_pass_advisories(
+                    state.breaker_findings,
+                    decision_floor=breaker_decision_floor,
+                )
+                execution_candidates = ()
+                handle.write_event({
+                    "round": r,
+                    "status": "owed_attacks_only",
+                    "owed_attack_ids": sorted(owed_ids),
+                })
+            else:
+                (
+                    execution_candidates,
+                    state.advisory_findings,
+                ) = _partition_breaker_execution_candidates(
+                    state.breaker_findings,
+                    execution_floor=attack_execution_floor,
+                )
+            if not execution_candidates and not owed_findings:
                 rounds.append(state)
                 handle.write_event({
                     "round": r,
@@ -12687,9 +13012,29 @@ def _main(
                 )
                 final_status = "inconclusive_breaker"
                 break
+            if owed_findings:
+                # A Breaker finding that repeats an owed attack exactly is
+                # the same attack; any other reuse of an owed id collides.
+                owed_by_id = {finding.id: finding for finding in owed_findings}
+                kept_candidates: list[Finding] = []
+                for finding in execution_candidates:
+                    owed = owed_by_id.get(finding.id)
+                    if (
+                        owed is not None
+                        and finding.attack_spec == owed.attack_spec
+                    ):
+                        handle.write_event({
+                            "round": r,
+                            "status": "owed_id_duplicate_dropped",
+                            "attack_id": finding.id,
+                        })
+                        continue
+                    kept_candidates.append(finding)
+                execution_candidates = tuple(kept_candidates)
             try:
                 _validate_round_attack_identities(
-                    [finding.id for finding in execution_candidates],
+                    [finding.id for finding in execution_candidates]
+                    + sorted(owed_ids),
                     breach_language,
                     lib0=_lib0_breach(breach_language, deepswe_metadata),
                 )
@@ -12717,7 +13062,7 @@ def _main(
             # supplies hash-bound directives, a separate call through the
             # existing Judge backend must classify every attack before any
             # test or production byte can be written.
-            if authority is not None:
+            if authority is not None and execution_candidates:
                 authority_artifact_bytes = _build_attack_authority_artifact(
                     authority,
                     execution_candidates,
@@ -13039,7 +13384,7 @@ def _main(
                     })
                     final_status = "inconclusive_authority"
                     break
-                if not state.admitted_findings:
+                if not state.admitted_findings and not owed_findings:
                     # Every generated attack was independently classified as
                     # unsupported, conflicting, additive-only, or not
                     # semantically entailed. Nothing without direct root
@@ -13049,6 +13394,13 @@ def _main(
                     break
             else:
                 state.admitted_findings = execution_candidates
+            if owed_findings:
+                state.admitted_findings = (
+                    *state.admitted_findings, *owed_findings,
+                )
+                state.authority_admissions = (
+                    *state.authority_admissions, *owed_admission_records,
+                )
             admitted_breaker_verdict = dataclasses.replace(
                 breaker_verdict,
                 findings=state.admitted_findings,
@@ -14147,6 +14499,51 @@ def _main(
                         _persist_terminal_defender(defender_impl)
                         rounds.append(state)
                         break
+                deferral = _blocked_attack_deferral(
+                    capability=attack_deferral_capability,
+                    authority=authority,
+                    spec=spec,
+                    round_number=r,
+                    block_reason_ids=block_reason_ids,
+                    block_reason=state.defender_block_reason,
+                    admitted_ids_all_rounds=frozenset(
+                        finding.id
+                        for prior in (*rounds, state)
+                        for finding in prior.admitted_findings
+                    ),
+                    owed_ids=owed_ids,
+                    finding=next(
+                        (
+                            finding for finding in state.admitted_findings
+                            if finding.id in block_reason_ids
+                        ),
+                        None,
+                    ),
+                    admission_record=next(
+                        (
+                            record for record in admitted_authority_records
+                            if record.get("attack_id") in block_reason_ids
+                        ),
+                        None,
+                    ),
+                    load_report=functools.partial(
+                        _terminal_assistant_report, corpus, defender_impl,
+                    ),
+                    load_attack_test_text=functools.partial(
+                        _generated_attack_test_text, test_files,
+                    ),
+                    test_files_rel=test_files_rel,
+                )
+                if deferral is not None:
+                    state.attack_deferral = deferral
+                    handle.write_event({
+                        "round": r,
+                        "status": "attack_deferral_proposed",
+                        "attack_id": deferral["attack_id"],
+                        "destination_tier_id": deferral["destination_tier_id"],
+                        "named_path_count": len(deferral["named_paths"]),
+                        "name_sources": deferral["name_sources"],
+                    })
                 state.skip_reason = "defender_implementer_terminal"
                 final_status = "incomplete"
                 _persist_terminal_defender(defender_impl)
@@ -14976,6 +15373,21 @@ def _main(
                     else ledger_row
                     for ledger_row in state.attack_ledger
                 )
+            missing_owed_rows = owed_ids - {
+                str(ledger_row.get("attack_id"))
+                for ledger_row in state.attack_ledger
+            }
+            if missing_owed_rows:
+                # An owed attack without an observation row could never
+                # block the gate; refuse before any Judge call.
+                final_status = "inconclusive_judge"
+                rounds.append(state)
+                handle.write_event({
+                    "round": r,
+                    "status": "owed_attack_without_ledger_row",
+                    "attack_ids": sorted(missing_owed_rows),
+                })
+                break
             judge_render = _build_judge_evidence(
                 breaker_findings=state.admitted_findings,
                 defender_classification=state.defender_classification,
@@ -15661,6 +16073,54 @@ def _main(
                 "category": final_finding.category,
                 "suggested_action": final_finding.suggested_action,
             }
+        # A deferral proposal stands only while the run still ends on the
+        # blocked Defender round that raised it.
+        last_round = rounds[-1] if rounds else None
+        if (
+            last_round is not None
+            and last_round.attack_deferral is not None
+            and final_status == "incomplete"
+            and last_round.skip_reason == "defender_implementer_terminal"
+        ):
+            summary["attack_deferral"] = dict(last_round.attack_deferral)
+        else:
+            proposed = next(
+                (s.attack_deferral for s in rounds if s.attack_deferral),
+                None,
+            )
+            if proposed is not None:
+                summary["attack_deferral_discarded"] = {
+                    "attack_id": proposed["attack_id"],
+                    "final_status": final_status,
+                }
+        if owed_ids:
+            observed_owed: set[str] = set()
+            if (
+                final_status == "proceed"
+                and accepted
+                and accepting_round is not None
+            ):
+                for ledger_row in accepting_round.attack_ledger:
+                    row_id = str(ledger_row.get("attack_id"))
+                    post_row = ledger_row.get("post_fix")
+                    if (
+                        row_id in owed_ids
+                        and row_id not in accepting_round.safety_exemptions
+                        and isinstance(post_row, dict)
+                        and post_row.get("status") == "passed"
+                    ):
+                        observed_owed.add(row_id)
+            summary["owed_attacks"] = [
+                {
+                    "attack_id": owed_id,
+                    "source_tier_id": owed_source_tiers[owed_id],
+                    "status": (
+                        "observed" if owed_id in observed_owed
+                        else "unobserved"
+                    ),
+                }
+                for owed_id in sorted(owed_ids)
+            ]
         # Written only when an accepted result carries admitted, not observed
         # records; a fully observed run has none of these keys.
         if accepted and admitted_not_observed and accepting_round is not None:
@@ -15715,14 +16175,24 @@ def main(
     *,
     fresh_lineage: bool = False,
     development_budget_ledger: DevelopmentBudgetLedger | None = None,
+    attack_deferral: bool = False,
 ) -> int:
-    """Run Breach while preserving exact mutation-terminal precedence."""
+    """Run Breach while preserving exact mutation-terminal precedence.
+
+    ``attack_deferral`` is set only in process by a tier that the Architect
+    runs with a deferral ledger; no command-line flag or packet field sets it.
+    With it, a terminal BLOCKED Defender over an unchanged workspace and one
+    failed admitted attack may propose deferring that attack to the later
+    tier that owns the files it needs; the breach itself still ends
+    ``incomplete`` and restores everything.
+    """
 
     try:
         return _main(
             argv,
             fresh_lineage=fresh_lineage,
             development_budget_ledger=development_budget_ledger,
+            attack_deferral=attack_deferral,
         )
     except ToolMutationIndeterminate as terminal_error:
         if isinstance(
