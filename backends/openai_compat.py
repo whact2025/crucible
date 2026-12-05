@@ -56,7 +56,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace as _replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from assay import (
     BackendExecutionEvent,
@@ -136,9 +136,8 @@ _DEFAULT_POLICY = BackendPolicy(
 # it SENDS (``extra.provider_schema_omit_keywords``), for a provider whose
 # constrained decoder refuses a request that carries one of them. Only
 # validation keywords qualify, and they are removed only where removal widens
-# what the provider's decoder admits: never under ``not`` (where removal
-# narrows) or ``if`` (where it changes which branch applies). The schema the
-# caller holds is untouched and the caller's own reply checks run unchanged,
+# what the provider's decoder admits (see _schema_without_keywords). The
+# caller keeps its full schema and its own reply checks run unchanged,
 # so an omitted keyword is enforced only where those checks enforce it. A
 # structural keyword (type, properties, required, items, enum, const, the
 # combinators, $ref, $defs, additionalProperties, ...) can never be named.
@@ -164,15 +163,16 @@ PROVIDER_SCHEMA_OMITTABLE_KEYWORDS = frozenset(
 PROVIDER_SCHEMA_OMISSION_EVENT_PREFIX = "provider_response_schema_omitted_keywords:"
 # Positions whose value is a subschema, a list of subschemas, or a map from a
 # name (data, never a keyword) to a subschema. Every other value, such as the
-# literals under enum, const, default or examples, is copied as data, and the
-# ``not`` and ``if`` subtrees are copied unchanged (see above).
+# literals under enum, const, default or examples, is copied as data.
 _SCHEMA_DIRECT_SUBSCHEMA_KEYS = (
     "additionalItems",
     "additionalProperties",
     "contains",
     "contentSchema",
     "else",
+    "if",
     "items",
+    "not",
     "propertyNames",
     "then",
     "unevaluatedItems",
@@ -213,53 +213,124 @@ def validate_provider_schema_omissions(
     return tuple(names)
 
 
+def _choice_types_are_disjoint(branches: list) -> bool:
+    """Removing validation keywords cannot make disjoint JSON types overlap."""
+    seen: set[str] = set()
+    for branch in branches:
+        if branch is False:
+            continue
+        if not isinstance(branch, dict) or "$ref" in branch:
+            return False
+        declared = branch.get("type")
+        if isinstance(declared, str):
+            declared = [declared]
+        if not isinstance(declared, list) or not all(isinstance(t, str) for t in declared):
+            return False
+        kinds = set(declared)
+        if "number" in kinds:
+            kinds.add("integer")
+        if kinds & seen:
+            return False
+        seen.update(kinds)
+    return True
+
+
+def _schema_children(node: dict) -> Iterator[tuple[tuple[str, ...], Any, bool]]:
+    """Yield each subschema's pointer tokens, value and need for exact matching."""
+    for key in _SCHEMA_DIRECT_SUBSCHEMA_KEYS:
+        child = node.get(key)
+        exact = key in {"not", "if"} or (key == "contains" and "maxContains" in node)
+        if isinstance(child, (dict, bool)):
+            yield (key,), child, exact
+        elif key == "items" and isinstance(child, list):
+            for i, item in enumerate(child):
+                yield (key, str(i)), item, False
+    for key in _SCHEMA_SUBSCHEMA_ARRAY_KEYS:
+        children = node.get(key)
+        if isinstance(children, list):
+            exact = key == "oneOf" and len(children) > 1 and not _choice_types_are_disjoint(children)
+            for i, item in enumerate(children):
+                yield (key, str(i)), item, exact
+    for key in (*_SCHEMA_NAMED_SUBSCHEMA_MAP_KEYS, "dependencies"):
+        children = node.get(key)
+        if isinstance(children, dict):
+            for name, item in children.items():
+                if isinstance(item, (dict, bool)):
+                    yield (key, name), item, False
+
+
 def _schema_without_keywords(
     schema: Any,
     keywords: frozenset[str],
 ) -> tuple[Any, tuple[str, ...]]:
-    """Copy ``schema`` with ``keywords`` removed at every widening position.
+    """Remove only constraints whose relaxation preserves every valid response.
 
-    Subschemas under ``not`` and ``if`` are copied unchanged, since removal
-    there would narrow the schema or change which branch applies. Only
-    keyword positions are touched: a property named like a keyword is
-    a name under ``properties`` and stays, and literal values (enum, const,
-    default, examples) are copied unchanged. The input is never mutated.
-    Returns the copy and the sorted names actually removed.
+    In a negation, a conditional test, an exclusive choice or an upper-bounded
+    contains match, a newly matching value can invalidate its parent. Keep the
+    whole predicate and any schema it references. Follow document-local JSON
+    Pointers; send the original for reference scopes we cannot resolve here.
     """
-
     copied = deepcopy(schema)
-    removed: set[str] = set()
+    nodes: dict[tuple[str, ...], Any] = {}
+    edges: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    references: dict[tuple[str, ...], tuple[str, ...]] = {}
+    exact: list[tuple[str, ...]] = []
+    pending: list[tuple[tuple[str, ...], Any]] = [((), copied)]
+    nested_resource = False
 
-    def strip(node: Any) -> None:
+    while pending:
+        path, node = pending.pop()
+        nodes[path] = node
         if not isinstance(node, dict):
-            return
-        for keyword in keywords:
-            if keyword in node:
-                del node[keyword]
-                removed.add(keyword)
-        for key in _SCHEMA_DIRECT_SUBSCHEMA_KEYS:
-            child = node.get(key)
-            if isinstance(child, dict):
-                strip(child)
-            elif key == "items" and isinstance(child, list):
-                for item in child:
-                    strip(item)
-        for key in _SCHEMA_SUBSCHEMA_ARRAY_KEYS:
-            children = node.get(key)
-            if isinstance(children, list):
-                for item in children:
-                    strip(item)
-        for key in _SCHEMA_NAMED_SUBSCHEMA_MAP_KEYS:
-            children = node.get(key)
-            if isinstance(children, dict):
-                for item in children.values():
-                    strip(item)
-        dependencies = node.get("dependencies")
-        if isinstance(dependencies, dict):
-            for item in dependencies.values():
-                strip(item)
+            continue
+        nested_resource |= bool(path and ("$id" in node or "id" in node))
+        if "$dynamicRef" in node or "$recursiveRef" in node:
+            return copied, ()
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str) or not ref.startswith("#"):
+                return copied, ()
+            fragment = unquote(ref[1:])
+            if fragment and not fragment.startswith("/"):
+                return copied, ()
+            references[path] = tuple(
+                token.replace("~1", "/").replace("~0", "~")
+                for token in fragment.split("/")[1:]
+            )
+        children = []
+        edges[path] = children
+        for tokens, child, needs_exact in _schema_children(node):
+            child_path = path + tokens
+            children.append(child_path)
+            pending.append((child_path, child))
+            if needs_exact:
+                exact.append(child_path)
 
-    strip(copied)
+    # A nested resource can rebase a pointer. A pointer into arbitrary
+    # keyword data (rather than a schema position) can target a removed value.
+    if (nested_resource and references) or any(
+        target not in nodes for target in references.values()
+    ):
+        return copied, ()
+    for source, target in references.items():
+        edges[source].append(target)
+    protected: set[tuple[str, ...]] = set()
+    while exact:
+        path = exact.pop()
+        if path not in protected:
+            protected.add(path)
+            exact.extend(edges.get(path, ()))
+
+    # deepcopy preserves shared Python objects. A predicate reused in a
+    # positive position still has to keep its exact constraints.
+    protected_nodes = {id(nodes[path]) for path in protected}
+    removed: set[str] = set()
+    for node in nodes.values():
+        if id(node) not in protected_nodes and isinstance(node, dict):
+            omitted = keywords.intersection(node)
+            for keyword in omitted:
+                del node[keyword]
+            removed.update(omitted)
     return copied, tuple(sorted(removed))
 
 

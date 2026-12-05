@@ -23,6 +23,7 @@ import argparse
 from dataclasses import asdict
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -54,9 +55,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                        "Workspace root for context-aware rules (e.g. "
                        "cited_path_exists). When set, context-aware "
                        "rules fire against the local working tree. "
-                       "Default: the spec's grandparent dir "
-                       "(<workspace>/.crucible/specs/<target>/<spec>/ → "
-                       "<workspace>)."
+                       "Default: the workspace containing the canonical "
+                       "<workspace>/.crucible/specs/<target>/<spec>/ layout."
                    ))
     return p.parse_args(argv)
 
@@ -71,9 +71,9 @@ def _default_workspace_root(spec_dir: Path) -> Path | None:
     explicitly to override.
     """
     # spec → <target> → specs → .crucible → <workspace>
-    candidate = spec_dir.resolve().parent.parent.parent.parent
-    if (candidate / ".crucible").is_dir():
-        return candidate
+    specs_dir = spec_dir.resolve().parent.parent
+    if specs_dir.name == "specs" and specs_dir.parent.name == ".crucible":
+        return specs_dir.parent.parent
     return None
 
 
@@ -92,9 +92,16 @@ def main(argv: list[str] | None = None) -> int:
 
     rule_ids = (
         tuple(r.strip() for r in args.rules.split(",") if r.strip())
-        if args.rules
+        if args.rules is not None
         else available_rules()
     )
+    if not rule_ids:
+        record_handled_terminal(
+            corpus, "validate", status="setup_error",
+            message="--rules must select at least one rule",
+            error_kind="empty_ruleset", provenance_root=None,
+        )
+        return 2
     ruleset = ValidationRuleset(name=args.ruleset_name, rule_ids=rule_ids)
 
     deduped_rule_ids = tuple(dict.fromkeys(rule_ids))
@@ -110,18 +117,22 @@ def main(argv: list[str] | None = None) -> int:
     # incomplete Verdict. Callers wanting a machine-independent gate select
     # only pure rules through ``--rules``.
     ctx: RuleContext | None = None
+    provenance_root = None
     if selected_context_rules:
         workspace_root = args.workspace_root or _default_workspace_root(args.spec)
+        error = None
         if workspace_root is None:
-            message = (
+            error = (
                 "context-aware validation requires --workspace-root when "
                 "the spec is outside the canonical workspace layout"
             )
+        else:
+            provenance_root = workspace_root / (spec.project_context.submodule_path or "")
+            if not (os.access(provenance_root, os.R_OK | os.X_OK) and provenance_root.is_dir()):
+                error = f"validation project directory is missing or inaccessible: {provenance_root}"
+        if error:
             record_handled_terminal(
-                corpus,
-                "validate",
-                status="setup_error",
-                message=message,
+                corpus, "validate", status="setup_error", message=error,
                 error_kind="missing_rule_context",
                 extra={"context_rule_ids": list(selected_context_rules)},
                 provenance_root=None,
@@ -131,12 +142,6 @@ def main(argv: list[str] | None = None) -> int:
             workspace_root=workspace_root,
             submodule_path=spec.project_context.submodule_path,
         )
-
-    provenance_root = None
-    if ctx is not None:
-        provenance_root = Path(ctx.workspace_root)
-        if ctx.submodule_path:
-            provenance_root /= ctx.submodule_path
 
     with open_run_with_capture(
         corpus,

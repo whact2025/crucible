@@ -976,20 +976,36 @@ def test_bench_mode_fails_closed_when_adapter_silently_runs_default(
     assert b"did not acknowledge" in outcome.verify.stderr
 
 
-def test_bench_mode_fails_closed_without_verify_adapter(
-    runner_pkg: str,
-    tmp_path: Path,
+@pytest.mark.parametrize("mode", ["tests", "bench"])
+def test_explicit_verify_mode_fails_without_verify_adapter(
+    runner_pkg: str, tmp_path: Path, mode: str,
 ):
     outcome = build_and_verify(
         _spec({"build": f"{runner_pkg}.ok"}),
         slice_id="s0",
         cwd=str(tmp_path),
-        slice_directive=_directive("bench"),
+        slice_directive=_directive(mode),
     )
-    assert outcome.classification == "verify_failed"
+    from crucible.workflows.tier import _is_model_retriable_build_failure
+
+    assert outcome.classification == "runner_missing"
+    assert not _is_model_retriable_build_failure(outcome)
     assert outcome.verify is not None
     assert outcome.verify.runner == "<unconfigured>"
     assert outcome.verify.process_settlement_digest is None
+
+
+def test_aggregate_gate_retains_missing_test_obligation(tmp_path, runner_pkg):
+    from crucible.workflows.tier import _is_model_retriable_build_failure
+
+    args = dict(cwd=str(tmp_path), slice_id="aggregate",
+                verification_directives=(_directive("build_only"), _directive("tests")))
+    missing = build_and_verify(_spec({"build": f"{runner_pkg}.ok"}), **args)
+    assert missing.classification == "runner_missing"
+    assert not _is_model_retriable_build_failure(missing)
+    failing = build_and_verify(_spec({"build": f"{runner_pkg}.ok", "test": f"{runner_pkg}.fail"}), **args)
+    assert failing.classification == "verify_failed"
+    assert _is_model_retriable_build_failure(failing)
 
 
 @pytest.mark.parametrize("verify_mode", ["skip", "build_only"])

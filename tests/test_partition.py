@@ -88,13 +88,14 @@ def _corpus(
     *,
     attached: list[MagicMock] | None = None,
     bind_identity: bool = True,
+    runners: dict[str,str] | None = None,
     tool_authority_digest: str | None = None,
 ):
     """Build a corpus whose Spec attachment order is authoritative."""
     from crucible.workflows._partition import _resume_identity_payload
 
     attached = impls if attached is None else attached
-    spec = _spec(tier, tuple(impl.diff_ref for impl in attached))
+    spec = _spec(tier, tuple(impl.diff_ref for impl in attached), runners=runners)
     records = {impl.diff_ref: impl for impl in impls}
     blobs: dict[str, bytes] = {}
     if bind_identity:
@@ -136,6 +137,7 @@ def _tier_manifest_fixture(
     tmp_path: Path,
     *,
     disposition: str = "passed",
+    gate: str = "verify",
     handoff_obligation: bool = False,
     scoped_obligation: bool = False,
 ) -> tuple[Corpus, Spec, Tier, Implementation, Implementation, str]:
@@ -164,7 +166,7 @@ def _tier_manifest_fixture(
             base_commit="base",
             branch="main",
             submodule_path=None,
-            runners={},
+            runners={"dev_verify":"tests.fake_dev"} if gate == "dev_verify" else {},
         ),
         execution=None,
         intent="Prove atomic Tier verification resume authority.",
@@ -197,6 +199,10 @@ def _tier_manifest_fixture(
             ),
             verify=None,
         )
+        if gate == "dev_verify":
+            outcome = replace(outcome, build=None, dev_verify=replace(
+                outcome.build, role="dev_verify", runner="tests.fake_dev",
+            ))
         skipped_by_policy = False
     elif disposition == "unavailable":
         outcome = BuildVerifyOutcome(
@@ -227,6 +233,7 @@ def _tier_manifest_fixture(
         skipped_by_policy=skipped_by_policy,
         build_timeout_s=30.0,
         verify_timeout_s=30.0,
+        gate=gate,
         name_hint="a_tier_evidence",
     )
 
@@ -307,7 +314,7 @@ def _tier_manifest_fixture(
         candidate_diff_ref=candidate_ref,
         base_commit="base",
         files_modified=candidate_files,
-        gate="verify",
+        gate=gate,
         obligation_slice_ids=("a",),
         current_implementations=(a, b),
         dependency_implementations=(),
@@ -400,6 +407,8 @@ def test_required_verification_partition_separates_replay_from_implementation(
         slice_id,
         spec_execution_authority_hash,
         require_gate,
+        expected_gate,
+        verify_mode,
     ):
         calls.append((
             actual_corpus,
@@ -626,6 +635,38 @@ def test_required_verification_partition_rejects_superseded_sibling_b2(
     assert set(partition.verification_pending) == {"a"}
 
 
+@pytest.mark.parametrize(("runners","gate","needs_replay"), [
+    ({}, "verify", True),
+    ({"dev_verify":"dev"}, "verify", True),
+    ({"dev_verify":"dev"}, "dev_verify", False),
+    ({"test":"test"}, "verify", False),
+])
+def test_legacy_writable_test_requirement_uses_its_gate(runners, gate, needs_replay):
+    from crucible.workflows._partition import partition_for_required_verification
+
+    tier = _tier(("requested", "optional"))
+    requested, optional = tier.slices
+    requested = replace(requested, directive=replace(requested.directive, verify_mode="tests"))
+    tier = replace(tier, slices=(requested, optional))
+    corpus, spec = _corpus(tier, [_impl("requested", "success"), _impl("optional", "success")], runners=runners)
+    partition = partition_for_required_verification(corpus, tier, spec=spec, gate=gate)
+    assert set(partition.verification_pending) == ({"requested"} if needs_replay else set())
+    assert set(partition.verified_retained) == ({"optional"} if needs_replay else {"requested","optional"})
+    assert not partition.implementation_pending
+
+
+def test_historical_container_evidence_and_active_gate_obligations(tmp_path):
+    from crucible.workflows._partition import partition_for_required_verification
+
+    corpus, _, tier, *_ = _tier_manifest_fixture(tmp_path, gate="dev_verify")
+    for gate in (None, "dev_verify"):
+        view = partition_for_required_verification(corpus, tier, gate=gate)
+        assert view.tier_manifest_verified
+        assert not view.verification_pending
+    host = partition_for_required_verification(corpus, tier, gate="verify")
+    assert not host.tier_manifest_verified and set(host.verification_pending) == {"a"}
+
+
 def test_tier_manifest_authoritatively_promotes_handoff_pending_slice(
     tmp_path: Path,
 ) -> None:
@@ -696,8 +737,8 @@ def test_manifest_dependency_bindings_follow_producer_dfs_and_slice_order(
         for candidate in (root, left, right)
     }
 
-    def partition(_corpus, candidate, *, spec):
-        assert spec is not None
+    def partition(_corpus, candidate, *, spec, gate):
+        assert spec is not None and gate == "dev_verify"
         return _partition.VerificationResumePartition(
             verified_retained=retained[candidate.tier_id],
             verification_pending={},
@@ -710,9 +751,7 @@ def test_manifest_dependency_bindings_follow_producer_dfs_and_slice_order(
         partition,
     )
     bindings = _partition._manifest_dependency_implementations(
-        MagicMock(),
-        spec,
-        current,
+        MagicMock(), spec, current, "dev_verify",
     )
 
     assert bindings is not None

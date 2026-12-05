@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1116,7 +1117,17 @@ def _persistent_dependency_spec(
             base_commit=base_commit,
             branch=None,
             submodule_path=None,
-            runners={},
+            runners={
+                "build": "crucible.common.runners.lang.python",
+                "verify": "crucible.common.runners.lang.python",
+            },
+            runner_parameters={
+                "build_command": [sys.executable, "-B", "target.py"],
+                "test_command": [
+                    sys.executable, "-c",
+                    "from runpy import run_path; assert run_path('target.py')['value'] == 2",
+                ],
+            },
         ),
         execution=None,
         intent="prove persistent dependency workspace authority",
@@ -1169,7 +1180,7 @@ def _prepare_accepted_persistent_dependency(
         tier_id="t0",
         cwd=str(repo),
         max_turns=24,
-        skip_build_verify=True,
+        skip_build_verify=False,
         skip_smoke_check=True,
         skip_mutation_scope=True,
         skip_smoke_bench=True,
