@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: whact2025/assay
-          ref: 7fc3429d60411cf51c4cd27ba0691afe9860f20b
+          ref: 9675b133a60626942979b1571d75fb58d8e8b443
           path: assay
           persist-credentials: false
       - name: Set up uv
@@ -161,7 +161,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: whact2025/assay
-          ref: 7fc3429d60411cf51c4cd27ba0691afe9860f20b
+          ref: 9675b133a60626942979b1571d75fb58d8e8b443
           path: assay
           persist-credentials: false
       - name: Set up uv
@@ -225,7 +225,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: whact2025/assay
-          ref: 7fc3429d60411cf51c4cd27ba0691afe9860f20b
+          ref: 9675b133a60626942979b1571d75fb58d8e8b443
           path: assay
           persist-credentials: false
       - name: Set up uv
@@ -296,7 +296,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: whact2025/assay
-          ref: 7fc3429d60411cf51c4cd27ba0691afe9860f20b
+          ref: 9675b133a60626942979b1571d75fb58d8e8b443
           path: assay
           persist-credentials: false
       - name: Set up uv

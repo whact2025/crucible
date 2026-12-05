@@ -12207,6 +12207,105 @@ def test_judge_evidence_contains_prompt_injection_canary_as_typed_data():
     assert b"generated prose must not reach the judge packet" not in packet
 
 
+def test_judge_input_with_large_diff_is_judged_in_one_prompt(tmp_path: Path):
+    """The evidence packet inside the handoff envelope is counted once."""
+
+    from assay import AttackSpec, Finding, ReviewCoverage, Verdict
+    from crucible.rubrics import load
+    from crucible.workflows._analysis_handoff import (
+        handoff_artifact,
+        parse_review_handoff,
+    )
+    from crucible.workflows._build_verify import BuildVerifyOutcome
+    from crucible.workflows._review import (
+        AUTONOMOUS_REVIEW_CHUNK_CHARS,
+        review,
+    )
+    from crucible.workflows.breach import (
+        _build_attack_ledger,
+        _build_judge_evidence,
+    )
+
+    finding = Finding(
+        id="sample_attack",
+        criterion_id="correctness",
+        severity="High",
+        category="correctness",
+        evidence=(),
+        suggested_action="exercise the boundary",
+        source="deterministic",
+        attack_spec=AttackSpec("setup", "stimulus", "expected"),
+    )
+    pre_fix = BuildVerifyOutcome(
+        "verify_failed",
+        build=None,
+        verify=_runner_result(
+            "tests/test_sample.py::test_sample_attack FAILED", returncode=1,
+        ),
+    )
+    post_fix = BuildVerifyOutcome(
+        "success",
+        build=None,
+        verify=_runner_result("tests/test_sample.py::test_sample_attack PASSED"),
+    )
+    line = '+    total = compute("alpha") + other_value_with_a_longer_name_here\n'
+    diff = ("diff --git a/x b/x\n" + line * (105_000 // len(line))).encode()
+    packet = _build_judge_evidence(
+        breaker_findings=(finding,),
+        defender_classification="success",
+        defender_files=("src/sample.py",),
+        current_diff=diff,
+        attack_ledger=_build_attack_ledger((finding,), pre_fix, post_fix),
+        pre_fix=pre_fix,
+        post_fix=post_fix,
+    )
+    breaker = Verdict(
+        rubric="breach_breaker",
+        decision="revise",
+        findings=(finding,),
+        artifact_ref=None,
+        artifact_commit=None,
+        reasoning="One attack.",
+        coverage=ReviewCoverage(
+            complete=True,
+            sources_reviewed=("artifact",),
+            omissions=(),
+        ),
+        backend_name="prior-stub",
+        transcript_ref=None,
+        cost_usd=0.0,
+        execution=None,
+    )
+    judge_input = handoff_artifact(
+        packet, (("breaker", breaker),), heading="BREACH BREAKER FINDINGS",
+    )
+    handoff = parse_review_handoff(judge_input)
+    assert handoff is not None
+    envelope = handoff.prompt_text
+    assert len(packet) + len(envelope) > _MAX_ARTIFACT_CHARS
+    assert len(envelope) <= _MAX_ARTIFACT_CHARS
+    backend = _TransportFailingBackend()
+
+    review(
+        judge_input,
+        load("breach_judge"),
+        backend=backend,
+        corpus=Corpus(tmp_path / "corpus"),
+        kind="breach_judge",
+        chunk_chars=AUTONOMOUS_REVIEW_CHUNK_CHARS,
+        response_retry_budget=8,
+        deterministic_source_evidence_repair=True,
+    )
+
+    assert len(backend.calls) == 1
+    user = backend.calls[0].user
+    assert "assay.review.chunk.v1" not in user
+    assert json.dumps(envelope, ensure_ascii=False) in user
+    decoded = json.loads(packet)
+    assert decoded["attack_ledger"]
+    assert decoded["execution"]["post_fix"]["records"]
+
+
 def test_judge_pass_without_post_fix_observation_fails_closed(
     tmp_path: Path,
     monkeypatch,
