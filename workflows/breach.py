@@ -197,7 +197,11 @@ from ._run import (
     open_run_with_capture,
     record_handled_terminal,
 )
-from ._review import AUTONOMOUS_REVIEW_CHUNK_CHARS, review
+from ._review import (
+    AUTONOMOUS_REVIEW_CHUNK_CHARS,
+    is_output_length_exhausted_verdict,
+    review,
+)
 from ._write_root_guard import (
     WRITE_ROOT_REFUSAL_ERROR_KIND,
     host_route_write_root_refusal,
@@ -5375,13 +5379,19 @@ def _validate_attack_authority_verdict(
     breaker_findings: tuple[Finding, ...],
     verdict: Verdict,
     transport_failure: bool = False,
+    output_limit: bool = False,
 ) -> _AttackAdmissionOutcome:
     """Apply exact ID, slice, citation, and decision closure to admissions."""
 
     if transport_failure:
         return _AttackAdmissionOutcome(
             status="inconclusive",
-            errors=("attack-authority adjudicator transport failure",),
+            errors=(
+                "attack-authority adjudicator output limit "
+                "(finish_reason=length)"
+                if output_limit
+                else "attack-authority adjudicator transport failure",
+            ),
         )
 
     errors: list[str] = []
@@ -5795,6 +5805,7 @@ def _validate_attack_entailment_verdict(
     structural_admission: _AttackAdmissionOutcome,
     verdict: Verdict,
     transport_failure: bool = False,
+    output_limit: bool = False,
 ) -> _AttackAdmissionOutcome:
     """Fail closed on semantic promotion of generated attack oracles.
 
@@ -5812,7 +5823,12 @@ def _validate_attack_entailment_verdict(
         return _AttackAdmissionOutcome(
             status="inconclusive",
             records=structural_admission.records,
-            errors=tuple((*prior_errors, "attack-entailment transport failure")),
+            errors=tuple((
+                *prior_errors,
+                "attack-entailment output limit (finish_reason=length)"
+                if output_limit
+                else "attack-entailment transport failure",
+            )),
             repairs=tuple(repairs),
         )
 
@@ -8322,6 +8338,11 @@ class _RoundState:
         "authority_inconclusive",
         "final_judge_insufficient_dispatch_reservation",
     ] | None = None
+    # ``output_limit`` when an authority-inconclusive or Breaker-inconclusive
+    # skip came only from a reply cut at the output limit after its re-ask;
+    # such a round is not a transport failure. ``None`` otherwise, and then
+    # not rendered.
+    round_cause: Literal["output_limit"] | None = None
 
 
 def _round_state_summary(state: _RoundState) -> dict[str, object]:
@@ -8374,6 +8395,8 @@ def _round_state_summary(state: _RoundState) -> dict[str, object]:
     }
     if state.defender_block_reason is not None:
         summary["defender_block_reason"] = dict(state.defender_block_reason)
+    if state.round_cause is not None:
+        summary["round_cause"] = state.round_cause
     return summary
 
 
@@ -12563,7 +12586,15 @@ def _main(
             #    transport burp. Acceptable vs. halting the whole
             #    breach phase.
             if breaker_verdict.decision == "inconclusive":
-                transport_failed = is_transport_failure_verdict(breaker_verdict)
+                # A reply cut at the output limit after its re-ask is not a
+                # transport failure: the round is a plain inconclusive Breaker.
+                breaker_output_limit = is_output_length_exhausted_verdict(
+                    breaker_verdict, corpus=corpus,
+                )
+                transport_failed = (
+                    is_transport_failure_verdict(breaker_verdict)
+                    and not breaker_output_limit
+                )
                 logger.warning(
                     "breach round %d: Breaker was inconclusive; refusing to "
                     "run Defender without a valid attack set.", r,
@@ -12574,12 +12605,23 @@ def _main(
                     "breaker_transport"
                     if transport_failed else "breaker_inconclusive"
                 )
+                if breaker_output_limit:
+                    state.round_cause = "output_limit"
                 rounds.append(state)
                 handle.write_event({
                     "round": r,
                     "status": "breaker_inconclusive",
                     "skipped": True,
                     "skip_reason": state.skip_reason,
+                    **(
+                        {
+                            "round_cause": "output_limit",
+                            "error": (
+                                "Breaker output limit (finish_reason=length)"
+                            ),
+                        }
+                        if breaker_output_limit else {}
+                    ),
                 })
                 final_status = (
                     "inconclusive_transport_failed"
@@ -12761,6 +12803,7 @@ def _main(
                 spec_digest = _persisted_spec_digest(corpus, spec)
                 state.cost_usd += authority_verdict.cost_usd
                 spent_usd += authority_verdict.cost_usd
+                transport_before_authority = state.sdk_transport_failure
                 authority_accounting_debt = _record_paid_role(
                     round_state=state,
                     round_number=r,
@@ -12781,6 +12824,9 @@ def _main(
                     rounds.append(state)
                     final_status = "budget_exhausted"
                     break
+                authority_output_limit = is_output_length_exhausted_verdict(
+                    authority_verdict, corpus=corpus,
+                )
                 structural_admission = _validate_attack_authority_verdict(
                     authority=authority,
                     breaker_findings=execution_candidates,
@@ -12788,6 +12834,7 @@ def _main(
                     transport_failure=is_transport_failure_verdict(
                         authority_verdict
                     ),
+                    output_limit=authority_output_limit,
                 )
                 admission = structural_admission
                 state.admitted_findings = structural_admission.admitted_findings
@@ -12806,6 +12853,12 @@ def _main(
                         "round_skipped_authority_inconclusive"
                     )
                     state.skip_reason = "authority_inconclusive"
+                    if authority_output_limit:
+                        # A reply cut at the output limit after its re-ask is
+                        # not a transport failure: keep the round out of the
+                        # transport override.
+                        state.round_cause = "output_limit"
+                        state.sdk_transport_failure = transport_before_authority
                     rounds.append(state)
                     handle.write_event({
                         "round": r,
@@ -12813,6 +12866,10 @@ def _main(
                         "skipped": True,
                         "authority_digest": authority.digest,
                         "errors": list(structural_admission.errors),
+                        **(
+                            {"round_cause": "output_limit"}
+                            if authority_output_limit else {}
+                        ),
                     })
                     final_status = "inconclusive_authority"
                     break
@@ -12825,6 +12882,8 @@ def _main(
                 # structurally selected full root clauses.  The typed result
                 # is then validated and salvaged per attack before any test or
                 # production byte can be written.
+                entailment_output_limit = False
+                transport_before_entailment = state.sdk_transport_failure
                 if structural_admission.admitted_findings:
                     entailment_artifact_bytes = (
                         _build_attack_entailment_artifact(
@@ -12927,6 +12986,11 @@ def _main(
                         rounds.append(state)
                         final_status = "budget_exhausted"
                         break
+                    entailment_output_limit = (
+                        is_output_length_exhausted_verdict(
+                            entailment_verdict, corpus=corpus,
+                        )
+                    )
                     admission = _validate_attack_entailment_verdict(
                         breaker_findings=execution_candidates,
                         structural_admission=structural_admission,
@@ -12934,6 +12998,7 @@ def _main(
                         transport_failure=is_transport_failure_verdict(
                             entailment_verdict
                         ),
+                        output_limit=entailment_output_limit,
                     )
                     state.admitted_findings = admission.admitted_findings
                     state.authority_admissions = admission.records
@@ -12952,6 +13017,14 @@ def _main(
                         "round_skipped_authority_inconclusive"
                     )
                     state.skip_reason = "authority_inconclusive"
+                    if entailment_output_limit:
+                        # A reply cut at the output limit after its re-ask is
+                        # not a transport failure: keep the round out of the
+                        # transport override.
+                        state.round_cause = "output_limit"
+                        state.sdk_transport_failure = (
+                            transport_before_entailment
+                        )
                     rounds.append(state)
                     handle.write_event({
                         "round": r,
@@ -12959,6 +13032,10 @@ def _main(
                         "skipped": True,
                         "authority_digest": authority.digest,
                         "errors": list(admission.errors),
+                        **(
+                            {"round_cause": "output_limit"}
+                            if entailment_output_limit else {}
+                        ),
                     })
                     final_status = "inconclusive_authority"
                     break

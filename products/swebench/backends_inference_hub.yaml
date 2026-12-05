@@ -29,7 +29,8 @@
 #   architect_judge (the plan comparison runs as the Judge), implementer and
 #   breach_defender set `extra.max_tokens: 32768`, and the tool-less build
 #   roles (swebench_impl_breaker, breach_judge and the tier review rubrics)
-#   set `effort: low`, see the notes on those roles.
+#   set `effort: low` and `extra.max_tokens: 32768`, see the notes on those
+#   roles.
 # - On 2026-11-18 the hub listed this id and answered one-line requests for
 #   it through `OpenAIBackend` under this model name: text, a strict
 #   `json_schema` response, a tool loop that ended in the constrained
@@ -128,7 +129,9 @@ roles:
   # for this model; `effort: low` is sent as `reasoning_effort: low` on every
   # request of these roles. The planner, the plan reviewers and the writers keep
   # the gateway's default effort. An arm difference: the Claude routes set
-  # effort high on these roles.
+  # effort high on these roles. These roles also get the plan reviewers' 32768
+  # output tokens: a judging reply cut at 16384 left a breach round without a
+  # ruling. The Claude and Codex routes set no output limit.
   swebench_impl_breaker:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
@@ -136,6 +139,8 @@ roles:
     model: nvidia/zai-org/glm-5.3
     effort: low
     feature_admission: diagnostic
+    extra:
+      max_tokens: 32768
   breach_judge:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
@@ -143,6 +148,8 @@ roles:
     model: nvidia/zai-org/glm-5.3
     effort: low
     feature_admission: diagnostic
+    extra:
+      max_tokens: 32768
   diff_scope:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
@@ -150,6 +157,8 @@ roles:
     model: nvidia/zai-org/glm-5.3
     effort: low
     feature_admission: diagnostic
+    extra:
+      max_tokens: 32768
   tier_completeness:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
@@ -157,6 +166,8 @@ roles:
     model: nvidia/zai-org/glm-5.3
     effort: low
     feature_admission: diagnostic
+    extra:
+      max_tokens: 32768
   review_conflict_authority:
     backend: openai_compat
     base_url: ${INFER_BASE_URL}
@@ -164,3 +175,5 @@ roles:
     model: nvidia/zai-org/glm-5.3
     effort: low
     feature_admission: diagnostic
+    extra:
+      max_tokens: 32768
