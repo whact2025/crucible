@@ -2200,7 +2200,60 @@ def _architect_outcome_fields(
             1 for item in deferrals
             if not isinstance(item, dict) or item.get("status") != "observed"
         )
+    # The adversarial phase's transport re-asks: carried only when a tier's
+    # breach rounds record one.
+    fields.update(_breach_transport_reask_fields(tier_results))
     return fields
+
+
+def _breach_transport_reask_fields(tier_results: object) -> dict[str, Any]:
+    """Collect each tier's recorded breach transport re-ask, in order.
+
+    Read from ``phase_3_breach.rounds[].transport_reask`` of every tier
+    summary. Empty when no tier recorded one, so such a task gains no key.
+    """
+
+    if not isinstance(tier_results, list):
+        return {}
+    reasks: list[dict[str, Any]] = []
+    for result in tier_results:
+        if not isinstance(result, dict):
+            continue
+        run_dir = result.get("run_dir")
+        tier_summary = (
+            _architect_run_summary(Path(run_dir))
+            if isinstance(run_dir, str) and run_dir else None
+        )
+        breach = (tier_summary or {}).get("phase_3_breach")
+        rounds = breach.get("rounds") if isinstance(breach, dict) else None
+        if not isinstance(rounds, list):
+            continue
+        for round_ in rounds:
+            record = (
+                round_.get("transport_reask")
+                if isinstance(round_, dict) else None
+            )
+            if not isinstance(record, dict):
+                continue
+            reasks.append({
+                "tier_id": result.get("tier_id"),
+                "round": record.get("round"),
+                "role": record.get("role"),
+                "cause": record.get("cause"),
+                "failed_implementation_ref": record.get(
+                    "failed_implementation_ref"
+                ),
+                "reask_transport_failed": record.get(
+                    "reask_transport_failed"
+                ),
+                "reask_completed": record.get("reask_completed"),
+            })
+    if not reasks:
+        return {}
+    return {
+        "breach_transport_reask_count": len(reasks),
+        "breach_transport_reasks": reasks,
+    }
 
 
 _TIER_SETTLEMENT_SCHEMA = "crucible.tier-mutation-settlement.v1"
@@ -5872,6 +5925,11 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
     for field in _ATTACK_DEFERRAL_LIFECYCLE_KEYS:
         if field in summary:
             record[field] = summary[field]
+    # The adversarial phase's transport re-asks: copied only when present,
+    # so a task without one keeps its row unchanged.
+    for field in _TRANSPORT_REASK_LIFECYCLE_KEYS:
+        if field in summary:
+            record[field] = summary[field]
     return record
 
 
@@ -5936,6 +5994,39 @@ def _validate_admitted_not_observed_fields(
         raise ValueError(
             f"lifecycle JSONL line {line_number} has invalid admitted, not "
             "observed fields"
+        )
+
+
+_TRANSPORT_REASK_LIFECYCLE_KEYS = (
+    "breach_transport_reask_count",
+    "breach_transport_reasks",
+)
+
+
+def _validate_transport_reask_fields(
+    value: dict[str, Any], *, line_number: int,
+) -> None:
+    """Both keys or neither; a count above zero equal to the record count."""
+
+    present = [
+        field for field in _TRANSPORT_REASK_LIFECYCLE_KEYS if field in value
+    ]
+    if not present:
+        return
+    count = value.get("breach_transport_reask_count")
+    reasks = value.get("breach_transport_reasks")
+    if (
+        len(present) != len(_TRANSPORT_REASK_LIFECYCLE_KEYS)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count <= 0
+        or not isinstance(reasks, list)
+        or len(reasks) != count
+        or not all(isinstance(item, dict) for item in reasks)
+    ):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has invalid breach transport "
+            "re-ask fields"
         )
 
 
@@ -6128,6 +6219,7 @@ def _validate_lifecycle_record(
         )
     _validate_admitted_not_observed_fields(value, line_number=line_number)
     _validate_attack_deferral_fields(value, line_number=line_number)
+    _validate_transport_reask_fields(value, line_number=line_number)
     secondary_failures = value.get("secondary_failures")
     if (
         not isinstance(secondary_failures, list)
