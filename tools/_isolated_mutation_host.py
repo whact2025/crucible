@@ -52,6 +52,19 @@ _MAX_FRAME_BYTES = 32 * 1024 * 1024
 _START_GRACE_SECONDS = 10.0
 _TERM_GRACE_SECONDS = 0.5
 _KILL_GRACE_SECONDS = 2.0
+# Publication checkpoints wait for the filesystem's stamp clock to pass the
+# compared change stamps.  The wait is bounded by itself, not by the
+# invocation deadline, because the same settlement runs from stop() after
+# that deadline has expired.  A dispatch whose settlement cannot pass can
+# therefore wait twice after its deadline, once in the dispatch and once in
+# stop()'s exact retry, and a third time when an interrupt makes stop()
+# retry.  Each wait lasts about this bound at most: the last pause can
+# oversleep and one more observation follows it.
+_PUBLICATION_STAMP_SETTLE_SECONDS = 2.0
+_PUBLICATION_STAMP_SETTLE_ATTEMPTS = 64
+_PUBLICATION_STAMP_PAUSE_INITIAL_SECONDS = 0.00025
+_PUBLICATION_STAMP_PAUSE_MAX_SECONDS = 0.05
+_STAT_IDENTITY_CTIME_INDEX = 8
 _MAX_SETTLEMENT_INTERRUPTS = 2
 _PUBLICATION_TOKEN_HEX_LENGTH = 32
 _MAX_PROC_IDENTITY_BYTES = 4096
@@ -4824,6 +4837,21 @@ def _publication_inode_key(identity: tuple[int, ...]) -> tuple[int, ...]:
     )
 
 
+def _directory_stamp_witness_ns(descriptor: int) -> int:
+    """Advance and read one held directory's change stamp.
+
+    fchown with both ids -1 changes no owner, group, mode or time other than
+    ctime, and clears no set-id bit on a directory.
+    """
+
+    os.fchown(descriptor, -1, -1)
+    return os.fstat(descriptor).st_ctime_ns
+
+
+def _pause_for_stamp_clock(seconds: float) -> None:
+    time.sleep(seconds)
+
+
 def _link_descriptor_to_name(
     source_descriptor: int,
     parent_descriptor: int,
@@ -4869,7 +4897,22 @@ def _rename_exchange(
 
 @dataclass(slots=True)
 class _ParentPublicationTransaction:
-    """Parent-owned ancestor, stage, publication, and rollback authority."""
+    """Parent-owned ancestor, stage, publication, and rollback authority.
+
+    Checkpoint continuity compares exact stat tuples, so an undone write is
+    visible only through its change stamp.  Each checkpoint sequence therefore
+    starts only after a change-stamp witness on the held parent directory is
+    later than every compared inode's ctime.  The checked window opens at that
+    witness read, not where a baseline is recorded: a write undone between
+    recording a baseline and the witness read within one stamp step cannot be
+    told from no write, while one that spans a step is reported as requiring
+    an exact retry.  This relies on the filesystem
+    stamping all inodes of one superblock from a single non-decreasing clock
+    (local Linux filesystems).  Stamps assigned by a remote server or a
+    user-space filesystem, a wall clock stepped backwards inside the window,
+    and stores through a shared writable mapping set up before the window are
+    outside this guarantee.
+    """
 
     root: _MutationRootAuthority
     normalized: str
@@ -4897,6 +4940,9 @@ class _ParentPublicationTransaction:
     continuity_failure_observed: bool = False
     recovery_stage_identity: tuple[int, ...] | None = None
     recovery_target_identity: tuple[int, ...] | None = None
+    # Diagnostics only: the witness stamp that opened the current checkpoint
+    # sequence.  Nothing compares against it.
+    continuity_witness_ns: int | None = None
     publication_kind: Literal["none", "create", "replace"] = "none"
     phase: Literal[
         "attached",
@@ -5681,6 +5727,60 @@ class _ParentPublicationTransaction:
         self.continuity_recovery_pending = False
         self.continuity_failure_observed = False
 
+    def _observe_publication_descriptors(
+        self,
+    ) -> tuple[tuple[int, ...], tuple[int, ...] | None]:
+        stage = self._stage_descriptor_identity()
+        if self.publication_kind == "replace":
+            return stage, self._target_descriptor_identity()
+        return stage, None
+
+    def _settle_continuity_baseline(self) -> None:
+        """Begin a checkpoint sequence only once the filesystem's stamp clock
+        has passed every compared change stamp.
+
+        The witness is read before the held descriptors are observed, so any
+        later change to them is stamped at or after the witness and cannot
+        repeat the baseline's ctime.  Only ctime orders: user space can set
+        mtime to any value.
+        """
+
+        started = time.monotonic()
+        pause = _PUBLICATION_STAMP_PAUSE_INITIAL_SECONDS
+        for attempt in range(_PUBLICATION_STAMP_SETTLE_ATTEMPTS):
+            try:
+                witness = _directory_stamp_witness_ns(self.final_parent_descriptor)
+            except OSError as exc:
+                raise MutationHostLifecycleError(
+                    "publication stamp witness is unavailable"
+                ) from exc
+            observed = self._observe_publication_descriptors()
+            if all(
+                identity[_STAT_IDENTITY_CTIME_INDEX] < witness
+                for identity in observed
+                if identity is not None
+            ):
+                self._require_continuous_checkpoint(observed)
+                # A failure excused once may excuse only changes before this
+                # sequence; it never excuses a change inside it.
+                self.continuity_failure_observed = False
+                self.continuity_witness_ns = witness
+                return
+            if (
+                attempt + 1 == _PUBLICATION_STAMP_SETTLE_ATTEMPTS
+                or time.monotonic() - started + pause
+                > _PUBLICATION_STAMP_SETTLE_SECONDS
+            ):
+                break
+            _pause_for_stamp_clock(pause)
+            pause = min(pause * 2, _PUBLICATION_STAMP_PAUSE_MAX_SECONDS)
+        raise MutationHostLifecycleError(
+            "publication stamp clock did not pass the continuity baseline: "
+            "the held parent directory's change stamp stayed at or before a "
+            "compared file's (for example a filesystem that does not stamp a "
+            "no-op ownership change, or a file stamp ahead of the clock)"
+        )
+
     def publish(
         self,
         *,
@@ -5845,6 +5945,7 @@ class _ParentPublicationTransaction:
             self._unlink_exact_stage_name(self.target_identity)
             self._settle_replace_commit_attempt()
         if self.phase == "committed_unsynced":
+            self._settle_continuity_baseline()
             try:
                 os.fsync(self.final_parent_descriptor)
             except BaseException as exc:
@@ -5947,6 +6048,7 @@ class _ParentPublicationTransaction:
             self.stage_identity, observed_target = observed
             if observed_target is not None:
                 self.target_identity = observed_target
+        self._settle_continuity_baseline()
         try:
             os.fsync(self.final_parent_descriptor)
         except BaseException as exc:
