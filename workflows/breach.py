@@ -99,6 +99,7 @@ from assay.types.dag import ImplementationDirective, MutationRegion, ReadOnlySou
 
 from crucible.backends._classify import TERMINAL_EXCEPTION_NAMES
 from crucible.backends.evidence import bind_result_evidence_admission
+from crucible.backends.openai_compat import output_limit_continuation
 from crucible.common.cost import CostAccumulator, CostLimitExceeded
 from crucible.common.read_only_sources import MAX_REFERENCES
 from crucible.common.runners import absent_code as _absent_code
@@ -1277,12 +1278,47 @@ def _observed_mutation_terminal_usage(
         )
 
 
-class _MutationTerminalObservingBackend:
-    """Latch returned TMI before Assay enters provider/Git tail work."""
+# The Breach roles whose calls write files and run inside the adapter's
+# output-limit continuation. Every other role (Breaker, attack authority,
+# entailment, Judge) never does, even if it reached this proxy.
+_OUTPUT_LIMIT_CONTINUATION_ROLES = frozenset({
+    "breach_test_author",
+    "breach_defender",
+})
 
-    def __init__(self, backend: Any, stack: ProviderSettlementExitStack):
+
+class _MutationTerminalObservingBackend:
+    """Latch returned TMI before Assay enters provider/Git tail work.
+
+    For a ``role`` in ``_OUTPUT_LIMIT_CONTINUATION_ROLES`` (the Test Author,
+    with its bounded completion and repair turn, and the Defender) the one
+    backend call runs inside the adapter's output-limit continuation, entered
+    here on the calling thread, so a reply cut at the output limit does not
+    end the call by itself. The bound is the adapter's: before a write, the
+    two one-use forced-write recoveries (a forced turn cut again after both
+    are used ends the call); after a write, ``OUTPUT_LIMIT_CUT_BOUND``
+    consecutive tool-less cut replies (any reply with a tool call resets the
+    count); over the whole call, the turn limit and the budget checks. Every
+    limit ends the call on the terminal it has without the opt-in (the
+    max-turns signal, or the budget terminal), whose writes the attack phase
+    restores as before. A file written in a forced turn counts only if the
+    call then ends normally and passes the phase's gates: a runner or
+    collection error is not attack evidence, gets the one repair turn and
+    then fails closed.
+    """
+
+    def __init__(
+        self,
+        backend: Any,
+        stack: ProviderSettlementExitStack,
+        *,
+        role: str | None = None,
+    ):
         self._backend = backend
         self._stack = stack
+        self._output_limit_continuation = (
+            role in _OUTPUT_LIMIT_CONTINUATION_ROLES
+        )
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
         # The returned result's typed error (in memory only), taken after the
@@ -1313,7 +1349,11 @@ class _MutationTerminalObservingBackend:
 
     def invoke(self, invocation: Any) -> Any:
         try:
-            result = self._backend.invoke(invocation)
+            if self._output_limit_continuation:
+                with output_limit_continuation():
+                    result = self._backend.invoke(invocation)
+            else:
+                result = self._backend.invoke(invocation)
         except ToolMutationIndeterminate as terminal_error:
             self._retain(terminal_error)
             raise
@@ -13014,10 +13054,12 @@ def _main(
             # accounting projects any untrusted telemetry accessor.  For a
             # mutating role, that ordering makes an already-returned exact TMI
             # primary even when cost/token observation itself raises.
+            # The role gates the output-limit continuation (see the proxy).
             if isinstance(active_backend, _FailureAccountingBackend):
                 observed_backend = _MutationTerminalObservingBackend(
                     active_backend._backend,
                     rollback_stack,
+                    role=role,
                 )
                 invocation_backend = _FailureAccountingBackend(
                     observed_backend,
@@ -13028,6 +13070,7 @@ def _main(
                 observed_backend = _MutationTerminalObservingBackend(
                     active_backend,
                     rollback_stack,
+                    role=role,
                 )
                 invocation_backend = observed_backend
             terminal_postinvoke_error: BaseException | None = None

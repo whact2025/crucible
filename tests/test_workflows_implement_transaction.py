@@ -3089,8 +3089,15 @@ def test_implement_sets_no_output_limit_opt_in_of_its_own(
     assert seen == [False]
 
 
-def test_output_limit_opt_in_starts_only_in_the_single_call_arguments():
-    """No tier, breach, planner or review module can set the opt-in."""
+def test_output_limit_opt_in_starts_only_at_the_named_sites():
+    """Only the single call and the cascade's writing calls set the opt-in.
+
+    This test first pinned that no tier or breach module could set it. A later
+    decision extended the continuation to the cascade's roles that write files
+    (the tier implementer's first, recovery and build-feedback calls; the
+    breach Test Author and Defender), so the tier and breach observing proxies
+    are now sites as well. No planner, review or other module sets it.
+    """
 
     import ast
 
@@ -3116,9 +3123,58 @@ def test_output_limit_opt_in_starts_only_in_the_single_call_arguments():
     users.sort()
     assert users == [
         "backends/openai_compat.py",
+        "workflows/breach.py",
         "workflows/deepswe.py",
         "workflows/implement.py",
+        "workflows/tier.py",
     ]
+
+    def _entered_opt_ins(path: Path) -> list[ast.With]:
+        return [
+            node for node in ast.walk(
+                ast.parse(path.read_text(encoding="utf-8"))
+            )
+            if isinstance(node, ast.With)
+            and any(
+                isinstance(item.context_expr, ast.Call)
+                and getattr(item.context_expr.func, "id", None)
+                == "output_limit_continuation"
+                for item in node.items
+            )
+        ]
+
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_workflow
+
+    # Tier and breach each enter the opt-in once, inside their observing
+    # proxy's invoke, gated on the proxy's flag.
+    for module in (tier_workflow, breach_workflow):
+        path = Path(module.__file__)
+        assert len(_entered_opt_ins(path)) == 1
+        invoke_source = inspect.getsource(
+            module._MutationTerminalObservingBackend.invoke
+        )
+        assert "if self._output_limit_continuation:" in invoke_source
+        assert "with output_limit_continuation():" in invoke_source
+    # Breach gates the flag on the role value, and only writing roles name it.
+    assert breach_workflow._OUTPUT_LIMIT_CONTINUATION_ROLES == frozenset({
+        "breach_test_author",
+        "breach_defender",
+    })
+    # Tier passes it as true at exactly three call sites: the first call,
+    # the incomplete-terminal recovery call and the build-feedback retry.
+    tier_source = Path(tier_workflow.__file__).read_text(encoding="utf-8")
+    assert tier_source.count("output_limit_continuation=True") == 3
+    for anchor in (
+        'phase="initial_implementer"',
+        '__incomplete_terminal_retry_1"',
+        '__build_retry_{build_attempt}"',
+    ):
+        assert tier_source.count(anchor) == 1
+        start = tier_source.index(anchor)
+        # The flag is among the remaining keyword arguments of that call.
+        call_rest = tier_source[start:tier_source.index("\n", start + 350)]
+        assert "output_limit_continuation=True" in call_rest
     # deepswe sets it in exactly one place: the single-call implement args.
     deepswe_source = Path(deepswe.__file__).read_text(encoding="utf-8")
     assert deepswe_source.count("output_limit_continuation") == 1

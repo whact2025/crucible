@@ -375,10 +375,11 @@ entries as roots. `summary.json` omits `planner_count` and
 `single_call_policy` and
 `graded_by_single_call_classification`, which counts graded tasks by the
 recorded classification of their call and sums to `tasks_graded`.
-`include_breach` is false. Policy change: the one call is the only call that
-opts in to going on after a reply cut at the reply limit without a tool call
-(OpenAI-compatible backend: one turn per cut reply, at most two consecutive
-cut replies survived, the third ends the call with the max-turns signal); see
+`include_breach` is false. Policy change: the one call opts in to going on
+after a reply cut at the reply limit without a tool call (OpenAI-compatible
+backend: one turn per cut reply, at most two consecutive cut replies survived,
+the third ends the call with the max-turns signal), as do the cascade's calls
+that write files and no other call; see
 [Running the benchmark suites](../BENCHMARKS.md). A settled failure after the
 call is recorded with
 `status_policy: "permanent"`, so a resume against the required

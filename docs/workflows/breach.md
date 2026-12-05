@@ -321,6 +321,20 @@ Breaker reply cut again after its re-ask skips the round as
 `inconclusive_breaker` (exit `3`, lifecycle `abandoned`), not
 `inconclusive_transport_failed`.
 
+Policy change: the roles that write files, the Test Author (with its bounded
+completion and its repair turn) and the Defender, go on after a reply cut at
+the output limit on the OpenAI-compatible backend instead of ending at the
+first cut. Before a write the call keeps today's two one-use forced-write
+recoveries, and a forced turn cut again after both ends it; after a write, the
+third consecutive cut reply without a tool call ends it; over the whole call
+the turn limit and the budget checks apply. Every limit ends the call as
+`hard_fail_max_turns` (or the budget terminal), an incomplete terminal whose
+writes are restored as before. A test file written in a forced turn counts only
+when the call then ends normally and passes the round's gates: a runner or
+collection error is not attack evidence, gets the one repair turn and then
+fails closed. The Breaker, attack-authority, entailment and Judge calls are
+unchanged.
+
 ### Transport re-ask of the Test Author
 
 A Test Author call (the round's first call, a missing-file completion or a
