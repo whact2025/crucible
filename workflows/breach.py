@@ -73,6 +73,7 @@ from typing import (
     NoReturn,
     Sequence,
     TypeVar,
+    get_args,
 )
 
 from assay import (
@@ -2387,7 +2388,31 @@ def _generated_attack_test_text(test_files: Sequence[Path]) -> str:
     return _attack_deferral.generated_test_text(blobs)
 
 
-def _blocked_attack_deferral(
+# Why the deferral of a blocked failed attack made no proposal: one code per
+# exit of its proposal step, and one for a terminal Defender reply inside a
+# recovery turn, which never reaches that step. Recorded only.
+_AttackDeferralDeclineReason = Literal[
+    "not_enabled",  # the in-process capability is off
+    "not_canonical_tier",  # no authority, or not a canonical tier's
+    "no_tier_dag",  # the spec carries no TierDAG
+    "no_blocked_unchanged_failure",  # no typed blocked id (a write, etc.)
+    "dispute_takes_judge_route",  # a typed dispute goes to the Judge
+    "tier_owes_attacks",  # this breach owes attacks itself
+    "multiple_failed_attacks",  # not exactly one blocked failed attack
+    "other_admitted_attack",  # another attack was admitted in some round
+    "finding_or_admission_missing",  # finding or admission record unusable
+    "reason_record_missing",  # no single typed reason for the attack
+    "last_tier",  # no strict descendant tier exists
+    "no_named_later_path",  # no later tier's plan path is named
+    "invalid_record",  # the proposal fails its record schema
+    "terminal_in_recovery",  # terminal reply inside a recovery turn
+]
+_ATTACK_DEFERRAL_DECLINE_REASONS = frozenset(
+    get_args(_AttackDeferralDeclineReason)
+)
+
+
+def _blocked_attack_deferral_with_reason(
     *,
     capability: bool,
     authority: BreachAuthority | None,
@@ -2402,33 +2427,35 @@ def _blocked_attack_deferral(
     load_report: Callable[[], str | None],
     load_attack_test_text: Callable[[], str],
     test_files_rel: tuple[str, ...],
-) -> dict[str, object] | None:
+) -> tuple[dict[str, object] | None, _AttackDeferralDeclineReason | None]:
     """Propose deferring the one failed attack of a blocked Defender.
 
-    ``None`` keeps today's halt. The texts are read only after every typed
-    check holds; they supply path tokens, and code picks the destination.
+    A ``None`` proposal keeps today's halt and comes with the typed reason
+    it declined; a proposal comes with ``None``. The texts are read only
+    after every typed check holds; they supply path tokens, and code picks
+    the destination.
     """
 
     if not capability:
-        return None
+        return None, "not_enabled"
     dag = getattr(spec, "tier_dag", None)
     if (
         authority is None
         or authority.authority_kind != "canonical_tier"
-        or dag is None
     ):
-        return None
+        return None, "not_canonical_tier"
+    if dag is None:
+        return None, "no_tier_dag"
     if not block_reason_ids:
-        return None
+        return None, "no_blocked_unchanged_failure"
     if _dispute_takes_judge_route(block_reason):
-        return None
+        return None, "dispute_takes_judge_route"
     if owed_ids:
-        return None
-    if (
-        len(block_reason_ids) != 1
-        or admitted_ids_all_rounds != frozenset(block_reason_ids)
-    ):
-        return None
+        return None, "tier_owes_attacks"
+    if len(block_reason_ids) != 1:
+        return None, "multiple_failed_attacks"
+    if admitted_ids_all_rounds != frozenset(block_reason_ids):
+        return None, "other_admitted_attack"
     attack_id = block_reason_ids[0]
     if (
         finding is None
@@ -2438,7 +2465,7 @@ def _blocked_attack_deferral(
         or admission_record.get("attack_id") != attack_id
         or not admission_record.get("requirement_bindings")
     ):
-        return None
+        return None, "finding_or_admission_missing"
     reasons = (block_reason or {}).get("attack_reasons")
     reason = (
         reasons[0]
@@ -2448,7 +2475,7 @@ def _blocked_attack_deferral(
         else None
     )
     if reason is None:
-        return None
+        return None, "reason_record_missing"
     try:
         report = load_report() or ""
     except Exception:  # noqa: BLE001 - an unreadable report names nothing
@@ -2465,7 +2492,9 @@ def _blocked_attack_deferral(
         test_files_rel,
     )
     if destination is None:
-        return None
+        if not _attack_deferral._later_tiers(tiers, authority.tier_id):
+            return None, "last_tier"
+        return None, "no_named_later_path"
     record = {
         "schema_version": _attack_deferral.ATTACK_DEFERRAL_SCHEMA,
         "attack_id": attack_id,
@@ -2492,9 +2521,15 @@ def _blocked_attack_deferral(
         "observed_by_run": None,
     }
     try:
-        return _attack_deferral.validate_record(record)
+        return _attack_deferral.validate_record(record), None
     except ValueError:
-        return None
+        return None, "invalid_record"
+
+
+def _blocked_attack_deferral(**kwargs: Any) -> dict[str, object] | None:
+    """The proposal alone; ``None`` keeps today's halt."""
+
+    return _blocked_attack_deferral_with_reason(**kwargs)[0]
 
 
 def _breach_authority_directive_payload(
@@ -8806,6 +8841,9 @@ class _RoundState:
         default_factory=dict
     )
     absent_code_file_sha256: str | None = None
+    # Why a terminal Defender round made no deferral proposal; recorded
+    # only, never read for control. None otherwise, and then not rendered.
+    attack_deferral_declined: _AttackDeferralDeclineReason | None = None
     cost_usd: float = 0.0
     # Missing aggregate token/cost evidence from any completed paid role.
     # The terminal result remains persisted, but unknown spend forbids every
@@ -8916,6 +8954,8 @@ def _round_state_summary(state: _RoundState) -> dict[str, object]:
         summary["absent_code_attacks"] = [
             state.absent_code[key] for key in sorted(state.absent_code)
         ]
+    if state.attack_deferral_declined is not None:
+        summary["attack_deferral_declined"] = state.attack_deferral_declined
     return summary
 
 
@@ -15556,7 +15596,10 @@ def _main(
                         _persist_terminal_defender(defender_impl)
                         rounds.append(state)
                         break
-                deferral = _blocked_attack_deferral(
+                (
+                    deferral,
+                    deferral_declined,
+                ) = _blocked_attack_deferral_with_reason(
                     capability=attack_deferral_capability,
                     authority=authority,
                     spec=spec,
@@ -15600,6 +15643,13 @@ def _main(
                         "destination_tier_id": deferral["destination_tier_id"],
                         "named_path_count": len(deferral["named_paths"]),
                         "name_sources": deferral["name_sources"],
+                    })
+                elif deferral_declined is not None:
+                    state.attack_deferral_declined = deferral_declined
+                    handle.write_event({
+                        "round": r,
+                        "status": "attack_deferral_declined",
+                        "reason": deferral_declined,
                     })
                 state.skip_reason = "defender_implementer_terminal"
                 final_status = "incomplete"
@@ -15771,6 +15821,12 @@ def _main(
                 if is_terminal_implementer_disposition(
                     defender_completion_disposition
                 ):
+                    state.attack_deferral_declined = "terminal_in_recovery"
+                    handle.write_event({
+                        "round": r,
+                        "status": "attack_deferral_declined",
+                        "reason": "terminal_in_recovery",
+                    })
                     state.skip_reason = "defender_implementer_terminal"
                     final_status = "incomplete"
                     handle.write_event({
@@ -16170,6 +16226,14 @@ def _main(
                     if is_terminal_implementer_disposition(
                         defender_completion_disposition
                     ):
+                        state.attack_deferral_declined = (
+                            "terminal_in_recovery"
+                        )
+                        handle.write_event({
+                            "round": r,
+                            "status": "attack_deferral_declined",
+                            "reason": "terminal_in_recovery",
+                        })
                         state.skip_reason = "defender_implementer_terminal"
                         final_status = "incomplete"
                         defender_recovery_terminal = True

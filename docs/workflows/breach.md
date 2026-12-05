@@ -74,6 +74,21 @@ admission record, sha256 of the texts used, status `proposed`) and the event
 `attack_deferral_proposed`. A proposal whose round does not end the run is
 reported as `attack_deferral_discarded` instead.
 
+A terminal Defender round that reaches the deferral and makes no proposal,
+with the capability or without it, records why (not every terminal round
+does: a round that ends on accounting debt before the deferral, on a closed
+budget or on an incomplete terminal records none): the round adds
+`attack_deferral_declined` and the event `attack_deferral_declined` carries
+the same `reason`, one code of a closed list (`not_enabled`,
+`not_canonical_tier`, `no_tier_dag`, `no_blocked_unchanged_failure`,
+`dispute_takes_judge_route`, `tier_owes_attacks`, `multiple_failed_attacks`,
+`other_admitted_attack`, `finding_or_admission_missing`,
+`reason_record_missing`, `last_tier`, `no_named_later_path`,
+`invalid_record`). A terminal reply inside the
+empty-diff retry or the progress recovery records `terminal_in_recovery`.
+The reason is recorded only: the round halts exactly as without it, and a
+round that reaches none of these sites carries neither the key nor the event.
+
 A tier that receives owed attacks passes them in its authority packet
 (`owed_attacks`, present only when non-empty; every other packet keeps its
 bytes and digest). Breach checks each against the current plan (same TierDAG

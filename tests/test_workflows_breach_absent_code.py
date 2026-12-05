@@ -1549,6 +1549,146 @@ def test_blocked_defender_in_a_one_tier_plan_halts_and_defers_nothing(
         assert key not in round_summary
     assert "attack_deferral_proposed" not in _statuses(events)
     assert len(run.gates) == 2
+    # Every check holds up to the destination, and no later tier exists.
+    assert round_summary["attack_deferral_declined"] == "last_tier"
+    assert _event(events, "attack_deferral_declined") == [{
+        "round": 0, "status": "attack_deferral_declined", "reason": "last_tier",
+    }]
+
+
+# ----------------------------------------------------------------------
+# The typed decline reason beside the absence row
+# ----------------------------------------------------------------------
+
+
+def test_a_proposing_absence_round_records_no_decline(
+    tmp_path: Path, monkeypatch,
+):
+    run = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission(AID),
+            _implementation_response(),
+            _implementation_response(),
+            _reason_response([_reason_finding(AID, "cannot_fix", excerpt=None)]),
+        ],
+        writes=[{FILE: ABSENT_FILE}],
+        gates=[_compile_failure(AID), _gate()],
+        two_tiers=True,
+        blocked=True,
+    )
+
+    assert breach_mod.main(run.argv, attack_deferral=True) == 3
+
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    round_summary = summary["rounds"][0]
+    assert round_summary["attack_deferral"]["attack_id"] == AID
+    assert round_summary["absent_code_attacks"][0]["attack_id"] == AID
+    assert "attack_deferral_declined" not in round_summary
+    assert "attack_deferral_declined" not in _statuses(events)
+    assert _statuses(events).count("attack_deferral_proposed") == 1
+
+
+def test_an_absence_row_beside_a_blocked_sibling_records_one_decline(
+    tmp_path: Path, monkeypatch,
+):
+    run = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission(AID, SIB),
+            _implementation_response(),
+            _implementation_response(),
+            _reason_response([
+                _reason_finding(AID, "cannot_fix", excerpt=None),
+                _reason_finding(SIB, "cannot_fix", excerpt=None),
+            ]),
+        ],
+        writes=[{FILE: ABSENT_AND_SIBLING}],
+        gates=[_compile_failure(AID, SIB), _failed(_rec(SIB, "failed"))],
+        two_tiers=True,
+        blocked=True,
+    )
+
+    assert breach_mod.main(run.argv, attack_deferral=True) == 3
+
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    round_summary = summary["rounds"][0]
+    assert round_summary["skip_reason"] == "defender_implementer_terminal"
+    assert [row["attack_id"] for row in round_summary["absent_code_attacks"]] == [
+        AID,
+    ]
+    assert "attack_deferral" not in round_summary
+    # Two failed attacks, the absence row and its sibling: no single one to
+    # defer.
+    assert round_summary["attack_deferral_declined"] == "multiple_failed_attacks"
+    assert _event(events, "attack_deferral_declined") == [{
+        "round": 0, "status": "attack_deferral_declined",
+        "reason": "multiple_failed_attacks",
+    }]
+
+
+def _hold_out_write_misses(monkeypatch) -> None:
+    written: list[str] = []
+
+    def _persist(test_file, new_source, container_id, container_path):
+        written.append(new_source)
+        suffix = "" if len(written) > 1 else "x"
+        Path(test_file).write_text(new_source + suffix, encoding="utf-8")
+
+    monkeypatch.setattr(breach_mod, "_persist_stripped", _persist)
+
+
+@pytest.mark.parametrize(
+    "stop",
+    ["refused_proof", "hold_out_write", "frozen_post_fix", "frozen_recovery"],
+)
+def test_the_absence_rows_own_stops_record_no_decline(
+    tmp_path: Path, monkeypatch, stop,
+):
+    if stop == "refused_proof":
+        run = _refused_round(tmp_path, monkeypatch, diagnostics=None)
+        expected = "test_author_repair_exhausted"
+    elif stop == "hold_out_write":
+        run = _setup(
+            tmp_path, monkeypatch,
+            [*_admission(AID), _implementation_response()],
+            writes=[{FILE: ABSENT_FILE}],
+            gates=[_compile_failure(AID)],
+        )
+        _hold_out_write_misses(monkeypatch)
+        expected = "absence_frozen_bytes_changed"
+    else:
+        recovery = stop == "frozen_recovery"
+        run = _setup(
+            tmp_path, monkeypatch,
+            [
+                *_admission(AID),
+                _implementation_response(),
+                _implementation_response(),
+                *([_implementation_response()] if recovery else []),
+            ],
+            writes=[{FILE: ABSENT_FILE}],
+            gates=[
+                _compile_failure(AID), _gate(),
+                *([_failed(_rec(AID, "failed"))] if recovery else []),
+            ],
+        )
+        _tamper_after_defender(monkeypatch, on_call=2 if recovery else 1)
+        expected = "absence_frozen_bytes_changed"
+
+    def _never(**_kwargs):
+        raise AssertionError("the deferral proposal was reached")
+
+    monkeypatch.setattr(breach_mod, "_blocked_attack_deferral_with_reason", _never)
+
+    assert breach_mod.main(run.argv, attack_deferral=True) == 3
+
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    assert summary["rounds"][0]["skip_reason"] == expected
+    assert all(
+        "attack_deferral_declined" not in item for item in summary["rounds"]
+    )
+    assert "attack_deferral_declined" not in _statuses(events)
 
 
 # ----------------------------------------------------------------------

@@ -296,16 +296,23 @@ def test_without_the_capability_nothing_changes(
     assert "attack_deferral" not in without.summary["rounds"][0]
     assert not any(
         "attack_deferral" in json.dumps(event) for event in without.events
+        if event.get("status") != "attack_deferral_declined"
     )
-    # The capability adds only the record and its event.
+    # The capability adds only the record and its event, in place of the
+    # typed decline the run without it records.
     on = _strip_volatile(with_capability.summary)
     on.pop("attack_deferral")
     on["rounds"][0].pop("attack_deferral")
-    assert on == _strip_volatile(without.summary)
+    off = _strip_volatile(without.summary)
+    assert off["rounds"][0].pop("attack_deferral_declined") == "not_enabled"
+    assert on == off
     assert [
         event.get("status") for event in with_capability.events
         if event.get("status") != "attack_deferral_proposed"
-    ] == [event.get("status") for event in without.events]
+    ] == [
+        event.get("status") for event in without.events
+        if event.get("status") != "attack_deferral_declined"
+    ]
 
 
 @pytest.mark.parametrize(("case", "kwargs"), [
@@ -825,3 +832,409 @@ def test_a_round_ended_by_an_output_cut_never_proposes_a_deferral(
     assert not any(
         event.get("status") == "attack_deferral_proposed" for event in events
     )
+
+
+# ----------------------------------------------------------------------
+# Typed decline reason: recorded only, never read for control.
+# ----------------------------------------------------------------------
+
+
+def _three_cannot_fix() -> str:
+    return _reason_response([
+        _reason_finding(aid, "cannot_fix", excerpt="may not write")
+        for aid in ("race_a", "race_b", "race_c")
+    ])
+
+
+def _declined_events(events: list) -> list:
+    return [
+        event for event in events
+        if event.get("status") == "attack_deferral_declined"
+    ]
+
+
+def _reject_validation(*_args, **_kwargs):
+    raise ValueError("schema")
+
+
+def _dispute_route(_block_reason) -> bool:
+    return True
+
+
+@pytest.mark.parametrize(("override", "patch", "code"), [
+    ({"capability": False}, None, "not_enabled"),
+    ({"authority": None}, None, "not_canonical_tier"),
+    ({"authority": "selected_slices"}, None, "not_canonical_tier"),
+    ({"spec": object()}, None, "no_tier_dag"),
+    ({"block_reason_ids": ()}, None, "no_blocked_unchanged_failure"),
+    ({}, ("_dispute_takes_judge_route", _dispute_route),
+     "dispute_takes_judge_route"),
+    ({"owed_ids": frozenset({"race_z"})}, None, "tier_owes_attacks"),
+    ({
+        "block_reason_ids": ("race_a", "race_b"),
+        "admitted_ids_all_rounds": frozenset({"race_a", "race_b"}),
+    }, None, "multiple_failed_attacks"),
+    ({"admitted_ids_all_rounds": frozenset({"race_a", "race_b"})}, None,
+     "other_admitted_attack"),
+    ({"finding": None}, None, "finding_or_admission_missing"),
+    ({"admission_record": None}, None, "finding_or_admission_missing"),
+    ({"block_reason": None}, None, "reason_record_missing"),
+    ({"spec": "single"}, None, "last_tier"),
+    ({"load_report": lambda: "BLOCKED: file needs more work."}, None,
+     "no_named_later_path"),
+    ({}, ("validate_record", _reject_validation), "invalid_record"),
+])
+def test_each_decline_exit_returns_its_typed_reason(
+    monkeypatch,
+    override: dict,
+    patch,
+    code: str,
+) -> None:
+    from crucible.workflows import _attack_deferral
+    from crucible.workflows import breach as breach_mod
+
+    override = dict(override)
+    if override.get("authority") == "selected_slices":
+        override["authority"] = dataclasses.replace(
+            _deferral_inputs()["authority"], authority_kind="selected_slices",
+        )
+    if override.get("spec") == "single":
+        class _Single:
+            tier_dag = _single_tier_dag()
+
+        override["spec"] = _Single()
+    if patch is not None:
+        name, replacement = patch
+        target = _attack_deferral if name == "validate_record" else breach_mod
+        monkeypatch.setattr(target, name, replacement)
+    inputs = _deferral_inputs(**override)
+
+    assert code in breach_mod._ATTACK_DEFERRAL_DECLINE_REASONS
+    assert breach_mod._blocked_attack_deferral_with_reason(**inputs) == (
+        None, code,
+    )
+    # The existing form still returns only the proposal.
+    assert breach_mod._blocked_attack_deferral(**inputs) is None
+
+
+def test_a_proposal_carries_no_decline_reason() -> None:
+    from crucible.workflows import breach as breach_mod
+
+    record, reason = breach_mod._blocked_attack_deferral_with_reason(
+        **_deferral_inputs(),
+    )
+    assert reason is None
+    assert record is not None
+    assert breach_mod._blocked_attack_deferral(**_deferral_inputs()) == record
+
+
+def test_decline_reasons_are_a_closed_list() -> None:
+    from crucible.workflows import breach as breach_mod
+
+    # One code per exit of the proposal step, one for a terminal reply in a
+    # recovery turn; no free text.
+    assert breach_mod._ATTACK_DEFERRAL_DECLINE_REASONS == frozenset({
+        "not_enabled", "not_canonical_tier", "no_tier_dag",
+        "no_blocked_unchanged_failure", "dispute_takes_judge_route",
+        "tier_owes_attacks", "multiple_failed_attacks",
+        "other_admitted_attack", "finding_or_admission_missing",
+        "reason_record_missing", "last_tier", "no_named_later_path",
+        "invalid_record", "terminal_in_recovery",
+    })
+
+
+def test_blocked_round_with_three_failed_attacks_records_its_decline(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    run = _run_source(
+        tmp_path, monkeypatch,
+        attacks=("race_a", "race_b", "race_c"),
+        reason=_three_cannot_fix(),
+    )
+
+    # The halt is the same halt as before; only the reason is new.
+    assert run.rc == 3
+    assert run.summary["status"] == "incomplete"
+    round_summary = run.summary["rounds"][0]
+    assert round_summary["skip_reason"] == "defender_implementer_terminal"
+    assert round_summary["attack_deferral_declined"] == (
+        "multiple_failed_attacks"
+    )
+    assert "attack_deferral" not in round_summary
+    assert "attack_deferral" not in run.summary
+    assert "attack_deferral_declined" not in run.summary
+    assert _declined_events(run.events) == [{
+        "round": 0,
+        "status": "attack_deferral_declined",
+        "reason": "multiple_failed_attacks",
+    }]
+    statuses = [event.get("status") for event in run.events]
+    assert statuses.index("defender_block_reason") < statuses.index(
+        "attack_deferral_declined"
+    ) < statuses.index("defender_implementer_terminal")
+
+
+def test_decline_and_proposal_of_one_round_differ_only_by_their_record(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    (tmp_path / "proposed").mkdir()
+    (tmp_path / "declined").mkdir()
+    (tmp_path / "off").mkdir()
+    proposed = _run_source(tmp_path / "proposed", monkeypatch)
+    declined = _run_source(
+        tmp_path / "declined", monkeypatch,
+        report="BLOCKED: the fix needs a module this slice may not write.",
+    )
+    off = _run_source(tmp_path / "off", monkeypatch, capability=False)
+
+    # A proposed deferral records no decline.
+    assert proposed.summary["rounds"][0]["attack_deferral"]["status"] == (
+        "proposed"
+    )
+    assert "attack_deferral_declined" not in proposed.summary["rounds"][0]
+    assert _declined_events(proposed.events) == []
+    assert declined.summary["rounds"][0]["attack_deferral_declined"] == (
+        "no_named_later_path"
+    )
+    assert off.summary["rounds"][0]["attack_deferral_declined"] == (
+        "not_enabled"
+    )
+    # The same scripted round: with the decline site reached, the round adds
+    # exactly the one key and one event, and nothing else moves.
+    on = _strip_volatile(proposed.summary)
+    on.pop("attack_deferral")
+    on["rounds"][0].pop("attack_deferral")
+    for other in (declined, off):
+        stripped = _strip_volatile(other.summary)
+        stripped["rounds"][0].pop("attack_deferral_declined")
+        assert stripped == on
+        assert [
+            event.get("status") for event in other.events
+            if event.get("status") != "attack_deferral_declined"
+        ] == [
+            event.get("status") for event in proposed.events
+            if event.get("status") != "attack_deferral_proposed"
+        ]
+        assert len(_declined_events(other.events)) == 1
+
+
+@pytest.mark.parametrize(
+    ("recovery_kind", "expected_gate_calls"),
+    [("empty", 1), ("no_progress", 2)],
+)
+def test_terminal_reply_inside_a_recovery_turn_records_its_decline(
+    tmp_path: Path,
+    monkeypatch,
+    recovery_kind: str,
+    expected_gate_calls: int,
+) -> None:
+    from crucible.workflows import breach as breach_mod
+    from crucible.workflows._build_verify import BuildVerifyOutcome
+
+    from .test_workflows_breach import _patch_backend
+
+    corpus, diff = _setup_corpus(tmp_path)
+    source = tmp_path / "file"
+    source_before = source.read_bytes()
+    scripted = ScriptedBackend([
+        _breaker_with_attacks("race_a"),
+        _implementation_response(),
+        _implementation_response(),
+        _implementation_response(),
+    ])
+    original_invoke = scripted.invoke
+    defender_calls = 0
+
+    def block_recovery(invocation: Invocation) -> InvocationResult:
+        nonlocal defender_calls
+        if "# BREACH DEFENDER — production fix" not in invocation.user:
+            return original_invoke(invocation)
+        defender_calls += 1
+        if defender_calls == 2:
+            scripted.calls.append(invocation)
+            scripted._responses.pop(0)
+            source.write_text("blocked-retry-partial\n", encoding="utf-8")
+            return _blocked_implementation_result(invocation)
+        scripted.mutate_production = recovery_kind == "no_progress"
+        return original_invoke(invocation)
+
+    scripted.invoke = block_recovery
+    _patch_backend(monkeypatch, scripted)
+    monkeypatch.setattr(
+        breach_mod,
+        "_load_deepswe_metadata",
+        lambda _path: {"container_id": "cid", "language": "python"},
+    )
+    monkeypatch.setattr(
+        breach_mod,
+        "validate_breach_observation_runner",
+        lambda *args, **kwargs: None,
+    )
+    failed = BuildVerifyOutcome(
+        "verify_failed",
+        build=None,
+        verify=_runner_result(
+            "tests/test_breach.py::test_race_a FAILED",
+            returncode=1,
+        ),
+    )
+    gate_calls = 0
+
+    def counted_gate(*_args, **_kwargs):
+        nonlocal gate_calls
+        gate_calls += 1
+        return failed
+
+    monkeypatch.setattr(
+        breach_mod._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(counted_gate),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+    ]) == 3
+    assert defender_calls == 2
+    assert gate_calls == expected_gate_calls
+    assert source.read_bytes() == source_before
+    summary, _outcome, events = _breach_run_files(corpus)
+    assert summary["status"] == "incomplete"
+    round_summary = summary["rounds"][0]
+    assert round_summary["skip_reason"] == "defender_implementer_terminal"
+    assert round_summary["attack_deferral_declined"] == "terminal_in_recovery"
+    assert "attack_deferral" not in round_summary
+    assert _declined_events(events) == [{
+        "round": 0,
+        "status": "attack_deferral_declined",
+        "reason": "terminal_in_recovery",
+    }]
+    statuses = [event.get("status") for event in events]
+    assert "defender_block_reason" not in statuses
+    assert "attack_deferral_proposed" not in statuses
+    assert statuses.index("attack_deferral_declined") < next(
+        index for index, event in enumerate(events)
+        if event.get("status") == "defender_implementer_terminal"
+        and event.get("recovery") == recovery_kind
+    )
+
+
+_ROUND_SUMMARY_KEYS = frozenset({
+    "round", "breaker_findings", "advisory_findings_count",
+    "advisory_findings", "admitted_findings", "authority_digest",
+    "authority_admissions", "authority_errors", "authority_repairs",
+    "defender_classification", "defender_files_modified",
+    "defender_diff_ref", "workspace_diff_ref", "test_author_classification",
+    "test_author_terminal_disposition", "test_author_attempts",
+    "test_author_completion_attempts", "test_author_repair_attempts",
+    "test_author_missing_node_completion_attempts",
+    "defender_recovery_attempts", "defender_terminal_disposition",
+    "pre_fix_classification", "post_fix_classification", "attack_ledger",
+    "observation_failure", "judge_findings", "dismissed_attack_ids",
+    "build_classification", "cost_usd", "accounting_debt",
+    "sdk_transport_failure", "skip_reason",
+})
+
+
+def test_round_summary_adds_the_decline_key_only_when_set() -> None:
+    from crucible.workflows import breach as breach_mod
+
+    state = breach_mod._RoundState(round_index=0)
+    plain = breach_mod._round_state_summary(state)
+    assert set(plain) == _ROUND_SUMMARY_KEYS
+    state.attack_deferral_declined = "multiple_failed_attacks"
+    declined = breach_mod._round_state_summary(state)
+    assert set(declined) - set(plain) == {"attack_deferral_declined"}
+    declined.pop("attack_deferral_declined")
+    assert json.dumps(declined, sort_keys=True) == json.dumps(
+        plain, sort_keys=True,
+    )
+
+
+def _proceed_run(tmp_path: Path, monkeypatch):
+    from crucible.workflows import breach as breach_mod
+
+    dag = _destination_dag()
+    corpus, diff = _setup_corpus(
+        tmp_path, intent=_AUTHORITY_ISSUE, tier_dag=dag,
+    )
+    scripted = ScriptedBackend([
+        _breaker_clean(),
+        _implementation_response(),
+        _implementation_response(),
+        _judge_proceed(),
+    ])
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda role, *args, **kwargs: scripted,
+    )
+    _patch_named_attack_runs(monkeypatch, "race_a")
+    monkeypatch.chdir(tmp_path)
+    rc = breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+        *_authority_args(
+            tmp_path,
+            tier_id="t1",
+            directive=_engine_directive(("file",)),
+            owed_attacks=(_owed_record(dag=dag),),
+        ),
+    ], attack_deferral=True)
+    summary, _outcome, events = _breach_run_files(corpus)
+    assert rc == 0
+    assert summary["status"] == "proceed"
+    return summary, events
+
+
+def _cut_run(tmp_path: Path, monkeypatch):
+    from .test_workflows_breach_output_limit import _CUT
+
+    rc, summary, _outcome, events = _run_cut(
+        tmp_path, monkeypatch,
+        [_breaker_with_attacks("race_a"), _CUT, _CUT],
+        owed=False, capability=True,
+    )
+    assert rc == 3
+    return summary, events
+
+
+@pytest.mark.parametrize("scenario", ["defender_done", "output_cut"])
+def test_a_round_that_never_reaches_the_decline_keeps_its_bytes(
+    tmp_path: Path,
+    monkeypatch,
+    scenario: str,
+) -> None:
+    from crucible.workflows import breach as breach_mod
+
+    run = {"defender_done": _proceed_run, "output_cut": _cut_run}[scenario]
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "guarded").mkdir()
+    plain_summary, plain_events = run(tmp_path / "plain", monkeypatch)
+
+    def unreachable(**_kwargs):
+        raise AssertionError("the decline site was reached")
+
+    monkeypatch.setattr(
+        breach_mod, "_blocked_attack_deferral_with_reason", unreachable,
+    )
+    guarded_summary, guarded_events = run(tmp_path / "guarded", monkeypatch)
+
+    # Same scripted round, run once more with the decline site made fatal:
+    # it is never reached, and the round keeps its key set and events.
+    assert _strip_volatile(guarded_summary) == _strip_volatile(plain_summary)
+    assert [event.get("status") for event in guarded_events] == [
+        event.get("status") for event in plain_events
+    ]
+    for summary in (plain_summary, guarded_summary):
+        assert "attack_deferral_declined" not in summary
+        for round_summary in summary["rounds"]:
+            assert set(round_summary) - _ROUND_SUMMARY_KEYS <= {
+                "transport_reask", "defender_block_reason", "round_cause",
+                "attack_deferral",
+            }
+    assert _declined_events(plain_events) == []
