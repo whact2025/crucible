@@ -180,6 +180,7 @@ from crucible.tools.profiles import (
     build_exact_create_recovery_profile,
     build_autonomous_implementer_profile,
 )
+from crucible.backends.openai_compat import output_limit_continuation
 from crucible.backends.server_error_bound import server_error_bound_call_covered
 from crucible.backends.tool_authority import (
     APPROVAL_POLICY_PER_CALL_EXACT,
@@ -1007,11 +1008,34 @@ def _observed_mutation_terminal_usage(result: Any) -> Any:
 
 
 class _MutationTerminalObservingBackend:
-    """Latch returned TMI before Assay enters provider/Git tail work."""
+    """Latch returned TMI before Assay enters provider/Git tail work.
 
-    def __init__(self, backend: Any, stack: ProviderSettlementExitStack):
+    ``output_limit_continuation`` is true only for the implementer's first
+    call, its incomplete-terminal recovery call and its build-feedback
+    retries. Their one backend call then runs inside the adapter's
+    output-limit continuation, entered here on the calling thread, so a
+    reply cut at the output limit does not end the call by itself. The bound
+    is the adapter's: before a write, the two one-use forced-write
+    recoveries (a forced turn cut again after both are used ends the call);
+    after a write, ``OUTPUT_LIMIT_CUT_BOUND`` consecutive tool-less cut
+    replies (any reply with a tool call resets the count); over the whole
+    call, the turn limit and the budget checks. Every limit ends the call on
+    the terminal it has without the opt-in (the max-turns signal, or the
+    budget terminal), which the tier restores and recovers from as before.
+    A file written in a forced turn counts only if the call then ends
+    normally and passes the tier's gates. Every other call is unchanged.
+    """
+
+    def __init__(
+        self,
+        backend: Any,
+        stack: ProviderSettlementExitStack,
+        *,
+        output_limit_continuation: bool = False,
+    ):
         self._backend = backend
         self._stack = stack
+        self._output_limit_continuation = output_limit_continuation is True
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
 
@@ -1039,7 +1063,11 @@ class _MutationTerminalObservingBackend:
 
     def invoke(self, invocation: Any) -> Any:
         try:
-            result = self._backend.invoke(invocation)
+            if self._output_limit_continuation:
+                with output_limit_continuation():
+                    result = self._backend.invoke(invocation)
+            else:
+                result = self._backend.invoke(invocation)
         except ToolMutationIndeterminate as terminal_error:
             self._retain(terminal_error)
             raise
@@ -8979,8 +9007,14 @@ def _run_tier_locked_body(
             authoring_finalization: (
                 AuthoringFinalizationConstraint | None
             ) = None,
+            output_limit_continuation: bool = False,
         ) -> Implementation:
-            """Run one paid mutation call with exact TMI settlement semantics."""
+            """Run one paid mutation call with exact TMI settlement semantics.
+
+            ``output_limit_continuation`` is passed as true only by the
+            implementer's first call, its incomplete-terminal recovery call
+            and its build-feedback retries (see the observing proxy).
+            """
 
             nonlocal implementer_invocation_ordinal
             implementer_invocation_ordinal += 1
@@ -8988,6 +9022,7 @@ def _run_tier_locked_body(
             observed_backend = _MutationTerminalObservingBackend(
                 active_backend,
                 phase1_rollback_stack,
+                output_limit_continuation=output_limit_continuation,
             )
             backend_name = observed_backend.name
             backend_model = (
@@ -10038,6 +10073,7 @@ def _run_tier_locked_body(
             write_scope_override: tuple[str, ...] | None = None,
             toolset_override=None,
             restore_budget_terminal_to: Implementation | None = None,
+            output_limit_continuation: bool = False,
         ):
             """Run a retry with its own crash-safe pre-retry checkpoint.
 
@@ -10122,6 +10158,7 @@ def _run_tier_locked_body(
                     path_scope=tuple(dict.fromkeys(requested_write_scope)),
                     phase=f"retry_implementer:{label}",
                     authoring_finalization=retry_finalization,
+                    output_limit_continuation=output_limit_continuation,
                 )
             finally:
                 # Restore ordinary write authority after every focused retry.
@@ -11199,6 +11236,7 @@ def _run_tier_locked_body(
                     authoring_finalization=(
                         authoring_finalization_bindings.get(s.id)
                     ),
+                    output_limit_continuation=True,
                 )
             if journal is not None:
                 impl = _validate_implementation_or_finalize(
@@ -11370,6 +11408,7 @@ def _run_tier_locked_body(
                                 args.max_turns,
                                 _INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS,
                             ),
+                            output_limit_continuation=True,
                         )
                         impl = _fail_closed_incomplete_accounting(retry_impl)
                         incomplete_terminal_recovery["retry_attempted"] = True
@@ -12091,6 +12130,7 @@ def _run_tier_locked_body(
                         budget_usd=costs.remaining(),
                         label=f"{s.id}__build_retry_{build_attempt}",
                         restore_budget_terminal_to=restorable_prior,
+                        output_limit_continuation=True,
                     )
                     retry_impl = _fail_closed_incomplete_accounting(
                         retry_impl

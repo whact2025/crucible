@@ -54,6 +54,20 @@ review-feedback retry applies the accepted declared-test reference with the
 cumulative verification directives, as the final gates do, whenever the tier
 has such a reference (`phase_4_review_retry_gates`).
 
+Policy change: the implementer's first call, its incomplete-terminal recovery
+call and its build-feedback retries go on after a reply cut at the output
+limit on the OpenAI-compatible backend, as the DeepSWE single call does,
+instead of ending at the first cut. Before a write the call keeps today's two
+one-use forced-write recoveries, and a forced turn cut again after both ends
+it; after a write, the third consecutive cut reply without a tool call ends it;
+over the whole call the turn limit and the budget checks apply. Every limit
+ends the call with the terminal it had before (the max-turns signal, or the
+budget terminal), so its writes are restored and the recovery call is offered
+as before; a file written in a forced turn counts only when the call then ends
+normally and passes the slice gates. Other implementer calls (scope, empty,
+declared-create, declared-test and review-feedback retries) and every review
+call still end at the first cut.
+
 Before final acceptance, Tier recaptures exact shipping bytes and checks their
 plan binding, adversarial state, scope, and final gate evidence. Budget, model
 transport, incomplete accounting, failed review, or unresolved writer settlement
