@@ -108,6 +108,9 @@ _GLM_5_3_MODEL_IDS = frozenset({
 })
 _OUTPUT_LENGTH_MESSAGE = "server returned finish_reason=length"
 _OUTPUT_LENGTH_RETRY_BUDGET = 1
+# Terminal reason of a non-planning review whose output-limit re-ask was cut
+# again; the verdict itself stays the typed deterministic backend error.
+OUTPUT_LENGTH_EXHAUSTED_REASON = "output_length_exhausted"
 _CHUNK_OUTER_RETRY_DISABLED_REASON = "chunk_protocol_outer_retry_disabled"
 # Repair rounds otherwise feed back only the validator's error string. When a
 # rubric always requires ``proposal.replacement`` and the latest error names
@@ -1848,46 +1851,89 @@ def _all_deterministic_inconclusive(verdict: Any) -> bool:
     )
 
 
-def _retryable_output_length_error(*, backend: Any, verdict: Any) -> str | None:
-    """Return bounded re-review feedback for exact GLM output truncation.
+def _is_output_length_cut(verdict: Any) -> bool:
+    """Return whether a verdict is only a reply cut at the output limit."""
+
+    if verdict.decision != "inconclusive" or len(verdict.findings) != 1:
+        return False
+    finding = verdict.findings[0]
+    return bool(
+        finding.source == "deterministic"
+        and finding.category == "backend_error"
+        and finding.id in {
+            "backend_max_turns",
+            "chunk_backend_max_turns",
+            "reducer_backend_max_turns",
+        }
+        and any(
+            _OUTPUT_LENGTH_MESSAGE in evidence.excerpt
+            for evidence in finding.evidence
+        )
+    )
+
+
+def _retryable_output_length_error(
+    *,
+    backend: Any,
+    verdict: Any,
+    planning_review: bool,
+) -> str | None:
+    """Return bounded re-review feedback for an output-limit cut.
 
     Assay deliberately refuses to parse or salvage a response carrying a
-    typed backend error.  GLM-5.3 can nevertheless return a fresh, complete
+    typed backend error.  A model can nevertheless return a fresh, complete
     structured response when the previous generation ended at the
     provider's output-token limit.  Let Crucible's existing response retry
     loop own that fresh call so aggregate usage, budgets, transcripts, and
     manifests retain every paid attempt.
 
-    Keep this exception exact-model-id and exact-error.  Generic max-turn
-    failures, tool loops, other backends, and other models remain terminal.
+    Keep this exception exact-backend and exact-error. A review of the
+    planning family keeps the exact GLM-5.3 model-id rule; other reviews on
+    the OpenAI-compatible backend accept every model. Generic max-turn
+    failures, tool loops and other backends remain terminal.
     """
 
+    glm_5_3 = _is_glm_5_3_backend(backend)
     if (
         getattr(backend, "name", None) != "openai_compat"
-        or not _is_glm_5_3_backend(backend)
-        or verdict.decision != "inconclusive"
-        or len(verdict.findings) != 1
+        or (planning_review and not glm_5_3)
+        or not _is_output_length_cut(verdict)
     ):
         return None
-    finding = verdict.findings[0]
-    if (
-        finding.source != "deterministic"
-        or finding.category != "backend_error"
-        or finding.id not in {
-            "backend_max_turns",
-            "chunk_backend_max_turns",
-            "reducer_backend_max_turns",
-        }
-        or not any(
-            _OUTPUT_LENGTH_MESSAGE in evidence.excerpt
-            for evidence in finding.evidence
+    if not glm_5_3:
+        return (
+            "backend output ended with finish_reason=length before a "
+            "complete structured response object; return one complete "
+            "replacement object"
         )
-    ):
-        return None
     return (
         "backend output ended with finish_reason=length before a complete "
         "structured response object; return one concise complete replacement "
         "object without trailing padding"
+    )
+
+
+def is_output_length_exhausted_verdict(verdict: Any, *, corpus: Any) -> bool:
+    """Return whether a review ended on an output-limit cut after its re-ask.
+
+    True only for a verdict that is nothing but the typed output-limit cut
+    and whose call telemetry names :data:`OUTPUT_LENGTH_EXHAUSTED_REASON`.
+    Any other verdict, or telemetry that cannot be read, returns ``False``
+    so the caller keeps its existing typing.
+    """
+
+    if not _is_output_length_cut(verdict):
+        return False
+    ref = getattr(verdict, "artifacts", {}).get("review_call_telemetry")
+    if ref is None:
+        return False
+    try:
+        telemetry = json.loads(corpus.get_artifact(ref))
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+    return bool(
+        isinstance(telemetry, dict)
+        and telemetry.get("terminal_reason") == OUTPUT_LENGTH_EXHAUSTED_REASON
     )
 
 
@@ -3685,13 +3731,16 @@ def review(*args: Any, **kwargs: Any):
             validation_error = assay_error
         elif _all_deterministic_inconclusive(verdict):
             # Assay's backend/budget/coverage diagnostics are already typed,
-            # fail-closed, and non-forgeable. The one narrow exception is an
-            # exact GLM-5.3 model id's structured response truncated by the
-            # provider output limit. Re-run the original review through this
-            # bounded, fully audited loop; never parse or salvage the partial.
+            # fail-closed, and non-forgeable. The one narrow exception is a
+            # structured response truncated by the provider output limit
+            # (planning reviews: exact GLM-5.3 model ids only). Re-run the
+            # original review through this bounded, fully audited loop; never
+            # parse or salvage the partial.
+            planning_review = getattr(meta, "family", None) == "planning"
             output_length_error = _retryable_output_length_error(
                 backend=backend,
                 verdict=verdict,
+                planning_review=planning_review,
             )
             can_retry_output_length = (
                 output_length_error is not None
@@ -3737,7 +3786,7 @@ def review(*args: Any, **kwargs: Any):
                 repair_error = output_length_error
                 output_length_retries_used += 1
                 logger.warning(
-                    "review %s response attempt %d reached the GLM output "
+                    "review %s response attempt %d reached the output "
                     "limit; retrying with fresh complete response (%d/%d)",
                     rubric.name,
                     attempt,
@@ -3759,6 +3808,16 @@ def review(*args: Any, **kwargs: Any):
                 if budget_precedence
                 else deterministic_reason
             )
+            if (
+                not budget_precedence
+                and not planning_review
+                and output_length_error is not None
+                and output_length_retries_used >= _OUTPUT_LENGTH_RETRY_BUDGET
+            ):
+                # The re-ask slot was used and the reply was cut again. The
+                # verdict stays the typed backend error; only its terminal
+                # reason names the output cut.
+                terminal_reason = OUTPUT_LENGTH_EXHAUSTED_REASON
             if preserved_candidate is not None and not budget_precedence:
                 terminal = _attach_partial_salvage_manifest(
                     corpus=corpus,
@@ -4277,6 +4336,8 @@ def review(*args: Any, **kwargs: Any):
 
 
 __all__ = [
+    "OUTPUT_LENGTH_EXHAUSTED_REASON",
+    "is_output_length_exhausted_verdict",
     "is_review_infrastructure_failure",
     "review",
     "review_failure_domain",

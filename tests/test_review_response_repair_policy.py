@@ -2044,9 +2044,11 @@ def test_glm_review_gates_are_exact_to_the_glm_5_3_model_ids(model, enabled):
                 rollout="auto",
                 chunk_protocol=False,
             ) is not None,
+            # A planning review keeps the exact model-id rule.
             review_module._retryable_output_length_error(
                 backend=backend,
                 verdict=length_verdict,
+                planning_review=True,
             ) is not None,
             review_module._glm_plan_decision_consistency_error(
                 backend=backend,

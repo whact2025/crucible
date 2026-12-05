@@ -243,7 +243,9 @@ def test_review_output_length_retry_admits_a_bounded_verdict_only_under_admissio
     monkeypatch.setattr(
         review_module,
         "_retryable_output_length_error",
-        lambda *, backend, verdict: "the reply reached its output limit",
+        lambda *, backend, verdict, planning_review: (
+            "the reply reached its output limit"
+        ),
     )
     backend = _ReviewBackend(
         _Reply(

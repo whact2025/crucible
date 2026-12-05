@@ -2855,7 +2855,8 @@ def test_glm_output_length_retry_is_one_shot(tmp_path):
     assert len(backend.invocations) == 2
     manifest = _retry_manifest(corpus, verdict)
     _assert_manifest_shape(manifest, attempts=2)
-    assert manifest["terminal_reason"] == "backend_error"
+    # A non-planning review names the cut that outlived its re-ask.
+    assert manifest["terminal_reason"] == "output_length_exhausted"
     assert manifest["attempts"][0]["validation_error"] is not None
     assert manifest["attempts"][1]["validation_error"] is None
 
@@ -2914,7 +2915,9 @@ def test_glm_generic_max_turns_remains_terminal(tmp_path):
     "model",
     ("review-response-retry-model", *_GLM_5_3_NEAR_MISS_MODEL_IDS),
 )
-def test_non_glm_output_length_remains_terminal(tmp_path, model):
+def test_non_glm_plan_review_output_length_remains_terminal(tmp_path, model):
+    # Planning-family reviews keep the exact model-id rule; other reviews on
+    # this backend re-ask a cut reply on every model.
     backend = _glm_sequence_backend(
         _Reply(
             "truncated",
@@ -2929,10 +2932,11 @@ def test_non_glm_output_length_remains_terminal(tmp_path, model):
     )
 
     verdict = review(
-        _ARTIFACT,
-        load("spec_clarity"),
+        _PLAN_ARTIFACT,
+        load("plan_judge"),
         backend=backend,
         corpus=Corpus(tmp_path / "corpus"),
+        context=_plan_target_ledger_context(),
         response_retry_budget=2,
     )
 
@@ -2973,10 +2977,12 @@ def test_glm_output_length_detector_covers_all_review_phases(
         ),),
     )
 
-    assert _retryable_output_length_error(
-        backend=backend,
-        verdict=verdict,
-    ) is not None
+    for planning_review in (False, True):
+        assert _retryable_output_length_error(
+            backend=backend,
+            verdict=verdict,
+            planning_review=planning_review,
+        ) is not None
 
 
 def test_exhausted_contract_repair_keeps_only_harness_finding(tmp_path):

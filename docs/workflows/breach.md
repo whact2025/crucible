@@ -184,6 +184,18 @@ success. Normal Corpus runs retain manifest, saga, summary, result, and outcome
 files; events, traces, and domain artifacts are conditional. Source:
 [workflows/breach.py](../../workflows/breach.py).
 
+When the attack-authority or entailment review ends because its reply was cut
+at the output limit again after its one re-ask, the round is skipped as
+`round_skipped_authority_inconclusive` with `round_cause: output_limit` and an
+error that names the output limit (`finish_reason=length`). That round is not
+counted as a transport failure, so the breach ends `inconclusive_authority`
+(exit `3`, lifecycle `abandoned`), not `inconclusive_transport_failed`. A
+Breaker reply cut again after its re-ask skips the round as
+`round_skipped_breaker_inconclusive` with `skip_reason: breaker_inconclusive`,
+`round_cause: output_limit` and the same kind of error; the breach ends
+`inconclusive_breaker` (exit `3`, lifecycle `abandoned`), not
+`inconclusive_transport_failed`.
+
 ## Exit codes
 
 | Code | Meaning |

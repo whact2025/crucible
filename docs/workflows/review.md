@@ -19,6 +19,12 @@ rubric manifest governs context, evidence sources, completeness, criteria,
 finding severity, decisions, and target closure. Invalid contracts or truncated
 required evidence cannot produce approval. Bounded response repair fixes only
 the closed response protocol; it does not invent an extra semantic review round.
+With a positive response retry budget, a reply on the OpenAI-compatible
+backend that was cut at the output limit (`finish_reason=length`) is asked
+again once, in its own slot, while budget remains; the cut text is never parsed
+or accepted as a ruling. Planning-family reviews keep this re-ask for one exact model id only.
+A re-ask that is cut again ends as the same typed backend error, with the
+terminal reason `output_length_exhausted` in the call telemetry.
 
 The result is a persisted typed Verdict and terminal run evidence. Its
 `decision` controls flow; the derived `passed` field is only a convenience.
