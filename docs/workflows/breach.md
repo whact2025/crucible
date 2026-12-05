@@ -45,6 +45,50 @@ incomplete. Adding the rubric changes the rubric-set fingerprint and the
 manifest digest of every run's provenance, so a checkpoint taken before it
 does not resume under it.
 
+### Deferring a failed attack to the tier that owns its files
+
+Only when Tier runs Breach for Architect (an in-process setting; no flag,
+packet field or standalone run sets it), the blocked Defender above may
+propose that its attack is owed to a later tier. All of these must hold: the
+authority is a canonical tier with a TierDAG; the reason call was eligible
+(terminal `BLOCKED`, empty observed diff, no escape, no transport failure,
+an admitted attack `failed` before the fix); the round's reason call left no
+accounting debt; the breach owes no attack itself; exactly one attack was
+admitted over all rounds and it is the failed one; and a strict dependency
+descendant of this tier has a plan path (`files_in_scope` or `creates_paths`)
+named by the Defender's final report or by the generated attack test. Tokens
+that name a generated breach test file, a path below one, or its base name
+never count; a bare file name counts only when exactly one plan path has it.
+The destination is the first such descendant in topological order. The
+recorded reason kind is copied, not read: until a route for a disputed
+attack exists, any reason defers. The empty-diff retry and the progress
+recovery sites keep today's halt.
+
+The breach still ends exactly as before: `incomplete`, exit 3, the whole
+breach restored (generated test file and earlier rounds' ungated edits
+included), lifecycle `abandoned`. The round and the summary add an
+`attack_deferral` record (`crucible.attack-deferral.v1`: attack, source and
+destination tier, round, named plan paths and which text named them, the
+reason kinds, the TierDAG digest, the finding with its attack spec, the
+admission record, sha256 of the texts used, status `proposed`) and the event
+`attack_deferral_proposed`. A proposal whose round does not end the run is
+reported as `attack_deferral_discarded` instead.
+
+A tier that receives owed attacks passes them in its authority packet
+(`owed_attacks`, present only when non-empty; every other packet keeps its
+bytes and digest). Breach checks each against the current plan (same TierDAG
+digest, an ancestor source, the destination recomputed from the stored named
+paths) or ends `setup_error`. Owed attacks join every round's admitted set:
+a Breaker `pass` or an empty admission no longer ends `no_attacks` while one
+is owed; a Breaker finding that repeats an owed attack exactly is dropped and
+any other reuse of its id ends `inconclusive_breaker`. They are authored,
+observed, gated and judged like any admitted attack, never get a `SAFETY:`
+exemption, and an owed attack without an observation row ends
+`inconclusive_judge`. The summary lists `owed_attacks` with status `observed`
+only when the run ends `proceed`, accepted, and the accepting round observed
+the attack `passed` after the fix; otherwise `unobserved`. Such a breach never
+proposes a deferral.
+
 ### Admitted, not observed
 
 This reverses, for one case only, the rule that every admitted attack needs
@@ -73,7 +117,7 @@ today's path.
   classification `success_pre_fix_no_attack_failed`. Any `failed`,
   `runner_error` or other `not_observed` row dispatches the Defender as
   before; an attack that failed and cannot be fixed still ends the breach and
-  halts the tier, in the last tier too.
+  halts the tier, in the last tier too (except the deferral above).
 - The row carries an `admitted_not_observed` marker in the Judge's ledger. The
   Judge still runs and must pass. The observation gate drops only marked rows
   from its blockers: a `failed` row still forces `revise`, every other

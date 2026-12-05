@@ -136,7 +136,7 @@ files; events, traces, and domain artifacts are conditional. Source:
 | Code | Meaning |
 |---|---|
 | `0` | All tiers completed, or a requested `--stop-after-tier` checkpoint produced explicit `partial_stopped` status. |
-| `1` | A tier failed, the single cumulative budget was exhausted during planning, validation repair, or tier execution, or corpus-backed cost accounting became incomplete. |
+| `1` | A tier failed, the single cumulative budget was exhausted during planning, validation repair, or tier execution, corpus-backed cost accounting became incomplete, or a deferred attack was not observed passing (`pending_attack_unobserved`). |
 | `2` | Planning returned a non-budget rejected/inconclusive outcome, or the pre-implementation validation gate failed for a non-budget reason. |
 
 An exit-1 summary may report `retryable_tier_failure` when every failed child
@@ -152,6 +152,23 @@ or `review_inconclusive`). One judged, contract-error, or untyped Tier keeps
 `partial_failed`; incomplete accounting and budget exhaustion are reported
 first. Neither status continues the walk, retries a Tier, or promotes a
 partial result.
+
+When the breach policy requires attack authority, Architect gives every
+tier the attack deferral ledger `<spec>/attack_deferrals/ledger.v1.json`
+(see [tier.md](tier.md) and [breach.md](breach.md)); the file exists only once
+a tier defers an attack. Before each dispatch Architect drops the records the
+tier itself raised earlier, resets records it had observed to `pending`, and
+passes it the pending records owed to it under the current TierDAG digest.
+A tier that does not land resets the records it had observed to `pending`
+(`destination_not_landed`). A skipped (already landed) destination of a
+pending record marks it `unobserved`; records under another TierDAG digest
+become `unobserved` (`tier_dag_changed`); two owed records with one attack id
+both become `unobserved`; `--restart` empties the ledger. An unreadable
+ledger dispatches no tier. While any record is not `observed`, a walk that
+would otherwise complete ends `pending_attack_unobserved` (exit `1`); a tier
+failure keeps its own status. The summary lists `attack_deferrals` (ids,
+tiers, status, reason kinds and the bound requirements by sha256) only when
+there are any.
 
 A call whose only accounting gap is a recovered server error, booked at its
 pre-send upper bound when a development budget ledger replays the call (see

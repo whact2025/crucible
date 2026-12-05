@@ -2191,6 +2191,15 @@ def _architect_outcome_fields(
     ):
         fields["admitted_not_observed_count"] = unobserved
         fields["adversarial_observation"] = "partially_observed"
+    # Failed attacks deferred to a later tier: carried only when the
+    # Architect run records any.
+    deferrals = architect_summary.get("attack_deferrals")
+    if isinstance(deferrals, list) and deferrals:
+        fields["attack_deferrals_count"] = len(deferrals)
+        fields["attack_deferrals_unobserved"] = sum(
+            1 for item in deferrals
+            if not isinstance(item, dict) or item.get("status") != "observed"
+        )
     return fields
 
 
@@ -5487,6 +5496,9 @@ def _deepswe_checkpoint_fingerprint(
             ),
             "tier_workflow": file_digest(workflow_root / "tier.py"),
             "breach_workflow": file_digest(workflow_root / "breach.py"),
+            "attack_deferral": file_digest(
+                workflow_root / "_attack_deferral.py"
+            ),
             "review_workflow": file_digest(workflow_root / "_review.py"),
             "analysis_handoff": file_digest(
                 workflow_root / "_analysis_handoff.py"
@@ -5857,7 +5869,43 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
     for field in _ADMITTED_NOT_OBSERVED_LIFECYCLE_KEYS:
         if field in summary:
             record[field] = summary[field]
+    for field in _ATTACK_DEFERRAL_LIFECYCLE_KEYS:
+        if field in summary:
+            record[field] = summary[field]
     return record
+
+
+_ATTACK_DEFERRAL_LIFECYCLE_KEYS = (
+    "attack_deferrals_count",
+    "attack_deferrals_unobserved",
+)
+
+
+def _validate_attack_deferral_fields(
+    value: dict[str, Any], *, line_number: int,
+) -> None:
+    """Both keys or neither; a positive count bounding the unobserved."""
+
+    present = [
+        field for field in _ATTACK_DEFERRAL_LIFECYCLE_KEYS if field in value
+    ]
+    if not present:
+        return
+    count = value.get("attack_deferrals_count")
+    unobserved = value.get("attack_deferrals_unobserved")
+    if (
+        len(present) != len(_ATTACK_DEFERRAL_LIFECYCLE_KEYS)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or isinstance(unobserved, bool)
+        or not isinstance(unobserved, int)
+        or count <= 0
+        or not 0 <= unobserved <= count
+    ):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has invalid attack deferral "
+            "fields"
+        )
 
 
 _ADMITTED_NOT_OBSERVED_LIFECYCLE_KEYS = (
@@ -6079,6 +6127,7 @@ def _validate_lifecycle_record(
             f"lifecycle JSONL line {line_number} has invalid zero-tier proof state"
         )
     _validate_admitted_not_observed_fields(value, line_number=line_number)
+    _validate_attack_deferral_fields(value, line_number=line_number)
     secondary_failures = value.get("secondary_failures")
     if (
         not isinstance(secondary_failures, list)

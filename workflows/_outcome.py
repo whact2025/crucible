@@ -222,6 +222,7 @@ _PERMANENT = frozenset({
     "partial_failed",
     "partial_failure",
     "patch_apply_failed",
+    "pending_attack_unobserved",
     "persistence_veto",
     "planner_contract_failure",
     "reject",

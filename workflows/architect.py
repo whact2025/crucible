@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import logging
 import math
@@ -91,6 +92,7 @@ from ._args import (
     validate_nonnegative_int, validate_positive_int,
 )
 from . import (
+    _attack_deferral,
     _build_verify,
     _mutation_journal,
     _outcome,
@@ -2209,6 +2211,7 @@ def _terminal_status(
     budget_exhausted: bool,
     stopped_early: bool,
     checkpoint_failed: bool = False,
+    pending_attacks_unobserved: bool = False,
 ) -> str:
     """Classify the architect walk without conflating stop with completion."""
 
@@ -2242,7 +2245,107 @@ def _terminal_status(
         return "checkpoint_failed"
     if stopped_early:
         return "partial_stopped"
+    if pending_attacks_unobserved:
+        # A failed attack deferred to a later tier was never observed
+        # passing there: the DAG may not complete.
+        return "pending_attack_unobserved"
     return "complete"
+
+
+def _attack_deferral_enabled(args) -> bool:
+    """A tier may defer a failed attack only under canonical authority."""
+
+    policy = getattr(args, "breach_policy", None)
+    return bool(
+        policy is not None
+        and getattr(policy, "enabled", False)
+        and getattr(policy, "require_attack_authority", False)
+    )
+
+
+def _ledger_before_dispatch(
+    ledger: list[dict],
+    tier_id: str,
+    dag_digest: str,
+) -> tuple[list[dict], tuple[dict, ...]]:
+    """Prepare the deferral ledger for one tier dispatch.
+
+    A re-run source replaces its own records; a re-run destination must
+    observe again; the owed set is this tier's pending current-plan
+    records. Two owed records sharing an attack id (only a corrupt ledger)
+    both become ``unobserved`` and nothing is owed.
+    """
+
+    updated: list[dict] = []
+    for record in ledger:
+        if record["source_tier_id"] == tier_id:
+            continue
+        if (
+            record["destination_tier_id"] == tier_id
+            and record["status"] == "observed"
+        ):
+            record = {
+                **record,
+                "status": "pending",
+                "status_reason": None,
+                "observed_by_run": None,
+            }
+        updated.append(record)
+    owed = [
+        record for record in updated
+        if record["destination_tier_id"] == tier_id
+        and record["status"] == "pending"
+        and record["tier_dag_digest"] == dag_digest
+    ]
+    owed_ids = [record["attack_id"] for record in owed]
+    if len(owed_ids) != len(set(owed_ids)):
+        colliding = {
+            attack_id for attack_id in owed_ids
+            if owed_ids.count(attack_id) > 1
+        }
+        updated = [
+            {
+                **record,
+                "status": "unobserved",
+                "status_reason": "owed_attack_id_collision",
+            }
+            if record in owed and record["attack_id"] in colliding
+            else record
+            for record in updated
+        ]
+        return updated, ()
+    return updated, tuple(owed)
+
+
+def _attack_deferral_summary(ledger: list[dict]) -> list[dict]:
+    """Typed view of every deferral record; no requirement text."""
+
+    return [
+        {
+            "attack_id": record["attack_id"],
+            "source_tier_id": record["source_tier_id"],
+            "destination_tier_id": record["destination_tier_id"],
+            "status": record["status"],
+            "status_reason": record["status_reason"],
+            "block_reason_kind": record["block_reason_kind"],
+            "bound_requirements": [
+                {
+                    "slice_id": binding["slice_id"],
+                    "requirement_index": binding["requirement_index"],
+                    "requirement_sha256": hashlib.sha256(
+                        str(binding["requirement_ref"]).encode("utf-8")
+                    ).hexdigest(),
+                }
+                for binding in record["admission_record"][
+                    "requirement_bindings"
+                ]
+            ],
+        }
+        for record in sorted(
+            ledger,
+            key=lambda item: (item["source_tier_id"], item["attack_id"]),
+        )
+    ]
 
 
 def _completed_tier_skip_is_safe(
@@ -5064,6 +5167,36 @@ def run_architect(
 
             ordered_tiers = planned.tier_dag.topo_order()
             tier_results: list[dict] = []
+            # Durable record of failed attacks deferred to a later tier. The
+            # tiers write it; nothing is written unless a record changes.
+            deferral_ledger_file = _attack_deferral.ledger_path(Path(args.spec))
+            deferral_dag_digest = str(hash_record(planned.tier_dag))
+            deferral_ledger: list[dict] = []
+            deferral_ledger_error: str | None = None
+            try:
+                if args.restart and deferral_ledger_file.exists():
+                    _attack_deferral.write_ledger(deferral_ledger_file, ())
+                deferral_ledger = list(
+                    _attack_deferral.load_ledger(deferral_ledger_file)
+                )
+                stale_ledger = [
+                    {
+                        **record,
+                        "status": "unobserved",
+                        "status_reason": "tier_dag_changed",
+                    }
+                    if record["tier_dag_digest"] != deferral_dag_digest
+                    and record["status"] not in {"observed", "unobserved"}
+                    else record
+                    for record in deferral_ledger
+                ]
+                if stale_ledger != deferral_ledger:
+                    _attack_deferral.write_ledger(
+                        deferral_ledger_file, stale_ledger,
+                    )
+                    deferral_ledger = stale_ledger
+            except (OSError, ValueError) as exc:
+                deferral_ledger_error = str(exc)[:500]
             cur_spec = planned
             stopped_early = False
             budget_exhausted = False
@@ -5095,6 +5228,12 @@ def run_architect(
 
             for tier_idx, tier in enumerate(ordered_tiers):
                 operation_id = f"tier-{tier_idx}"
+                if deferral_ledger_error is not None:
+                    logger.error(
+                        "architect: attack deferral ledger unreadable; no "
+                        "tier is dispatched"
+                    )
+                    break
                 if (
                     not args.restart
                     and _completed_tier_skip_is_safe(
@@ -5109,6 +5248,28 @@ def run_architect(
                         "implementations already have a landed lifecycle",
                         tier.tier_id,
                     )
+                    skipped_ledger = [
+                        {
+                            **record,
+                            "status": "unobserved",
+                            "status_reason": (
+                                "destination_landed_without_observation"
+                            ),
+                        }
+                        if record["destination_tier_id"] == tier.tier_id
+                        and record["status"] == "pending"
+                        and record["tier_dag_digest"] == deferral_dag_digest
+                        else record
+                        for record in deferral_ledger
+                    ]
+                    if skipped_ledger != deferral_ledger:
+                        try:
+                            _attack_deferral.write_ledger(
+                                deferral_ledger_file, skipped_ledger,
+                            )
+                        except (OSError, ValueError) as exc:
+                            deferral_ledger_error = str(exc)[:500]
+                        deferral_ledger = skipped_ledger
                     checkpoints.observe_tier(ArchitectCheckpoint(
                         kind="tier",
                         corpus=corpus,
@@ -5179,6 +5340,28 @@ def run_architect(
                     tier.tier_id, len(tier.slices),
                 )
                 tier_start_spec = cur_spec
+                dispatch_ledger, owed_for_tier = _ledger_before_dispatch(
+                    deferral_ledger, tier.tier_id, deferral_dag_digest,
+                )
+                if dispatch_ledger != deferral_ledger:
+                    try:
+                        _attack_deferral.write_ledger(
+                            deferral_ledger_file, dispatch_ledger,
+                        )
+                    except (OSError, ValueError) as exc:
+                        deferral_ledger_error = str(exc)[:500]
+                        break
+                    deferral_ledger = dispatch_ledger
+                deferral_kwargs: dict[str, Any] = {}
+                if _attack_deferral_enabled(args):
+                    deferral_kwargs["attack_deferral_ledger"] = (
+                        deferral_ledger_file
+                    )
+                if owed_for_tier:
+                    deferral_kwargs["attack_deferral_ledger"] = (
+                        deferral_ledger_file
+                    )
+                    deferral_kwargs["owed_attacks"] = owed_for_tier
                 tier_exception: Exception | None = None
                 with _outcome.child_operation(
                     handle.run_dir,
@@ -5233,6 +5416,7 @@ def run_architect(
                             development_budget_ledger=(
                                 development_budget_ledger
                             ),
+                            **deferral_kwargs,
                         )
                     except Exception as exc:  # noqa: BLE001 — child boundary
                         tier_exception = exc
@@ -5332,6 +5516,49 @@ def run_architect(
                 ):
                     tier_result["admitted_not_observed_count"] = (
                         unobserved_count
+                    )
+                # The tier is the writer of pending and observed records.
+                try:
+                    deferral_ledger = list(
+                        _attack_deferral.load_ledger(deferral_ledger_file)
+                    )
+                    if tier_rc != 0:
+                        # An unlanded destination no longer shows the bytes
+                        # that made its owed attacks pass.
+                        unlanded_ledger = [
+                            {
+                                **record,
+                                "status": "pending",
+                                "status_reason": "destination_not_landed",
+                                "observed_by_run": None,
+                            }
+                            if record["destination_tier_id"] == tier.tier_id
+                            and record["status"] == "observed"
+                            else record
+                            for record in deferral_ledger
+                        ]
+                        if unlanded_ledger != deferral_ledger:
+                            _attack_deferral.write_ledger(
+                                deferral_ledger_file, unlanded_ledger,
+                            )
+                            deferral_ledger = unlanded_ledger
+                except (OSError, ValueError) as exc:
+                    deferral_ledger_error = str(exc)[:500]
+                tier_child_summary = child_run.get("summary") or {}
+                child_deferral = tier_child_summary.get("attack_deferral")
+                if isinstance(child_deferral, dict):
+                    tier_result["attack_deferral"] = {
+                        "attack_id": child_deferral.get("attack_id"),
+                        "destination_tier_id": child_deferral.get(
+                            "destination_tier_id"
+                        ),
+                    }
+                child_owed = tier_child_summary.get("owed_attacks")
+                if isinstance(child_owed, list):
+                    tier_result["owed_attacks_observed"] = sum(
+                        1 for item in child_owed
+                        if isinstance(item, dict)
+                        and item.get("status") == "observed"
                     )
                 if (
                     child_run["run_dir"] is not None
@@ -5918,12 +6145,19 @@ def run_architect(
         ):
             accounting_incomplete = True
 
+        pending_attacks_unobserved = (
+            deferral_ledger_error is not None
+            or any(
+                record["status"] != "observed" for record in deferral_ledger
+            )
+        )
         status = _terminal_status(
             failed_tiers=failed_tiers,
             accounting_incomplete=accounting_incomplete,
             budget_exhausted=budget_exhausted,
             stopped_early=stopped_early,
             checkpoint_failed=bool(checkpoints.errors),
+            pending_attacks_unobserved=pending_attacks_unobserved,
         )
         # A Tier completion is not the terminal review boundary for a
         # multi-tier DAG: later tiers must retain their mandatory review tail.
@@ -5994,6 +6228,12 @@ def run_architect(
         if admitted_not_observed_total > 0:
             summary["admitted_not_observed_count"] = admitted_not_observed_total
             summary["adversarial_observation"] = "partially_observed"
+        if deferral_ledger:
+            summary["attack_deferrals"] = _attack_deferral_summary(
+                deferral_ledger
+            )
+        if deferral_ledger_error is not None:
+            summary["attack_deferral_ledger_error"] = deferral_ledger_error
         handle.write_summary(summary)
         logger.info(
             "architect: status=%s tiers_executed=%d tiers_failed=%d",
@@ -6017,6 +6257,7 @@ def run_architect(
             or budget_exhausted
             or accounting_incomplete
             or checkpoints.errors
+            or pending_attacks_unobserved
         ) else 0
 
 

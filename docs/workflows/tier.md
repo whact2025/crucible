@@ -307,6 +307,28 @@ continues the run, retries, or lands anything:
   been restored (`rollback_applied`); otherwise the tier reports
   `slice_failed`. An uncaptured delta with writes outside the slice scope also
   stays `slice_failed`.
+- A breach that proposes deferring a failed attack (see
+  [breach.md](breach.md)) normally ends the tier `breach_failed`. Only when
+  Architect passed this tier its deferral ledger, and the tier owes no attack
+  itself, is the proposal checked: the child ended `incomplete` with exit 3
+  and no accounting debt, no broken seed was deferred to it, the last round
+  is the blocked Defender round carrying the proposal, every round admitted
+  at most one attack and each admitted (candidate-classified and entailed)
+  record names the proposed attack, the source is this tier, the TierDAG
+  digest is current, and the destination recomputes from the stored named
+  paths. Then the record is written `pending` to the ledger
+  (`<spec>/attack_deferrals/ledger.v1.json`) and the tier continues on its
+  own gated bytes (the breach restored everything) to its reviews and final
+  gate; the summary adds `attack_deferral` and
+  `phase_3_breach.attack_deferral`. A refused proposal adds
+  `attack_deferral_refused` and halts as before. A tier given owed attacks
+  without an enabled breach with attack authority and a ledger ends
+  `setup_error` (`owed_attacks_without_breach_authority`). An implementer
+  of a slice that may write a path an owed attack needs gets the attack and
+  its exact requirement texts appended to its intent; the plan directive is
+  unchanged. Before its reviews such a tier requires its breach to report
+  every owed attack `observed`, or ends `breach_inconclusive`
+  (`owed_attack_unobserved`), and then writes the records `observed`.
 - `breach_inconclusive`: the breach child ended with an inconclusive,
   retryable, or cancelled outcome and its loop reached no ruling. The child's
   own status stays in `phase_3_breach.status`. This includes a deferred
