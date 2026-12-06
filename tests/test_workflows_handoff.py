@@ -4036,14 +4036,18 @@ def test_failed_breach_child_can_rebind_exact_parent_candidate_inode(
                 before.st_dev,
                 before.st_ino,
             )
+            # Breach changes the candidate's bytes in place, so the full
+            # nested rollback must replace it (an unchanged regular file
+            # would be kept in place).
+            (repo / "seed.txt").write_text("breach probe\n", encoding="utf-8")
             _settle_fake_breach_writer_epoch(
                 argv,
                 phase="test_handoff_nested_breach_full_rollback",
             )
-            # A full nested rollback reconstructs every dirty baseline root
-            # even when Breach did not change it.  Holding the old inode open
-            # prevents immediate inode-number reuse and proves the production
-            # A -> B -> C failure shape deterministically.
+            # The full nested rollback reconstructs the changed dirty
+            # baseline root.  Holding the old inode open prevents immediate
+            # inode-number reuse and proves the production A -> B -> C
+            # failure shape deterministically.
             assert nested.restore(full=True)
             after = (repo / "seed.txt").stat()
             assert (after.st_dev, after.st_ino) != (
