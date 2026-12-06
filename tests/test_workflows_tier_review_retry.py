@@ -2969,3 +2969,1290 @@ def test_tier_completeness_view_section_keeps_evidence_on_the_union_digest():
     assert [item["candidate_diff_sha256"] for item in rendered] == [
         union_digest
     ]
+
+
+# ---------------------------------------------------------------------------
+# One re-ask of a gating review that stopped on coverage alone
+# ---------------------------------------------------------------------------
+#
+# A gating review that returns ``inconclusive`` with no finding, claiming
+# only incomplete coverage, on an artifact the program measured as delivered
+# whole (every character, one payload per source, no chunking, no library
+# elision) is asked once more per gating rubric per tier run, with the
+# measures stated. Every other verdict takes today's path unchanged.
+
+_SHAPE_OMISSION = "The reviewer did not confirm the tail of the listed file."
+_DIFF_SCOPE_SOURCES = [
+    "artifact",
+    "context:files_in_scope",
+    "context:creates_paths",
+    "context:dependency_provided_files",
+    "context:directive_intent",
+]
+_REASK_HEADING = "=== CRUCIBLE HARNESS DELIVERY MEASURES ==="
+
+
+def _review_reply(step: str, rubric: str) -> InvocationResult:
+    """One scripted reviewer reply for ``step`` on ``rubric``."""
+
+    if step == "lost":
+        return _lost_reviewer_result()
+    if step == "budget":
+        return replace(
+            _lost_reviewer_result(),
+            stop_reason="budget_exhausted",
+            error=BudgetExhausted(
+                spent_usd=0.0,
+                limit_usd=0.5,
+                message="review budget exhausted",
+            ),
+        )
+    sources = (
+        _DIFF_SCOPE_SOURCES if rubric == "diff_scope" else ["artifact"]
+    )
+    message: dict
+    if step == "malformed":
+        message = {"schema_version": "assay.review.v2"}
+    elif step == "pass":
+        message = {
+            "schema_version": "assay.review.v2",
+            "decision": "pass",
+            "reasoning": "Nothing material is missing.",
+            "coverage": {
+                "complete": True,
+                "sources_reviewed": sources,
+                "omissions": [],
+            },
+            "findings": [],
+        }
+    elif step == "revise":
+        assert rubric == "tier_completeness"
+        message = json.loads(_FAIL_VERDICT)
+    elif step == "finding_inconclusive":
+        message = json.loads(_FAIL_VERDICT)
+        message["decision"] = "inconclusive"
+    elif step in {"shape", "elided_shape"}:
+        omission = (
+            "Assay elided 10 characters from artifact"
+            if step == "elided_shape"
+            else _SHAPE_OMISSION
+        )
+        message = {
+            "schema_version": "assay.review.v2",
+            "decision": "inconclusive",
+            "reasoning": "Coverage of the input was incomplete.",
+            "coverage": {
+                "complete": False,
+                "sources_reviewed": sources,
+                "omissions": [omission],
+            },
+            "findings": [],
+        }
+    else:  # pragma: no cover - a test typo
+        raise AssertionError(step)
+    return InvocationResult(
+        final_message=json.dumps(message),
+        transcript=(),
+        usage=Usage(input_tokens=1, output_tokens=1, cost_usd=0.01),
+        stop_reason="end_turn",
+        completeness=_COMPLETE_EXECUTION,
+        execution_trace=_COMPLETE_TRACE,
+    )
+
+
+def _invocation_rubric(invocation) -> str:
+    system = " ".join((getattr(invocation, "system", "") or "").split())
+    if "adversarial reviewer of implementer diffs" in system:
+        return "diff_scope"
+    return "tier_completeness"
+
+
+class _ScriptedReviewBackend(_FailThenPassBackend):
+    """Replies per rubric from ``script``; the last step repeats.
+
+    Every provider attempt, form repairs included, takes the next step.
+    """
+
+    script: dict[str, tuple[str, ...]] = {}
+
+    def __init__(self, repo: Path):
+        super().__init__(repo)
+        self.review_prompts: list[tuple[str, str]] = []
+        self.implement_prompts: list[str] = []
+        self._steps: dict[str, int] = {}
+
+    def invoke(self, invocation) -> InvocationResult:
+        if not self._is_review(invocation):
+            self.implement_prompts.append(
+                (getattr(invocation, "system", "") or "")
+                + (getattr(invocation, "user", "") or "")
+            )
+            return super().invoke(invocation)
+        self.review_calls += 1
+        rubric = _invocation_rubric(invocation)
+        index = self._steps.get(rubric, 0)
+        self._steps[rubric] = index + 1
+        steps = self.script[rubric]
+        self.review_prompts.append(
+            (rubric, getattr(invocation, "user", "") or "")
+        )
+        return _review_reply(steps[min(index, len(steps) - 1)], rubric)
+
+
+def _scripted(**script: tuple[str, ...]) -> type[_ScriptedReviewBackend]:
+    return type(
+        "_Scripted",
+        (_ScriptedReviewBackend,),
+        {"script": dict(script)},
+    )
+
+
+def _events(tmp_path: Path) -> list[dict]:
+    path = _tier_run_dir(tmp_path) / "events.jsonl"
+    return [
+        json.loads(line)
+        for line in path.read_text().splitlines()
+        if line.strip()
+    ]
+
+
+def _spy_reask_predicate(monkeypatch) -> list:
+    """Record every decision of the predicate as ``(rubric, measures)``."""
+
+    from crucible.workflows import tier as tier_mod
+
+    predicate = tier_mod._coverage_reask_measures
+    decisions: list = []
+
+    def spy(*args, **kwargs):
+        result = predicate(*args, **kwargs)
+        decisions.append((kwargs["rubric_name"], result))
+        return result
+
+    monkeypatch.setattr(tier_mod, "_coverage_reask_measures", spy)
+    return decisions
+
+
+def _reask_rows(summary: dict) -> list[dict]:
+    return [
+        row for row in summary["phase_4_reviews"]
+        if "review_reask_reason" in row
+    ]
+
+
+_FIRST_ROW_KEYS = [
+    "rubric",
+    "passed",
+    "infrastructure_failure",
+    "finding_count",
+    "cost_usd",
+    "review_attempt",
+]
+
+
+# --- the predicate, on built verdicts -------------------------------------
+
+
+def _unit_verdict(
+    corpus: Corpus,
+    *,
+    rubric: str = "tier_completeness",
+    decision: str = "inconclusive",
+    findings: tuple = (),
+    complete: bool = False,
+    omissions: tuple[str, ...] = (_SHAPE_OMISSION,),
+    chars_total: object = 1000,
+    chars_reviewed: object = 1000,
+    payload_count: object = 1,
+    telemetry: bytes | None = None,
+    chunked: bool = False,
+    with_telemetry: bool = True,
+) -> Verdict:
+    artifacts: dict[str, ContentHash] = {}
+    if with_telemetry:
+        artifacts["review_call_telemetry"] = corpus.put_artifact(
+            telemetry if telemetry is not None else json.dumps({
+                "attempts": [{"source_payload_count": payload_count}],
+            }).encode(),
+            kind="review_call_telemetry",
+        )
+    if chunked:
+        artifacts["review_source_manifest"] = corpus.put_artifact(
+            b"{}", kind="review_source_manifest",
+        )
+    return Verdict(
+        rubric=rubric,
+        decision=decision,
+        findings=findings,
+        artifact_ref=corpus.put_artifact(b"x" * 1000, kind="reviewed"),
+        artifact_commit=None,
+        reasoning="scripted",
+        coverage=ReviewCoverage(
+            complete=complete,
+            sources_reviewed=("artifact",),
+            omissions=omissions,
+            artifact_chars_total=chars_total,  # type: ignore[arg-type]
+            artifact_chars_reviewed=chars_reviewed,  # type: ignore[arg-type]
+        ),
+        backend_name="stub",
+        transcript_ref=None,
+        cost_usd=0.01,
+        execution=None,
+        artifacts=artifacts,
+    )
+
+
+def _measures(verdict, corpus, **overrides):
+    from crucible.workflows.tier import _coverage_reask_measures
+
+    kwargs = {
+        "rubric_name": verdict.rubric,
+        "advisory_rubrics": (),
+        "artifact": b"x" * 1000,
+        "context": None,
+        "corpus": corpus,
+    }
+    kwargs.update(overrides)
+    return _coverage_reask_measures(verdict, **kwargs)
+
+
+def _unit_finding(source: str) -> Finding:
+    return Finding(
+        id=f"{source}-finding",
+        severity="Medium",
+        category="partial_delivery",
+        evidence=(),
+        suggested_action=None,
+        source=source,  # type: ignore[arg-type]
+    )
+
+
+def test_coverage_reask_fires_on_the_exact_shape(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    assert _measures(_unit_verdict(corpus), corpus) == {
+        "artifact_chars_reviewed": 1000,
+        "artifact_chars_total": 1000,
+        "artifact_chars_sent": 1000,
+        "source_payload_count": 1,
+        "source_payload_expected": 1,
+        "chunk_manifest": False,
+        "elision_omission_count": 0,
+        "finding_count": 0,
+        "omission_count": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload_count", "fires"), [(5, True), (4, False), (6, False)],
+)
+def test_coverage_reask_counts_one_payload_per_scope_source(
+    tmp_path, payload_count, fires,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = _unit_verdict(
+        corpus, rubric="diff_scope", payload_count=payload_count,
+    )
+    context = {name: "value" for name in ("a", "b", "c", "d")}
+    measures = _measures(verdict, corpus, context=context)
+    if fires:
+        assert measures is not None
+        assert measures["source_payload_expected"] == 5
+    else:
+        assert measures is None
+
+
+@pytest.mark.parametrize("source", ["llm", "deterministic"])
+def test_coverage_reask_never_fires_with_a_finding(tmp_path, source):
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = _unit_verdict(corpus, findings=(_unit_finding(source),))
+    assert _measures(verdict, corpus) is None
+
+
+def test_coverage_reask_never_fires_on_a_chunked_review(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    assert _measures(_unit_verdict(corpus, chunked=True), corpus) is None
+
+
+@pytest.mark.parametrize(
+    ("total", "reviewed", "sent"),
+    [
+        (1000, 999, 1000),
+        (1000, 1000, 999),
+        (0, 0, 0),
+        (True, True, 1),
+        ("1000", "1000", 1000),
+    ],
+)
+def test_coverage_reask_needs_every_character_reviewed_and_sent(
+    tmp_path, total, reviewed, sent,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = _unit_verdict(
+        corpus, chars_total=total, chars_reviewed=reviewed,
+    )
+    assert _measures(verdict, corpus, artifact=b"x" * sent) is None
+
+
+@pytest.mark.parametrize(
+    "omission",
+    [
+        "Assay elided 12 characters from artifact",
+        "Assay elided 12 characters from context:directive_intent",
+    ],
+)
+def test_coverage_reask_never_fires_after_a_library_elision(
+    tmp_path, omission,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = _unit_verdict(corpus, omissions=(_SHAPE_OMISSION, omission))
+    assert _measures(verdict, corpus) is None
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"decision": "revise"},
+        {"decision": "reject"},
+        {"decision": "pass", "complete": True, "omissions": ()},
+        {"complete": True, "omissions": ()},
+        {"rubric": "api_contract_fidelity"},
+        {"advisory": True},
+    ],
+)
+def test_coverage_reask_needs_a_gating_inconclusive_incomplete_verdict(
+    tmp_path, variant,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    variant = dict(variant)
+    advisory = variant.pop("advisory", False)
+    verdict = _unit_verdict(corpus, **variant)
+    advisory_rubrics = (verdict.rubric,) if advisory else ()
+    assert _measures(
+        verdict, corpus, advisory_rubrics=advisory_rubrics,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "telemetry",
+    [
+        None,
+        b"not json",
+        json.dumps([]).encode(),
+        json.dumps({"attempts": []}).encode(),
+        json.dumps({"attempts": [{"source_payload_count": True}]}).encode(),
+        json.dumps({"attempts": ["one"]}).encode(),
+    ],
+)
+def test_coverage_reask_fails_closed_on_unreadable_telemetry(
+    tmp_path, telemetry,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = _unit_verdict(
+        corpus,
+        telemetry=telemetry,
+        with_telemetry=telemetry is not None,
+    )
+    assert _measures(verdict, corpus) is None
+
+    class _BrokenCorpus:
+        def get_artifact(self, _ref):
+            raise OSError("unreadable")
+
+    assert _measures(_unit_verdict(corpus), _BrokenCorpus()) is None
+
+
+def test_coverage_reask_elision_prefix_is_the_library_text():
+    from assay.primitives.review import _parse_coverage
+
+    from crucible.workflows import tier as tier_mod
+
+    coverage, _model_complete = _parse_coverage(
+        {
+            "complete": True,
+            "sources_reviewed": ["artifact"],
+            "omissions": [],
+        },
+        total_chars=10,
+        reviewed_chars=5,
+        source_elisions={"artifact": (10, 5)},
+        required_sources=(),
+    )
+    assert coverage.complete is False
+    assert any(
+        item.startswith(tier_mod._ASSAY_ELISION_OMISSION_PREFIX)
+        for item in coverage.omissions
+    )
+
+
+def test_coverage_reask_rubric_changes_only_the_user_template():
+    import dataclasses
+
+    from crucible.rubrics import load as load_rubric
+    from crucible.workflows.tier import _coverage_reask_rubric
+
+    for name in ("tier_completeness", "diff_scope"):
+        rubric = load_rubric(name)
+        asked = _coverage_reask_rubric(rubric, {
+            "artifact_chars_total": 1234,
+            "artifact_chars_reviewed": 1234,
+        })
+        for item in dataclasses.fields(rubric):
+            if item.name != "user_template":
+                assert getattr(asked, item.name) == getattr(rubric, item.name)
+        suffix = asked.user_template[len(rubric.user_template):]
+        assert asked.user_template.startswith(rubric.user_template)
+        # The statement says only what the code checks.
+        assert suffix == (
+            "\n\n" + _REASK_HEADING + "\n"
+            "The harness measured what this request delivered to you. The "
+            "artifact holds 1234 characters, and all 1234 of them are in "
+            "this prompt. The review was not split into chunks, and the "
+            "library that built this prompt elided no characters from any "
+            "source.\n"
+        )
+        assert "{" not in suffix and "}" not in suffix
+    asked = _coverage_reask_rubric(load_rubric("tier_completeness"), {
+        "artifact_chars_total": 5,
+        "artifact_chars_reviewed": 5,
+    })
+    assert asked.user_template.format(artifact="x").endswith(
+        "elided no characters from any source.\n"
+    )
+
+
+# --- end to end through the real review -----------------------------------
+
+
+def test_coverage_reask_pass_continues_the_tier(
+    tmp_path, monkeypatch, caplog,
+):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="crucible.workflows.tier")
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=1,
+        backend_type=_scripted(tier_completeness=("shape", "pass")),
+    )
+
+    assert rc == 0, summary.get("status")
+    assert summary["status"] == "complete"
+    assert backend.review_calls == 2
+    assert backend.implement_calls == 1
+    first, second = summary["phase_4_reviews"]
+    assert sorted(first) == sorted(_FIRST_ROW_KEYS)
+    assert first["passed"] is False
+    assert first["finding_count"] == 0
+    assert sorted(second) == sorted([
+        *_FIRST_ROW_KEYS,
+        "review_reask_reason",
+        "review_reask_measures",
+        "review_reask_call_attempts",
+    ])
+    assert second["rubric"] == "tier_completeness"
+    assert second["passed"] is True
+    assert second["review_attempt"] == 0
+    assert second["review_reask_reason"] == "coverage_claim_on_whole_artifact"
+    assert second["review_reask_call_attempts"] == 1
+    measures = second["review_reask_measures"]
+    reviewed_text = backend.review_prompts[0][1]
+    assert measures["artifact_chars_total"] == measures["artifact_chars_sent"]
+    assert measures["source_payload_count"] == 1
+    assert measures["omission_count"] == 1
+    # The statement is in the re-ask's prompt only.
+    assert _REASK_HEADING not in reviewed_text
+    assert _REASK_HEADING in backend.review_prompts[1][1]
+    assert (
+        f"holds {measures['artifact_chars_total']} characters"
+        in backend.review_prompts[1][1]
+    )
+    # Its own verdict record.
+    corpus = Corpus(tmp_path / "corpus" / "spec1")
+    verdicts = [
+        corpus.get_record(ref, as_type=Verdict)
+        for ref in corpus.latest_spec().verdict_refs
+    ]
+    assert [v.decision for v in verdicts] == ["inconclusive", "pass"]
+    # The event before dispatch and the row event.
+    events = _events(tmp_path)
+    reask = [e for e in events if e.get("review_reask")]
+    assert reask == [{
+        "phase": 4,
+        "rubric": "tier_completeness",
+        "review_reask": "coverage_claim_on_whole_artifact",
+        "review_attempt": 0,
+        "review_reask_measures": measures,
+    }]
+    rows = [e for e in events if e.get("review_reask_reason")]
+    assert len(rows) == 1 and rows[0]["passed"] is True
+    assert events.index(reask[0]) < events.index(rows[0])
+    assert any("re-asking once" in r.getMessage() for r in caplog.records)
+
+
+def test_coverage_reask_revise_enters_the_feedback_retry(
+    tmp_path, monkeypatch,
+):
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=1,
+        backend_type=_scripted(
+            tier_completeness=("shape", "revise", "pass"),
+        ),
+    )
+
+    assert rc == 0, summary.get("status")
+    assert backend.review_calls == 3
+    assert backend.implement_calls == 2
+    # The retry receives the re-ask's finding as feedback.
+    assert "missing_wiring" not in backend.implement_prompts[0]
+    assert "missing_wiring" in backend.implement_prompts[1]
+    assert [
+        (row["review_attempt"], row["passed"], "review_reask_reason" in row)
+        for row in summary["phase_4_reviews"]
+    ] == [(0, False, False), (0, False, True), (1, True, False)]
+
+
+def test_second_inconclusive_ends_review_failed_as_today(
+    tmp_path, monkeypatch,
+):
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=2,
+        backend_type=_scripted(tier_completeness=("shape", "shape")),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_failed"
+    assert "phase_4_review_inconclusive" not in summary
+    assert _tier_outcome(tmp_path)["terminal_class"] == "permanent_failure"
+    assert backend.review_calls == 2
+    assert backend.implement_calls == 1
+    assert [
+        row["infrastructure_failure"] for row in summary["phase_4_reviews"]
+    ] == [False, False]
+    assert len(_reask_rows(summary)) == 1
+
+
+@pytest.mark.parametrize(
+    ("step", "domain"),
+    [("lost", "infrastructure"), ("budget", "budget")],
+)
+def test_lost_coverage_reask_ends_on_the_infrastructure_branch(
+    tmp_path, monkeypatch, step, domain,
+):
+    """A lost re-ask, or one its own budget stops after admission, is unjudged.
+
+    The ``budget`` case is the stated residual: no reviewer ruled, so the
+    tier ends ``review_inconclusive`` where the first verdict alone would
+    have ended ``review_failed``.
+    """
+
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=2,
+        backend_type=_scripted(tier_completeness=("shape", step)),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_inconclusive"
+    assert summary["phase_4_review_inconclusive"] == {
+        "rubric": "tier_completeness",
+        "domain": domain,
+    }
+    assert backend.review_calls == 2
+    assert backend.implement_calls == 1
+    assert summary["phase_4_reviews"][1]["infrastructure_failure"] is True
+    assert summary["phase_4_reviews"][1]["review_reask_reason"] == (
+        "coverage_claim_on_whole_artifact"
+    )
+
+
+def test_coverage_reask_protocol_exhaustion_is_one_logical_call(
+    tmp_path, monkeypatch,
+):
+    """The re-ask has the form repairs of any review call, and no more."""
+
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=2,
+        backend_type=_scripted(tier_completeness=("shape", "malformed")),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_inconclusive"
+    assert summary["phase_4_review_inconclusive"]["domain"] == "protocol"
+    bound = 1 + _DEFAULT_TIER_RESPONSE_RETRY_BUDGET
+    assert backend.review_calls == 1 + bound
+    (row,) = _reask_rows(summary)
+    assert row["review_reask_call_attempts"] == bound
+    assert backend.implement_calls == 1
+
+
+def _reask_ledger(review_calls: int) -> DevelopmentBudgetLedger:
+    return DevelopmentBudgetLedger(DevelopmentBudgetPolicy(
+        task_budget_usd=1.0,
+        planning_review_cap_usd=0.4,
+        implementation_verifier_reserve_usd=0.5,
+        contingency_usd=0.1,
+        roles=(
+            RoleAllocation(
+                role="implementer",
+                group="implementation_verifier",
+                max_calls=3,
+                max_output_tokens=100,
+                max_wall_seconds=60.0,
+                max_cost_usd=0.2,
+            ),
+            RoleAllocation(
+                role="tier_completeness",
+                group="implementation_verifier",
+                max_calls=review_calls,
+                max_output_tokens=100,
+                max_wall_seconds=60.0,
+                max_cost_usd=0.2,
+            ),
+        ),
+    ))
+
+
+def test_coverage_reask_repair_counts_its_attempts(tmp_path, monkeypatch):
+    ledger = _reask_ledger(5)
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=1,
+        development_budget_ledger=ledger,
+        backend_type=_scripted(
+            tier_completeness=("shape", "malformed", "pass"),
+        ),
+    )
+
+    assert rc == 0, summary.get("status")
+    (row,) = _reask_rows(summary)
+    assert row["review_reask_call_attempts"] == 2
+    assert backend.review_calls == 3
+    calls = ledger.to_summary()["autonomous_development_metrics"][
+        "calls_by_role"
+    ]
+    assert calls["tier_completeness"] == 3
+    corpus = Corpus(tmp_path / "corpus" / "spec1")
+    first = corpus.get_record(
+        corpus.latest_spec().verdict_refs[0], as_type=Verdict,
+    )
+    telemetry = json.loads(corpus.get_artifact(
+        first.artifacts["review_call_telemetry"],
+    ))
+    assert len(telemetry["attempts"]) == 1
+
+
+def test_coverage_reask_never_fires_on_an_inconclusive_with_a_finding(
+    tmp_path, monkeypatch,
+):
+    decisions = _spy_reask_predicate(monkeypatch)
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=2,
+        backend_type=_scripted(
+            tier_completeness=("finding_inconclusive", "pass"),
+        ),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_failed"
+    assert backend.review_calls == 1
+    assert len(summary["phase_4_reviews"]) == 1
+    assert _reask_rows(summary) == []
+    assert decisions == [("tier_completeness", None)]
+
+
+def test_coverage_reask_is_spent_once_per_rubric_per_tier_run(
+    tmp_path, monkeypatch,
+):
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=2,
+        backend_type=_scripted(
+            tier_completeness=("shape", "revise", "shape", "pass"),
+        ),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_failed"
+    assert backend.review_calls == 3
+    assert backend.implement_calls == 2
+    assert len(summary["phase_4_reviews"]) == 3
+    assert len(_reask_rows(summary)) == 1
+    assert [e for e in _events(tmp_path) if e.get("review_reask")][0][
+        "review_attempt"
+    ] == 0
+
+
+_TWO_GATES = ReviewPolicy(
+    rubrics=("diff_scope", "tier_completeness"),
+    retry_budget=0,
+)
+
+
+def test_both_gating_rubrics_reask_at_most_once_each(tmp_path, monkeypatch):
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=0,
+        review_policy=_TWO_GATES,
+        backend_type=_scripted(
+            diff_scope=("shape", "pass"),
+            tier_completeness=("shape", "pass"),
+        ),
+    )
+
+    assert rc == 0, summary.get("status")
+    assert [
+        (row["rubric"], "review_reask_reason" in row)
+        for row in summary["phase_4_reviews"]
+    ] == [
+        ("diff_scope", False),
+        ("diff_scope", True),
+        ("tier_completeness", False),
+        ("tier_completeness", True),
+    ]
+    scope_row = summary["phase_4_reviews"][1]
+    assert scope_row["review_reask_measures"]["source_payload_count"] == 5
+    assert backend.review_calls == 4
+
+
+def test_lost_completeness_reask_after_a_passed_scope_reask_is_unjudged(
+    tmp_path, monkeypatch,
+):
+    """The union is booked as ruled against only once a re-ask resolves."""
+
+    rc, summary, _backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=0,
+        review_policy=_TWO_GATES,
+        backend_type=_scripted(
+            diff_scope=("shape", "pass"),
+            tier_completeness=("shape", "lost"),
+        ),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_inconclusive"
+    assert summary["phase_4_review_inconclusive"] == {
+        "rubric": "tier_completeness",
+        "domain": "infrastructure",
+    }
+
+
+def test_lost_scope_reask_skips_completeness_in_that_pass(
+    tmp_path, monkeypatch,
+):
+    """Stated residual: the infrastructure branch ends the pass at once.
+
+    Without the re-ask the scope review's semantic inconclusive would not
+    stop the pass, and the completeness review would run.
+    """
+
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=0,
+        review_policy=_TWO_GATES,
+        backend_type=_scripted(
+            diff_scope=("shape", "lost"),
+            tier_completeness=("pass",),
+        ),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_inconclusive"
+    assert summary["phase_4_review_inconclusive"] == {
+        "rubric": "diff_scope",
+        "domain": "infrastructure",
+    }
+    assert [row["rubric"] for row in summary["phase_4_reviews"]] == [
+        "diff_scope", "diff_scope",
+    ]
+    assert backend.review_calls == 2
+
+
+def test_coverage_reask_never_fires_on_a_chunked_review_end_to_end(
+    tmp_path, monkeypatch,
+):
+    from crucible.workflows import tier as tier_mod
+
+    strict_review = tier_mod.review
+
+    def chunk_ledger_review(*args, **kwargs):
+        verdict = strict_review(*args, **kwargs)
+        ledger = kwargs["corpus"].put_artifact(
+            b"{}", kind="review_source_manifest",
+        )
+        return replace(
+            verdict,
+            artifacts={**verdict.artifacts, "review_source_manifest": ledger},
+        )
+
+    monkeypatch.setattr(tier_mod, "review", chunk_ledger_review)
+    decisions = _spy_reask_predicate(monkeypatch)
+    rc, summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=1,
+        backend_type=_scripted(tier_completeness=("shape", "pass")),
+    )
+
+    assert rc == 3
+    assert summary["status"] == "review_failed"
+    assert backend.review_calls == 1
+    assert _reask_rows(summary) == []
+    assert decisions == [("tier_completeness", None)]
+
+
+def test_coverage_reask_keeps_the_predecessor_relative_view(
+    tmp_path, monkeypatch,
+):
+    from tests.test_workflows_tier_review_diff import _inject_predecessor_state
+
+    from crucible.workflows import tier as tier_mod
+
+    _inject_predecessor_state(
+        monkeypatch, {"file_0.py": "# accepted predecessor\n"},
+    )
+    strict_review = tier_mod.review
+    seen: list[bytes] = []
+
+    def recording(*args, **kwargs):
+        seen.append(bytes(args[0]))
+        return strict_review(*args, **kwargs)
+
+    monkeypatch.setattr(tier_mod, "review", recording)
+    rc, summary, _backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=1,
+        review_policy=ReviewPolicy(
+            rubrics=("tier_completeness",),
+            retry_budget=1,
+            predecessor_relative_review=True,
+        ),
+        backend_type=_scripted(tier_completeness=("shape", "pass")),
+    )
+
+    assert rc == 0, summary.get("status")
+    first, second = summary["phase_4_reviews"]
+    assert first["review_diff_sha256"] == second["review_diff_sha256"]
+    (record,) = summary["phase_4_review_inputs"]
+    assert record["review_diff_sha256"] == first["review_diff_sha256"]
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert "## THIS TIER'S CHANGE" in seen[0].decode("utf-8")
+
+
+def test_unchanged_paths_carry_no_reask_key(tmp_path, monkeypatch):
+    # (backend, retry budget, review calls, semantic non-passes consulted)
+    cases = [
+        (_FailThenPassBackend, 1, 2, 1),
+        (_AlwaysReviseBackend, 0, 1, 1),
+        (_LostReviewerBackend, 2, 1, 0),
+        (_BudgetStoppedReviewerBackend, 2, 1, 0),
+    ]
+    decisions = _spy_reask_predicate(monkeypatch)
+    for index, (backend_type, budget, review_calls, consulted) in enumerate(
+        cases
+    ):
+        decisions.clear()
+        root = tmp_path / f"case{index}"
+        root.mkdir()
+        _rc, summary, backend = _run(
+            root,
+            monkeypatch,
+            retry_budget=budget,
+            backend_type=backend_type,
+        )
+        assert backend.review_calls == review_calls
+        assert decisions == [("tier_completeness", None)] * consulted
+        assert _reask_rows(summary) == []
+        for row in summary["phase_4_reviews"]:
+            assert sorted(row) == sorted(_FIRST_ROW_KEYS)
+
+
+# --- differential: runs that never take the new path are unchanged -------
+
+
+def _normalized(value, root: Path):
+    import re
+
+    text = json.dumps(value, sort_keys=True, default=str)
+    text = text.replace(str(root), "<root>")
+    text = re.sub(r"[0-9a-f]{32,}", "<hex>", text)
+    text = re.sub(
+        r"\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-]\d{2}:\d{2})?", "<t>", text,
+    )
+    return json.loads(text)
+
+
+_VOLATILE_KEYS = frozenset({
+    "duration_s",
+    "elapsed_s",
+    "wall_seconds",
+    "started_at",
+    "finished_at",
+    "timestamp",
+    "ts",
+})
+
+
+def _drop_volatile(value):
+    if isinstance(value, dict):
+        return {
+            key: _drop_volatile(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_KEYS
+        }
+    if isinstance(value, list):
+        return [_drop_volatile(item) for item in value]
+    return value
+
+
+def _snapshot(root: Path, run, calls: list) -> dict:
+    calls.clear()
+    rc, summary, backend = run(root)
+    corpus = Corpus(root / "corpus" / "spec1")
+    verdicts = [
+        corpus.get_record(ref, as_type=Verdict)
+        for ref in corpus.latest_spec().verdict_refs
+    ]
+    snapshot = {
+        "rc": rc,
+        "status": summary["status"],
+        "reviews": summary["phase_4_reviews"],
+        "inconclusive": summary.get("phase_4_review_inconclusive"),
+        "costs": summary["costs"],
+        "events": _events(root),
+        "verdicts": [
+            (v.rubric, v.decision, len(v.findings), v.coverage.complete)
+            for v in verdicts
+        ],
+        "calls": list(calls),
+        "review_calls": backend.review_calls,
+        "implement_calls": backend.implement_calls,
+    }
+    return _normalized(_drop_volatile(snapshot), root)
+
+
+def _record_review_calls(monkeypatch) -> list:
+    from crucible.workflows import tier as tier_mod
+
+    strict_review = tier_mod.review
+    calls: list = []
+
+    def recording(*args, **kwargs):
+        calls.append((
+            args[1].name,
+            args[1].user_template,
+            bytes(args[0]).decode("utf-8", errors="replace"),
+            kwargs.get("context"),
+            kwargs.get("response_retry_budget"),
+        ))
+        return strict_review(*args, **kwargs)
+
+    monkeypatch.setattr(tier_mod, "review", recording)
+    return calls
+
+
+def _assert_same_without_the_predicate(tmp_path, monkeypatch, run) -> dict:
+    from crucible.workflows import tier as tier_mod
+
+    calls = _record_review_calls(monkeypatch)
+    built_root = tmp_path / "built"
+    built_root.mkdir()
+    built = _snapshot(built_root, run, calls)
+    forced_root = tmp_path / "forced"
+    forced_root.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            tier_mod, "_coverage_reask_measures", lambda *a, **k: None,
+        )
+        forced = _snapshot(forced_root, run, calls)
+    assert built == forced
+    return built
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        ("pass",),
+        ("finding_inconclusive",),
+        ("elided_shape",),
+    ],
+)
+def test_differential_off_path_runs_write_the_same_records(
+    tmp_path, monkeypatch, steps,
+):
+    def run(root):
+        return _run(
+            root,
+            monkeypatch,
+            retry_budget=1,
+            backend_type=_scripted(tier_completeness=steps),
+        )
+
+    built = _assert_same_without_the_predicate(tmp_path, monkeypatch, run)
+    assert not any(
+        "review_reask" in json.dumps(event) for event in built["events"]
+    )
+
+
+def test_differential_telemetry_read_alone_changes_nothing(
+    tmp_path, monkeypatch,
+):
+    """The shape on every measure but the payload count reaches the read."""
+
+    from crucible.workflows import tier as tier_mod
+
+    outcomes: list = []
+    predicate = tier_mod._coverage_reask_measures
+
+    class _CountingCorpus:
+        def __init__(self, corpus):
+            self._corpus = corpus
+
+        def get_artifact(self, ref):
+            outcomes.append("read")
+            return self._corpus.get_artifact(ref)
+
+    def off_by_one(*args, **kwargs):
+        kwargs["context"] = {"extra": "source"}
+        kwargs["corpus"] = _CountingCorpus(kwargs["corpus"])
+        result = predicate(*args, **kwargs)
+        outcomes.append(result)
+        return result
+
+    monkeypatch.setattr(tier_mod, "_coverage_reask_measures", off_by_one)
+
+    def run(root):
+        return _run(
+            root,
+            monkeypatch,
+            retry_budget=1,
+            backend_type=_scripted(tier_completeness=("shape", "pass")),
+        )
+
+    built = _assert_same_without_the_predicate(tmp_path, monkeypatch, run)
+    assert outcomes == ["read", None]
+    assert built["status"] == "review_failed"
+
+
+def test_differential_snapshot_sees_a_taken_reask(tmp_path, monkeypatch):
+    """The comparison above is not blind: a taken re-ask changes it."""
+
+    from crucible.workflows import tier as tier_mod
+
+    def run(root):
+        return _run(
+            root,
+            monkeypatch,
+            retry_budget=1,
+            backend_type=_scripted(tier_completeness=("shape", "pass")),
+        )
+
+    calls = _record_review_calls(monkeypatch)
+    built_root = tmp_path / "built"
+    built_root.mkdir()
+    built = _snapshot(built_root, run, calls)
+    forced_root = tmp_path / "forced"
+    forced_root.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            tier_mod, "_coverage_reask_measures", lambda *a, **k: None,
+        )
+        forced = _snapshot(forced_root, run, calls)
+    assert built != forced
+    assert (built["status"], forced["status"]) == ("complete", "review_failed")
+    assert (len(built["calls"]), len(forced["calls"])) == (2, 1)
+
+
+@pytest.mark.parametrize("limit", ["remaining_budget", "role_calls"])
+def test_differential_no_admission_ends_as_today(
+    tmp_path, monkeypatch, limit,
+):
+    """Too little left for a call like the first: no re-ask, today's end."""
+
+    def run(root):
+        return _run(
+            root,
+            monkeypatch,
+            retry_budget=0,
+            # One implement and one review at 0.01 each leave less than the
+            # first review's cost.
+            budget_usd=0.025 if limit == "remaining_budget" else None,
+            development_budget_ledger=(
+                _reask_ledger(1) if limit == "role_calls" else None
+            ),
+            backend_type=_scripted(tier_completeness=("shape", "pass")),
+        )
+
+    decisions = _spy_reask_predicate(monkeypatch)
+    built = _assert_same_without_the_predicate(tmp_path, monkeypatch, run)
+    # The predicate saw the shape and returned measures: only the admission
+    # check stopped the re-ask.
+    assert [rubric for rubric, _ in decisions] == ["tier_completeness"]
+    measures = decisions[0][1]
+    assert isinstance(measures, dict)
+    assert measures["finding_count"] == 0
+    assert measures["artifact_chars_total"] == measures["artifact_chars_sent"]
+    assert built["review_calls"] == 1
+    assert built["status"] == "review_failed"
+
+
+class _FallbackShapeBackend:
+    """Shape on the post-breach candidate, pass on the restored one.
+
+    ``reask`` scripts the re-ask on the post-breach candidate.
+    """
+
+    name = "stub-fallback-shape"
+    model = "stub-model"
+    reask = "shape"
+
+    def __init__(self, repo: Path):
+        self.repo = repo
+        self.review_calls = 0
+        self.implement_calls = 0
+        self._post_breach_reviews = 0
+
+    def attach_toolset(self, toolset, *, context_budget=None) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def invoke(self, invocation) -> InvocationResult:
+        if "assay.review.v2" in (getattr(invocation, "system", "") or ""):
+            self.review_calls += 1
+            if "defender final" in (getattr(invocation, "user", "") or ""):
+                self._post_breach_reviews += 1
+                step = (
+                    "shape" if self._post_breach_reviews == 1 else self.reask
+                )
+                return _review_reply(step, "tier_completeness")
+            return _review_reply("pass", "tier_completeness")
+        self.implement_calls += 1
+        (self.repo / "a.py").write_text(
+            "value = 'review amendment'\n", encoding="utf-8",
+        )
+        return InvocationResult(
+            final_message="done",
+            transcript=(),
+            usage=Usage(input_tokens=1, output_tokens=1, cost_usd=0.0),
+            stop_reason="end_turn",
+            completeness=_COMPLETE_EXECUTION,
+            execution_trace=_COMPLETE_TRACE,
+        )
+
+
+def _run_fallback(root: Path, monkeypatch, backend_type):
+    from tests.test_workflows_tier_final_binding import (
+        _install_accepted_breach,
+        _install_successful_final_gate,
+        _run_tier,
+        _setup,
+    )
+
+    repo, corpus, tier, _slice = _setup(root)
+    backend = backend_type(repo)
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: backend,
+    )
+    _install_accepted_breach(monkeypatch, repo, corpus)
+    _install_successful_final_gate(monkeypatch)
+    rc = _run_tier(
+        repo,
+        corpus,
+        tier,
+        skip_build=True,
+        skip_review=False,
+        review_policy=ReviewPolicy(
+            rubrics=("tier_completeness",),
+            retry_budget=1,
+        ),
+    )
+    # Each root holds exactly one tier run, so no name order is relied on.
+    runs = list(corpus.spec_dir.joinpath("runs").glob("*tier*"))
+    assert len(runs) == 1, runs
+    summary = json.loads((runs[0] / "summary.json").read_text())
+    return rc, summary, backend
+
+
+def test_second_inconclusive_keeps_the_pre_breach_fallback(
+    tmp_path, monkeypatch,
+):
+    from crucible.workflows import tier as tier_mod
+
+    built_root = tmp_path / "built"
+    built_root.mkdir()
+    rc, summary, backend = _run_fallback(
+        built_root, monkeypatch, _FallbackShapeBackend,
+    )
+    assert rc == 0, summary.get("status")
+    assert len(_reask_rows(summary)) == 1
+    assert summary["phase_4_pre_breach_fallback"]["status"] == "landed"
+    assert backend.review_calls == 3
+
+    forced_root = tmp_path / "forced"
+    forced_root.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            tier_mod, "_coverage_reask_measures", lambda *a, **k: None,
+        )
+        forced_rc, forced, forced_backend = _run_fallback(
+            forced_root, monkeypatch, _FallbackShapeBackend,
+        )
+    assert forced_rc == rc
+    assert forced["status"] == summary["status"]
+    assert _normalized(
+        _drop_volatile(forced["phase_4_pre_breach_fallback"]), forced_root,
+    ) == _normalized(
+        _drop_volatile(summary["phase_4_pre_breach_fallback"]), built_root,
+    )
+    assert forced_backend.review_calls == 2
+
+
+def test_lost_reask_forgoes_the_pre_breach_fallback(tmp_path, monkeypatch):
+    """Stated residual: a lost re-ask is unjudged, so no fallback runs.
+
+    Today's semantic end of the same first verdict keeps the fallback.
+    """
+
+    from crucible.workflows import tier as tier_mod
+
+    lost = type("_Lost", (_FallbackShapeBackend,), {"reask": "lost"})
+    built_root = tmp_path / "built"
+    built_root.mkdir()
+    rc, summary, backend = _run_fallback(built_root, monkeypatch, lost)
+    assert rc == 3
+    assert summary["status"] == "review_inconclusive"
+    assert summary["phase_4_review_inconclusive"] == {
+        "rubric": "tier_completeness",
+        "domain": "infrastructure",
+    }
+    assert "phase_4_pre_breach_fallback" not in summary
+    assert backend.review_calls == 2
+
+    forced_root = tmp_path / "forced"
+    forced_root.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            tier_mod, "_coverage_reask_measures", lambda *a, **k: None,
+        )
+        forced_rc, forced, _ = _run_fallback(forced_root, monkeypatch, lost)
+    assert forced_rc == 0
+    assert forced["phase_4_pre_breach_fallback"]["status"] == "landed"
