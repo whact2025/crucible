@@ -309,6 +309,26 @@ success. Normal Corpus runs retain manifest, saga, summary, result, and outcome
 files; events, traces, and domain artifacts are conditional. Source:
 [workflows/breach.py](../../workflows/breach.py).
 
+The entailment review's first attempt is judged exactly as before. Only a
+retry whose previous reply was refused because an artifact excerpt of a
+finding was not verbatim, at a `requirement:<slice_id>:<index>` or
+`attack:<attack_id>:oracle` location (its own attack), may cite those two
+location kinds by location: the retry prompt says so, and the review then sets
+each such excerpt to the exact packet bytes bound to that location for that
+attack before every validator runs unchanged. A location enters that catalog
+only when the packet shows it once for the attack, the structural record binds
+it once, and, for a clause, the authority's active clause at that index is the
+shown clause. A malformed, unbound or other attack's location, a location
+cited twice in one finding, a repeated finding id, an empty excerpt, a
+verbatim quote of other packet text, and an unescaped quote of another oracle
+or root clause the packet shows (the catalog carries their decoded text) are
+not replaced and are judged as before.
+Each replacement in the accepted reply is recorded in the round's
+`authority_repairs` as `bound_location_citation_excerpt`, with the location,
+the digests of both texts, the authority digest and a digest of the active
+clause view; a refused reply records none. The retry budget and exhaustion
+are unchanged.
+
 When the attack-authority or entailment review ends because its reply was cut
 at the output limit again after its one re-ask, the round is skipped as
 `round_skipped_authority_inconclusive` with `round_cause: output_limit` and an

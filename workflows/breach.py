@@ -95,7 +95,11 @@ from assay.corpus.store import Corpus
 from assay.corpus.runs import RunResult
 from assay.primitives.implement import capture_workspace_delta, implement
 from assay.primitives.plan import _root_requirement_sources
-from assay.primitives.review import MAX_CHUNK_RESPONSE_RETRY_BUDGET
+from assay.primitives.review import (
+    MAX_CHUNK_RESPONSE_RETRY_BUDGET,
+    BoundLocationCatalog,
+    BoundLocationEntry,
+)
 from assay.types.dag import ImplementationDirective, MutationRegion, ReadOnlySourceReference
 
 from crucible.backends._classify import TERMINAL_EXCEPTION_NAMES
@@ -5160,6 +5164,21 @@ def _serialized_entailment_scalar_excerpt(value: str) -> str:
     return token[1:-1]
 
 
+def _decoded_entailment_scalar(excerpt: str) -> str | None:
+    """Return the JSON string value whose serialized bytes are ``excerpt``."""
+
+    try:
+        value = json.loads(f'"{excerpt}"')
+    except ValueError:
+        return None
+    if (
+        not isinstance(value, str)
+        or _serialized_entailment_scalar_excerpt(value) != excerpt
+    ):
+        return None
+    return value
+
+
 def _unique_exact_containment_direction(
     candidate: str,
     canonical_representation: str,
@@ -5340,24 +5359,16 @@ def _canonicalize_attack_authority_citations(
     )
 
 
-def _canonicalize_attack_entailment_citations(
+def _entailment_bound_scalars(
     *,
     breaker_findings: tuple[Finding, ...],
     structural_admission: _AttackAdmissionOutcome,
-    artifact_text: str,
-    verdict: Verdict,
-) -> tuple[Verdict, tuple[dict[str, object], ...]]:
-    """Expand only uniquely bound, location-owned entailment excerpts.
+) -> dict[str, dict[str, str]]:
+    """Return each uniquely joined attack's once-bound serialized scalars.
 
-    The generic review parser has already proved that every candidate excerpt
-    occurs in the retained artifact.  This Breach-specific seam additionally
-    owns the logical join from one admitted attack to its oracle and selected
-    root clauses.  A reviewer may quote either a substantive fragment of that
-    exact scalar or a bounded JSON source window containing the whole scalar.
-    Replace only the excerpt, and only when one direction has exactly one byte-
-    exact occurrence.  Wrong locations, trivial fragments, duplicate attack
-    identities, and non-contained text remain unchanged for the strict
-    validator to reject.
+    An attack id repeated among the Breaker findings, the admitted findings,
+    or the structural records is left out, and so is a location that one
+    record binds twice.
     """
 
     breaker_by_id: dict[str, Finding] = {}
@@ -5386,10 +5397,6 @@ def _canonicalize_attack_entailment_citations(
             duplicate_record_ids.add(attack_id)
         else:
             records_by_id[attack_id] = record
-
-    observed_id_counts: dict[str, int] = {}
-    for finding in verdict.findings:
-        observed_id_counts[finding.id] = observed_id_counts.get(finding.id, 0) + 1
 
     scalars_by_attack: dict[str, dict[str, str]] = {}
     for attack_id, admitted_finding in admitted_by_id.items():
@@ -5441,6 +5448,37 @@ def _canonicalize_attack_entailment_citations(
         for location in ambiguous_locations:
             scalars.pop(location, None)
         scalars_by_attack[attack_id] = scalars
+
+    return scalars_by_attack
+
+
+def _canonicalize_attack_entailment_citations(
+    *,
+    breaker_findings: tuple[Finding, ...],
+    structural_admission: _AttackAdmissionOutcome,
+    artifact_text: str,
+    verdict: Verdict,
+) -> tuple[Verdict, tuple[dict[str, object], ...]]:
+    """Expand only uniquely bound, location-owned entailment excerpts.
+
+    The generic review parser has already proved that every candidate excerpt
+    occurs in the retained artifact.  This Breach-specific seam additionally
+    owns the logical join from one admitted attack to its oracle and selected
+    root clauses.  A reviewer may quote either a substantive fragment of that
+    exact scalar or a bounded JSON source window containing the whole scalar.
+    Replace only the excerpt, and only when one direction has exactly one byte-
+    exact occurrence.  Wrong locations, trivial fragments, duplicate attack
+    identities, and non-contained text remain unchanged for the strict
+    validator to reject.
+    """
+
+    scalars_by_attack = _entailment_bound_scalars(
+        breaker_findings=breaker_findings,
+        structural_admission=structural_admission,
+    )
+    observed_id_counts: dict[str, int] = {}
+    for finding in verdict.findings:
+        observed_id_counts[finding.id] = observed_id_counts.get(finding.id, 0) + 1
 
     repairs: list[dict[str, object]] = []
     canonical_findings: list[Finding] = []
@@ -5512,6 +5550,210 @@ def _canonicalize_attack_entailment_citations(
     return (
         dataclasses.replace(verdict, findings=tuple(canonical_findings)),
         tuple(repairs),
+    )
+
+
+def _entailment_active_view_digest(authority: BreachAuthority) -> str:
+    """Digest each slice's active root clauses, the view a packet binds."""
+
+    return _breach_citation_digest(json.dumps(
+        [
+            [item.slice_id, list(_slice_authoritative_clauses(authority, item))]
+            for item in authority.slices
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ))
+
+
+def _attack_entailment_bound_location_catalog(
+    *,
+    authority: BreachAuthority,
+    breaker_findings: tuple[Finding, ...],
+    structural_admission: _AttackAdmissionOutcome,
+    artifact_bytes: bytes,
+    artifact_ref: ContentHash,
+) -> BoundLocationCatalog | None:
+    """Bind each shown oracle and once-bound root clause to its packet bytes.
+
+    A location enters the catalog only for an attack shown in this exact
+    packet, only when its bytes equal the uniquely joined structural binding,
+    and, for a root clause, only when the authority's active clause at that
+    slice and index is the shown clause. Anything else is left out, so a
+    reply citing it stays with the unchanged validators. Each entry carries
+    the decoded text of its bytes, and the catalog the decoded text of every
+    other bound scalar and every oracle and root clause the packet shows, so
+    an unescaped quote of another one is not taken for its own.
+    """
+
+    if str(artifact_ref) != (
+        "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
+    ):
+        return None
+    try:
+        artifact_text = artifact_bytes.decode("utf-8")
+        packet = json.loads(artifact_text)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if (
+        not isinstance(packet, dict)
+        or packet.get("authority_digest") != authority.digest
+        or not isinstance(packet.get("attacks"), list)
+    ):
+        return None
+    shown: dict[str, dict[str, object]] = {}
+    repeated: set[str] = set()
+    for attack in packet["attacks"]:
+        if not isinstance(attack, dict) or not isinstance(
+            attack.get("attack_id"), str
+        ):
+            continue
+        if attack["attack_id"] in shown:
+            repeated.add(attack["attack_id"])
+        shown[attack["attack_id"]] = attack
+    slices_by_id: dict[str, list[BreachAuthoritySlice]] = {}
+    for item in authority.slices:
+        slices_by_id.setdefault(item.slice_id, []).append(item)
+
+    bound_scalars = _entailment_bound_scalars(
+        breaker_findings=breaker_findings,
+        structural_admission=structural_admission,
+    )
+    entries: list[BoundLocationEntry] = []
+    for attack_id, scalars in bound_scalars.items():
+        attack = shown.get(attack_id)
+        if attack is None or attack_id in repeated:
+            continue
+        for location, excerpt in scalars.items():
+            if (
+                not excerpt.strip()
+                or excerpt not in artifact_text
+                or len(location) > 512
+            ):
+                continue
+            if location == f"attack:{attack_id}:oracle":
+                oracle = attack.get("oracle")
+                if (
+                    not isinstance(oracle, str)
+                    or _serialized_entailment_scalar_excerpt(oracle) != excerpt
+                ):
+                    continue
+            else:
+                match = re.fullmatch(
+                    r"requirement:([^:\s]+):(0|[1-9][0-9]*)", location,
+                )
+                requirements = attack.get("root_requirements")
+                shown_items = [
+                    item
+                    for item in (
+                        requirements if isinstance(requirements, list) else ()
+                    )
+                    if isinstance(item, dict)
+                    and item.get("location") == location
+                ]
+                if match is None or len(shown_items) != 1:
+                    continue
+                requirement_ref = shown_items[0].get("requirement_ref")
+                owners = slices_by_id.get(match.group(1), [])
+                if (
+                    not isinstance(requirement_ref, str)
+                    or _serialized_entailment_scalar_excerpt(requirement_ref)
+                    != excerpt
+                    or len(owners) != 1
+                ):
+                    continue
+                clauses = _slice_authoritative_clauses(authority, owners[0])
+                index = int(match.group(2))
+                if index >= len(clauses) or clauses[index] != requirement_ref:
+                    continue
+            entries.append(BoundLocationEntry(
+                finding_id=attack_id,
+                location=location,
+                excerpt=excerpt,
+                decoded=_decoded_entailment_scalar(excerpt),
+            ))
+    if not entries or len(entries) > 256:
+        return None
+    other_decoded = {
+        decoded
+        for scalars in bound_scalars.values()
+        for excerpt in scalars.values()
+        if (decoded := _decoded_entailment_scalar(excerpt)) is not None
+    }
+    for attack in packet["attacks"]:
+        if not isinstance(attack, dict):
+            continue
+        requirements = attack.get("root_requirements")
+        for text in (attack.get("oracle"), *(
+            item.get("requirement_ref")
+            for item in (requirements if isinstance(requirements, list) else ())
+            if isinstance(item, dict)
+        )):
+            if isinstance(text, str):
+                other_decoded.add(text)
+    other_decoded -= {entry.decoded for entry in entries}
+    if len(other_decoded) > 1024:
+        return None
+    entries.sort(key=lambda entry: (entry.finding_id, entry.location))
+    return BoundLocationCatalog(
+        source_id="artifact",
+        source_sha256=str(artifact_ref),
+        entries=tuple(entries),
+        other_decoded=tuple(sorted(other_decoded)),
+    )
+
+
+def _bound_location_citation_repairs(
+    corpus: Corpus,
+    verdict: Verdict,
+    *,
+    authority: BreachAuthority,
+    source_artifact: ContentHash,
+) -> tuple[dict[str, object], ...]:
+    """Record each bound-location substitution of the accepted reply.
+
+    A refused reply keeps nothing: a terminal verdict that carries any
+    deterministic finding records no substitution here. Substitutions in
+    earlier, refused attempts are recorded only in the retry manifest.
+    """
+
+    ref = verdict.artifacts.get("review_bound_location_citation")
+    if (
+        ref is None
+        or not verdict.findings
+        or any(finding.source != "llm" for finding in verdict.findings)
+    ):
+        return ()
+    report = json.loads(corpus.get_artifact(ref))
+    if (
+        not isinstance(report, dict)
+        or report.get("applied") is not True
+        or not isinstance(actions := report.get("actions"), list)
+    ):
+        return ()
+    active_view_sha256 = _entailment_active_view_digest(authority)
+    return tuple(
+        {
+            "operation": "bound_location_citation_excerpt",
+            "attack_id": action["finding_id"],
+            **{
+                key: action[key]
+                for key in (
+                    "path",
+                    "location",
+                    "excerpt_form",
+                    "before_sha256",
+                    "before_chars",
+                    "after_sha256",
+                    "after_chars",
+                )
+            },
+            "authority_digest": authority.digest,
+            "active_view_sha256": active_view_sha256,
+            "source_artifact_ref": str(source_artifact),
+            "citation_report_ref": str(ref),
+        }
+        for action in actions
     )
 
 
@@ -14139,6 +14381,15 @@ def _main(
                             "source_artifact_ref": str(source_artifact),
                         } for action in actions)
 
+                    entailment_catalog = (
+                        _attack_entailment_bound_location_catalog(
+                            authority=authority,
+                            breaker_findings=execution_candidates,
+                            structural_admission=structural_admission,
+                            artifact_bytes=entailment_artifact_bytes,
+                            artifact_ref=entailment_artifact,
+                        )
+                    )
                     active_judge_backend = _active_judge_backend()
                     entailment_verdict = review(
                         entailment_artifact,
@@ -14159,6 +14410,7 @@ def _main(
                             canonicalize_attack_entailment_response
                         ),
                         review_anchor_policy="off",
+                        bound_location_catalog=entailment_catalog,
                     )
                     spec, _ = persist_and_attach(
                         corpus,
@@ -14205,6 +14457,17 @@ def _main(
                         ),
                         output_limit=entailment_output_limit,
                     )
+                    citation_repairs = _bound_location_citation_repairs(
+                        corpus,
+                        entailment_verdict,
+                        authority=authority,
+                        source_artifact=entailment_artifact,
+                    )
+                    if citation_repairs:
+                        admission = dataclasses.replace(
+                            admission,
+                            repairs=(*admission.repairs, *citation_repairs),
+                        )
                     state.admitted_findings = admission.admitted_findings
                     state.authority_admissions = admission.records
                     state.authority_errors = admission.errors

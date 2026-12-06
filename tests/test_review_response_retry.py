@@ -1493,7 +1493,11 @@ def _assert_manifest_shape(manifest: dict[str, object], attempts: int) -> None:
     assert isinstance(records, list)
     assert len(records) == attempts
     for index, record in enumerate(records):
-        assert set(record) == {
+        # Present only on attempts whose review recorded them.
+        assert set(record) - {
+            "evidence_errors_ref",
+            "bound_location_citation_ref",
+        } == {
             "attempt",
             "cost_usd",
             "execution_completeness",
@@ -5928,3 +5932,545 @@ def test_required_replacement_rubric_with_an_unrelated_error_has_no_line(tmp_pat
 
     assert "proposal.replacement" not in error
     assert _REQUIRED_REPLACEMENT_REPAIR_LINE.strip() not in repair.system
+
+
+# Every failing evidence slot, and bound-location citation -------------------
+
+
+def _slot_evidence(excerpt: str, location: str = "line 1", **extra) -> dict:
+    return {
+        "source_id": "artifact",
+        "kind": "source_quote",
+        "location": location,
+        "excerpt": excerpt,
+        **extra,
+    }
+
+
+def _slot_finding(finding_id: str, evidence: list[dict]) -> dict:
+    return {
+        "id": finding_id,
+        "criterion_id": "scope.in_bounds",
+        "severity": "Low",
+        "confidence": 0.5,
+        "disposition": "dismissed",
+        "category": "scope",
+        "targets": [],
+        "evidence": evidence,
+        "proposal": None,
+        "attack_spec": None,
+    }
+
+
+def _slot_response(findings: list[dict]) -> str:
+    payload = _pass_response()
+    payload["findings"] = findings
+    return json.dumps(payload)
+
+
+_SLOT_QUOTE = "ORIGINAL REVIEW INPUT"
+
+
+def _two_bad_slot_response() -> str:
+    return _slot_response([
+        _slot_finding("f0", [
+            _slot_evidence(_SLOT_QUOTE),
+            _slot_evidence('a "made-up" quote', "requirement:s1:0"),
+        ]),
+        _slot_finding("f1", [_slot_evidence("back\\slash text")]),
+    ])
+
+
+def _one_bad_slot_response() -> str:
+    return _slot_response([
+        _slot_finding("f0", [
+            _slot_evidence(_SLOT_QUOTE),
+            _slot_evidence('a "made-up" quote', "requirement:s1:0"),
+        ]),
+    ])
+
+
+def _repair_envelope(invocation: Invocation) -> dict[str, object]:
+    return json.loads(invocation.user.split(
+        "BEGIN_UNTRUSTED_RESPONSE_REPAIR_ENVELOPE\n", 1,
+    )[1].split("\nEND_UNTRUSTED_RESPONSE_REPAIR_ENVELOPE", 1)[0])
+
+
+def _prompt_digest(invocations) -> str:
+    return "sha256:" + hashlib.sha256(json.dumps(
+        [[item.system, item.user] for item in invocations],
+        ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def _run_slot_review(tmp_path, *replies: str, budget: int = 1, **kwargs):
+    from crucible.workflows import _review as review_module
+
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _SequenceBackend(*(_Reply(reply, 0.01) for reply in replies))
+    calls: list[dict[str, object]] = []
+    assay_review = review_module._assay_review
+
+    def recording_assay_review(*args, **call_kwargs):
+        calls.append(dict(call_kwargs))
+        return assay_review(*args, **call_kwargs)
+
+    original = review_module._assay_review
+    review_module._assay_review = recording_assay_review
+    try:
+        verdict = review(
+            _ARTIFACT,
+            load("spec_clarity"),
+            backend=backend,
+            corpus=corpus,
+            response_retry_budget=budget,
+            **kwargs,
+        )
+    finally:
+        review_module._assay_review = original
+    return corpus, backend, verdict, calls
+
+
+_ONE_SLOT_RETRY_PROMPT_SHA256 = (
+    "sha256:62772c5ad6a6ae356a56fb711c2fff5924c224462bf5e02a607dec1f8e51dc15"
+)
+_SCHEMA_RETRY_PROMPT_SHA256 = (
+    "sha256:00631f725421534e56918284ddcb99ba0de1efbb4de94a9d5106da1c4d78a1c3"
+)
+_SCHEMA_RETRY_VERDICT_SHA256 = (
+    "sha256:64c4c11eb52e1a2732c2115d534ee5c695d22336175d84c81c6a0924cc22c174"
+)
+_NO_RETRY_TERMINAL_SHA256 = (
+    "sha256:65b36ce8ac6108d04bf7756bd18ba05fd6feb37d3539cf9725e67a16001b0cbe"
+)
+
+
+def test_retry_envelope_names_every_other_failing_evidence_slot(tmp_path):
+    corpus, backend, verdict, _ = _run_slot_review(
+        tmp_path, _two_bad_slot_response(), json.dumps(_pass_response()),
+    )
+
+    assert verdict.decision == "pass"
+    first_error = (
+        "invalid review_v2 response: findings[0].evidence[1].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    second_error = (
+        "findings[1].evidence[0].excerpt: is not a verbatim substring of "
+        "'artifact'"
+    )
+    envelope = _repair_envelope(backend.invocations[1])
+    assert envelope["validation_error"] == first_error
+    assert envelope["other_failing_evidence_slots"] == [{
+        "path": "findings[1].evidence[0]",
+        "error": second_error,
+        "error_sha256": (
+            "sha256:" + hashlib.sha256(second_error.encode()).hexdigest()
+        ),
+    }]
+    assert "other_failing_evidence_slots_not_listed" not in envelope
+    assert "``other_failing_evidence_slots``" in backend.invocations[1].system
+    assert "back\\slash text" not in backend.invocations[1].user
+    manifest = _retry_manifest(corpus, verdict)
+    assert manifest["attempts"][0]["validation_error"] == first_error
+    assert manifest["attempts"][0]["evidence_errors_ref"].startswith("sha256:")
+    assert "evidence_errors_ref" not in manifest["attempts"][1]
+
+
+def test_one_failing_evidence_slot_keeps_the_retry_prompt(tmp_path):
+    _, backend, verdict, calls = _run_slot_review(
+        tmp_path, _one_bad_slot_response(), json.dumps(_pass_response()),
+    )
+
+    assert verdict.decision == "pass"
+    envelope = _repair_envelope(backend.invocations[1])
+    assert "other_failing_evidence_slots" not in envelope
+    assert "other_failing_evidence_slots" not in backend.invocations[1].system
+    assert _prompt_digest(backend.invocations) == _ONE_SLOT_RETRY_PROMPT_SHA256
+    assert [call.get("collect_evidence_errors") for call in calls] == [
+        True, None,
+    ]
+
+
+def test_other_failing_slot_list_is_capped_with_a_count(tmp_path):
+    findings = [
+        _slot_finding(f"f{index}", [_slot_evidence(f"absent {index}")])
+        for index in range(200)
+    ]
+    _, backend, _, _ = _run_slot_review(
+        tmp_path, _slot_response(findings), json.dumps(_pass_response()),
+    )
+
+    envelope = _repair_envelope(backend.invocations[1])
+    listed = envelope["other_failing_evidence_slots"]
+    assert len(listed) == 16
+    assert listed[0]["path"] == "findings[1].evidence[0]"
+    assert len(json.dumps(listed, ensure_ascii=False).encode()) <= 8 * 1024
+    # The census stops at 128 slots; 127 follow the routed one, 16 are listed.
+    assert envelope["other_failing_evidence_slots_not_listed"] == (
+        "more than 111 further failing evidence slots not listed"
+    )
+
+
+def test_other_failing_slot_list_bounds_the_retry_prompt_growth(tmp_path):
+    long_source = "context:" + "x" * 3_000
+    findings = [
+        _slot_finding(
+            f"f{index}", [_slot_evidence(_SLOT_QUOTE, source_id=long_source)],
+        )
+        for index in range(40)
+    ]
+    findings[0]["evidence"][0]["source_id"] = "artifact"
+    findings[0]["evidence"][0]["excerpt"] = "absent text"
+    one_corpus, one_backend, _, _ = _run_slot_review(
+        tmp_path / "one",
+        _slot_response(findings[:1]),
+        json.dumps(_pass_response()),
+    )
+    corpus, backend, _, _ = _run_slot_review(
+        tmp_path / "many",
+        _slot_response(findings),
+        json.dumps(_pass_response()),
+    )
+
+    envelope = _repair_envelope(backend.invocations[1])
+    listed = envelope["other_failing_evidence_slots"]
+    assert all(len(item["error"]) <= 1_000 for item in listed)
+    assert len(json.dumps(listed, ensure_ascii=False).encode()) <= 8 * 1024
+    assert envelope["other_failing_evidence_slots_not_listed"].endswith(
+        "further failing evidence slots not listed"
+    )
+    growth = (
+        len(backend.invocations[1].system) + len(backend.invocations[1].user)
+        - len(one_backend.invocations[1].system)
+        - len(one_backend.invocations[1].user)
+    )
+    assert 0 < growth <= 8 * 1024 + 2_048
+    for record_corpus in (one_corpus, corpus):
+        prompts = sorted(
+            (record_corpus.spec_dir / "artifacts" / "rendered_prompts").glob(
+                "*.bin"
+            )
+        )
+        assert prompts
+        for path in prompts:
+            assert json.loads(path.read_bytes())[
+                "response_repair_degradation"
+            ] is None
+
+
+def _slot_catalog():
+    from assay.primitives.review import BoundLocationCatalog, BoundLocationEntry
+
+    return BoundLocationCatalog(
+        source_id="artifact",
+        source_sha256="sha256:" + hashlib.sha256(_ARTIFACT).hexdigest(),
+        entries=(BoundLocationEntry(
+            finding_id="f2",
+            location="requirement:s5:3",
+            excerpt=_SLOT_QUOTE,
+        ),),
+    )
+
+
+def _routed_bound_slot_response(location: str = "requirement:s5:3") -> str:
+    return _slot_response([
+        _slot_finding("f0", [_slot_evidence(_SLOT_QUOTE)]),
+        _slot_finding("f1", [_slot_evidence(_SLOT_QUOTE)]),
+        _slot_finding("f2", [
+            _slot_evidence(_SLOT_QUOTE),
+            _slot_evidence(_SLOT_QUOTE, "attack:f2:oracle"),
+            _slot_evidence("misquoted clause", location),
+        ]),
+    ])
+
+
+def test_first_attempt_never_carries_the_catalog(tmp_path):
+    _, backend, verdict, calls = _run_slot_review(
+        tmp_path,
+        json.dumps(_pass_response()),
+        bound_location_catalog=_slot_catalog(),
+    )
+    _, base_backend, _, _ = _run_slot_review(
+        tmp_path / "base", json.dumps(_pass_response()),
+    )
+
+    assert verdict.decision == "pass"
+    assert len(calls) == 1
+    assert "bound_location_catalog" not in calls[0]
+    assert backend.invocations[0].system == base_backend.invocations[0].system
+    assert backend.invocations[0].user == base_backend.invocations[0].user
+
+
+def test_retry_after_a_bound_form_slot_carries_catalog_and_instruction(
+    tmp_path,
+):
+    from crucible.workflows._review import (
+        _BOUND_LOCATION_CITATION_SYSTEM_SUFFIX,
+    )
+
+    corpus, backend, verdict, calls = _run_slot_review(
+        tmp_path,
+        _routed_bound_slot_response(),
+        json.dumps(_pass_response()),
+        bound_location_catalog=_slot_catalog(),
+    )
+
+    assert verdict.decision == "pass"
+    assert calls[1]["bound_location_catalog"] == _slot_catalog()
+    assert "bound_location_catalog" not in calls[0]
+    assert backend.invocations[1].system.count(
+        _BOUND_LOCATION_CITATION_SYSTEM_SUFFIX
+    ) == 1
+    assert "supersedes the instructions above" in (
+        _BOUND_LOCATION_CITATION_SYSTEM_SUFFIX
+    )
+    manifest = _retry_manifest(corpus, verdict)
+    assert "bound_location_citation_ref" in manifest["attempts"][1]
+    assert "bound_location_citation_ref" not in manifest["attempts"][0]
+
+
+def test_retry_after_an_empty_excerpt_gets_no_catalog(tmp_path):
+    response = json.loads(_routed_bound_slot_response())
+    response["findings"][2]["evidence"][2]["excerpt"] = ""
+    _, backend, _, calls = _run_slot_review(
+        tmp_path,
+        json.dumps(response),
+        json.dumps(_pass_response()),
+        bound_location_catalog=_slot_catalog(),
+    )
+    _, base_backend, _, _ = _run_slot_review(
+        tmp_path / "base", json.dumps(response), json.dumps(_pass_response()),
+    )
+
+    assert "bound_location_catalog" not in calls[1]
+    assert "BOUND-LOCATION CITATION" not in backend.invocations[1].system
+    assert backend.invocations[1].system == base_backend.invocations[1].system
+    assert backend.invocations[1].user == base_backend.invocations[1].user
+
+
+def _eligibility(tmp_path, *, entries, validation_error, catalog=True):
+    from crucible.workflows._review import _bound_location_citation_eligible
+
+    corpus = Corpus(tmp_path / "eligibility")
+    ref = corpus.put_artifact(json.dumps({
+        "schema_version": "assay.review-evidence-errors.v1",
+        "validation_error": validation_error,
+        "entries": entries,
+        "truncated": False,
+    }).encode(), kind="review_evidence_errors")
+    attempts = [{
+        "attempt": 0,
+        "verdict": SimpleNamespace(artifacts={"review_evidence_errors": ref}),
+        "validation_error": validation_error,
+    }]
+    return _bound_location_citation_eligible(
+        catalog=_slot_catalog() if catalog else None,
+        attempt=1,
+        repair_error=validation_error,
+        attempts=attempts,
+        corpus=corpus,
+    )
+
+
+def _census_entry(path: str, location: str, finding_id: str | None = "f2"):
+    return {
+        "path": path,
+        "error": f"{path}.excerpt: is not a verbatim substring of 'artifact'",
+        "finding_id": finding_id,
+        "location": location,
+        "source_id": "artifact",
+    }
+
+
+@pytest.mark.parametrize(
+    ("path", "location", "finding_id", "eligible"),
+    [
+        ("findings[2].evidence[2]", "requirement:s5:3", "f2", True),
+        ("findings[2].evidence[2]", "attack:f2:oracle", "f2", True),
+        ("findings[2].evidence[2]", "requirement:s5:3:3", "f2", False),
+        ("findings[2].evidence[2]", "attack:f9:oracle", "f2", False),
+        ("findings[2].evidence[2]", "line 4", "f2", False),
+        ("criterion_results[0].evidence[0]", "requirement:s5:3", None, False),
+    ],
+)
+def test_bound_location_eligibility_follows_the_routed_slot(
+    tmp_path, path, location, finding_id, eligible,
+):
+    error = (
+        f"invalid review_v2 response: {path}.excerpt: is not a verbatim "
+        "substring of 'artifact'"
+    )
+    assert _eligibility(
+        tmp_path,
+        entries=[_census_entry(path, location, finding_id)],
+        validation_error=error,
+    ) is eligible
+
+
+def test_bound_location_eligibility_refuses_other_sources_and_errors(
+    tmp_path,
+):
+    context_error = (
+        "invalid review_v2 response: findings[2].evidence[2].excerpt: is not "
+        "a verbatim substring of 'context:spec_intent'"
+    )
+    entry = _census_entry("findings[2].evidence[2]", "requirement:s5:3")
+    assert _eligibility(
+        tmp_path / "context", entries=[entry], validation_error=context_error,
+    ) is False
+    length_error = "server returned finish_reason=length"
+    assert _eligibility(
+        tmp_path / "length", entries=[entry], validation_error=length_error,
+    ) is False
+    routed_error = (
+        "invalid review_v2 response: findings[2].evidence[2].excerpt: is not "
+        "a verbatim substring of 'artifact'"
+    )
+    assert _eligibility(
+        tmp_path / "none", entries=[entry], validation_error=routed_error,
+        catalog=False,
+    ) is False
+    assert _eligibility(
+        tmp_path / "twice", entries=[entry, entry],
+        validation_error=routed_error,
+    ) is False
+
+
+def test_output_length_reask_is_not_an_eligible_retry(tmp_path):
+    from crucible.workflows._review import _bound_location_citation_eligible
+
+    attempts = [{
+        "attempt": 0,
+        "verdict": SimpleNamespace(artifacts={}),
+        "validation_error": "server returned finish_reason=length",
+    }]
+    assert _bound_location_citation_eligible(
+        catalog=_slot_catalog(),
+        attempt=1,
+        repair_error="server returned finish_reason=length",
+        attempts=attempts,
+        corpus=Corpus(tmp_path),
+    ) is False
+
+
+def test_review_without_catalog_after_schema_retry_is_unchanged(tmp_path):
+    from assay.canonical import hash_record
+
+    _, backend, verdict, _ = _run_slot_review(
+        tmp_path,
+        _schema_failure_response("model_private_echo", "PRIVATE"),
+        json.dumps(_pass_response()),
+    )
+
+    assert (_prompt_digest(backend.invocations), hash_record(verdict)) == (
+        _SCHEMA_RETRY_PROMPT_SHA256,
+        _SCHEMA_RETRY_VERDICT_SHA256,
+    )
+
+
+def test_eligible_retries_that_stay_refused_exhaust_as_today(tmp_path):
+    response = _routed_bound_slot_response("requirement:s9:0")
+    corpus, backend, verdict, calls = _run_slot_review(
+        tmp_path,
+        *(response for _ in range(9)),
+        budget=8,
+        bound_location_catalog=_slot_catalog(),
+    )
+
+    assert verdict.decision == "inconclusive"
+    assert len(backend.invocations) == 9
+    assert "bound_location_catalog" not in calls[0]
+    assert all("bound_location_catalog" in call for call in calls[1:])
+    manifest = _retry_manifest(corpus, verdict)
+    assert manifest["terminal_reason"] == "retries_exhausted"
+    assert len(manifest["attempts"]) == 9
+    assert "collect_evidence_errors" not in calls[-1]
+    assert "review_evidence_errors" not in verdict.artifacts
+
+
+def test_review_that_takes_no_retry_keeps_its_terminal(tmp_path):
+    from assay.canonical import hash_record
+
+    _, _, verdict, calls = _run_slot_review(
+        tmp_path, _two_bad_slot_response(), budget=0,
+    )
+
+    assert verdict.decision == "inconclusive"
+    assert "collect_evidence_errors" not in calls[0]
+    assert "review_evidence_errors" not in verdict.artifacts
+    assert hash_record(verdict) == _NO_RETRY_TERMINAL_SHA256
+
+
+_STOPPED_BEFORE_RETRY_TERMINAL_SHA256 = {
+    "budget_exhausted_before_retry": (
+        "sha256:44f8c8fe8f909289dafe39cb2ba9052978039d9b3738fddf1255c6b49a5c4d39"
+    ),
+    "accounting_debt_before_retry": (
+        "sha256:b33c8a7d49bb3908f9296e82057df4710cba697d11858197520cf7f27e81d0d1"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "terminal_reason", sorted(_STOPPED_BEFORE_RETRY_TERMINAL_SHA256),
+)
+def test_review_stopped_before_its_retry_keeps_its_terminal(
+    tmp_path, monkeypatch, terminal_reason,
+):
+    from assay.canonical import hash_record
+    from crucible.workflows import _review as review_module
+
+    calls: list[dict[str, object]] = []
+    assay_review = review_module._assay_review
+
+    def recording_assay_review(*args, **call_kwargs):
+        calls.append(dict(call_kwargs))
+        return assay_review(*args, **call_kwargs)
+
+    monkeypatch.setattr(review_module, "_assay_review", recording_assay_review)
+    accounting = terminal_reason == "accounting_debt_before_retry"
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=_SequenceBackend(_Reply(
+            _two_bad_slot_response(),
+            0.01,
+            completeness=(
+                ExecutionCompleteness(
+                    token_usage_complete=False,
+                    cost_complete=False,
+                    terminal_complete=True,
+                    trace_complete=True,
+                )
+                if accounting
+                else None
+            ),
+        )),
+        corpus=corpus,
+        response_retry_budget=1,
+        **({} if accounting else {"budget_usd": 0.01}),
+    )
+
+    manifest = _retry_manifest(corpus, verdict)
+    assert manifest["terminal_reason"] == terminal_reason
+    assert len(calls) == 1
+    assert hash_record(verdict) == (
+        _STOPPED_BEFORE_RETRY_TERMINAL_SHA256[terminal_reason]
+    )
+    assert "review_evidence_errors" not in verdict.artifacts
+    assert "evidence_errors_ref" not in manifest["attempts"][0]
+    # The census was asked for, since a retry could still follow the call.
+    assert calls[0].get("collect_evidence_errors") is True
+
+
+def test_review_refuses_a_catalog_of_the_wrong_type(tmp_path):
+    with pytest.raises(
+        TypeError, match="bound_location_catalog must be an Assay",
+    ):
+        _run_slot_review(
+            tmp_path,
+            json.dumps(_pass_response()),
+            bound_location_catalog={"entries": []},
+        )

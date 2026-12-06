@@ -310,7 +310,7 @@ def test_planning_family_predicate_keeps_the_model_id_rule(
 
 def test_plan_review_runtime_identity_does_not_move():
     assert review_module.PLAN_REVIEW_RUNTIME_ABI == (
-        "crucible.plan-review-adapter-runtime.v11"
+        "crucible.plan-review-adapter-runtime.v12"
     )
 
 
