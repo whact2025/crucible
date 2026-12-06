@@ -30,6 +30,7 @@ from assay.types.dag import ImplementationDirective, Slice, Tier, TierDAG
 from crucible.workflows import breach as breach_mod
 
 from .test_breach_fragment_ownership import (
+    _CHECKOUT,
     _CONTAINER,
     _FRAGMENT,
     _OWN,
@@ -173,7 +174,7 @@ def _render(case: str) -> dict[str, str]:
     dag, tier_id, intent = _cases()[case]
     spec = _spec(dag, intent)
     owned = breach_mod._apply_requirement_completion_ownership(
-        _authority(spec, tier_id), spec,
+        _authority(spec, tier_id), spec, cwd=_CHECKOUT,
     )
     audit, artifact, runtime, issue = _model_facing(owned)
     return {
@@ -192,7 +193,7 @@ def _owned(case: str) -> breach_mod.BreachAuthority:
     dag, tier_id, intent = _cases()[case]
     spec = _spec(dag, intent)
     return breach_mod._apply_requirement_completion_ownership(
-        _authority(spec, tier_id), spec,
+        _authority(spec, tier_id), spec, cwd=_CHECKOUT,
     )
 
 
@@ -359,10 +360,10 @@ def _two_tier(paths: tuple[str, ...], creates: tuple[str, ...] = ()) -> TierDAG:
     ))
 
 
-def _owned_dag(dag: TierDAG, tier_id: str = "t0", **kwargs):
+def _owned_dag(dag: TierDAG, tier_id: str = "t0", cwd: str = _CHECKOUT):
     spec = _spec(dag)
     return breach_mod._apply_requirement_completion_ownership(
-        _authority(spec, tier_id), spec, **kwargs,
+        _authority(spec, tier_id), spec, cwd=cwd,
     )
 
 
@@ -455,10 +456,19 @@ def test_product_and_tests_only_sibling_branches_complete_on_product_only():
     assert record.downstream_owners == record.completion_owners == (product,)
 
 
-def test_cwd_default_and_explicit_root_agree(tmp_path):
+def test_two_explicit_checkouts_agree(tmp_path):
     dag = _cases()["middle_chain"][0]
 
     assert _owned_dag(dag) == _owned_dag(dag, cwd=str(tmp_path))
+
+
+def test_a_call_without_the_checkout_is_refused():
+    spec = _spec(_cases()["middle_chain"][0])
+
+    with pytest.raises(TypeError, match="cwd"):
+        breach_mod._apply_requirement_completion_ownership(
+            _authority(spec, "t0"), spec,
+        )
 
 
 def test_kept_row_moves_no_signed_byte():
@@ -467,7 +477,9 @@ def test_kept_row_moves_no_signed_byte():
     plan_before = hash_record(spec.tier_dag)
     spec_before = hash_record(spec)
     authority = _authority(spec, tier_id)
-    owned = breach_mod._apply_requirement_completion_ownership(authority, spec)
+    owned = breach_mod._apply_requirement_completion_ownership(
+        authority, spec, cwd=_CHECKOUT,
+    )
 
     assert owned.kept_active_requirements
     assert hash_record(spec.tier_dag) == plan_before
@@ -687,7 +699,9 @@ def test_blocked_attack_names_a_tests_only_tier_and_is_proposed_there():
     ))
     spec = _spec(dag)
     plain = _authority(spec, "t0")
-    owned = breach_mod._apply_requirement_completion_ownership(plain, spec)
+    owned = breach_mod._apply_requirement_completion_ownership(
+        plain, spec, cwd=_CHECKOUT,
+    )
     outcome = breach_mod._validate_attack_authority_verdict(
         authority=owned,
         breaker_findings=(_attack("watering-order"),),
@@ -763,7 +777,7 @@ def _main_audit_golden() -> str:
     dag = _main_dag("unrelated")
     spec = _spec(dag, _MAIN_ISSUE)
     owned = breach_mod._apply_requirement_completion_ownership(
-        _authority(spec, "t0"), spec,
+        _authority(spec, "t0"), spec, cwd=_CHECKOUT,
     )
     return json.dumps(breach_mod._authority_audit_view(owned), sort_keys=True)
 

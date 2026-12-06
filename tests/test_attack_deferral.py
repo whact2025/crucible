@@ -72,7 +72,9 @@ def test_candidate_classes_equal_the_breach_constant() -> None:
     )),
     TierDAG(tiers=(_tier("a"), _tier("b"), _tier("c", ("a",)))),
 ])
-def test_strict_descendants_match_the_requirement_ownership_walk(dag) -> None:
+def test_strict_descendants_match_the_requirement_ownership_walk(
+    dag, tmp_path,
+) -> None:
     from crucible.workflows import breach
 
     paths = _paths(dag)
@@ -108,7 +110,7 @@ def test_strict_descendants_match_the_requirement_ownership_walk(dag) -> None:
             tier_dag = probe_dag
 
         owned = breach._apply_requirement_completion_ownership(
-            authority, _Spec(),
+            authority, _Spec(), cwd=str(tmp_path),
         )
         walked = {
             owner.tier_id

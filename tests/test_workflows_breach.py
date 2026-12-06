@@ -3290,7 +3290,7 @@ def test_selected_slice_authority_is_exact_canonical_subset():
 
 @pytest.mark.parametrize("location", ["slice:source-fix", "issue"])
 def test_cross_tier_requirement_ownership_filters_deferred_admission_without_mutating_packet(
-    location: str,
+    location: str, tmp_path,
 ):
     from assay import (
         AttackSpec,
@@ -3328,6 +3328,7 @@ def test_cross_tier_requirement_ownership_filters_deferred_admission_without_mut
     owned = breach_mod._apply_requirement_completion_ownership(
         authority,
         spec,
+        cwd=str(tmp_path),
     )
     # Ownership is a derived view only. Signed bytes, digest, parsed payload,
     # and canonical directives remain byte-for-byte/field-for-field intact.
@@ -3415,7 +3416,7 @@ def test_cross_tier_requirement_ownership_filters_deferred_admission_without_mut
     )
 
 
-def test_cross_tier_requirement_last_dependent_owner_remains_active():
+def test_cross_tier_requirement_last_dependent_owner_remains_active(tmp_path):
     from crucible.workflows import breach as breach_mod
 
     dag = _requirement_ownership_chain()
@@ -3436,6 +3437,7 @@ def test_cross_tier_requirement_last_dependent_owner_remains_active():
     owned = breach_mod._apply_requirement_completion_ownership(
         authority,
         spec,
+        cwd=str(tmp_path),
     )
 
     assert owned.deferred_requirements == ()
@@ -3447,7 +3449,7 @@ def test_cross_tier_requirement_last_dependent_owner_remains_active():
     )
 
 
-def test_cross_tier_requirement_independent_branch_does_not_defer():
+def test_cross_tier_requirement_independent_branch_does_not_defer(tmp_path):
     from crucible.workflows import breach as breach_mod
 
     shared = "Preserve the same root clause on independent branch owners."
@@ -3486,6 +3488,7 @@ def test_cross_tier_requirement_independent_branch_does_not_defer():
     owned = breach_mod._apply_requirement_completion_ownership(
         authority,
         spec,
+        cwd=str(tmp_path),
     )
 
     assert owned.deferred_requirements == ()

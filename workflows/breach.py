@@ -1925,7 +1925,7 @@ def _apply_requirement_completion_ownership(
     authority: BreachAuthority,
     spec,
     *,
-    cwd: str | None = None,
+    cwd: str,
 ) -> BreachAuthority:
     """Derive active root-clause ownership without changing signed bytes.
 
@@ -1940,8 +1940,7 @@ def _apply_requirement_completion_ownership(
     completion owner only if it may write at least one path the tier's
     test-path classifier does not call a test path; a clause whose later
     owners are all tests-only or unclassified stays active here and is listed
-    in ``kept_active_requirements``.  ``cwd`` (default: the process working
-    directory) is the checkout the declared paths are normalised against.
+    in ``kept_active_requirements``.
     """
 
     dag = getattr(spec, "tier_dag", None)
@@ -1983,7 +1982,7 @@ def _apply_requirement_completion_ownership(
         return result
 
     downstream = descendants(authority.tier_id)
-    root = os.getcwd() if cwd is None else str(cwd)
+    root = str(cwd)
     owners_by_ref: dict[str, list[BreachRequirementOwner]] = {}
     write_class: dict[BreachRequirementOwner, _OwnerWriteClass] = {}
     for tier in ordered:
