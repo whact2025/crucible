@@ -68,6 +68,21 @@ normally and passes the slice gates. Other implementer calls (scope, empty,
 declared-create, declared-test and review-feedback retries) and every review
 call still end at the first cut.
 
+A review-feedback retry does not always re-implement every slice. It
+re-implements, in declaration order, the writable slices whose
+`files_in_scope` or `creates_paths` hold a path the gating findings name in
+their targets or evidence locations; a path several slices hold selects them
+all, and a slice whose write scope overlaps a selected slice's is selected
+too. Every selected slice still receives every finding. When any finding
+names no path, names a path outside every slice's scope, or cannot be read,
+the retry re-implements every writable slice as before. A slice left out
+keeps its bytes and its gate evidence, with no new play. So when the gate
+rejects the only selected slice's repair and its journal restores it, the
+union is the reviewed candidate again and the review-conflict authority
+rules on the standing findings under its unchanged checks. The retry's
+`review_retry` event lists `review_retry_selected_slices` only when the
+retry left a slice out.
+
 Before final acceptance, Tier recaptures exact shipping bytes and checks their
 plan binding, adversarial state, scope, and final gate evidence. Budget, model
 transport, incomplete accounting, failed review, or unresolved writer settlement
