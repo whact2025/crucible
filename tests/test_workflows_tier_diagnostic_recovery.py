@@ -223,9 +223,13 @@ def test_legacy_or_complete_diagnostic_recovery_remains_available(
         tmp_path, monkeypatch, backend, budget_usd=12, max_turns=90,
         creates_paths=("generated.py",) if mutate else (), **limit_kwargs,
     )
+    from crucible.workflows import tier
+
     assert rc == 0
     assert len(backend.invocations) == 2
-    assert backend.invocations[1].max_turns == (24 if mutate else 8)
+    assert backend.invocations[1].max_turns == (
+        24 if mutate else tier._EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS
+    )
     assert summary["costs"]["total_usd"] == 0.5
     assert summary["costs"]["accounting_debt"] is False
     assert repo.joinpath(backend.recovery_path).read_text() == "value = recovered\n"

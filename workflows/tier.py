@@ -3691,7 +3691,7 @@ def _is_model_retriable_build_failure(bv_outcome) -> bool:
 
 # Empty mutating attempts have no executable seed for breach: the SWE-bench
 # Breaker is intentionally diff-grounded and must return inconclusive for an
-# empty artifact. Give the implementer one short, explicit edit-now retry
+# empty artifact. Give the implementer one focused, explicit edit-now retry
 # before the normal halt path instead of spending a breach round that cannot
 # launch a Defender.
 _EMPTY_IMPLEMENTATION_RETRY_CLASSES = frozenset({
@@ -3728,12 +3728,17 @@ _INCOMPLETE_TERMINAL_RECOVERY_CLASSES = frozenset({
     "hard_fail_transport",
 })
 _EMPTY_IMPLEMENTATION_RETRIES = 1
-_EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS = 8
 # A post-mutation terminal is restored all the way to its pre-call snapshot,
 # so its one allowed recovery must redo the scoped implementation rather than
 # merely finish an empty response.  Keep that full-rollback budget distinct
-# from the short edit-now and exact-create retries.
+# from the short exact-create retries.
 _INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS = 24
+# The edit-now retry follows a first call that left no diff, so it must also
+# write the whole scoped implementation, which a short limit does not fit.  It
+# gets the incomplete-terminal recovery's limit, never more than the run's own;
+# a limit ending of this retry is still a hard failure that is rolled back and
+# whose bytes never reach a gate.
+_EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS = _INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS
 # A declared-create completion gets one focused attempt plus one corrective
 # attempt when deterministic post-invocation probing still finds an exact
 # output absent.  Each attempt is confined to only the paths outstanding at
@@ -3743,7 +3748,7 @@ _DECLARED_CREATE_RETRY_MAX_TURNS = 8
 _MISSING_CREATE_PATHS_CLASSIFICATION = "hard_fail_missing_create_paths"
 _DECLARED_TEST_MUTATION_RETRIES = 1
 # The focused test-evidence recovery may have to write a whole test from the
-# slice's intent, which a short edit-now limit does not fit.  It gets the
+# slice's intent, which a short limit does not fit.  It gets the
 # incomplete-terminal recovery's limit; a limit or transport ending of this
 # recovery is still a hard failure whose bytes never reach a gate.
 _DECLARED_TEST_MUTATION_RETRY_MAX_TURNS = _INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS
