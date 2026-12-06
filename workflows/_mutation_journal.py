@@ -14207,6 +14207,93 @@ def _publish_private_bound_workspace_directory(
         os.close(watch_fd)
 
 
+def _unchanged_bound_workspace_file_identity(
+    parent_fd: int,
+    name: str,
+    *,
+    payload: bytes,
+    mode: int,
+    xattrs: Mapping[str, str],
+    label: str,
+) -> tuple[int, int] | None:
+    """Return a live regular file's identity if it already is the install.
+
+    The file qualifies only when it is a regular file with exactly one link,
+    the permission bits, owner and xattrs an install would give it, and the
+    payload's bytes, hashed through one open descriptor (never taken from
+    stat).  Every stat field that would reveal a concurrent change must stay
+    equal across the examination.  Any difference or doubt returns ``None``
+    and the caller replaces the entry as before.
+    """
+
+    def owner(metadata: os.stat_result) -> tuple[int, int]:
+        return metadata.st_uid, metadata.st_gid
+
+    def stable(first: os.stat_result, second: os.stat_result) -> bool:
+        return owner(first) == owner(second) and all(
+            getattr(first, field) == getattr(second, field)
+            for field in _SETTLEMENT_STABLE_STAT_FIELDS
+        )
+
+    try:
+        before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_size != len(payload)
+            or stat.S_IMODE(before.st_mode) != mode
+        ):
+            return None
+        # The owner a create through this parent would give the file.
+        parent = os.fstat(parent_fd)
+        expected_gid = (
+            parent.st_gid if parent.st_mode & stat.S_ISGID else os.getegid()
+        )
+        if owner(before) != (os.geteuid(), expected_gid):
+            return None
+        descriptor = os.open(
+            name,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=parent_fd,
+        )
+        try:
+            opened = os.fstat(descriptor)
+            if not stable(before, opened):
+                return None
+            if _bound_descriptor_xattr_inventory(
+                descriptor,
+                label=label,
+            ) != dict(xattrs):
+                return None
+            digest = hashlib.sha256()
+            observed = 0
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                observed += len(chunk)
+                if observed > len(payload):
+                    return None
+                digest.update(chunk)
+            finished = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except (OSError, TypeError, ValueError, MutationJournalError):
+        return None
+    if (
+        observed != len(payload)
+        or digest.hexdigest() != hashlib.sha256(payload).hexdigest()
+        or not stable(before, finished)
+        or not stable(before, current)
+    ):
+        return None
+    return current.st_dev, current.st_ino
+
+
 def _install_bound_workspace_entry(
     root_fd: int,
     relative: str,
@@ -14775,6 +14862,9 @@ class WorkspaceMutationJournal:
         self._restored_workspace_entry_authority: dict[
             str, tuple[int, int] | None
         ] = {}
+        # Set only while a full restore installs its roots: a regular file
+        # that already is the install's image is then kept in place.
+        self._keep_unchanged_regular_files = False
         self._restored_tracked_metadata_observations: dict[
             str, dict[str, object]
         ] = {}
@@ -28182,6 +28272,36 @@ class WorkspaceMutationJournal:
                         "workspace restore parent conflicts with captured "
                         f"authority before removal: {relative!r}"
                     )
+                if (
+                    self._keep_unchanged_regular_files
+                    and len(materialized) == 1
+                    and materialized[0][0] == relative
+                    and materialized[0][1].get("kind") == "file"
+                ):
+                    # A full restore leaves a regular file in place when it
+                    # already is what the install below would publish, so an
+                    # enclosing journal still finds the object it recorded.
+                    # The kept identity is recorded exactly as an install's.
+                    item = materialized[0][1]
+                    kept_identity = _unchanged_bound_workspace_file_identity(
+                        parent_fd,
+                        name,
+                        payload=cast(bytes, item["payload"]),
+                        mode=cast(int, item["mode"]),
+                        xattrs=cast(Mapping[str, str], item.get("xattrs", {})),
+                        label=relative,
+                    )
+                    if kept_identity is not None:
+                        _assert_settlement_parent_binding(
+                            root_fd,
+                            relative,
+                            parent_fd,
+                            parent_chain,
+                        )
+                        self._restored_workspace_entry_authority[relative] = (
+                            kept_identity
+                        )
+                        return parent_bindings
                 _remove_bound_workspace_entry(
                     root_fd,
                     relative,
@@ -29299,15 +29419,19 @@ class WorkspaceMutationJournal:
                     for metadata in metadata_relatives
                 )
             }
-            for relative in _dedupe_roots(normalized):
-                _merge_workspace_restore_parent_bindings(
-                    restored_parent_bindings,
-                    self._restore_snapshot_root(
-                        cwd,
-                        relative,
-                        expected_parent_bindings=restored_parent_bindings,
-                    ),
-                )
+            self._keep_unchanged_regular_files = bool(full)
+            try:
+                for relative in _dedupe_roots(normalized):
+                    _merge_workspace_restore_parent_bindings(
+                        restored_parent_bindings,
+                        self._restore_snapshot_root(
+                            cwd,
+                            relative,
+                            expected_parent_bindings=restored_parent_bindings,
+                        ),
+                    )
+            finally:
+                self._keep_unchanged_regular_files = False
             for relative in nested_markers_to_remove:
                 self._remove_workspace_relative_bound(relative)
             self._restore_index(cwd)

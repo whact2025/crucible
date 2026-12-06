@@ -155,6 +155,14 @@ reconciliation, and exact journal recovery require settled writer generations.
 A dead PID or caught timeout does not establish quiescence. Armed or malformed
 settlement evidence blocks capture, restore, commit, and cleanup.
 
+A full rollback restores every dirty path of the checkout, not only its own
+scope. A regular file that already holds its snapshot bytes (hashed through an
+open descriptor), mode, owner, extended attributes and a single link stays in
+place as the same file object, so an enclosing journal that recorded it still
+finds it; any difference or doubt replaces it as before. Directories,
+symlinks and other entries are always replaced, and a scoped rollback
+replaces each of its roots.
+
 Supervised runners prove READY before the controller arms an exact epoch and
 sends START. Cancellation and terminal receipts bind the same launch/epoch.
 Unknown or incomplete settlement stays blocking. Storage bounds apply to
