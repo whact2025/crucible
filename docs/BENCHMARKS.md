@@ -136,6 +136,30 @@ prompt, so that they are reviewed in chunks, still stops that review on
 accounting. Under `--backend-limit-mode` such a call still revokes. On a zero-rate route the
 bound is 0 USD, so the count of lost attempts is the only signal.
 
+When the call's wall deadline or a stop ends an OpenAI-compatible call while a
+request raised, the call's `sdk_<seq>_openai_compat.json` record keeps
+`result.stop_exception`: the caught exception's class, its cause's class, the
+request phase (`connect`, `write`, `read`, `pool`, or `unknown` when the
+exception and its causes hold none of the HTTP client's typed timeouts) and
+whether a response had arrived (`null` when the code cannot tell; a read
+timeout cannot). It is there to show where an unanswered request was when the
+call ended, for example whether it ever connected. It is diagnostic only:
+nothing books, decides or retries on it, the call still ends as a transport
+timeout or a cancellation with its usage unknown, and the run stops on
+accounting as before. It does not show whether the provider generated or
+billed anything. Every other call writes the same record as before.
+
+A request sent without tools as one completion (the judging and review
+roles; not a tool loop) is handed its own time bound when that is shorter than
+what is left of the wall: the larger of twice the longest served request and
+its output limit at the slowest measured speed of a reply of at least 4,096
+tokens, rounded up to a full minute, from a count of 1,275 served single-shot
+requests on 2026-12-06, none longer than 300 seconds (243.1 seconds and 86.3
+tokens per second; 9 minutes for output limits up to 32,768 tokens, 13 for
+65,536). When the client gives up at this bound the call ends exactly as at
+the wall, with the same result and no retry, and `result.stop_exception.limit`
+reads `request_bound` instead of `call_wall`.
+
 Both suites default to three independent complete plans per task. Drafts run
 concurrently, then each proposal receives deterministic checks and adversarial
 review. Comparison selects a plan or proposes a synthesis that must pass fresh

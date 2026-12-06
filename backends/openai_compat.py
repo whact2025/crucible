@@ -54,6 +54,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace as _replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -120,10 +121,21 @@ _CONTROL_POLL_SECONDS = 0.05
 # decides the wall of that call. The wall is checked before and after each
 # request, and what is left of it is handed to the SDK as the timeout of
 # the request, which its HTTP client applies to the connect, to each read,
-# to each write and to the wait for a connection separately. Nothing
-# shorter bounds a single request, and a reply that keeps arriving is not
-# cut at the wall.
+# to each write and to the wait for a connection separately. Only a
+# tool-less single-shot request gets a shorter bound of its own (below);
+# nothing shorter bounds a request of a tool loop, and a reply that keeps
+# arriving is not cut at the wall.
 _DEFAULT_TIMEOUT_SECONDS = 2700.0
+
+# The time bound of one tool-less single-shot request (one completion sent
+# without tools and not streamed: the judging and review roles). It was
+# sized by a count made on 2026-12-06 of every kept served single-shot
+# request of benchmark runs on this adapter: 1,275 served requests, none of
+# which took longer than 300 seconds. The longest took 243.1 seconds, and
+# the slowest reply of at least 4,096 output tokens ran at 86.3 output
+# tokens per second. See ``_single_shot_request_bound``.
+_SINGLE_SHOT_LONGEST_SERVED_SECONDS = 243.1
+_SINGLE_SHOT_SLOWEST_LARGE_TOKENS_PER_SECOND = 86.3
 
 _DEFAULT_POLICY = BackendPolicy(
     retry_budget=3,
@@ -467,6 +479,99 @@ class _ServerErrorAttempt:
     recovered: bool = False
 
 
+# Links of an exception's chain of causes searched for the HTTP client's
+# typed timeout; the chain the SDK builds is two or three links long.
+_STOP_EXCEPTION_CHAIN_LIMIT = 8
+
+
+def _single_shot_request_bound(max_tokens: int) -> float:
+    """Return the time bound, in seconds, of one single-shot request.
+
+    ``max_tokens`` is the output limit the request is sent with. The bound
+    is the larger of twice the longest served request and that limit at the
+    slowest measured speed of a large reply, rounded up to a full minute.
+    The caller never hands the client more than the call's remaining wall.
+    """
+
+    longest = Fraction(str(_SINGLE_SHOT_LONGEST_SERVED_SECONDS))
+    speed = Fraction(str(_SINGLE_SHOT_SLOWEST_LARGE_TOKENS_PER_SECOND))
+    seconds = max(2 * longest, Fraction(max_tokens) / speed)
+    return float(math.ceil(seconds / 60) * 60)
+
+
+def _is_client_timeout(exc: BaseException) -> bool:
+    """Whether the exception is, or is caused by, a client request timeout."""
+
+    import httpx
+    from openai import APITimeoutError
+
+    link: BaseException | None = exc
+    for _ in range(_STOP_EXCEPTION_CHAIN_LIMIT):
+        if link is None:
+            return False
+        if isinstance(link, (APITimeoutError, httpx.TimeoutException)):
+            return True
+        link = link.__cause__
+    return False
+
+
+def _stop_exception_evidence(
+    exc: BaseException,
+    *,
+    limit: str | None = None,
+) -> dict[str, Any]:
+    """Describe the exception caught when a deadline or stop ends a call.
+
+    Diagnostic only: it is written to the call's SDK debug record and
+    nothing books, decides or retries on it. ``phase`` is the HTTP client's
+    typed timeout found on the exception or its chain of causes (connect,
+    write, read or pool) and ``unknown`` for any other exception; it is never
+    read from a message. ``response_received`` is ``False`` after a connect
+    or pool timeout, where no connection carried the request, ``True`` when
+    the exception holds the client's response, and ``None`` (unknown)
+    otherwise: a read timeout does not tell whether headers had arrived.
+    ``limit`` names the time limit that ended the call: ``call_wall`` (the
+    cumulative wall), ``request_bound`` (the bound of one single-shot
+    request) or ``None`` when a stop, not a time limit, ended it.
+    """
+
+    cause = exc.__cause__
+    evidence: dict[str, Any] = {
+        "exception_class": type(exc).__name__,
+        "cause_class": None if cause is None else type(cause).__name__,
+        "phase": "unknown",
+        "response_received": None,
+        "limit": limit,
+    }
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - the SDK depends on it
+        return evidence
+    typed_phases: tuple[tuple[type[BaseException], str], ...] = (
+        (httpx.ConnectTimeout, "connect"),
+        (httpx.WriteTimeout, "write"),
+        (httpx.ReadTimeout, "read"),
+        (httpx.PoolTimeout, "pool"),
+    )
+    link: BaseException | None = exc
+    for _ in range(_STOP_EXCEPTION_CHAIN_LIMIT):
+        if link is None:
+            break
+        phase = next(
+            (name for cls, name in typed_phases if isinstance(link, cls)),
+            None,
+        )
+        if phase is not None:
+            evidence["phase"] = phase
+            break
+        link = link.__cause__
+    if evidence["phase"] in ("connect", "pool"):
+        evidence["response_received"] = False
+    elif isinstance(getattr(exc, "response", None), httpx.Response):
+        evidence["response_received"] = True
+    return evidence
+
+
 def _server_error_status(
     exc: BaseException,
     error: ClassifiedError | None,
@@ -572,6 +677,9 @@ class _InvocationControl:
         # bounded; drained into the result of the call.
         self.reported_error_usage: list[tuple[int, int, bool]] = []
         self._request_keys = 0
+        # When the single-shot request in flight was handed its own bound
+        # instead of the remaining wall: the time that bound runs out.
+        self.request_bound_deadline: float | None = None
 
     def new_request_key(self) -> str:
         """Name one logical request; its retries share the name."""
@@ -699,6 +807,36 @@ class _InvocationControl:
         if self.deadline is None:
             return None
         return max(self.deadline - time.monotonic(), 1e-6)
+
+    def bounded_request_timeout(self, bound: float | None) -> float | None:
+        """Return the timeout of a request that has a bound of its own.
+
+        The smaller of the remaining wall and ``bound``. The bound is kept
+        only when it is the smaller; a call without a wall is not bounded.
+        """
+
+        self.request_bound_deadline = None
+        remaining = self.request_timeout()
+        if bound is None or remaining is None or bound >= remaining:
+            return remaining
+        self.request_bound_deadline = time.monotonic() + bound
+        return bound
+
+    def request_bound_expired(self, exc: BaseException) -> bool:
+        """Whether ``exc`` is the client giving up at the request's bound.
+
+        True only for a client timeout raised once the bound has run out;
+        any other exception, or a timeout raised before then, is not. The
+        kept bound is cleared either way.
+        """
+
+        bound_deadline = self.request_bound_deadline
+        self.request_bound_deadline = None
+        return (
+            bound_deadline is not None
+            and time.monotonic() >= bound_deadline
+            and _is_client_timeout(exc)
+        )
 
     def wait(self, delay: float) -> str | None:
         """Wait interruptibly without extending the invocation deadline."""
@@ -1092,11 +1230,16 @@ class OpenAIBackend:
                 datetime.timezone.utc
             ).isoformat(timespec="seconds")
             start_mono = time.monotonic()
+            # Set only when a deadline or a stop ends the call on an
+            # exception; written to the SDK debug record and read by nothing.
+            stop_exception: dict[str, Any] | None = None
+            control.request_bound_deadline = None
             try:
                 result = self._invoke_once(invocation, policy, control)
             except asyncio.CancelledError as exc:
                 if policy.on_cancellation == "raise":
                     raise
+                stop_exception = _stop_exception_evidence(exc)
                 result = self._control_result(
                     "cancellation",
                     policy,
@@ -1107,6 +1250,12 @@ class OpenAIBackend:
                 )
             except BaseException as exc:  # noqa: BLE001
                 stopped = control.stopped()
+                limit = "call_wall" if stopped == "deadline" else None
+                # The client giving up at a single-shot request's own bound
+                # ends the call exactly as the wall would: no retry.
+                if control.request_bound_expired(exc) and stopped is None:
+                    stopped = "deadline"
+                    limit = "request_bound"
                 if stopped is not None:
                     result = self._control_result(
                         stopped,
@@ -1122,6 +1271,9 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        stop_exception=_stop_exception_evidence(
+                            exc, limit=limit,
+                        ),
                     )
                     return result
                 err = self._classify(exc)
@@ -1240,6 +1392,7 @@ class OpenAIBackend:
                 duration_s=time.monotonic() - start_mono,
                 attempt=attempt,
                 finish_reasons=control.finish_reasons,
+                stop_exception=stop_exception,
             )
             # Single-shot calls can return a structured retriable error (the
             # empty-completion guard below is the current producer) without
@@ -1579,7 +1732,10 @@ class OpenAIBackend:
             "model": self.model,
             "messages": messages,
             "max_tokens": self._max_tokens,
-            "timeout": control.request_timeout(),
+            # The request's own bound when it is shorter than the wall.
+            "timeout": control.bounded_request_timeout(
+                _single_shot_request_bound(self._max_tokens)
+            ),
             **self._reasoning_kwargs(),
             **structured_kwargs,
         }
@@ -1590,6 +1746,7 @@ class OpenAIBackend:
             self.model, create_kwargs, create_kwargs["max_tokens"],
         )
         response = client.chat.completions.create(**create_kwargs)
+        control.request_bound_deadline = None
         # Only a normal return clears the bound here; a raised error leaves
         # it for the handler in ``invoke()`` to take.
         control.pending_server_error_bound = None
