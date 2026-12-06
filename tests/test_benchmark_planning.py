@@ -183,6 +183,30 @@ def test_actual_imported_assay_source_changes_checkpoint_recipe_and_new_policy(t
     assert imported_plan.read_bytes() == before_bytes
 
 
+def test_the_kept_after_cut_rule_moves_the_planning_and_backend_recipes(tmp_path):
+    from crucible.backends import openai_compat
+    from crucible.workflows import _plan_competition as competition
+    from crucible.workflows._backend_recipe import backend_recipe_identity
+
+    root = Path(planning.__file__).resolve().parents[1]
+    opt_in = competition._draft_finalization(_spec(), tmp_path, {})
+    rule = Path(inspect.getsourcefile(opt_in.keeps_after_cut)).resolve(strict=True)
+    adapter = Path(
+        inspect.getsourcefile(openai_compat._draft_keeps_after_cut)
+    ).resolve(strict=True)
+    assert rule.relative_to(root).as_posix() in planning._RECIPE_PATHS
+    original = planning._digest_file
+
+    def changed(path):
+        return "sha256:" + "7" * 64 if path.resolve() == rule else original(path)
+
+    before = planning.planning_recipe_identity(root, digest_file=original)
+    after = planning.planning_recipe_identity(root, digest_file=changed)
+    assert hash_record(after) != hash_record(before)
+    backends = backend_recipe_identity(root, digest_file=original)
+    assert backends["backend_modules"][adapter.name] == original(adapter)
+
+
 @pytest.mark.parametrize("missing", ["package", "planner"])
 def test_imported_assay_recipe_fails_closed_without_actual_source(monkeypatch, missing):
     original_source = planning.inspect.getsourcefile

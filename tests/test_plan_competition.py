@@ -21,6 +21,7 @@ from assay import (
     BackendExecutionTrace,
     ExecutionCompleteness,
     InvocationResult,
+    MaxTurnsExceeded,
     Message,
     Usage,
     UsagePricingEvidence,
@@ -258,7 +259,7 @@ class Backend:
                 payload = json.loads(text)
                 self.pool.draft_edit[self.label](payload)
                 text = json.dumps(payload)
-            _finalize(self.pool.finalize.get(self.label), opt_in, text)
+            error = _finalize(self.pool.finalize.get(self.label), opt_in, text)
             self.pool.drafts[self.label] = text
             if self.pool.defect == "unknown_usage" and self.label == "plan_2":
                 complete = replace(COMPLETE, cost_complete=False)
@@ -329,7 +330,9 @@ class Backend:
             final_message=text,
             transcript=(Message(role="assistant", content=text),),
             usage=usage,
-            stop_reason="end_turn",
+            stop_reason=(
+                "max_turns" if isinstance(error, MaxTurnsExceeded) else "end_turn"
+            ),
             error=error,
             completeness=complete,
             execution_trace=BackendExecutionTrace(
@@ -397,6 +400,20 @@ def _finalize(mode, opt_in, text):
         assert opt_in.accepts(natural) is None
         opt_in.record_forced(natural, text)
         return
+    if mode in {"after_cut", "after_cut_fenced"}:
+        # The reply was cut at the output limit; the forced reply finished.
+        # Without a kept reply the adapter ends with the max-turns signal.
+        natural = text[: len(text) // 2]
+        forced = text if mode == "after_cut" else "```json\n" + text + "\n```"
+        opt_in.record_forced(natural, forced)
+        keeps = getattr(opt_in, "keeps_after_cut", None)
+        if keeps is not None and keeps(forced, "stop") is True:
+            return None
+        return MaxTurnsExceeded(
+            turns_used=2,
+            turns_limit=5,
+            message="OpenAI-compatible tool loop exhausted its turn budget",
+        )
     payload = json.loads(text)
     if mode == "dropped_reference":
         # The natural-end draft declared the reference its intent names; the
@@ -864,13 +881,239 @@ def test_a_truncated_fenced_draft_is_forced_whatever_its_finish_reason(
         )
     )
 
-    # A cut reply that reports "length" keeps today's max-turns outcome.
-    assert (result.error is None) is (finish_reason is None)
+    # A cut reply that reports "length" is followed by a forced reply that
+    # finished and decodes strictly: the draft keeps it.
+    assert result.error is None
     assert result.final_message == text
     assert len(sent) == 3
     assert record["natural_end_kept"] is False
     assert record["natural_end_unwrapped"] is False
-    assert len(record["forced_calls"]) == 1
+    (call,) = record["forced_calls"]
+    assert ("kept_after_cut" in call) is (finish_reason == "length")
+
+
+def _draft_through_the_adapter(tmp_path, monkeypatch, replies, *, max_turns=5):
+    """Play ``replies`` through a real OpenAI-compatible draft call."""
+
+    from assay import Invocation
+    from tests.test_backends_openai_compat import _policy, _StubToolSet
+
+    monkeypatch.delenv("INFER_BASE_URL", raising=False)
+    monkeypatch.delenv("INFER_AUTH_TOKEN", raising=False)
+    pricing = tmp_path / "pricing.yaml"
+    pricing.write_text("x:\n  input_per_mtok: 0\n  output_per_mtok: 0\n")
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    _, root, _, spec = _repo(tmp_path)
+    script = iter(replies)
+    sent = []
+
+    def create(**kwargs):
+        sent.append(kwargs)
+        return next(script)
+
+    adapter = openai_compat.OpenAIBackend(model="x", capability="read_only")
+    toolset = _StubToolSet()
+    adapter.attach_toolset(toolset)
+    adapter._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    record = {}
+    draft = competition._DraftBackend(
+        adapter, spec, toolset, competition._draft_finalization(spec, root, record)
+    )
+    result = draft.invoke(
+        Invocation(
+            system="s",
+            user="u",
+            tools=None,
+            max_turns=max_turns,
+            budget_usd=None,
+            policy=_policy(2, timeout_seconds=600.0),
+        )
+    )
+    assert next(script, None) is None
+    return result, record, sent
+
+
+def _plan_text():
+    return _serialize_tier_dag(_dag("plan_1")).decode()
+
+
+def test_a_finished_forced_reply_after_a_cut_is_the_draft_and_is_recorded(
+    tmp_path, monkeypatch,
+):
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    text = _plan_text()
+    result, record, sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [
+            _tool_round(),
+            _stub_response(text[: len(text) // 2], finish_reason="length"),
+            _stub_response(text),
+        ],
+    )
+
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == text
+    assert len(sent) == 3
+    assert record["natural_end_kept"] is False
+    (call,) = record["forced_calls"]
+    assert call["after_output_cut"] is True
+    assert call["forced_finish_reason"] == "stop"
+    assert call["kept_after_cut"] is True
+    assert call["forced_slice_ids"] == ["plan_1"]
+
+
+@pytest.mark.parametrize("form", ["fenced", "undecodable", "extra_key"])
+def test_a_forced_reply_after_a_cut_that_is_not_strictly_a_plan_still_fails(
+    tmp_path, monkeypatch, form,
+):
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    text = _plan_text()
+    payload = json.loads(text)
+    payload["unexpected"] = True
+    forced = {
+        "fenced": "```json\n" + text + "\n```",
+        "undecodable": "The plan is ready.",
+        "extra_key": json.dumps(payload),
+    }[form]
+    result, record, _sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [
+            _tool_round(),
+            _stub_response(text[: len(text) // 2], finish_reason="length"),
+            _stub_response(forced),
+        ],
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    (call,) = record["forced_calls"]
+    assert call["after_output_cut"] is True
+    assert call["forced_finish_reason"] == "stop"
+    assert call["kept_after_cut"] is False
+
+
+def test_a_forced_reply_cut_again_after_a_cut_still_fails(tmp_path, monkeypatch):
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    text = _plan_text()
+    result, record, _sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [
+            _tool_round(),
+            _stub_response(text[: len(text) // 2], finish_reason="length"),
+            _stub_response(text, finish_reason="length"),
+        ],
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    (call,) = record["forced_calls"]
+    assert "after_output_cut" not in call and "kept_after_cut" not in call
+
+
+def test_a_turn_limit_draft_is_not_kept_even_when_its_forced_reply_decodes(
+    tmp_path, monkeypatch,
+):
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    result, record, _sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [_tool_round(finish_reason="length"), _stub_response(_plan_text())],
+        max_turns=1,
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    (call,) = record["forced_calls"]
+    assert "kept_after_cut" not in call
+
+
+def test_a_draft_kept_after_a_cut_is_reviewed_compared_and_counted(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, finalize={"plan_1": "after_cut"}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    row = rows["plan_1"]
+    assert row["status"] == rows["plan_2"]["status"]
+    assert row["accepted"] is True
+    assert "verdict_refs" in row
+    (call,) = row["finalization"]["forced_calls"]
+    assert call["after_output_cut"] is True
+    assert call["forced_finish_reason"] == "stop"
+    assert call["kept_after_cut"] is True
+    assert report["kept_after_cut_count"] == 1
+    labels = [label for label, _result in pool.order]
+    assert {"plan_1_critic", "plan_1_judge", "comparison"} <= set(labels)
+    comparison = [
+        invocation.user
+        for backend in pool.backends
+        if backend.label == "comparison"
+        for invocation in backend.invocations
+    ]
+    assert comparison and all("plan_1" in user for user in comparison)
+
+
+def test_a_fenced_forced_reply_after_a_cut_leaves_the_draft_failed(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, finalize={"plan_1": "after_cut_fenced"}
+    )
+
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert "verdict_refs" not in rows["plan_1"]
+    assert "turn budget" in rows["plan_1"]["reason"]
+    assert "kept_after_cut_count" not in report
+    assert "plan_1_critic" not in [label for label, _result in pool.order]
+
+
+def test_a_run_without_a_cut_draft_writes_what_it_wrote_before(
+    tmp_path, monkeypatch,
+):
+    finalize = {"plan_1": "lost", "plan_2": "fenced", "plan_3": "keep"}
+    _pool, _, _, _, after, after_report = _run(
+        tmp_path / "after", finalize=finalize
+    )
+    made = competition._draft_finalization
+
+    def without_the_keep(*args, **kwargs):
+        return replace(made(*args, **kwargs), keeps_after_cut=None)
+
+    monkeypatch.setattr(competition, "_draft_finalization", without_the_keep)
+    _pool_b, _, _, _, before, before_report = _run(
+        tmp_path / "before", finalize=finalize
+    )
+
+    assert after.accepted and before.accepted
+    # Verdict records carry their own times; their number is compared.
+    differ = [
+        (row["id"], key)
+        for row, old in zip(after_report["candidates"], before_report["candidates"])
+        for key in row.keys() | old.keys()
+        if (
+            len(row.get(key, ())) != len(old.get(key, ()))
+            if key == "verdict_refs"
+            else row.get(key) != old.get(key)
+        )
+    ]
+    assert len(after_report["candidates"]) == len(before_report["candidates"]) == 3
+    assert differ == []
+    assert after_report.keys() == before_report.keys()
+    assert "kept_after_cut_count" not in after_report
+    for key in ("natural_end_unwrap_count", "reference_repair_count", "status"):
+        assert after_report[key] == before_report[key]
+    assert [label for label, _ in _pool.order] == [
+        label for label, _ in _pool_b.order
+    ]
 
 
 def test_a_kept_natural_end_draft_was_asked_under_the_stated_rules(
