@@ -2490,6 +2490,34 @@ def compare_to_clean_base_floor(
     )
 
 
+def check_leftovers_against_base(
+    candidate_leftovers: int,
+    candidate_live: bool,
+    base_plays: Iterable[tuple[int, bool]],
+) -> str:
+    """Bound a candidate's leftovers by the clean base's own plays.
+
+    Each argument comes from the exec supervisor's plain census: how many
+    already-exited children it reaped after the command, and whether any
+    descendant was still there after the foreground ended.  The guarantee:
+    no live leftover on any play, and no more leftovers on the candidate's
+    play than the larger count of the clean base's plays of the same file.
+    The accepted residual: an already-exited leftover of the candidate's
+    own within that count.  Returns ``"none"`` or the refusal reason.
+    """
+
+    plays = tuple(base_plays)
+    if candidate_live:
+        return "live_leftover"
+    if not plays:
+        raise ValueError("no clean-base play to bound the leftovers by")
+    if any(live for _count, live in plays):
+        return "base_live_leftover"
+    if candidate_leftovers > max(count for count, _live in plays):
+        return "leftovers_above_base"
+    return "none"
+
+
 def compare_outcomes(
     candidate: TestOutcome,
     baseline: TestOutcome,
@@ -2754,6 +2782,7 @@ __all__ = [
     "TestOutcome",
     "baseline_identity",
     "cached_baseline_outcome",
+    "check_leftovers_against_base",
     "clean_base_floor",
     "compare_lib0_breach_outcomes",
     "compare_outcomes",

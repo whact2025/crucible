@@ -314,7 +314,43 @@ plays ends the probes as a timeout. The gate output writes a
 `clean_base=unusable` record of both plays and the floor, a note that names
 the clean base, and for an unavailable file `status=clean_base_unavailable`
 with its kind. A candidate's own invalid play, including one that left
-processes behind, stays `dev_verify_failed`. A clean-base checkout that a play
+processes behind, stays `dev_verify_failed`, with one exception, the
+base-leftover rule, which is on. It was switched on after a model-free replay
+of kept plays in the real container showed the supervisor's census reading no
+live leftover on any measured play, refusing every injected case, and leaving
+the deadline verdict and its time unchanged. Under it, a candidate's play of a declared
+file that exists at the clean base, with no accepted predecessor outcome,
+that ended under the exec supervisor's own leftover verdict is judged on its
+results against the floor when the supervisor's census of the play shows a
+normal exit at status 0 and no live leftover, the output parses completely
+with no failure under that status, the deadline covers twice the play's time,
+both clean-base plays are produced by this gate (never from the cache) under
+the same verdict with parsed counts, not cut off, with the same focused
+command and no live leftover, and the candidate's play left no more
+already-exited processes than the larger count of the two clean-base plays.
+The guarantee is no live leftover and no more leftovers than the clean base
+leaves. The residual it accepts by decision is an already-exited leftover of
+the candidate's own within that count, on a declared file that exists at the
+clean base. Every judgment or refusal writes one
+`path=<file> base_leftovers=<judged|refused> refusal=<reason>` record line
+(the census, both clean-base plays, the floor, the comparison, the guarantee
+and the residual) and a note. Every unmet condition leaves the play the
+candidate's `dev_verify_failed`, as before, never `dev_verify_unavailable`,
+with one exception: a gate deadline that runs out during one of the rule's
+own clean-base plays. When that play is the gate's last step that needs the
+deadline, the rule refuses the cut-off play and the gate ends with the
+timeout's status, still `dev_verify_failed`. Otherwise (another declared file
+after it, the removal of paths the gate creates on the clean base, a later
+gate step) that step cannot run, and the probes end as a timeout,
+unavailable, as for any clean-base play the deadline ends. The rule plays the
+clean base only while the deadline covers twice the candidate's play, and a
+second time only while it covers twice the first clean-base play. These
+bounds are against the time left, not against the steps after the plays: a
+clean-base play that ends in time can still leave a later step too little
+time, and the probes then end as a timeout, unavailable. A judged file
+enters the tier's checkpoint with its outcome under status 0, so a later tier
+plays it on the accepted-predecessor path, where the rule does not apply: a
+version that still ends under the leftover verdict fails there as before. A clean-base checkout that a play
 left unrestored ends the probes unavailable as before. Go keeps the rule
 above; a declared non-Go file is judged on its own valid play only against
 the counts of the clean base's invalid plays, because the probe already

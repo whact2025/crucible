@@ -127,6 +127,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -174,7 +175,9 @@ from crucible.common.runners.repair_progress import (
 from crucible.common.runners.container_exec import (
     CONTAINMENT_NOT_STARTED_RC,
     CONTAINMENT_UNUSABLE_RC,
+    CensusSink,
     run_contained_docker_exec,
+    supervisor_census,
 )
 from crucible.products.deepswe.runners.dev_verify_outcome import (
     BaselineComparison,
@@ -182,6 +185,7 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     TestOutcome,
     baseline_identity,
     cached_baseline_outcome,
+    check_leftovers_against_base,
     clean_base_floor,
     compare_lib0_breach_outcomes,
     compare_outcomes,
@@ -2224,6 +2228,8 @@ class _CleanBasePlay:
     seconds: float
     # The gate's deadline, not the command's own cap, ended the play.
     cut_off: bool
+    # The supervisor's census, on the base-leftover rule's plays only.
+    census: CensusSink | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2500,6 +2506,454 @@ def _judge_after_invalid_clean_base(
         counts,
         second_hits,
     )
+
+
+# The base-leftover rule: a candidate's play of a declared file that exists
+# at the clean base, ended under the supervisor's own leftover verdict, is
+# judged on its results against the clean base's floor when the supervisor's
+# census and both clean-base plays of this gate bound what it left.  With it
+# off no census is asked for and every play keeps the path it had before the
+# rule.  It was switched on after a model-free replay of kept plays in the
+# real container: every measured play read no live leftover in every repeat,
+# also under added load, and each injected case (a live leftover, a count
+# above the base's, a nonzero or signalled foreground, a missing or corrupt
+# census) was refused.  The deadline verdict and its time were unchanged
+# with the census on, and the real-container tests of the census pass.
+_BASE_LEFTOVER_RULE_ENABLED = True
+# The supervisor's own leftover verdict (its EXIT_DESCENDANTS).
+_SUPERVISOR_LEFTOVER_RC = 125
+_BASE_LEFTOVER_MODE = "clean_base_leftover_floor_match"
+_BASE_LEFTOVER_GUARANTEE = "no_live_leftover_and_no_more_leftovers_than_the_clean_base"
+_BASE_LEFTOVER_RESIDUAL = "an_exited_leftover_of_the_candidates_own_within_that_count"
+# Every way the rule's conditions can fail, in output order; each has its
+# own count.  None is a clean-base unavailability: the play stays the
+# candidate's, as before the rule.
+_BASE_LEFTOVER_REFUSALS = (
+    "base_path_state_error",
+    "census_missing",
+    "census_malformed",
+    "verdict_not_attested",
+    "foreground_late",
+    "foreground_signal",
+    "foreground_exit_nonzero",
+    "live_leftover",
+    "parse_incomplete",
+    "deadline_insufficient",
+    "base_cache_unavailable",
+    "base_valid",
+    "base_not_produced",
+    "base_verdict_other",
+    "base_no_count",
+    "base_cut_off",
+    "base_census_missing",
+    "base_live_leftover",
+    "base_second_play_skipped_deadline",
+    "base_command_differs",
+    "leftovers_above_base",
+    "floor_not_met",
+)
+_BASE_LEFTOVER_COUNT_KEYS = (
+    "dev_verify_declared_test_base_leftover_plays",
+    "dev_verify_declared_test_base_leftover_judged",
+    "dev_verify_declared_test_base_leftover_refused",
+    "dev_verify_declared_test_base_leftover_base_plays",
+    *(
+        f"dev_verify_declared_test_base_leftover_refused_{reason}"
+        for reason in _BASE_LEFTOVER_REFUSALS
+    ),
+)
+_BASE_LEFTOVER_JUDGED_NOTE = (
+    "your play of this file left processes behind, but none still running "
+    "and no more than the clean base's own plays of this file leave (the "
+    "unchanged checkout, not your change); it was judged on its results "
+    "against the counts the clean base's plays parsed"
+)
+_BASE_LEFTOVER_OWN_NOTE = (
+    "your play of this file left processes the clean base's own plays of "
+    "this file do not leave (one still running, or more of them); end the "
+    "processes your tests or code start"
+)
+_BASE_LEFTOVER_BASE_VALID_NOTE = (
+    "the clean base's play of this file (the unchanged checkout, not your "
+    "change) left nothing behind, so the processes your play left are your "
+    "change's; end them"
+)
+_BASE_LEFTOVER_REFUSED_NOTE = (
+    "the processes your play of this file left could not be shown to be no "
+    "more than the clean base's own plays of this file leave; the play counts "
+    "as invalid, as before"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _BaseLeftoverPlay:
+    """One clean-base play the base-leftover rule made."""
+
+    verdict: str
+    process_rc: int
+    tests_run: int | None
+    leftovers: int | None
+    live: bool | None
+
+
+@dataclasses.dataclass(frozen=True)
+class _BaseLeftoverRecord:
+    """The typed record of one base-leftover judgment or refusal.
+
+    Counts and verdict names only: no process name, command line or output.
+    """
+
+    path: str
+    result: str
+    refusal: str
+    census: str
+    foreground: str
+    leftovers: int | None
+    live: bool | None
+    base: tuple[_BaseLeftoverPlay, ...]
+    floor: CleanBaseFloor | None
+    comparison: str
+
+    def line(self) -> str:
+        def number(value: int | bool | None) -> str:
+            return "none" if value is None else str(int(value))
+
+        def play(index: int) -> str:
+            if index >= len(self.base):
+                return (
+                    f"base_{('first', 'second')[index]}=none "
+                    f"base_{('first', 'second')[index]}_leftovers=none "
+                    f"base_{('first', 'second')[index]}_live=none"
+                )
+            item = self.base[index]
+            name = ("first", "second")[index]
+            return (
+                f"base_{name}={item.verdict}:{item.process_rc}:"
+                f"{number(item.tests_run)} "
+                f"base_{name}_leftovers={number(item.leftovers)} "
+                f"base_{name}_live={number(item.live)}"
+            )
+
+        floor_non_passing = (
+            ",".join(f"{key}:{count}" for key, count in self.floor.non_passing)
+            if self.floor is not None else "none"
+        )
+        return (
+            f"path={self.path} base_leftovers={self.result} "
+            f"refusal={self.refusal} census={self.census} "
+            f"foreground={self.foreground} "
+            f"leftovers={number(self.leftovers)} live={number(self.live)} "
+            f"{play(0)} {play(1)} "
+            "floor_tests_run="
+            f"{number(self.floor.tests_run if self.floor else None)} "
+            f"floor_non_passing={floor_non_passing} "
+            f"comparison={self.comparison} "
+            f"guarantee={_BASE_LEFTOVER_GUARANTEE} "
+            f"residual={_BASE_LEFTOVER_RESIDUAL}"
+        )
+
+    def note(self) -> str:
+        if self.result == "judged":
+            return _BASE_LEFTOVER_JUDGED_NOTE
+        if self.refusal in {"live_leftover", "leftovers_above_base"}:
+            return _BASE_LEFTOVER_OWN_NOTE
+        if self.refusal == "base_valid":
+            return _BASE_LEFTOVER_BASE_VALID_NOTE
+        return _BASE_LEFTOVER_REFUSED_NOTE
+
+    def counts(self) -> dict[str, int]:
+        counts = {
+            "dev_verify_declared_test_base_leftover_plays": 1,
+            "dev_verify_declared_test_base_leftover_base_plays": len(self.base),
+        }
+        if self.result == "judged":
+            counts["dev_verify_declared_test_base_leftover_judged"] = 1
+        else:
+            counts["dev_verify_declared_test_base_leftover_refused"] = 1
+            counts[
+                f"dev_verify_declared_test_base_leftover_refused_{self.refusal}"
+            ] = 1
+        return counts
+
+
+def _deadline_left(deadline: _RunnerDeadline | None) -> float | None:
+    """The seconds left before the gate's deadline, never raising."""
+
+    if deadline is None:
+        return None
+    return deadline.expires_at - time.monotonic()
+
+
+def _produce_census_base_play(
+    *,
+    baseline: dict[str, str],
+    command: str,
+    language: str,
+    parser_kind: str,
+    gate_created_paths: tuple[str, ...],
+    deadline: _RunnerDeadline | None,
+    residue_errors: list[str],
+    produced: list[_CleanBasePlay],
+) -> TestOutcome | None:
+    """Play the file once on the clean base under the supervisor's census.
+
+    The base-leftover rule's own producer: the clean-base play, its residue
+    check and its parse as the clean-base branch does them, with the census
+    asked for on the play alone.
+    """
+
+    play_start = time.monotonic()
+    deadline_bounded = (
+        deadline is not None
+        and deadline.expires_at - play_start < float(_DEV_VERIFY_TIMEOUT_SEC)
+    )
+    with supervisor_census() as sink:
+        baseline_rc, baseline_stdout, baseline_stderr = _run_started_docker_exec(
+            baseline["baseline_container_id"],
+            command,
+            deadline=deadline,
+        )
+    residue_error = _baseline_gate_residue_error(
+        baseline,
+        gate_created_paths,
+        deadline=deadline,
+    )
+    if residue_error:
+        residue_errors.append(residue_error)
+        return _invalid_baseline_outcome(parser_kind, residue_error)
+    parsed = _parse_declared_probe_outcome(
+        command,
+        language=language,
+        parser_kind=parser_kind,
+        actual_returncode=baseline_rc,
+        stdout=baseline_stdout,
+        stderr=baseline_stderr,
+    )
+    produced.append(_CleanBasePlay(
+        process_rc=baseline_rc,
+        outcome=parsed,
+        seconds=time.monotonic() - play_start,
+        cut_off=deadline_bounded and baseline_rc == 124,
+        census=sink,
+    ))
+    return parsed
+
+
+def _judge_candidate_on_base_leftovers(
+    test_file: str,
+    *,
+    command: str,
+    stdout: str,
+    stderr: str,
+    candidate_sink: CensusSink,
+    candidate_seconds: float,
+    baseline: dict[str, str],
+    language: str,
+    parser_kind: str,
+    metadata: dict[str, Any],
+    parameters: dict[str, Any],
+    gate_created_paths: tuple[str, ...],
+    deadline: _RunnerDeadline | None,
+    residue_errors: list[str],
+) -> tuple[BaselineComparison | None, _BaseLeftoverRecord | None, TestOutcome | None]:
+    """Judge a candidate's leftover-verdict play of a declared file.
+
+    Returns ``(comparison, record, judged_outcome)``.  A file absent at the
+    clean base returns ``(None, None, None)``: today's path, no record.  Every
+    unmet condition returns ``(None, record, None)``: the play fails as
+    before, with the refusal recorded.  Only when every condition holds is
+    the comparison a pass and the outcome, re-parsed under the supervisor's
+    attested status 0, returned for the file's reference.  Residue raises
+    ``ValueError`` as the clean-base branch does; the deadline and a command
+    that never started propagate.
+    """
+
+    census = candidate_sink.census
+    base: list[_BaseLeftoverPlay] = []
+    floor: CleanBaseFloor | None = None
+
+    def refuse(
+        refusal: str, comparison: str = "none",
+    ) -> tuple[None, _BaseLeftoverRecord, None]:
+        return None, record("refused", refusal, comparison), None
+
+    def record(
+        result: str, refusal: str, comparison: str,
+    ) -> _BaseLeftoverRecord:
+        if census is None:
+            foreground = "none"
+        elif census.foreground == "late":
+            foreground = "late"
+        else:
+            foreground = f"{census.foreground}:{census.foreground_code}"
+        return _BaseLeftoverRecord(
+            path=test_file,
+            result=result,
+            refusal=refusal,
+            census=candidate_sink.status,
+            foreground=foreground,
+            leftovers=census.leftovers if census is not None else None,
+            live=census.live if census is not None else None,
+            base=tuple(base),
+            floor=floor,
+            comparison=comparison,
+        )
+
+    try:
+        base_state = _declared_container_path_state(
+            baseline["baseline_container_id"], test_file, deadline=deadline,
+        )
+    except (OSError, ValueError):
+        return refuse("base_path_state_error")
+    if base_state != "safe":
+        return None, None, None
+    if census is None or candidate_sink.status != "recorded":
+        return refuse({
+            "malformed": "census_malformed",
+            "not_leftover_verdict": "verdict_not_attested",
+        }.get(candidate_sink.status, "census_missing"))
+    if census.foreground == "late":
+        return refuse("foreground_late")
+    if census.foreground == "signal":
+        return refuse("foreground_signal")
+    if census.foreground_code != 0:
+        return refuse("foreground_exit_nonzero")
+    if census.live:
+        return refuse("live_leftover")
+    # The supervisor attested a normal exit at status 0: parse the play's
+    # output under that status, by the same validity rule as every play.
+    reparsed = _parse_declared_probe_outcome(
+        command,
+        language=language,
+        parser_kind=parser_kind,
+        actual_returncode=0,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    if not (
+        reparsed.structurally_valid
+        and reparsed.returncode == 0
+        and reparsed.tests_run
+    ):
+        return refuse("parse_incomplete")
+    left = _deadline_left(deadline)
+    if left is not None and left < 2.0 * candidate_seconds:
+        return refuse("deadline_insufficient")
+    identity = baseline_identity(
+        image_digest=baseline["image_digest"],
+        base_commit=baseline["base_commit"],
+        command=command,
+        language=language,
+        parser_hint=parser_kind,
+    )
+    produced: list[_CleanBasePlay] = []
+
+    def producer() -> TestOutcome | None:
+        return _produce_census_base_play(
+            baseline=baseline,
+            command=command,
+            language=language,
+            parser_kind=parser_kind,
+            gate_created_paths=gate_created_paths,
+            deadline=deadline,
+            residue_errors=residue_errors,
+            produced=produced,
+        )
+
+    plays: list[_CleanBasePlay] = []
+    cache_key = ""
+    for ordinal in range(2):
+        if ordinal == 1:
+            left = _deadline_left(deadline)
+            if left is not None and left < 2.0 * plays[0].seconds:
+                return refuse("base_second_play_skipped_deadline")
+        residue_before = len(residue_errors)
+        produced_before = len(produced)
+        outcome, cache_hit, cache_key, cache_error = cached_baseline_outcome(
+            identity, producer,
+        )
+        if len(residue_errors) > residue_before:
+            # Residue keeps its own path: the whole probe ends unavailable.
+            raise ValueError(cache_error or "focused clean-base outcome is invalid")
+        play = produced[-1] if len(produced) > produced_before else None
+        if play is not None:
+            play_census = play.census.census if play.census is not None else None
+            base.append(_BaseLeftoverPlay(
+                verdict=_clean_base_verdict_class(play.process_rc, play.outcome),
+                process_rc=play.process_rc,
+                tests_run=play.outcome.tests_run,
+                leftovers=(
+                    play_census.leftovers if play_census is not None else None
+                ),
+                live=play_census.live if play_census is not None else None,
+            ))
+        if outcome is None:
+            return refuse("base_cache_unavailable")
+        if outcome.structurally_valid:
+            return refuse("base_valid")
+        if cache_hit or play is None or play.outcome is not outcome:
+            return refuse("base_not_produced")
+        if play.cut_off:
+            return refuse("base_cut_off")
+        if play.process_rc != _SUPERVISOR_LEFTOVER_RC:
+            return refuse("base_verdict_other")
+        if outcome.tests_run is None:
+            return refuse("base_no_count")
+        if (
+            play.census is None
+            or play.census.status != "recorded"
+            or play.census.census is None
+        ):
+            return refuse("base_census_missing")
+        if play.census.census.live:
+            return refuse("base_live_leftover")
+        plays.append(play)
+    # The command the candidate's checkout shaped must be the command the
+    # clean base derives itself.
+    try:
+        base_command = _declared_test_probe_command(
+            baseline["baseline_container_id"],
+            test_file,
+            language=language,
+            parser_kind=parser_kind,
+            metadata=metadata,
+            parameters=parameters,
+            baseline_container_id=baseline["baseline_container_id"],
+            deadline=deadline,
+        )
+    except (OSError, ValueError):
+        return refuse("base_command_differs")
+    if base_command != command:
+        return refuse("base_command_differs")
+    floor = clean_base_floor(play.outcome for play in plays)
+    if floor is None:
+        return refuse("base_no_count")
+    refusal = check_leftovers_against_base(
+        census.leftovers,
+        census.live,
+        [
+            (play.census.census.leftovers, play.census.census.live)
+            for play in plays
+            if play.census is not None and play.census.census is not None
+        ],
+    )
+    if refusal != "none":
+        return refuse(refusal)
+    comparison = compare_to_clean_base_floor(
+        reparsed, floor, cache_key=cache_key,
+    )
+    if comparison.effective_returncode != 0:
+        return refuse("floor_not_met", comparison.mode)
+    judged = dataclasses.replace(
+        comparison,
+        mode=_BASE_LEFTOVER_MODE,
+        reason=(
+            "the play left no live process and no more already-exited "
+            "processes than the clean base's own plays of this file leave; "
+            "judged on its results against the clean base's counts"
+        ),
+    )
+    return judged, record("judged", "none", _BASE_LEFTOVER_MODE), reparsed
 
 
 def _invalid_baseline_outcome(parser_kind: str, reason: str) -> TestOutcome:
@@ -5294,6 +5748,7 @@ def _run_declared_test_probes(
     accepted_compared = 0
     base_unavailable = 0
     clean_base_counts: dict[str, int] = {}
+    base_leftover_counts: dict[str, int] = {}
     effective_rc = 0
     wall_seconds = 0.0
     diagnostics = ["[crucible declared-test verification]", *not_selected]
@@ -5325,13 +5780,25 @@ def _run_declared_test_probes(
                 ),
                 deadline=deadline,
             )
-            start = time.monotonic()
-            rc, probe_stdout, probe_stderr = _run_started_docker_exec(
-                container_id,
-                command,
-                deadline=deadline,
+            # The supervisor's census is asked for only where the
+            # base-leftover rule can apply to this play.
+            leftover_rule = (
+                _BASE_LEFTOVER_RULE_ENABLED
+                and baseline is not None
+                and test_file not in accepted_outcomes
             )
-            wall_seconds += time.monotonic() - start
+            start = time.monotonic()
+            with (
+                supervisor_census() if leftover_rule
+                else contextlib.nullcontext()
+            ) as candidate_sink:
+                rc, probe_stdout, probe_stderr = _run_started_docker_exec(
+                    container_id,
+                    command,
+                    deadline=deadline,
+                )
+            candidate_seconds = time.monotonic() - start
+            wall_seconds += candidate_seconds
             executed += 1
             candidate_outcome = _parse_declared_probe_outcome(
                 command,
@@ -5351,6 +5818,7 @@ def _run_declared_test_probes(
             comparison: BaselineComparison | None = None
             baseline_state = "unavailable"
             clean_base_lines: list[str] = []
+            leftover_judged = False
             accepted = accepted_outcomes.get(test_file)
             if accepted is not None:
                 accepted_command_sha256, accepted_outcome = accepted
@@ -5528,12 +5996,57 @@ def _run_declared_test_probes(
                     preexisting_failures += comparison.preexisting_failures
                 else:
                     baseline_absent += 1
+            elif (
+                candidate_sink is not None
+                and baseline is not None
+                and rc == _SUPERVISOR_LEFTOVER_RC
+                and not candidate_outcome.structurally_valid
+            ):
+                (
+                    comparison,
+                    leftover_record,
+                    judged_outcome,
+                ) = _judge_candidate_on_base_leftovers(
+                    test_file,
+                    command=command,
+                    stdout=probe_stdout,
+                    stderr=probe_stderr,
+                    candidate_sink=candidate_sink,
+                    candidate_seconds=candidate_seconds,
+                    baseline=baseline,
+                    language=language,
+                    parser_kind=parser_kind,
+                    metadata=metadata,
+                    parameters=parameters,
+                    gate_created_paths=gate_created_paths,
+                    deadline=deadline,
+                    residue_errors=baseline_residue_errors,
+                )
+                if leftover_record is not None:
+                    for key, count in leftover_record.counts().items():
+                        base_leftover_counts[key] = (
+                            base_leftover_counts.get(key, 0) + count
+                        )
+                    clean_base_lines.append(leftover_record.line())
+                    clean_base_lines.append(
+                        f"path={test_file} note={leftover_record.note()}"
+                    )
+                if judged_outcome is not None:
+                    leftover_judged = True
+                    baseline_state = "base_leftovers"
+                    reference_entries.append((
+                        test_file,
+                        command_sha256,
+                        judged_outcome.to_payload(),
+                    ))
 
             probe_rc = (
                 comparison.effective_returncode
                 if comparison is not None else candidate_outcome.returncode
             )
-            if probe_rc == 0 and candidate_outcome.structurally_valid:
+            if probe_rc == 0 and (
+                candidate_outcome.structurally_valid or leftover_judged
+            ):
                 passed += 1
                 status = (
                     comparison.mode
@@ -5633,6 +6146,10 @@ def _run_declared_test_probes(
     for key in _CLEAN_BASE_COUNT_KEYS:
         if clean_base_counts.get(key, 0) > 0:
             values[key] = float(clean_base_counts[key])
+    # The base-leftover rule's counts, likewise only when nonzero.
+    for key in _BASE_LEFTOVER_COUNT_KEYS:
+        if base_leftover_counts.get(key, 0) > 0:
+            values[key] = float(base_leftover_counts[key])
     if base_unavailable:
         values["dev_verify_declared_probe_unavailable"] = 1.0
         values["dev_verify_infrastructure_unavailable"] = 1.0
