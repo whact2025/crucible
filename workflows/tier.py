@@ -4517,6 +4517,123 @@ def _build_review_feedback_text(
     return json.dumps(envelope, ensure_ascii=True, sort_keys=True)
 
 
+def _review_retry_scope_path(path: str) -> str:
+    path = path.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path.rstrip("/")
+
+
+def _review_retry_scope_holds(scope_path: str, path: str) -> bool:
+    return bool(scope_path) and (
+        path == scope_path or path.startswith(scope_path + "/")
+    )
+
+
+def _review_finding_named_paths(finding: object) -> tuple[str, ...] | None:
+    """Path tokens a finding names in its targets and evidence locations.
+
+    ``None`` means the finding is malformed; an empty tuple means it names no
+    path. Evidence excerpts are quoted content, not a statement of where the
+    finding lies, so they never select a slice.
+    """
+
+    targets = getattr(finding, "targets", None)
+    evidence = getattr(finding, "evidence", None)
+    if not isinstance(targets, (tuple, list)) or not isinstance(
+        evidence, (tuple, list)
+    ):
+        return None
+    texts: list[str] = []
+    for target in targets:
+        if not isinstance(target, str):
+            return None
+        texts.append(target)
+    for item in evidence:
+        location = getattr(item, "location", None)
+        if not isinstance(location, str):
+            return None
+        texts.append(location)
+    return tuple(
+        _review_retry_scope_path(token)
+        for text in texts
+        for token in _attack_deferral.path_tokens(text)
+    )
+
+
+def _review_retry_slice_selection(
+    tier,
+    gating: list[tuple[str, tuple]],
+) -> frozenset[str] | None:
+    """The writable slices a review-feedback retry re-implements.
+
+    ``None`` means every writable slice, as before this selection existed. A
+    narrower set is returned only when every gating finding names at least
+    one path and every named path lies in some writable slice's
+    ``files_in_scope`` or ``creates_paths``. A path several slices hold
+    selects all of them, and a slice whose write scope overlaps a selected
+    slice's is selected too, so a slice left out keeps its bytes. Missing or
+    malformed scope or finding data falls back to every slice, never to none.
+    """
+
+    try:
+        scopes: dict[str, tuple[str, ...]] = {}
+        for slice_ in tier.slices:
+            directive = slice_.directive
+            paths = (*directive.files_in_scope, *directive.creates_paths)
+            if not paths:
+                continue
+            if not all(isinstance(path, str) and path for path in paths):
+                return None
+            scopes[slice_.id] = tuple(
+                _review_retry_scope_path(path) for path in paths
+            )
+        if not scopes:
+            return None
+        selected: set[str] = set()
+        finding_count = 0
+        for _rubric_name, findings in gating:
+            for finding in findings:
+                finding_count += 1
+                named = _review_finding_named_paths(finding)
+                if not named:
+                    return None
+                for path in named:
+                    holders = {
+                        slice_id
+                        for slice_id, scope in scopes.items()
+                        if any(
+                            _review_retry_scope_holds(entry, path)
+                            for entry in scope
+                        )
+                    }
+                    if not holders:
+                        return None
+                    selected.update(holders)
+        if not finding_count:
+            return None
+        grown = True
+        while grown:
+            grown = False
+            for slice_id, scope in scopes.items():
+                if slice_id in selected:
+                    continue
+                if any(
+                    _review_retry_scope_holds(mine, theirs)
+                    or _review_retry_scope_holds(theirs, mine)
+                    for other in tuple(selected)
+                    for theirs in scopes[other]
+                    for mine in scope
+                ):
+                    selected.add(slice_id)
+                    grown = True
+        if selected >= set(scopes):
+            return None
+        return frozenset(selected)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 def _review_conflict_finding_payload(finding: object) -> dict[str, object]:
     return {
         "finding_id": str(getattr(finding, "id", "")),
@@ -14906,12 +15023,18 @@ def _run_tier_locked_body(
                             error_message=str(exc),
                         )
                 prior_by_id = {i.slice_id: i for i in slice_impls}
-                # Re-implement every slice in declaration order. The
-                # "fix in place" directive makes an already-sound slice a
-                # near-noop, and shared-file slices observe the settled state
-                # left by their predecessors. A retry without a usable diff
-                # keeps its prior Implementation as provenance; the shipping
-                # state is recaptured from the live workspace below.
+                # Re-implement, in declaration order, the writable slices
+                # whose scope holds a path the gating findings name; when a
+                # finding names no path or a path outside every slice's
+                # scope, re-implement every writable slice. The "fix in
+                # place" directive makes an already-sound slice a near-noop,
+                # and shared-file slices observe the settled state left by
+                # their predecessors. A retry without a usable diff keeps its
+                # prior Implementation as provenance; the shipping state is
+                # recaptured from the live workspace below.
+                retry_selected_slices = _review_retry_slice_selection(
+                    tier, gating_failures
+                )
                 refreshed: list = []
                 for s in tier.slices:
                     if (
@@ -14923,6 +15046,17 @@ def _run_tier_locked_body(
                         # into a paid mutation attempt; retain its prior typed
                         # gate evidence and let the bounded re-review fail
                         # closed if that evidence is insufficient.
+                        if s.id in prior_by_id:
+                            refreshed.append(prior_by_id[s.id])
+                        continue
+                    if (
+                        retry_selected_slices is not None
+                        and s.id not in retry_selected_slices
+                    ):
+                        # No finding names a path in this slice's scope, and
+                        # no selected slice can write its files: it keeps its
+                        # bytes and its prior gate evidence, so a rejected
+                        # and restored repair leaves the reviewed union.
                         if s.id in prior_by_id:
                             refreshed.append(prior_by_id[s.id])
                         continue
@@ -15298,11 +15432,18 @@ def _run_tier_locked_body(
                 slice_impls = refreshed or slice_impls
                 union_diff = _capture_current_tier_diff(cwd, tier)
                 union_diff_path.write_bytes(union_diff)
-                handle.write_event({
+                retry_event: dict[str, object] = {
                     "phase": 4,
                     "review_retry": review_attempt,
                     "union_diff_bytes": len(union_diff),
-                })
+                }
+                if retry_selected_slices is not None:
+                    retry_event["review_retry_selected_slices"] = [
+                        slice_.id
+                        for slice_ in tier.slices
+                        if slice_.id in retry_selected_slices
+                    ]
+                handle.write_event(retry_event)
                 if review_retry_terminal:
                     review_failed = True
                     review_feedback_retryable = False

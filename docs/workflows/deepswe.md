@@ -134,6 +134,40 @@ flags. The gate values carry `dev_verify_declared_test_baseline_files_unusable`,
 not zero, so a gate whose every clean-base play is valid reports exactly the
 values it reported before (see [Tier](tier.md)).
 
+The base-leftover rule (see [Tier](tier.md); on) asks the exec supervisor for its plain
+census on the candidate's play of a declared file with a clean base and no
+accepted predecessor outcome, and on the two clean-base plays it makes. The
+supervisor then writes, beside its completion attestation and in the same
+root-only per-call directory, a census bound to the call's nonce and to the
+attested outcome: the command's status as the supervisor reaped it in its
+foreground loop (`late` otherwise), how many other children it reaped, and
+whether a descendant was still there after the command ended. The host reads
+it only for the leftover verdict; a census that is missing or malformed
+refuses the rule and never changes the result or the container's state.
+Every judgment or refusal writes a
+`path=<file> base_leftovers=<judged|refused> refusal=<reason>` record line
+with the census, each clean-base play's verdict class, status, test count,
+leftover count and live bit, the floor, the comparison, the guarantee and the
+accepted residual, followed by a note. A judged file reports
+`status=clean_base_leftover_floor_match` and `baseline=base_leftovers`; a
+refused one keeps its `status=structurally_invalid` line. The gate values
+carry `dev_verify_declared_test_base_leftover_plays`, `..._judged`,
+`..._refused`, `..._base_plays` and `..._refused_<reason>` (the
+`dev_verify_declared_test_base_leftover_` keys), each only when it is not
+zero. A `judged` line means the play's results were compared with the clean
+base's floor and the census bounded what it left: no live process and no more
+already-exited processes than the larger clean-base count. The rule accepts,
+by decision, one residual: an already-exited leftover of the candidate's own
+within that count, on a declared file that exists at the clean base. Its
+known limit: a later tier plays a judged file on the accepted-predecessor
+path, where the rule does not apply, so a version that still ends under the
+leftover verdict fails there as before. The rule was switched on after a
+model-free replay of kept plays in the real container: every measured play
+read no live leftover in every repeat, also under added load; each injected
+case (a live leftover, a count above the base's, a nonzero or signalled
+foreground, a missing or corrupt census) was refused; the deadline verdict and
+its time were unchanged; and the real-container tests of the census pass.
+
 With the adversarial phase on, the tier's breach admission runs once more
 after the preflight and before Architect, with the parameters and checkout
 Architect passes to each tier; for JavaScript and TypeScript it reads the

@@ -695,10 +695,14 @@ def test_clean_base_plays_without_a_count_leave_the_file_unavailable(
     assert _plays(box, "baseline", path) == 2
 
 
+@pytest.mark.parametrize("rule_on", [False, True])
 @pytest.mark.parametrize("lane", sorted(_LANES))
-def test_a_candidate_side_invalid_play_is_never_judged_on_the_clean_base(
-    monkeypatch, clean_base, lane,
+def test_a_candidate_side_invalid_play_without_an_attested_census_is_not_judged(
+    monkeypatch, clean_base, lane, rule_on,
 ):
+    # Without the supervisor's census (the rule off, or no census recorded)
+    # the candidate's leftover-verdict play is never judged on the base.
+    monkeypatch.setattr(runner, "_BASE_LEFTOVER_RULE_ENABLED", rule_on)
     box, parameters, path = _lane_box(
         lane, [_passing(lane, 2, rc=125)], [_passing(lane, 2)],
     )
@@ -1314,11 +1318,14 @@ def test_a_clean_base_path_state_error_is_unavailable(
     assert "status=runner_error" not in payload["raw_output"]
 
 
-def test_a_candidate_side_invalid_play_stays_the_candidates(
-    monkeypatch, clean_base,
+@pytest.mark.parametrize("rule_on", [False, True])
+def test_a_candidate_side_invalid_play_without_an_attested_census_stays_the_candidates(
+    monkeypatch, clean_base, rule_on,
 ):
     # The candidate's play left processes behind: the supervisor's verdict
-    # makes its outcome invalid, and the clean base is not played for it.
+    # makes its outcome invalid and, with no census of that play, the clean
+    # base is not played for it.
+    monkeypatch.setattr(runner, "_BASE_LEFTOVER_RULE_ENABLED", rule_on)
     box = Box(
         paths=(_MOCHA_FILE,),
         suites={"candidate": (0, "  5 passing (2s)\n", ""),
