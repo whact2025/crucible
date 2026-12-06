@@ -93,7 +93,7 @@ def test_strict_descendants_match_the_requirement_ownership_walk(dag) -> None:
                 slices=(Slice(id=f"x-{t.tier_id}", directive=ImplementationDirective(
                     slice_id=f"x-{t.tier_id}",
                     intent="i",
-                    files_in_scope=(),
+                    files_in_scope=(f"x-{t.tier_id}.py",),
                     creates_paths=(),
                     verify_mode="tests",
                     blast_radius={"max_files": 1},

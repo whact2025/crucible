@@ -1726,6 +1726,34 @@ class BreachDeferredRequirement:
     completion_owners: tuple[BreachRequirementOwner, ...]
 
 
+_OwnerWriteClass = Literal["product", "tests_only", "unclassified"]
+
+
+@dataclasses.dataclass(frozen=True)
+class BreachClassifiedOwner:
+    """A downstream slice that carries a current clause, with its write class."""
+
+    tier_id: str
+    slice_id: str
+    write_class: _OwnerWriteClass
+
+
+@dataclasses.dataclass(frozen=True)
+class BreachKeptActiveRequirement:
+    """A current clause the unfiltered owners would defer and that stays active.
+
+    ``unfiltered_owners`` are the downstream owners the clause would have
+    been deferred to had every carrier counted as an owner.  The row was kept
+    for want of a product owner if and only if none of them is ``product``;
+    otherwise the fragment rule kept it inside an active clause.  The write
+    class is the tier's lexical test-path answer, not a write check.
+    """
+
+    requirement_ref: str
+    source_slice_id: str
+    unfiltered_owners: tuple[BreachClassifiedOwner, ...]
+
+
 @dataclasses.dataclass(frozen=True)
 class BreachAuthority:
     """Validated, hash-bound execution authority supplied by a parent tier."""
@@ -1744,6 +1772,8 @@ class BreachAuthority:
     # Present in the packet only when non-empty, so every other packet keeps
     # its bytes and digest.
     owed_attacks: tuple[dict[str, object], ...] = ()
+    # Derived like ``deferred_requirements``; never part of the signed bytes.
+    kept_active_requirements: tuple[BreachKeptActiveRequirement, ...] = ()
 
     def payload(self) -> dict[str, object]:
         return json.loads(self.encoded)
@@ -1857,9 +1887,45 @@ def scope_execution_binding(
     return gate_directive.slice_id, gate_directive
 
 
+def _tier_declared_test_paths(*, cwd: str, directive) -> tuple[str, ...]:
+    """The tier workflow's conservative test-path union for one directive."""
+
+    from . import tier as _tier_workflow  # tier imports this module at load
+
+    return _tier_workflow._declared_progress_test_paths(
+        cwd=cwd, directive=directive,
+    )
+
+
+def _owner_write_class(directive, *, cwd: str) -> _OwnerWriteClass:
+    """Classify a later slice's write set for requirement-completion ownership.
+
+    ``product`` only when at least one declared write path (files_in_scope
+    plus creates_paths) is not a test path under the tier's classifier, so a
+    slice writing product and test files is ``product``.  An empty write set
+    or any error is ``unclassified``: never an owner, so its clauses stay
+    active in the earlier tier (more attacks, never fewer).
+    """
+
+    try:
+        rendered = (*directive.files_in_scope, *directive.creates_paths)
+        if not rendered:
+            return "unclassified"
+        declared = tuple(dict.fromkeys(
+            normalize_scope_path(cwd, path) for path in rendered
+        ))
+        tests = frozenset(_tier_declared_test_paths(cwd=cwd, directive=directive))
+        product = any(path not in tests for path in declared)
+    except Exception:  # noqa: BLE001 - an unclassified slice is never an owner
+        return "unclassified"
+    return "product" if product else "tests_only"
+
+
 def _apply_requirement_completion_ownership(
     authority: BreachAuthority,
     spec,
+    *,
+    cwd: str | None = None,
 ) -> BreachAuthority:
     """Derive active root-clause ownership without changing signed bytes.
 
@@ -1870,7 +1936,12 @@ def _apply_requirement_completion_ownership(
     another, while a shared ancestor may defer to the terminal owner on each
     descendant branch.  A current clause that is a contained fragment of a
     strict descendant's clause (``_contained_requirement_fragments``) is
-    deferred the same way, after the exact clauses.
+    deferred the same way, after the exact clauses.  A later slice is a
+    completion owner only if it may write at least one path the tier's
+    test-path classifier does not call a test path; a clause whose later
+    owners are all tests-only or unclassified stays active here and is listed
+    in ``kept_active_requirements``.  ``cwd`` (default: the process working
+    directory) is the checkout the declared paths are normalised against.
     """
 
     dag = getattr(spec, "tier_dag", None)
@@ -1912,69 +1983,118 @@ def _apply_requirement_completion_ownership(
         return result
 
     downstream = descendants(authority.tier_id)
+    root = os.getcwd() if cwd is None else str(cwd)
     owners_by_ref: dict[str, list[BreachRequirementOwner]] = {}
+    write_class: dict[BreachRequirementOwner, _OwnerWriteClass] = {}
     for tier in ordered:
         if tier.tier_id not in downstream:
             continue
         for slice_ in tier.slices:
             for requirement_ref in slice_.directive.requirement_refs:
                 owner = BreachRequirementOwner(tier.tier_id, slice_.id)
+                if owner not in write_class:
+                    write_class[owner] = _owner_write_class(
+                        slice_.directive, cwd=root,
+                    )
                 owners = owners_by_ref.setdefault(requirement_ref, [])
                 if owner not in owners:
                     owners.append(owner)
+    # Only a slice that may write product code completes a clause.  The one
+    # filtered map feeds both the exact and the fragment loop, before any
+    # completion owner is taken; a ref without a product owner is no key, so
+    # it is no fragment container either.
+    product_owners_by_ref = {
+        requirement_ref: product_owners
+        for requirement_ref, owners in owners_by_ref.items()
+        if (product_owners := [
+            owner for owner in owners if write_class[owner] == "product"
+        ])
+    }
 
-    deferred: list[BreachDeferredRequirement] = []
-    seen: set[tuple[str, str]] = set()
-    for slice_authority in authority.slices:
-        for requirement_ref in slice_authority.requirement_refs:
-            key = (slice_authority.slice_id, requirement_ref)
-            downstream_owners = tuple(owners_by_ref.get(requirement_ref, ()))
-            if key in seen or not downstream_owners:
-                continue
-            seen.add(key)
-            completion_owners = tuple(
-                owner
-                for owner in downstream_owners
-                if not any(
-                    candidate.tier_id in descendants(owner.tier_id)
-                    for candidate in downstream_owners
-                )
-            )
-            deferred.append(BreachDeferredRequirement(
-                requirement_ref=requirement_ref,
-                source_slice_id=slice_authority.slice_id,
-                downstream_owners=downstream_owners,
-                completion_owners=completion_owners,
-            ))
-    fragments = _contained_requirement_fragments(
-        authority,
-        spec,
-        owners_by_ref,
-        frozenset(seen),
-    )
-    for slice_authority in authority.slices:
-        for requirement_ref in slice_authority.requirement_refs:
-            key = (slice_authority.slice_id, requirement_ref)
-            fragment_owners = fragments.get(key, ())
-            if key in seen or not fragment_owners:
-                continue
-            seen.add(key)
-            deferred.append(BreachDeferredRequirement(
-                requirement_ref=requirement_ref,
-                source_slice_id=slice_authority.slice_id,
-                downstream_owners=fragment_owners,
-                completion_owners=tuple(
+    def completion_deferrals(
+        owner_map: dict[str, list[BreachRequirementOwner]],
+    ) -> tuple[BreachDeferredRequirement, ...]:
+        deferred: list[BreachDeferredRequirement] = []
+        seen: set[tuple[str, str]] = set()
+        for slice_authority in authority.slices:
+            for requirement_ref in slice_authority.requirement_refs:
+                key = (slice_authority.slice_id, requirement_ref)
+                downstream_owners = tuple(owner_map.get(requirement_ref, ()))
+                if key in seen or not downstream_owners:
+                    continue
+                seen.add(key)
+                completion_owners = tuple(
                     owner
-                    for owner in fragment_owners
+                    for owner in downstream_owners
                     if not any(
                         candidate.tier_id in descendants(owner.tier_id)
-                        for candidate in fragment_owners
+                        for candidate in downstream_owners
                     )
-                ),
-            ))
+                )
+                deferred.append(BreachDeferredRequirement(
+                    requirement_ref=requirement_ref,
+                    source_slice_id=slice_authority.slice_id,
+                    downstream_owners=downstream_owners,
+                    completion_owners=completion_owners,
+                ))
+        fragments = _contained_requirement_fragments(
+            authority,
+            spec,
+            owner_map,
+            frozenset(seen),
+        )
+        for slice_authority in authority.slices:
+            for requirement_ref in slice_authority.requirement_refs:
+                key = (slice_authority.slice_id, requirement_ref)
+                fragment_owners = fragments.get(key, ())
+                if key in seen or not fragment_owners:
+                    continue
+                seen.add(key)
+                deferred.append(BreachDeferredRequirement(
+                    requirement_ref=requirement_ref,
+                    source_slice_id=slice_authority.slice_id,
+                    downstream_owners=fragment_owners,
+                    completion_owners=tuple(
+                        owner
+                        for owner in fragment_owners
+                        if not any(
+                            candidate.tier_id in descendants(owner.tier_id)
+                            for candidate in fragment_owners
+                        )
+                    ),
+                ))
+        return tuple(deferred)
+
+    deferred = completion_deferrals(product_owners_by_ref)
+    if product_owners_by_ref == owners_by_ref:
+        return dataclasses.replace(authority, deferred_requirements=deferred)
+    unfiltered = completion_deferrals(owners_by_ref)
+    deferred_keys = {(d.source_slice_id, d.requirement_ref) for d in deferred}
+    if not deferred_keys <= {
+        (d.source_slice_id, d.requirement_ref) for d in unfiltered
+    }:
+        raise ValueError(
+            "requirement ownership filter deferred a clause that the "
+            "unfiltered owners keep active"
+        )
+    kept_active = tuple(
+        BreachKeptActiveRequirement(
+            requirement_ref=item.requirement_ref,
+            source_slice_id=item.source_slice_id,
+            unfiltered_owners=tuple(
+                BreachClassifiedOwner(
+                    owner.tier_id, owner.slice_id, write_class[owner],
+                )
+                for owner in item.downstream_owners
+            ),
+        )
+        for item in unfiltered
+        if (item.source_slice_id, item.requirement_ref) not in deferred_keys
+    )
     return dataclasses.replace(
         authority,
-        deferred_requirements=tuple(deferred),
+        deferred_requirements=deferred,
+        kept_active_requirements=kept_active,
     )
 
 
@@ -5007,13 +5127,27 @@ def _without_deferred_requirement_text(
     authority: BreachAuthority,
     text: str,
 ) -> str:
-    """Remove exact deferred clauses from model-facing generated prose."""
+    """Remove exact deferred clauses from model-facing generated prose.
+
+    A deferred clause that lies inside a clause listed in
+    kept_active_requirements is not masked, so the mask never cuts that
+    active clause.
+    """
 
     filtered = text
     deferred_refs = sorted(
         {item.requirement_ref for item in authority.deferred_requirements},
         key=lambda value: (-len(value), value),
     )
+    if authority.kept_active_requirements:
+        kept_refs = {
+            item.requirement_ref for item in authority.kept_active_requirements
+        }
+        deferred_refs = [
+            requirement_ref
+            for requirement_ref in deferred_refs
+            if not any(requirement_ref in kept for kept in kept_refs)
+        ]
     for requirement_ref in deferred_refs:
         filtered = filtered.replace(
             requirement_ref,
@@ -5080,6 +5214,18 @@ def _authority_audit_view(
                 "source_tier_id": record["source_tier_id"],
             }
             for record in authority.owed_attacks
+        ]
+    if authority.kept_active_requirements:
+        view["kept_active_requirements"] = [
+            {
+                "requirement_ref": item.requirement_ref,
+                "source_slice_id": item.source_slice_id,
+                "unfiltered_owners": [
+                    dataclasses.asdict(owner)
+                    for owner in item.unfiltered_owners
+                ],
+            }
+            for item in authority.kept_active_requirements
         ]
     return view
 
@@ -11867,6 +12013,7 @@ def _main(
                 authority = _apply_requirement_completion_ownership(
                     authority,
                     spec,
+                    cwd=cwd,
                 )
                 if authority.owed_attacks:
                     _validate_owed_attacks(authority, spec)
