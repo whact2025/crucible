@@ -1622,3 +1622,92 @@ def test_plan_cli_contract_exhaustion_persists_inconclusive_provenance(
     assert event.affected_versions == (latest.version,)
     assert "response-protocol" in event.reason
     assert "infrastructure" not in event.reason
+
+
+def test_multi_slot_nonverbatim_refusal_keeps_plan_anchor_routing(tmp_path):
+    """The census never changes the routed error a plan review keys on."""
+
+    from assay import Invocation, InvocationResult, Message, Usage
+    from assay.primitives.review import (
+        ReviewResponseRepairPolicy,
+        review as assay_review,
+    )
+
+    from crucible.workflows._review import _plan_anchor_only_repair
+
+    def evidence(excerpt: str) -> dict:
+        return {
+            "source_id": "artifact",
+            "kind": "source_quote",
+            "location": "line 1",
+            "excerpt": excerpt,
+        }
+
+    def finding(finding_id: str, excerpt: str) -> dict:
+        return {
+            "id": finding_id,
+            "criterion_id": "plan.scope",
+            "severity": "Low",
+            "confidence": 0.5,
+            "disposition": "dismissed",
+            "category": "scope",
+            "targets": [],
+            "evidence": [evidence(excerpt)],
+            "proposal": None,
+            "attack_spec": None,
+        }
+
+    reply = json.dumps({
+        "schema_version": "assay.review.v2",
+        "decision": "pass",
+        "reasoning": "The plan is in scope.",
+        "coverage": {
+            "complete": True,
+            "sources_reviewed": ["artifact"],
+            "omissions": [],
+        },
+        "findings": [
+            finding("f0", 'a "made-up" plan line'),
+            finding("f1", "another \\ made-up line"),
+        ],
+    })
+
+    class _OneReply:
+        name = "plan-routing-stub"
+        model = "plan-routing-model"
+
+        def invoke(self, invocation: Invocation) -> InvocationResult:
+            return InvocationResult(
+                final_message=reply,
+                transcript=(Message(role="assistant", content=reply),),
+                usage=Usage(input_tokens=1, output_tokens=1, cost_usd=0.0),
+                stop_reason="end_turn",
+            )
+
+    reasons = []
+    for collect in (False, True):
+        verdict = assay_review(
+            b"plan: one tier with one slice",
+            load("spec_clarity"),
+            backend=_OneReply(),
+            corpus=Corpus(tmp_path / str(collect)),
+            collect_evidence_errors=collect,
+        )
+        reasons.append(verdict.reasoning)
+        assert ("review_evidence_errors" in verdict.artifacts) is collect
+
+    expected = (
+        "invalid review_v2 response: findings[0].evidence[0].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    assert reasons == [expected, expected]
+    policy = ReviewResponseRepairPolicy(
+        materialize_source_anchors=True,
+        materialize_json_paths=True,
+    )
+    assert _plan_anchor_only_repair(
+        backend=_OneReply(),
+        rubric_name="plan_judge",
+        validation_error=reasons[1],
+        response_repair_policy=policy,
+    ) is True

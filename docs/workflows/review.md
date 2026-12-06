@@ -25,6 +25,15 @@ again once, in its own slot, while budget remains; the cut text is never parsed
 or accepted as a ruling. Planning-family reviews keep this re-ask for one exact model id only.
 A re-ask that is cut again ends as the same typed backend error, with the
 terminal reason `output_length_exhausted` in the call telemetry.
+When a reply is refused on an evidence slot and a retry may still follow, the
+retry's repair envelope keeps the routed `validation_error` unchanged and also
+names, in `other_failing_evidence_slots`, every other evidence slot the same
+parser refused, with Assay's own reason (at most 16 entries and 8 KiB; past
+that, `other_failing_evidence_slots_not_listed` says how many it leaves out).
+No text of the refused reply is echoed. A review that takes no retry keeps its
+terminal verdict and retry manifest as before, also when a budget or accounting
+stop ends it before the retry; the census Assay stored for it then stays in the
+Corpus unreferenced.
 
 The result is a persisted typed Verdict and terminal run evidence. Its
 `decision` controls flow; the derived `passed` field is only a convenience.

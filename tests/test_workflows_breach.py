@@ -16777,3 +16777,143 @@ def test_guarded_gate_refuses_a_recorded_path_with_changed_bytes(
     finally:
         if parent.active:
             assert parent.restore()
+
+
+_CITED_REQUIREMENT = 'Keep the "legacy" name and its \\ mark exact.'
+
+
+def test_entailment_retry_cites_bound_clause_by_location_in_breach_run(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Only the entailment review gets the catalog; its use is recorded."""
+
+    serialized = json.dumps(_CITED_REQUIREMENT, ensure_ascii=False)[1:-1]
+    corpus, diff = _setup_authority_corpus(
+        tmp_path, requirement_refs=(_CITED_REQUIREMENT,),
+    )
+    authority_args, _ = _authority_cli(
+        tmp_path, requirement_refs=(_CITED_REQUIREMENT,),
+    )
+    misquoted = json.loads(_entailment_response({"race_a": "not_entailed"}))
+    misquoted["findings"][0]["evidence"][1]["excerpt"] = (
+        _CITED_REQUIREMENT.replace('"', "").replace("\\", "")
+    )
+    cited = json.loads(_entailment_response({"race_a": "not_entailed"}))
+    cited["findings"][0]["evidence"][1]["excerpt"] = "requirement:source-fix:0"
+    scripted = ScriptedBackend(
+        [
+            _breaker_with_attacks("race_a"),
+            _authority_response(
+                {"race_a": "compatible"},
+                excerpt_overrides={"race_a": serialized},
+            ),
+            json.dumps(misquoted),
+            json.dumps(cited),
+        ],
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+    _patch_successful_shipping_gate(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    from crucible.workflows import breach as breach_mod
+
+    strict_review = breach_mod.review
+    catalogs: list[tuple[str, bool, object]] = []
+
+    def recording_review(artifact, rubric, **kwargs):
+        catalogs.append((
+            rubric.name,
+            "bound_location_catalog" in kwargs,
+            kwargs.get("bound_location_catalog"),
+        ))
+        return strict_review(artifact, rubric, **kwargs)
+
+    monkeypatch.setattr(breach_mod, "review", recording_review)
+
+    assert breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+        *authority_args,
+    ]) == 0
+
+    assert [(name, present) for name, present, _ in catalogs] == [
+        ("impl_breaker", False),
+        ("breach_attack_authority", False),
+        ("breach_attack_entailment", True),
+    ]
+    catalog = catalogs[-1][2]
+    assert [(entry.finding_id, entry.location) for entry in catalog.entries] == [
+        ("race_a", "attack:race_a:oracle"),
+        ("race_a", "requirement:source-fix:0"),
+    ]
+    assert len(scripted.calls) == 4
+    assert "BOUND-LOCATION CITATION" not in scripted.calls[2].system
+    assert "BOUND-LOCATION CITATION" in scripted.calls[3].system
+    run_dir = sorted((corpus.spec_dir / "runs").glob("*breach*"))[-1]
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["status"] == "no_attacks"
+    citations = [
+        repair
+        for repair in summary["rounds"][0]["authority_repairs"]
+        if repair["operation"] == "bound_location_citation_excerpt"
+    ]
+    assert [
+        (repair["attack_id"], repair["location"], repair["excerpt_form"])
+        for repair in citations
+    ] == [
+        ("race_a", "attack:race_a:oracle", "bound_bytes"),
+        ("race_a", "requirement:source-fix:0", "location_string"),
+    ]
+    assert citations[1]["after_chars"] == len(serialized)
+    assert citations[1]["authority_digest"] == summary["authority_digest"]
+    assert citations[1]["active_view_sha256"].startswith("sha256:")
+    assert _CITED_REQUIREMENT not in json.dumps(citations)
+    assert serialized not in json.dumps(citations)
+
+
+def test_entailment_first_attempt_records_no_citation_repair(
+    tmp_path: Path,
+    monkeypatch,
+):
+    corpus, diff = _setup_authority_corpus(tmp_path)
+    authority_args, _ = _authority_cli(tmp_path)
+    scripted = ScriptedBackend(
+        [
+            _breaker_with_attacks("race_a"),
+            _authority_response({"race_a": "compatible"}),
+            _entailment_response({"race_a": "not_entailed"}),
+        ],
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+    _patch_successful_shipping_gate(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    from crucible.workflows.breach import main
+
+    assert main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+        *authority_args,
+    ]) == 0
+    run_dir = sorted((corpus.spec_dir / "runs").glob("*breach*"))[-1]
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["status"] == "no_attacks"
+    assert not any(
+        repair["operation"] == "bound_location_citation_excerpt"
+        for repair in summary["rounds"][0]["authority_repairs"]
+    )
+    verdicts = [
+        corpus.get_record(ref, as_type=Verdict)
+        for ref in corpus.latest_spec().verdict_refs
+    ]
+    entailment = next(
+        verdict for verdict in verdicts
+        if verdict.rubric == "breach_attack_entailment"
+    )
+    assert "review_bound_location_citation" not in entailment.artifacts
+    assert "review_evidence_errors" not in entailment.artifacts
+    assert len(scripted.calls) == 3

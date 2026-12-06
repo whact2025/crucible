@@ -1024,3 +1024,137 @@ def test_a_cut_test_author_reply_goes_on_inside_the_fragment_view(
     } == {"race_a": "compatible", "frag_a": "exact_root_recheck_routed"}
     assert len(round_summary["authority_admissions"]) == 2
     assert round_summary["authority_errors"] == []
+
+
+def test_bound_location_catalog_holds_only_the_active_fragment_view():
+    from assay.primitives.review import _apply_bound_location_catalog
+
+    # ``inner`` lies inside the active ``partial`` and stays active; ``tail``
+    # lies only inside the later clause and is deferred off the slice.
+    partial = (
+        "shows every bed. When the trim option is chosen in the planner "
+        "menu, the helper waters"
+    )
+    inner = "the helper waters"
+    tail = "prints the watered total"
+    owned = _owned(_spec(TierDAG(tiers=(
+        _tier("t0", "s0", (partial, inner, tail)),
+        _tier("t1", "s1", (_CONTAINER,), ("t0",)),
+    ))))
+    assert _deferred(owned) == {("s0", tail)}
+    oracles = {
+        "trim-menu": "the menu trims before watering",
+        "helper-waters": "the helper reports each watered bed",
+        "watered-total": "the printed total counts every bed",
+    }
+    attacks = tuple(
+        dataclasses.replace(
+            _attack(attack_id),
+            attack_spec=AttackSpec("setup", "stimulus", oracle),
+        )
+        for attack_id, oracle in oracles.items()
+    )
+    verdict = Verdict(
+        rubric="breach_attack_authority",
+        decision="pass",
+        findings=(
+            _compatible("trim-menu", partial),
+            _compatible("helper-waters", inner),
+            _compatible("watered-total", tail),
+        ),
+        artifact_ref=ContentHash("sha256:" + "0" * 64),
+        artifact_commit=None,
+        reasoning="each attack cites its clause",
+        coverage=ReviewCoverage(
+            complete=True,
+            sources_reviewed=("artifact",),
+            omissions=(),
+        ),
+        backend_name="stub",
+        transcript_ref=None,
+        cost_usd=0.0,
+        execution=None,
+    )
+    structural = breach_mod._validate_attack_authority_verdict(
+        authority=owned,
+        breaker_findings=attacks,
+        verdict=verdict,
+    )
+    packet = breach_mod._build_attack_entailment_artifact(
+        owned, attacks, structural.records,
+    )
+    ref = "sha256:" + hashlib.sha256(packet).hexdigest()
+    catalog = breach_mod._attack_entailment_bound_location_catalog(
+        authority=owned,
+        breaker_findings=attacks,
+        structural_admission=structural,
+        artifact_bytes=packet,
+        artifact_ref=ContentHash(ref),
+    )
+    assert catalog is not None
+
+    # Every entry is text the active view shows, at its active index; the
+    # deferred fragment is neither an entry nor a further decoded text.
+    active = breach_mod._active_slice_requirement_refs(owned, owned.slices[0])
+    assert active == (partial, inner)
+    assert {
+        (entry.finding_id, entry.location, entry.decoded)
+        for entry in catalog.entries
+    } == {
+        ("trim-menu", "attack:trim-menu:oracle", oracles["trim-menu"]),
+        ("trim-menu", "requirement:s0:0", partial),
+        (
+            "helper-waters",
+            "attack:helper-waters:oracle",
+            oracles["helper-waters"],
+        ),
+        ("helper-waters", "requirement:s0:1", inner),
+    }
+    shown = packet.decode("utf-8")
+    assert all(entry.excerpt in shown for entry in catalog.entries)
+    assert tail not in shown
+    assert tail not in catalog.other_decoded
+    assert all(tail not in text for text in catalog.other_decoded)
+
+    def cite(attack_id: str, location: str, excerpt: str):
+        payload = {"findings": [{
+            "id": attack_id,
+            "evidence": [{
+                "source_id": "artifact",
+                "kind": "requirement",
+                "location": location,
+                "excerpt": excerpt,
+            }],
+        }]}
+        return _apply_bound_location_catalog(
+            payload,
+            catalog=catalog,
+            artifact_text=shown,
+            full_prompt_artifact=shown,
+            retained_artifact_text=shown,
+        )
+
+    # A fragment of the kept clause that does not reach the contained clause
+    # is set to the kept clause's bytes.
+    repaired, report = cite(
+        "trim-menu", "requirement:s0:0", "every bed. When the trim option",
+    )
+    assert [action["excerpt_form"] for action in report["actions"]] == [
+        "fragment_of_bound",
+    ]
+    assert repaired["findings"][0]["evidence"][0]["excerpt"] == partial
+    # A quote that reaches the contained active clause is that clause's text
+    # as well: it is declined either way round and stays refused.
+    for attack_id, location, excerpt in (
+        ("trim-menu", "requirement:s0:0", "planner menu, the helper waters"),
+        ("helper-waters", "requirement:s0:1", "helper waters"),
+    ):
+        unchanged, report = cite(attack_id, location, excerpt)
+        assert report["actions"] == []
+        assert [item["reason"] for item in report["declined"]] == [
+            "excerpt_is_other_bound_text",
+        ]
+        assert unchanged["findings"][0]["evidence"][0]["excerpt"] == excerpt
+    # The deferred fragment has no location to be cited at.
+    _, report = cite("watered-total", "requirement:s0:2", tail)
+    assert report["actions"] == [] and report["declined"] == []
