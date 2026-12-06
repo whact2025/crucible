@@ -1654,9 +1654,14 @@ def _repair_failure_set_payload(
     failures: list[RepairFailure] = []
     observed_passed = 0
     observed_failed = 0
+    accepted_path_on = _base_leftover_accepted_path_on()
     for entry in reference.outcomes:
         try:
-            outcome = TestOutcome.from_payload(entry.outcome)
+            # The gate's own reference marks a file it judged.
+            outcome = TestOutcome.from_payload(
+                _reference_outcome_and_mark(entry.outcome)[0]
+                if accepted_path_on else entry.outcome
+            )
         except ValueError:
             return None
         summary = dict(outcome.summary)
@@ -2520,6 +2525,14 @@ def _judge_after_invalid_clean_base(
 # census) was refused.  The deadline verdict and its time were unchanged
 # with the census on, and the real-container tests of the census pass.
 _BASE_LEFTOVER_RULE_ENABLED = True
+# The rule on the accepted-predecessor path: a later tier's play of a file
+# whose reference entry was judged under the rule (and carries the mark
+# below) is judged under the same conditions, with two fresh clean-base
+# plays in its own gate, and must also meet the comparison with the judged
+# predecessor.  Off until its own model-free replay; active only while the
+# rule is on too.  With it off no mark is written and no reference entry is
+# read differently.
+_BASE_LEFTOVER_ACCEPTED_PATH_ENABLED = True
 # The supervisor's own leftover verdict (its EXIT_DESCENDANTS).
 _SUPERVISOR_LEFTOVER_RC = 125
 _BASE_LEFTOVER_MODE = "clean_base_leftover_floor_match"
@@ -2551,12 +2564,16 @@ _BASE_LEFTOVER_REFUSALS = (
     "base_command_differs",
     "leftovers_above_base",
     "floor_not_met",
+    # The accepted path only: the play met the clean base's bounds but not
+    # the comparison with the judged predecessor.
+    "accepted_not_met",
 )
 _BASE_LEFTOVER_COUNT_KEYS = (
     "dev_verify_declared_test_base_leftover_plays",
     "dev_verify_declared_test_base_leftover_judged",
     "dev_verify_declared_test_base_leftover_refused",
     "dev_verify_declared_test_base_leftover_base_plays",
+    "dev_verify_declared_test_base_leftover_accepted_plays",
     *(
         f"dev_verify_declared_test_base_leftover_refused_{reason}"
         for reason in _BASE_LEFTOVER_REFUSALS
@@ -2583,6 +2600,53 @@ _BASE_LEFTOVER_REFUSED_NOTE = (
     "more than the clean base's own plays of this file leave; the play counts "
     "as invalid, as before"
 )
+_BASE_LEFTOVER_ACCEPTED_NOT_MET_NOTE = (
+    "your play of this file met the clean base's bounds but ran fewer tests, "
+    "or had more non-passing tests, than the version accepted in an earlier "
+    "tier; keep that version's tests"
+)
+# The accepted path's status for a play judged there.
+_BASE_LEFTOVER_ACCEPTED_MODE = "accepted_base_leftover_match"
+# The one optional key a reference entry's outcome carries when its play was
+# judged under the rule with the accepted path on; its only value is the
+# rule's mode.  Stripped before the strict outcome decoder.
+_BASE_LEFTOVER_REFERENCE_MARK_KEY = "judged_under"
+
+
+def _base_leftover_accepted_path_on() -> bool:
+    """Whether the rule's accepted-path extension is active (both switches)."""
+
+    return _BASE_LEFTOVER_RULE_ENABLED and _BASE_LEFTOVER_ACCEPTED_PATH_ENABLED
+
+
+def _reference_outcome_and_mark(
+    raw: dict[str, object],
+) -> tuple[dict[str, object], bool]:
+    """Split a reference entry's outcome payload into its bytes and its mark.
+
+    Without the mark key the same object comes back unmarked.  With it, the
+    value must be exactly the rule's mode; the copy without the key comes
+    back marked.  Anything else raises ``ValueError``.
+    """
+
+    if _BASE_LEFTOVER_REFERENCE_MARK_KEY not in raw:
+        return raw, False
+    mark = raw[_BASE_LEFTOVER_REFERENCE_MARK_KEY]
+    if type(mark) is not str or mark != _BASE_LEFTOVER_MODE:
+        raise ValueError("accepted verification outcome mark is invalid")
+    return {
+        key: value for key, value in raw.items()
+        if key != _BASE_LEFTOVER_REFERENCE_MARK_KEY
+    }, True
+
+
+def _base_leftover_reference_payload(outcome: TestOutcome) -> dict[str, object]:
+    """The reference payload of a play judged under the rule."""
+
+    payload = outcome.to_payload()
+    if _base_leftover_accepted_path_on():
+        payload[_BASE_LEFTOVER_REFERENCE_MARK_KEY] = _BASE_LEFTOVER_MODE
+    return payload
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2613,6 +2677,8 @@ class _BaseLeftoverRecord:
     base: tuple[_BaseLeftoverPlay, ...]
     floor: CleanBaseFloor | None
     comparison: str
+    # A play of a judged file in a later tier, on the accepted path.
+    accepted_path: bool = False
 
     def line(self) -> str:
         def number(value: int | bool | None) -> str:
@@ -2650,11 +2716,14 @@ class _BaseLeftoverRecord:
             f"comparison={self.comparison} "
             f"guarantee={_BASE_LEFTOVER_GUARANTEE} "
             f"residual={_BASE_LEFTOVER_RESIDUAL}"
+            + (" path_kind=accepted" if self.accepted_path else "")
         )
 
     def note(self) -> str:
         if self.result == "judged":
             return _BASE_LEFTOVER_JUDGED_NOTE
+        if self.refusal == "accepted_not_met":
+            return _BASE_LEFTOVER_ACCEPTED_NOT_MET_NOTE
         if self.refusal in {"live_leftover", "leftovers_above_base"}:
             return _BASE_LEFTOVER_OWN_NOTE
         if self.refusal == "base_valid":
@@ -2666,6 +2735,8 @@ class _BaseLeftoverRecord:
             "dev_verify_declared_test_base_leftover_plays": 1,
             "dev_verify_declared_test_base_leftover_base_plays": len(self.base),
         }
+        if self.accepted_path:
+            counts["dev_verify_declared_test_base_leftover_accepted_plays"] = 1
         if self.result == "judged":
             counts["dev_verify_declared_test_base_leftover_judged"] = 1
         else:
@@ -2954,6 +3025,51 @@ def _judge_candidate_on_base_leftovers(
         ),
     )
     return judged, record("judged", "none", _BASE_LEFTOVER_MODE), reparsed
+
+
+def _judge_accepted_play_on_base_leftovers(
+    test_file: str,
+    *,
+    accepted_outcome: TestOutcome,
+    today: BaselineComparison,
+    **judge: Any,
+) -> tuple[BaselineComparison, _BaseLeftoverRecord | None, TestOutcome | None]:
+    """Judge a later tier's leftover-verdict play of a judged file.
+
+    The rule's own judgment, unchanged, with fresh clean-base plays of this
+    gate; a judged play must then also meet today's comparison with the
+    judged predecessor.  Returns ``(comparison, record, judged_outcome)``:
+    every refusal keeps ``today`` and returns no outcome; a file absent at
+    the clean base returns ``(today, None, None)``.
+    """
+
+    _judged, record, judged_outcome = _judge_candidate_on_base_leftovers(
+        test_file, **judge,
+    )
+    if record is None:
+        return today, None, None
+    record = dataclasses.replace(record, accepted_path=True)
+    if judged_outcome is None:
+        return today, record, None
+    against_predecessor = compare_outcomes(
+        judged_outcome, accepted_outcome, expected_extra_tests=0,
+    )
+    if against_predecessor.effective_returncode != 0:
+        return today, dataclasses.replace(
+            record,
+            result="refused",
+            refusal="accepted_not_met",
+            comparison=against_predecessor.mode,
+        ), None
+    return dataclasses.replace(
+        against_predecessor,
+        mode=_BASE_LEFTOVER_ACCEPTED_MODE,
+        reason=(
+            "the play left no live process and no more already-exited "
+            "processes than the clean base's own plays of this file leave, "
+            "and its results meet the version accepted in an earlier tier"
+        ),
+    ), record, judged_outcome
 
 
 def _invalid_baseline_outcome(parser_kind: str, reason: str) -> TestOutcome:
@@ -5416,10 +5532,13 @@ def _accepted_predecessor_outcomes(
     language: str,
     parser_kind: str,
     cumulative_test_files: tuple[str, ...],
-) -> dict[str, tuple[str, TestOutcome]]:
+) -> tuple[dict[str, tuple[str, TestOutcome]], frozenset[str]]:
+    """Return the accepted outcomes by path and the paths judged under the
+    base-leftover rule (always empty with its accepted-path extension off)."""
+
     raw_reference = parameters.get(ACCEPTED_VERIFICATION_REFERENCE_KEY)
     if raw_reference is None:
-        return {}
+        return {}, frozenset()
     reference = parse_accepted_verification_reference(raw_reference)
     if reference.language != language:
         raise ValueError(
@@ -5434,12 +5553,27 @@ def _accepted_predecessor_outcomes(
         language,
     )
     by_path: dict[str, tuple[str, TestOutcome]] = {}
+    judged_paths: set[str] = set()
+    # With the extension off a marked entry meets the strict decoder as it
+    # always did.
+    accepted_path_on = _base_leftover_accepted_path_on()
     for item in reference.outcomes:
-        outcome = TestOutcome.from_payload(item.outcome)
+        payload, marked = (
+            _reference_outcome_and_mark(item.outcome)
+            if accepted_path_on else (item.outcome, False)
+        )
+        outcome = TestOutcome.from_payload(payload)
         if not outcome.structurally_valid:
             raise ValueError(
                 "accepted verification outcome must be structurally valid"
             )
+        if marked:
+            if outcome.returncode != 0 or not outcome.tests_run:
+                raise ValueError(
+                    "a judged accepted verification outcome must be a "
+                    "passing play"
+                )
+            judged_paths.add(item.path)
         if outcome.parser_kind != parser_kind:
             raise ValueError(
                 "accepted verification outcome parser does not match its "
@@ -5456,7 +5590,7 @@ def _accepted_predecessor_outcomes(
             "accepted verification predecessor surface is not contained in "
             "the cumulative declared surface"
         )
-    return by_path
+    return by_path, frozenset(judged_paths)
 
 
 def _nearest_rust_package_dir(
@@ -5683,7 +5817,7 @@ def _run_declared_test_probes(
     )
     if len(test_files) + len(type_test_files) > _MAX_DECLARED_TEST_FILES:
         raise ValueError("declared verification selected too many test files")
-    accepted_outcomes = _accepted_predecessor_outcomes(
+    accepted_outcomes, judged_paths = _accepted_predecessor_outcomes(
         parameters,
         language=language,
         parser_kind=parser_kind,
@@ -5780,12 +5914,24 @@ def _run_declared_test_probes(
                 ),
                 deadline=deadline,
             )
+            command_sha256 = hashlib.sha256(command.encode("utf-8")).hexdigest()
             # The supervisor's census is asked for only where the
-            # base-leftover rule can apply to this play.
+            # base-leftover rule can apply to this play: a file with no
+            # accepted outcome, or one whose accepted outcome was judged
+            # under the rule (never with the accepted-path extension off)
+            # and whose accepted focused command is this play's.  A changed
+            # command still plays and then fails the accepted command check
+            # below, with no census.
             leftover_rule = (
                 _BASE_LEFTOVER_RULE_ENABLED
                 and baseline is not None
-                and test_file not in accepted_outcomes
+                and (
+                    test_file not in accepted_outcomes
+                    or (
+                        test_file in judged_paths
+                        and accepted_outcomes[test_file][0] == command_sha256
+                    )
+                )
             )
             start = time.monotonic()
             with (
@@ -5808,7 +5954,6 @@ def _run_declared_test_probes(
                 stdout=probe_stdout,
                 stderr=probe_stderr,
             )
-            command_sha256 = hashlib.sha256(command.encode("utf-8")).hexdigest()
             if candidate_outcome.structurally_valid:
                 reference_entries.append((
                     test_file,
@@ -5834,6 +5979,55 @@ def _run_declared_test_probes(
                     expected_extra_tests=0,
                 )
                 baseline_state = "accepted_predecessor"
+                if (
+                    # A census was asked for: both switches are on, a clean
+                    # base is present, and the file's entry is marked.
+                    candidate_sink is not None
+                    and baseline is not None
+                    and test_file in judged_paths
+                    and rc == _SUPERVISOR_LEFTOVER_RC
+                    and not candidate_outcome.structurally_valid
+                ):
+                    (
+                        comparison,
+                        leftover_record,
+                        judged_outcome,
+                    ) = _judge_accepted_play_on_base_leftovers(
+                        test_file,
+                        accepted_outcome=accepted_outcome,
+                        today=comparison,
+                        command=command,
+                        stdout=probe_stdout,
+                        stderr=probe_stderr,
+                        candidate_sink=candidate_sink,
+                        candidate_seconds=candidate_seconds,
+                        baseline=baseline,
+                        language=language,
+                        parser_kind=parser_kind,
+                        metadata=metadata,
+                        parameters=parameters,
+                        gate_created_paths=gate_created_paths,
+                        deadline=deadline,
+                        residue_errors=baseline_residue_errors,
+                    )
+                    if leftover_record is not None:
+                        for key, count in leftover_record.counts().items():
+                            base_leftover_counts[key] = (
+                                base_leftover_counts.get(key, 0) + count
+                            )
+                        clean_base_lines.append(leftover_record.line())
+                        clean_base_lines.append(
+                            f"path={test_file} note={leftover_record.note()}"
+                        )
+                    if judged_outcome is not None:
+                        leftover_judged = True
+                        baseline_state = "accepted_base_leftovers"
+                        reference_entries.append((
+                            test_file,
+                            command_sha256,
+                            _base_leftover_reference_payload(judged_outcome),
+                        ))
+                # The final comparison: today's, or the judged one.
                 accepted_compared += 1
                 preexisting_failures += comparison.preexisting_failures
             elif baseline is not None and candidate_outcome.structurally_valid:
@@ -6037,7 +6231,7 @@ def _run_declared_test_probes(
                     reference_entries.append((
                         test_file,
                         command_sha256,
-                        judged_outcome.to_payload(),
+                        _base_leftover_reference_payload(judged_outcome),
                     ))
 
             probe_rc = (

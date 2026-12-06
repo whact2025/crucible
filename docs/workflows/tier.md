@@ -349,8 +349,35 @@ bounds are against the time left, not against the steps after the plays: a
 clean-base play that ends in time can still leave a later step too little
 time, and the probes then end as a timeout, unavailable. A judged file
 enters the tier's checkpoint with its outcome under status 0, so a later tier
-plays it on the accepted-predecessor path, where the rule does not apply: a
-version that still ends under the leftover verdict fails there as before. A clean-base checkout that a play
+plays it on the accepted-predecessor path. The rule's accepted-path
+extension is on. It has its own switch, active only together with the
+rule's, and was switched on after a model-free replay of kept plays in the
+real container judged every measured repeat of a judged file's leaking play
+on that path and refused every injected case. With it off the rule does not
+apply there, and a version that still ends under the leftover verdict fails
+there as before, except that a marked entry (below) read with the extension
+off, as when it is switched off between tiers of one run, is refused by the
+strict outcome decoder as by code from before the extension: the probes end
+unavailable, an infrastructure outcome, not model feedback. With it on, a
+judged file's reference entry carries one more key in its outcome,
+`judged_under`, whose only value is `clean_base_leftover_floor_match`; a
+later tier's play of that file with the same focused command that ends
+under the leftover verdict with an invalid parse is judged under every
+condition above, with two fresh clean-base plays in that gate, and the
+outcome re-parsed under status 0 must also meet the accepted-predecessor
+comparison with the judged version (no fewer tests, no more skipped or
+non-passing ones), else the refusal `accepted_not_met`. A judged play reports
+`status=accepted_base_leftover_match` and `baseline=accepted_base_leftovers`
+and is marked again; its record line ends in `path_kind=accepted` and counts
+`dev_verify_declared_test_base_leftover_accepted_plays`. Every refusal keeps
+the status and return code the play has with the extension off. The fresh
+clean-base plays run in the same clean-base container as every earlier
+tier's, which the gate attests only in part (image, HEAD and a clean `/app`
+worktree), an assumption the extension inherits from the rule. A
+malformed mark ends the probes unavailable. Its remaining limit: a file
+judged in one tier whose play is valid in a later tier enters that tier's
+reference unmarked, so if a still later tier's play of it leaves the
+leftovers again, it fails there as before. A clean-base checkout that a play
 left unrestored ends the probes unavailable as before. Go keeps the rule
 above; a declared non-Go file is judged on its own valid play only against
 the counts of the clean base's invalid plays, because the probe already
