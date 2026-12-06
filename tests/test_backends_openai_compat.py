@@ -456,7 +456,9 @@ def test_route_without_omissions_sends_todays_request_byte_for_byte(monkeypatch)
             {"role": "user", "content": "u"},
         ],
         "max_tokens": 16384,
-        "timeout": 2700.0,
+        # The single-shot request's own bound at 16,384 output tokens,
+        # shorter than the 2,700 s wall.
+        "timeout": 540.0,
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -3711,8 +3713,13 @@ def _first_request_timeout(backend, monkeypatch, *, policy=None, chat=False):
     return timeouts[0]
 
 
+# An output limit whose single-shot request bound (2,940 s) is above every
+# wall below, so a single-shot request is handed what is left of the wall.
+_LIMIT_BOUNDED_BY_THE_WALL = 250_000
+
+
 def test_default_call_wall_is_forty_five_minutes(monkeypatch):
-    backend = OpenAIBackend(model="x")
+    backend = OpenAIBackend(model="x", max_tokens=_LIMIT_BOUNDED_BY_THE_WALL)
 
     assert _first_request_timeout(backend, monkeypatch) == pytest.approx(2700.0)
 
@@ -3723,6 +3730,7 @@ def test_timeout_seconds_option_replaces_the_default_call_wall(
 ):
     backend = OpenAIBackend(
         model="x", capability="read_only", timeout_seconds=1200,
+        max_tokens=_LIMIT_BOUNDED_BY_THE_WALL,
     )
 
     assert _first_request_timeout(

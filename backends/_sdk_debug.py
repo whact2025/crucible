@@ -57,6 +57,15 @@ Payload shape:
 OpenAI-compatible backend): the provider's finish reason of each served reply
 of the call, in request order, ``null`` where a reply reported none.
 
+``result.stop_exception`` is present only when the OpenAI-compatible backend
+ended a call at its deadline or on a stop while a request raised: the caught
+exception's class, its cause's class, the request phase (``connect``,
+``write``, ``read``, ``pool`` or ``unknown``, from the HTTP client's typed
+timeout classes only), whether a response had arrived (``null`` when
+unknown) and which time limit ended the call (``limit``: ``call_wall``,
+``request_bound`` for the bound of one single-shot request, or ``null`` when
+a stop ended it). It is diagnostic only, like the rest of this payload.
+
 Redaction always happens before truncation or hashing. ``text_captures`` gives
 exact redacted character counts and a SHA-256 for every bounded text field.
 When a result exists, its complete redacted diagnostic projection is stored in
@@ -94,7 +103,7 @@ import secrets
 import stat
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -730,6 +739,7 @@ class SdkDebugSink:
         re_raised: bool = False,
         attempt: int = 0,
         finish_reasons: Sequence[str | None] | None = None,
+        stop_exception: Mapping[str, Any] | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
 
@@ -738,6 +748,9 @@ class SdkDebugSink:
         carries the formatted exception chain. A backend that passes
         ``finish_reasons`` (the provider's finish reason of each served
         reply, in order) has them recorded as ``result.finish_reasons``.
+        A backend that passes ``stop_exception`` (what it knows of the
+        exception caught when a deadline or stop ended the call) has it
+        recorded as ``result.stop_exception``.
         """
         if self.log_dir is None:
             return None
@@ -757,6 +770,7 @@ class SdkDebugSink:
                             seq=-1,
                             backend=self.backend_name,
                             finish_reasons=finish_reasons,
+                            stop_exception=stop_exception,
                         )
                     )
                 )
@@ -823,6 +837,7 @@ def _build_payload(
     seq: int,
     backend: str,
     finish_reasons: Sequence[str | None] | None = None,
+    stop_exception: Mapping[str, Any] | None = None,
 ) -> dict:
     inv_payload: dict | None = None
     if invocation is not None:
@@ -869,6 +884,8 @@ def _build_payload(
         }
         if finish_reasons is not None:
             result_payload["finish_reasons"] = list(finish_reasons)
+        if stop_exception is not None:
+            result_payload["stop_exception"] = dict(stop_exception)
 
     return {
         "schema_version": _SCHEMA_VERSION,
