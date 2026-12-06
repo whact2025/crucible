@@ -171,6 +171,44 @@ class _MaxTurnsThenWriteBackend:
         )
 
 
+class _EmptyThenPartialRetryOnCapBackend:
+    """An empty first call, then an edit-now retry that writes and hits its cap."""
+
+    name = "stub-empty-then-retry-on-cap"
+    model = "stub-model"
+
+    def __init__(self):
+        self.repo = None
+        self.invocations = []
+
+    def attach_toolset(self, toolset, *, context_budget=None) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def invoke(self, invocation):
+        self.invocations.append(invocation)
+        assert self.repo is not None
+        if len(self.invocations) > 1:
+            self.repo.joinpath("target.py").write_text(
+                "value = partial_retry\n",
+                encoding="utf-8",
+            )
+            self.repo.joinpath("failed_only.py").write_text(
+                "PARTIAL_RETRY = True\n",
+                encoding="utf-8",
+            )
+        return InvocationResult(
+            final_message="still working",
+            transcript=(),
+            usage=Usage(input_tokens=5, output_tokens=2, cost_usd=0.0),
+            stop_reason="max_turns",
+            completeness=_COMPLETE_EXECUTION,
+            execution_trace=_COMPLETE_TRACE,
+        )
+
+
 class _AlwaysEmptyBackend:
     name = "stub-always-empty"
     model = "stub-model"
@@ -1457,6 +1495,8 @@ def test_declared_create_probe_rejects_directory_but_accepts_symlinks(
 
 
 def test_max_turn_empty_attempt_gets_one_focused_retry(tmp_path, monkeypatch):
+    from crucible.workflows import tier as tier_workflow
+
     backend = _MaxTurnsThenWriteBackend(tmp_path)
 
     rc, summary, repo = _run(
@@ -1467,11 +1507,85 @@ def test_max_turn_empty_attempt_gets_one_focused_retry(tmp_path, monkeypatch):
     assert (repo / "target.py").read_text(encoding="utf-8") == "value = 2\n"
     assert len(backend.invocations) == 2
     assert backend.invocations[0].max_turns == 24
-    assert backend.invocations[1].max_turns == 8
+    assert backend.invocations[1].max_turns == (
+        tier_workflow._EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS
+    )
     assert "EMPTY-DIFF RECOVERY" in backend.invocations[1].user
     assert summary["phase_1_slices"][0]["classification"] == "success"
     assert summary["costs"]["total_input_tokens"] == 18
     assert summary["costs"]["total_output_tokens"] == 5
+
+
+@pytest.mark.parametrize(
+    ("run_max_turns", "expected_retry_max_turns"),
+    [(90, 24), (12, 12)],
+)
+def test_edit_now_retry_ending_on_its_cap_stays_nonauthorizing(
+    tmp_path,
+    monkeypatch,
+    run_max_turns,
+    expected_retry_max_turns,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    # The edit-now retry gets the incomplete-terminal recovery's turn limit,
+    # never more than the run's own limit. Ending on that limit is still a
+    # non-authorizing terminal: rolled back, no gate play, no breach seed.
+    backend = _EmptyThenPartialRetryOnCapBackend()
+    gate_calls = []
+    breach_called = []
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "build_and_verify",
+        lambda *args, **kwargs: gate_calls.append(kwargs.get("slice_id")),
+    )
+    monkeypatch.setattr(
+        tier_workflow.breach_workflow,
+        "validate_breach_observation_runner",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        tier_workflow.breach_workflow,
+        "main",
+        lambda argv: breach_called.append(argv) or 0,
+    )
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        inherited_dirty=True,
+        files_in_scope=("target.py", "failed_only.py"),
+        extra_parameters={"swebench_metadata": {}},
+        breach_policy=BreachPolicy(enabled=True),
+        skip_build_verify=False,
+        max_turns=run_max_turns,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert backend.invocations[0].max_turns == run_max_turns
+    assert "EMPTY-DIFF RECOVERY" in backend.invocations[1].user
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert (
+        phase["classification"]
+        in tier_workflow._NONAUTHORIZING_TERMINAL_MUTATION_CLASSES
+    )
+    assert summary["status"] == "slice_failed"
+    assert summary["rollback_applied"] is True
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = inherited\n"
+    )
+    assert not repo.joinpath("failed_only.py").exists()
+    assert gate_calls == []
+    assert breach_called == []
+    assert "empty_seed_deferred_to_breach" not in summary
+    assert backend.invocations[1].max_turns == expected_retry_max_turns
+    assert (
+        tier_workflow._EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS
+        == tier_workflow._INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS
+    )
 
 
 def test_smoke_pass_through_settles_unused_gate_epoch_after_recovery(
