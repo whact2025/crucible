@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -32,6 +33,11 @@ from assay.types.dag import ImplementationDirective, Slice, Tier, TierDAG
 
 from crucible.workflows import breach as breach_mod
 
+
+# An existing directory holding only plain files: the checkout the ownership
+# view normalises declared paths against.  The classifier reads the declared
+# paths; the checkout only roots them and their escape checks.
+_CHECKOUT = str(Path(__file__).resolve().parent / "fixtures")
 
 # Made-up root clauses.  The raw intent breaks lines inside the clauses, as a
 # hand-written issue does; the library normalises whitespace before matching.
@@ -140,6 +146,7 @@ def _owned(spec: Spec, tier_id: str = "t0") -> breach_mod.BreachAuthority:
     return breach_mod._apply_requirement_completion_ownership(
         _authority(spec, tier_id),
         spec,
+        cwd=_CHECKOUT,
     )
 
 
@@ -533,7 +540,9 @@ def test_fragment_moves_only_the_view_fingerprint(monkeypatch):
     plan_before = hash_record(spec.tier_dag)
     spec_before = hash_record(spec)
     authority = _authority(spec, "t0")
-    owned = breach_mod._apply_requirement_completion_ownership(authority, spec)
+    owned = breach_mod._apply_requirement_completion_ownership(
+        authority, spec, cwd=_CHECKOUT,
+    )
 
     # Plan, spec, signed packet and directives are untouched.
     assert hash_record(spec.tier_dag) == plan_before
@@ -547,7 +556,9 @@ def test_fragment_moves_only_the_view_fingerprint(monkeypatch):
     with_rule = _model_facing(owned)
     _without_fragment_rule(monkeypatch)
     without_rule = _model_facing(
-        breach_mod._apply_requirement_completion_ownership(authority, spec),
+        breach_mod._apply_requirement_completion_ownership(
+            authority, spec, cwd=_CHECKOUT,
+        ),
     )
     assert with_rule[0] != without_rule[0]
     assert with_rule[1] != without_rule[1]
@@ -941,6 +952,7 @@ def test_a_cut_test_author_reply_goes_on_inside_the_fragment_view(
             json.loads(encoded), encoded=encoded, digest=digest,
         ),
         corpus.latest_spec(),
+        cwd=_CHECKOUT,
     )
     assert _deferred(owned) == {("source-fix", _FRAGMENT)}
 
