@@ -1,0 +1,1100 @@
+{
+ "lane_ava-tap": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && npx ava --tap"
+   ],
+   [
+    "baseline",
+    "cd /app && npx ava --tap"
+   ],
+   [
+    "candidate",
+    "candidate=/app/test/widget.test.js; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/test/widget.test.js; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && npx --no-install ava --tap test/widget.test.js"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "javascript",
+    "outcomes": [],
+    "parser_kind": "ava-tap",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "test/widget.test.js"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "ab2f18e8e450134dd397194e7c7f51355be3fc337be0f3161656343b8c99ba8b",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "TAP version 13\nok 1 - case 1\nok 2 - case 2\nok 3 - case 3\nok 4 - case 4\nok 5 - case 5\n\n1..5\n# tests 5\n# pass 5\n# fail 0\n\n[crucible dev-verify outcome]\nparser=ava-tap\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=14a0712413571aa5\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=test/widget.test.js status=structurally_invalid parser=ava-tap tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=test/widget.test.js output_tail:\nTAP version 13\nok 1 - case 1\nok 2 - case 2\nok 3 - case 3\n\n1..3\n# tests 3\n# pass 3\n# fail 0\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_errored": 0.0,
+    "tests_expected_failed": 0.0,
+    "tests_failed": 0.0,
+    "tests_passed": 5.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_jest": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && npx jest"
+   ],
+   [
+    "baseline",
+    "cd /app && npx jest"
+   ],
+   [
+    "candidate",
+    "candidate=/app/src/widget.test.js; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/src/widget.test.js; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && npx --no-install jest --runInBand --runTestsByPath src/widget.test.js"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "javascript",
+    "outcomes": [],
+    "parser_kind": "jest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "src/widget.test.js"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "6df1cf3527dda64ba4d64e87ba3ec2e12589643c5d3a433eb9a1fd11afc3a8ae",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "Tests:       5 passed, 5 total\n\n[crucible dev-verify outcome]\nparser=jest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=1a70dd4bd0783e44\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=src/widget.test.js status=structurally_invalid parser=jest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=src/widget.test.js output_tail:\nTests:       3 passed, 3 total\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 5.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_lib0": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && npm run build --if-present && npm test --silent"
+   ],
+   [
+    "baseline",
+    "cd /app && npm run build --if-present && npm test --silent"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/y-widget.tests.js; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/y-widget.tests.js; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "baseline",
+    "candidate=/app/tests/y-widget.tests.js; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "baseline",
+    "cat /app/package.json"
+   ],
+   [
+    "baseline",
+    "candidate=/app/tests/y-widget.tests.js; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "baseline",
+    "cd /app && node --input-type=module --eval 'import { readFileSync } from \"node:fs\"; import { pathToFileURL } from \"node:url\"; import { runTests } from \"lib0/testing\"; const file = process.argv[1]; let pkg = {}; try { pkg = JSON.parse(readFileSync(\"package.json\", \"utf8\")); } catch { pkg = {}; } const entry = pkg.exports; if (typeof pkg.name === \"string\" && (typeof entry === \"string\" || (entry !== null && typeof entry === \"object\" && !Array.isArray(entry) && (\".\" in entry || Object.keys(entry).some(key => !key.startsWith(\".\")))))) await import(pkg.name); const tests = await import(pathToFileURL(file).href); if (!Object.keys(tests).some(name => name.startsWith(\"test\") || name.startsWith(\"benchmark\"))) { console.error(file + \" exports no test* or benchmark* name\"); process.exit(75); } process.exit(0)' tests/y-widget.tests.js"
+   ],
+   [
+    "candidate",
+    "cd /app && node --input-type=module --eval 'import { readFileSync } from \"node:fs\"; import { pathToFileURL } from \"node:url\"; import { runTests } from \"lib0/testing\"; const file = process.argv[1]; let pkg = {}; try { pkg = JSON.parse(readFileSync(\"package.json\", \"utf8\")); } catch { pkg = {}; } const entry = pkg.exports; if (typeof pkg.name === \"string\" && (typeof entry === \"string\" || (entry !== null && typeof entry === \"object\" && !Array.isArray(entry) && (\".\" in entry || Object.keys(entry).some(key => !key.startsWith(\".\")))))) await import(pkg.name); const tests = await import(pathToFileURL(file).href); if (!Object.keys(tests).some(name => name.startsWith(\"test\") || name.startsWith(\"benchmark\"))) { console.error(file + \" exports no test* or benchmark* name\"); process.exit(75); } process.exit((await runTests({ [file]: tests })) ? 0 : 1)' tests/y-widget.tests.js"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "javascript",
+    "outcomes": [],
+    "parser_kind": "lib0",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "tests/y-widget.tests.js"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "2bb74ff7f5a2300e679ff8e6b21f9b655eb7c31f31dc237e6970674c62197181",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "[1/5] tests/y-widget.tests.js: case1\nSuccess: case1 in 1.2ms\nrepeat: npm run test -- --filter \"\\[1/\" \n[2/5] tests/y-widget.tests.js: case2\nSuccess: case2 in 1.2ms\nrepeat: npm run test -- --filter \"\\[2/\" \n[3/5] tests/y-widget.tests.js: case3\nSuccess: case3 in 1.2ms\nrepeat: npm run test -- --filter \"\\[3/\" \n[4/5] tests/y-widget.tests.js: case4\nSuccess: case4 in 1.2ms\nrepeat: npm run test -- --filter \"\\[4/\" \n[5/5] tests/y-widget.tests.js: case5\nSuccess: case5 in 1.2ms\nrepeat: npm run test -- --filter \"\\[5/\" \n\nAll tests successful! in 9ms\n\n[crucible dev-verify outcome]\nparser=lib0\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=603194e325ad5370\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/y-widget.tests.js status=structurally_invalid parser=lib0 tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=tests/y-widget.tests.js output_tail:\n[1/3] tests/y-widget.tests.js: case1\nSuccess: case1 in 1.2ms\nrepeat: npm run test -- --filter \"\\[1/\" \n[2/3] tests/y-widget.tests.js: case2\nSuccess: case2 in 1.2ms\nrepeat: npm run test -- --filter \"\\[2/\" \n[3/3] tests/y-widget.tests.js: case3\nSuccess: case3 in 1.2ms\nrepeat: npm run test -- --filter \"\\[3/\" \n\nAll tests successful! in 9ms\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_failed": 0.0,
+    "tests_passed": 5.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_mocha": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && npx mocha tests/core_tests.js"
+   ],
+   [
+    "baseline",
+    "cd /app && npx mocha tests/core_tests.js"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/runner_tests.js; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/runner_tests.js; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && npx --no-install mocha tests/runner_tests.js --reporter spec"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "javascript",
+    "outcomes": [],
+    "parser_kind": "mocha",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "tests/runner_tests.js"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "1f446588675a0a68beffb2f55dc4bba5ef3db2621e527def66a241fe339459d9",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "  5 passing (1s)\n\n[crucible dev-verify outcome]\nparser=mocha\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=0b07b87e1f3d229e\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/runner_tests.js status=structurally_invalid parser=mocha tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=tests/runner_tests.js output_tail:\n  3 passing (1s)\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_failed": 0.0,
+    "tests_passed": 5.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_node-tap": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && node --test --test-reporter=tap"
+   ],
+   [
+    "baseline",
+    "cd /app && node --test --test-reporter=tap"
+   ],
+   [
+    "candidate",
+    "candidate=/app/test/widget.test.js; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/test/widget.test.js; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && node --test --test-reporter=tap test/widget.test.js"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "javascript",
+    "outcomes": [],
+    "parser_kind": "node-tap",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "test/widget.test.js"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "ab2f18e8e450134dd397194e7c7f51355be3fc337be0f3161656343b8c99ba8b",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "TAP version 13\n# Subtest: case 1\nok 1 - case 1\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n# Subtest: case 2\nok 2 - case 2\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n# Subtest: case 3\nok 3 - case 3\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n# Subtest: case 4\nok 4 - case 4\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n# Subtest: case 5\nok 5 - case 5\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n1..5\n# tests 5\n# suites 0\n# pass 5\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5.0\n\n[crucible dev-verify outcome]\nparser=node-tap\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=9d0840132b46ceec\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=test/widget.test.js status=structurally_invalid parser=node-tap tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=test/widget.test.js output_tail:\nTAP version 13\n# Subtest: case 1\nok 1 - case 1\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n# Subtest: case 2\nok 2 - case 2\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n# Subtest: case 3\nok 3 - case 3\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  ...\n1..3\n# tests 3\n# suites 0\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5.0\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_errored": 0.0,
+    "tests_expected_failed": 0.0,
+    "tests_failed": 0.0,
+    "tests_passed": 5.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_pytest": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "baseline",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/test_declared.py; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && pytest tests/test_declared.py --maxfail=16 --tb=short -q -rfE"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "python",
+    "outcomes": [],
+    "parser_kind": "pytest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "tests/test_declared.py"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "5 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=structurally_invalid parser=pytest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=tests/test_declared.py output_tail:\n3 passed in 0.10s",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 5.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_rust-libtest": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && cargo build --quiet && cargo test --no-fail-fast"
+   ],
+   [
+    "baseline",
+    "cd /app && cargo build --quiet && cargo test --no-fail-fast"
+   ],
+   [
+    "candidate",
+    "candidate=/app/crates/engine/tests/contract.rs; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/crates/engine/tests/contract.rs; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/Cargo.toml\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; exit 1"
+   ],
+   [
+    "candidate",
+    "cd /app/crates/engine && cargo test --test contract -- --test-threads=1"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "rust",
+    "outcomes": [],
+    "parser_kind": "rust-libtest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "crates/engine/tests/contract.rs"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "8f4351df81446db7e7e1ec65faf849d296bca1575d091e9ea78e65a273d89049",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "running 5 tests\ntest case0 ... ok\ntest case1 ... ok\ntest case2 ... ok\ntest case3 ... ok\ntest case4 ... ok\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured\n\n[crucible dev-verify outcome]\nparser=rust-libtest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=587ec7e172a93046\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=crates/engine/tests/contract.rs status=structurally_invalid parser=rust-libtest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=crates/engine/tests/contract.rs output_tail:\nrunning 3 tests\ntest case0 ... ok\ntest case1 ... ok\ntest case2 ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_failed": 0.0,
+    "tests_passed": 5.0,
+    "tests_skipped": 0.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_typescript-jest": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && npx jest"
+   ],
+   [
+    "baseline",
+    "cd /app && npx jest"
+   ],
+   [
+    "candidate",
+    "candidate=/app/src/widget.test.ts; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/src/widget.test.ts; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && npx --no-install jest --runInBand --runTestsByPath src/widget.test.ts"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "typescript",
+    "outcomes": [],
+    "parser_kind": "jest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "src/widget.test.ts"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "c8fb2fc7a1060c8e021ce700e4d5554c0160e1fdb12c20e7e23b26e706e9904d",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "Tests:       5 passed, 5 total\n\n[crucible dev-verify outcome]\nparser=jest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=b7f63cfcd7436059\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=src/widget.test.ts status=structurally_invalid parser=jest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=src/widget.test.ts output_tail:\nTests:       3 passed, 3 total\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 5.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "lane_vitest": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && npx vitest run"
+   ],
+   [
+    "baseline",
+    "cd /app && npx vitest run"
+   ],
+   [
+    "candidate",
+    "candidate=/app/src/widget.spec.js; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "candidate=/app/src/widget.spec.js; directory=${candidate%/*}; while [ \"$directory\" != \"/\" ]; do if [ -f \"$directory/package.json\" ]; then printf \"%s\\n\" \"$directory\"; exit 0; fi; [ \"$directory\" = \"/app\" ] && break; directory=${directory%/*}; done; printf \"/app\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && npx --no-install vitest run src/widget.spec.js"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "javascript",
+    "outcomes": [],
+    "parser_kind": "vitest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "src/widget.spec.js"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "415efbd3f25827da466db224ce9eb7bd4c21dd6150cfdcc4fe1a0ebe92d0a1f3",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": " Tests  5 passed (5)\n\n[crucible dev-verify outcome]\nparser=vitest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=00dc6dac47b6be77\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=src/widget.spec.js status=structurally_invalid parser=vitest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=src/widget.spec.js output_tail:\n Tests  3 passed (3)\n",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 5.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 5.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "pytest_accepted_predecessor": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "baseline",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/test_declared.py; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && pytest tests/test_declared.py --maxfail=16 --tb=short -q -rfE"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "python",
+    "outcomes": [],
+    "parser_kind": "pytest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "tests/test_declared.py"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=structurally_invalid parser=pytest tests_run=3 baseline=accepted_predecessor comparison=incomparable reason=candidate or baseline outcome was structurally invalid\npath=tests/test_declared.py output_tail:\n3 passed in 0.10s",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 1.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 1.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 1.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "pytest_base_absent": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "baseline",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/test_declared.py; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && pytest tests/test_declared.py --maxfail=16 --tb=short -q -rfE"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "python",
+    "outcomes": [],
+    "parser_kind": "pytest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "tests/test_declared.py"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=structurally_invalid parser=pytest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=tests/test_declared.py output_tail:\n3 passed in 0.10s",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 1.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 1.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "pytest_base_valid": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "baseline",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/test_declared.py; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && pytest tests/test_declared.py --maxfail=16 --tb=short -q -rfE"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "python",
+    "outcomes": [],
+    "parser_kind": "pytest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "tests/test_declared.py"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=structurally_invalid parser=pytest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=tests/test_declared.py output_tail:\n3 passed in 0.10s",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 1.0,
+    "dev_verify_declared_test_files_failed": 1.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 1.0,
+    "dev_verify_declared_test_files_structural_failures": 1.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 1.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 1.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ },
+ "pytest_two_files": {
+  "calls": [
+   [
+    "candidate",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "baseline",
+    "cd /app && pytest --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/test_declared.py; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && pytest tests/test_declared.py --maxfail=16 --tb=short -q -rfE"
+   ],
+   [
+    "candidate",
+    "candidate=/app/tests/test_other.py; if [ ! -e \"$candidate\" ] && [ ! -L \"$candidate\" ]; then printf \"absent\\n\"; exit 0; fi; [ -f \"$candidate\" ] && [ ! -L \"$candidate\" ] || exit 41; resolved=$(readlink -f \"$candidate\") || exit 42; case \"$resolved\" in /app/*) ;; *) exit 43 ;; esac; [ \"$resolved\" = \"$candidate\" ] || exit 44; printf \"safe\\n\""
+   ],
+   [
+    "candidate",
+    "cd /app && pytest tests/test_other.py --maxfail=16 --tb=short -q -rfE"
+   ]
+  ],
+  "payload": {
+   "declared_verification_reference": {
+    "language": "python",
+    "outcomes": [],
+    "parser_kind": "pytest",
+    "predecessor_surface": {
+     "schema_version": "crucible.declared-verification-surface.v1",
+     "slices": [
+      {
+       "creates_paths": [
+        "tests/test_declared.py",
+        "tests/test_other.py"
+       ],
+       "files_in_scope": [],
+       "slice_id": "declared-tests"
+      }
+     ]
+    },
+    "predecessor_surface_sha256": "351d41e91272da40488861dbb191a7a34abb48f208cf81689523c50f09ff2b2e",
+    "schema_version": "crucible.accepted-declared-verification-reference.v1"
+   },
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=structurally_invalid parser=pytest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=tests/test_declared.py output_tail:\n3 passed in 0.10s\npath=tests/test_other.py status=structurally_invalid parser=pytest tests_run=3 baseline=unavailable comparison=none reason=test output was vacuous or inconsistent with process status; process_returncode=125\npath=tests/test_other.py output_tail:\n3 passed in 0.10s",
+   "values": {
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_cache_hit": 0.0,
+    "dev_verify_baseline_passed": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_candidate_process_returncode": 0.0,
+    "dev_verify_candidate_returncode": 0.0,
+    "dev_verify_declared_test_accepted_files_compared": 0.0,
+    "dev_verify_declared_test_baseline_cache_hits": 0.0,
+    "dev_verify_declared_test_baseline_files_absent": 0.0,
+    "dev_verify_declared_test_baseline_files_compared": 0.0,
+    "dev_verify_declared_test_files_executed": 2.0,
+    "dev_verify_declared_test_files_failed": 2.0,
+    "dev_verify_declared_test_files_passed": 0.0,
+    "dev_verify_declared_test_files_required": 2.0,
+    "dev_verify_declared_test_files_structural_failures": 2.0,
+    "dev_verify_declared_test_preexisting_failures": 0.0,
+    "dev_verify_dependency_signature": 0.0,
+    "dev_verify_dependency_unavailable": 0.0,
+    "dev_verify_executable_unavailable": 0.0,
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_infrastructure_unavailable": 0.0,
+    "dev_verify_new_failures": 0.0,
+    "dev_verify_parser_signature": 0.0,
+    "dev_verify_parser_unavailable": 0.0,
+    "dev_verify_preexisting_failures": 0.0,
+    "dev_verify_structurally_valid": 1.0,
+    "dev_verify_supervisor_signature": 0.0,
+    "dev_verify_supervisor_unavailable": 0.0,
+    "dev_verify_tests_run": 1.0,
+    "dev_verify_worsened_failures": 0.0,
+    "returncode": 2.0,
+    "tests_passed": 1.0
+   },
+   "wall_seconds": 0.0
+  },
+  "rc": 2
+ }
+}

@@ -23,6 +23,8 @@ with an unaccounted writer would not be a safe recovery.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -34,6 +36,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -46,6 +49,8 @@ _TMPFS_SIZE_RE = re.compile(r"size=([1-9][0-9]*)([kmgt]?)")
 _TRUSTED_DIRECTORY = "/tmp/.crucible-exec-supervisor"
 _TRUSTED_BINARY = f"{_TRUSTED_DIRECTORY}/supervisor"
 _COMPLETION_PREFIX = f"{_TRUSTED_DIRECTORY}/completion-"
+_CENSUS_PREFIX = f"{_TRUSTED_DIRECTORY}/census-"
+_CENSUS_MAX_BYTES = 512
 _POISON_DIRECTORY_NAME = "poisoned-containers"
 _SUPERVISOR_FAILURE_RC = 126
 _SUPERVISOR_SIGNAL_RC = 120
@@ -244,6 +249,76 @@ static bool write_completion_attestation(const char *nonce, int outcome) {
     return ok;
 }
 
+/*
+ * The plain census (census mode only): the foreground's status as this
+ * supervisor reaped it in its foreground loop ("late" otherwise), the number
+ * of other children it reaped, and whether its census after the foreground
+ * found any descendant.  Pure: it formats, it never touches a process.
+ */
+static int format_census(
+    char *record,
+    size_t capacity,
+    const char *nonce,
+    int outcome,
+    bool foreground_in_loop,
+    int foreground_status,
+    unsigned long reaped_leftovers,
+    bool found_live
+) {
+    char foreground[32];
+    if (foreground_in_loop && WIFEXITED(foreground_status)) {
+        snprintf(foreground, sizeof(foreground), "exit:%d",
+            WEXITSTATUS(foreground_status));
+    } else if (foreground_in_loop && WIFSIGNALED(foreground_status)) {
+        snprintf(foreground, sizeof(foreground), "signal:%d",
+            WTERMSIG(foreground_status));
+    } else {
+        snprintf(foreground, sizeof(foreground), "late");
+    }
+    return snprintf(
+        record, capacity,
+        "crucible-census v1\nnonce %s\noutcome %d\nforeground %s\n"
+        "leftovers %lu\nlive %d\nend\n",
+        nonce, outcome, foreground, reaped_leftovers, found_live ? 1 : 0
+    );
+}
+
+/* Census mode only.  A failure leaves the census missing, which the host
+ * reads as a refusal; it never changes the outcome. */
+static void write_census(const char *nonce, const char *record, int length) {
+    char path[256];
+    int path_length = snprintf(
+        path, sizeof(path),
+        "/tmp/.crucible-exec-supervisor/census-%s", nonce
+    );
+    if (path_length < 0 || (size_t)path_length >= sizeof(path) || length <= 0) {
+        return;
+    }
+    int descriptor = open(
+        path,
+        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+        0400
+    );
+    if (descriptor < 0) {
+        return;
+    }
+    size_t written = 0;
+    while (written < (size_t)length) {
+        ssize_t count = write(
+            descriptor, record + written, (size_t)length - written
+        );
+        if (count > 0) {
+            written += (size_t)count;
+        } else if (count < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    (void)fsync(descriptor);
+    (void)close(descriptor);
+}
+
 static int attest_outcome(const char *nonce, int outcome) {
     if (!write_completion_attestation(nonce, outcome)) {
         perror("crucible supervisor: completion attestation");
@@ -342,7 +417,8 @@ static bool reap_adopted_children(
     pid_t foreground,
     int *foreground_status,
     bool *foreground_done,
-    bool *found_descendant
+    bool *found_descendant,
+    unsigned long *reaped_leftovers
 ) {
     for (;;) {
         int status;
@@ -359,6 +435,7 @@ static bool reap_adopted_children(
                  * silently reap away that evidence.
                  */
                 *found_descendant = true;
+                ++*reaped_leftovers;
             }
             continue;
         }
@@ -378,7 +455,9 @@ static bool terminate_descendants(
     bool *foreground_done,
     int64_t term_grace_ms,
     int64_t absolute_cleanup_deadline,
-    bool *found_descendant
+    bool *found_descendant,
+    unsigned long *reaped_leftovers,
+    bool *found_live
 ) {
     struct process_entry entries[MAX_PROCESSES];
     int64_t cleanup_started = monotonic_ms();
@@ -398,7 +477,8 @@ static bool terminate_descendants(
                 foreground,
                 foreground_status,
                 foreground_done,
-                found_descendant)) {
+                found_descendant,
+                reaped_leftovers)) {
             return false;
         }
         size_t count = descendant_census(
@@ -412,10 +492,12 @@ static bool terminate_descendants(
                 foreground,
                 foreground_status,
                 foreground_done,
-                found_descendant
+                found_descendant,
+                reaped_leftovers
             );
         }
         *found_descendant = true;
+        *found_live = true;
         int64_t now = monotonic_ms();
         if (now < 0) {
             return false;
@@ -462,7 +544,15 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
         return 0;
     }
-    if (argc < 8 || strcmp(argv[6], "--") != 0 || !valid_nonce(argv[5])) {
+    /*
+     * Two shapes only: "uid gid deadline cleanup nonce -- command..." and,
+     * in census mode, "uid gid deadline cleanup nonce --census -- command...".
+     */
+    bool census = argc >= 9 && strcmp(argv[6], "--census") == 0 &&
+        strcmp(argv[7], "--") == 0;
+    int command_index = census ? 8 : 7;
+    if (argc < 8 || (!census && strcmp(argv[6], "--") != 0) ||
+        !valid_nonce(argv[5])) {
         fprintf(stderr, "crucible supervisor: invalid invocation\n");
         return EXIT_INTERNAL;
     }
@@ -531,7 +621,7 @@ int main(int argc, char **argv) {
             perror("crucible supervisor: no_new_privs");
             _exit(EXIT_INTERNAL);
         }
-        execvp(argv[7], &argv[7]);
+        execvp(argv[command_index], &argv[command_index]);
         perror("crucible supervisor: exec");
         _exit(127);
     }
@@ -557,6 +647,10 @@ int main(int argc, char **argv) {
         short_pause();
     }
 
+    /* Only a foreground reaped by the loop above has an attested status. */
+    bool foreground_in_loop = foreground_done;
+    unsigned long reaped_leftovers = 0;
+    bool found_live = false;
     bool found_descendant = !foreground_done;
     if (!terminate_descendants(
             getpid(),
@@ -565,7 +659,9 @@ int main(int argc, char **argv) {
             &foreground_done,
             cleanup_deadline - command_deadline,
             cleanup_deadline,
-            &found_descendant)) {
+            &found_descendant,
+            &reaped_leftovers,
+            &found_live)) {
         fprintf(stderr,
             "crucible supervisor: descendant containment failed\n");
         return EXIT_INTERNAL;
@@ -595,6 +691,16 @@ int main(int argc, char **argv) {
         int child_status = WEXITSTATUS(foreground_status);
         outcome = child_status <= 119 ? child_status : EXIT_CHILD_LARGE_STATUS;
     }
+    if (census) {
+        char record[256];
+        int length = format_census(
+            record, sizeof(record), argv[5], outcome, foreground_in_loop,
+            foreground_status, reaped_leftovers, found_live
+        );
+        if (length > 0 && (size_t)length < sizeof(record)) {
+            write_census(argv[5], record, length);
+        }
+    }
     return attest_outcome(argv[5], outcome);
 }
 '''
@@ -615,6 +721,167 @@ class ExecContainmentError(RuntimeError):
     ) -> None:
         super().__init__(message)
         self.returncode = returncode
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisorCensus:
+    """The supervisor's plain census of one execution that it attested.
+
+    ``foreground`` is ``"exit"`` or ``"signal"`` (with ``foreground_code``)
+    only when the supervisor reaped the command in its foreground loop, and
+    ``"late"`` otherwise.  ``leftovers`` counts the other children it reaped;
+    ``live`` says whether its census after the foreground found any
+    descendant.  Written by the root supervisor into its per-call directory,
+    never taken from the command's output.
+    """
+
+    outcome: int
+    foreground: str
+    foreground_code: int | None
+    leftovers: int
+    live: bool
+
+
+@dataclass(slots=True)
+class CensusSink:
+    """Where one census block receives the census of its one execution.
+
+    ``status``: ``not_recorded`` (nothing ran yet), ``recorded``,
+    ``not_leftover_verdict`` (the attested outcome was not 125, so nothing
+    was read), ``missing`` (no attested execution, or the census could not be
+    read), ``malformed`` or ``multiple_executions``.  Only ``recorded``
+    carries a census.
+    """
+
+    status: str = "not_recorded"
+    detail: str = ""
+    census: SupervisorCensus | None = None
+
+
+_ACTIVE_CENSUS: contextvars.ContextVar[CensusSink | None] = (
+    contextvars.ContextVar("crucible_supervisor_census", default=None)
+)
+
+
+@contextlib.contextmanager
+def supervisor_census() -> Iterator[CensusSink]:
+    """Ask the supervisor for its plain census of the one execution inside.
+
+    Off unless a caller opens this block; every other execution keeps its
+    exact invocation and result.
+    """
+
+    sink = CensusSink()
+    token = _ACTIVE_CENSUS.set(sink)
+    try:
+        yield sink
+    finally:
+        _ACTIVE_CENSUS.reset(token)
+
+
+_CENSUS_COUNT_RE = re.compile(r"0|[1-9][0-9]{0,9}")
+_CENSUS_FOREGROUND_RE = re.compile(
+    r"(?:exit:(0|[1-9][0-9]{0,2})|signal:([1-9][0-9]?)|late)"
+)
+
+
+def parse_supervisor_census(
+    text: str, *, nonce: str, outcome: int,
+) -> SupervisorCensus:
+    """Parse one census exactly; raise ``ValueError`` naming the bad field.
+
+    The census must be bound to this call's nonce and to the attested
+    outcome, carry every line in order and nothing else.
+    """
+
+    if len(text.encode("utf-8")) > _CENSUS_MAX_BYTES:
+        raise ValueError("size")
+    lines = text.split("\n")
+    if len(lines) != 8 or lines[-1] != "":
+        raise ValueError("lines")
+    header, nonce_line, outcome_line, foreground_line, left_line, live_line, end = (
+        lines[:7]
+    )
+    if header != "crucible-census v1":
+        raise ValueError("header")
+    if nonce_line != f"nonce {nonce}":
+        raise ValueError("nonce")
+    if outcome_line != f"outcome {outcome}":
+        raise ValueError("outcome")
+    foreground_word, _, foreground_value = foreground_line.partition(" ")
+    match = _CENSUS_FOREGROUND_RE.fullmatch(foreground_value)
+    if foreground_word != "foreground" or match is None:
+        raise ValueError("foreground")
+    if match.group(1) is not None:
+        foreground, code = "exit", int(match.group(1))
+        if code > 255:
+            raise ValueError("foreground")
+    elif match.group(2) is not None:
+        foreground, code = "signal", int(match.group(2))
+        if code > 64:
+            raise ValueError("foreground")
+    else:
+        foreground, code = "late", None
+    left_word, _, left_value = left_line.partition(" ")
+    if left_word != "leftovers" or not _CENSUS_COUNT_RE.fullmatch(left_value):
+        raise ValueError("leftovers")
+    if live_line not in {"live 0", "live 1"}:
+        raise ValueError("live")
+    if end != "end":
+        raise ValueError("end")
+    leftovers = int(left_value)
+    live = live_line == "live 1"
+    # The leftover verdict of a foreground the loop reaped comes from a
+    # reaped child or from a live descendant; a census showing neither
+    # cannot belong to it.
+    if outcome == _SUPERVISOR_DESCENDANT_RC and foreground != "late" and not (
+        live or leftovers
+    ):
+        raise ValueError("inconsistent")
+    return SupervisorCensus(
+        outcome=outcome,
+        foreground=foreground,
+        foreground_code=code,
+        leftovers=leftovers,
+        live=live,
+    )
+
+
+def _read_census(
+    container_id: str,
+    *,
+    nonce: str,
+    outcome: int,
+    deadline: float,
+) -> tuple[str, str, SupervisorCensus | None]:
+    """Read the census as root within ``deadline``; never raise.
+
+    Returns ``(status, detail, census)``.  A failure is a status, never a
+    poisoned container or a changed result.
+    """
+
+    if deadline - time.monotonic() <= 0.0:
+        return "missing", "no time left to read the census", None
+    try:
+        completed = _run_docker(
+            [
+                "exec", "--user", "0:0", container_id,
+                "/bin/cat", f"{_CENSUS_PREFIX}{nonce}",
+            ],
+            deadline=deadline,
+            check=False,
+        )
+    except (ExecContainmentError, OSError, subprocess.SubprocessError) as exc:
+        return "missing", f"census could not be read: {exc}"[:500], None
+    if completed.returncode != 0:
+        return "missing", f"census is missing rc={completed.returncode}", None
+    try:
+        census = parse_supervisor_census(
+            completed.stdout or "", nonce=nonce, outcome=outcome,
+        )
+    except ValueError as exc:
+        return "malformed", str(exc), None
+    return "recorded", "", census
 
 
 def _remaining(deadline: float) -> float:
@@ -1452,8 +1719,23 @@ def run_contained_docker_exec(
       completion could not be attested;
     - otherwise the supervisor's attested outcome for the command, 124 for a
       command that exceeded the execution window.
+
+    Inside a ``supervisor_census()`` block the supervisor also writes its
+    plain census, which is read only when the attested outcome is 125 and
+    only into the block's sink; the returned triple never depends on it.
     """
 
+    census_sink = _ACTIVE_CENSUS.get()
+    if census_sink is not None:
+        if census_sink.status != "not_recorded":
+            # One census per block: a later execution runs without one.
+            census_sink.status = "multiple_executions"
+            census_sink.detail = "more than one execution in one census block"
+            census_sink.census = None
+            census_sink = None
+        else:
+            census_sink.status = "missing"
+            census_sink.detail = "no attested execution"
     if not isinstance(container_id, str) or not _SOURCE_CONTAINER_RE.fullmatch(
         container_id
     ):
@@ -1562,7 +1844,9 @@ def run_contained_docker_exec(
                 str(uid), str(gid),
                 str(execution_deadline_ms),
                 str(supervisor_cleanup_deadline_ms),
-                nonce, "--",
+                nonce,
+                *(("--census",) if census_sink is not None else ()),
+                "--",
                 "/bin/bash", "-c", command,
             ],
             deadline=cleanup_deadline,
@@ -1619,6 +1903,25 @@ def run_contained_docker_exec(
             stderr = f"{result.stderr or ''}\n{diagnostic}".strip()
             return CONTAINMENT_UNUSABLE_RC, result.stdout or "", stderr
         marker_armed = False
+        if census_sink is not None:
+            if result.returncode != _SUPERVISOR_DESCENDANT_RC:
+                census_sink.status = "not_leftover_verdict"
+                census_sink.detail = f"attested outcome {result.returncode}"
+            else:
+                # At most half of what is left, so the helper cleanup keeps
+                # its own share of the shared cleanup deadline.
+                census_now = time.monotonic()
+                (
+                    census_sink.status,
+                    census_sink.detail,
+                    census_sink.census,
+                ) = _read_census(
+                    container_id,
+                    nonce=nonce,
+                    outcome=result.returncode,
+                    deadline=census_now
+                    + max(0.0, (cleanup_deadline - census_now) / 2.0),
+                )
     except ExecContainmentError as exc:
         diagnostics = str(exc)
         if command_started:
@@ -1662,8 +1965,12 @@ def run_contained_docker_exec(
 __all__ = [
     "CONTAINMENT_NOT_STARTED_RC",
     "CONTAINMENT_UNUSABLE_RC",
+    "CensusSink",
     "ContainerExecProfile",
     "DEEPSWE_EXEC_PROFILE",
     "ExecContainmentError",
+    "SupervisorCensus",
+    "parse_supervisor_census",
     "run_contained_docker_exec",
+    "supervisor_census",
 ]
