@@ -753,7 +753,9 @@ def test_a_tier_retry_the_decision_does_not_name_stays_out_of_the_opt_in(
 
     assert rc == 0
     assert backend.requests == [4, 2]
-    assert [call.max_turns for call in backend.invocations] == [90, 8]
+    assert [call.max_turns for call in backend.invocations] == [
+        90, tier_workflow._EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS,
+    ]
     assert backend.opt_in_seen == [True, False]
     assert repo.joinpath("target.py").read_text() == "value = 3\n"
 
