@@ -9,9 +9,11 @@ protocol with schemas declared inline via ``@builder.tool``.
 ``write_source`` replaces a file's full contents. ``apply_patch`` does
 a unique-match before/after replacement, returning an error if the
 ``before`` text is missing or matches multiple locations (the model
-must add surrounding context to disambiguate). ``delete_source`` removes
-only an exact, explicitly declared write-scope root; directory removal
-requires an explicit recursive acknowledgement.
+must add surrounding context to disambiguate). A replaced file keeps its
+mode; a file ``write_source`` creates gets the mode a checkout gives a
+non-executable file (``0o666`` masked by the process umask).
+``delete_source`` removes only an exact, explicitly declared write-scope
+root; directory removal requires an explicit recursive acknowledgement.
 
 ``materialize_artifact`` copies an already-built regular file from the
 active repository/worktree into the authorized write surface without
@@ -170,6 +172,25 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _created_text_file_mode() -> int | None:
+    """Return the mode a checkout gives a new non-executable file.
+
+    That is ``0o666`` masked by the process umask.  The umask is read from
+    the kernel's per-process status record, which never changes it, so no
+    other thread can observe a temporarily altered umask.  ``None`` when the
+    record is unavailable; the caller then keeps its private staging mode.
+    """
+
+    try:
+        with open("/proc/self/status", "rb") as status:
+            for line in status:
+                if line.startswith(b"Umask:"):
+                    return 0o666 & ~int(line.split()[1], 8) & 0o777
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def _publish_text_atomic(
     path: Path,
     content: str,
@@ -182,8 +203,10 @@ def _publish_text_atomic(
 
     The complete replacement is written and fsynced in an adjacent private
     file before ``os.replace`` makes it visible.  Existing-file mode bits are
-    retained.  A second whole-file digest immediately before publication
-    preserves the caller's stale-read guard across the staging interval.
+    retained.  A file created where none existed gets the mode a checkout
+    gives a non-executable file: ``0o666`` masked by the process umask.  A
+    second whole-file digest immediately before publication preserves the
+    caller's stale-read guard across the staging interval.
     """
 
     token = _validate_publication_token(publication_token)
@@ -198,6 +221,9 @@ def _publish_text_atomic(
         if not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1:
             raise ValueError(f"unsafe replacement target: {path.name}")
         existing_mode = stat.S_IMODE(observed.st_mode)
+    published_mode = (
+        existing_mode if observed is not None else _created_text_file_mode()
+    )
 
     flags = (
         os.O_WRONLY
@@ -208,8 +234,8 @@ def _publish_text_atomic(
     )
     descriptor = os.open(stage, flags, 0o600)
     try:
-        if existing_mode is not None:
-            os.fchmod(descriptor, existing_mode)
+        if published_mode is not None:
+            os.fchmod(descriptor, published_mode)
         _write_all(descriptor, content.encode("utf-8"))
         os.fsync(descriptor)
     finally:

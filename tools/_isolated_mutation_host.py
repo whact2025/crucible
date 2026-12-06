@@ -3604,6 +3604,23 @@ def _delete_source_from_spec(
             raise close_failure
 
 
+def _created_text_file_mode() -> int | None:
+    """Return ``0o666`` masked by the umask, read without changing it.
+
+    The kernel's per-process status record is read, so no other thread can
+    observe a temporarily altered umask.  ``None`` when it is unavailable.
+    """
+
+    try:
+        with open("/proc/self/status", "rb") as status:
+            for line in status:
+                if line.startswith(b"Umask:"):
+                    return 0o666 & ~int(line.split()[1], 8) & 0o777
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def _write_all(descriptor: int, payload: bytes) -> None:
     view = memoryview(payload)
     while view:
@@ -5250,11 +5267,20 @@ class _ParentPublicationTransaction:
         return payload, identity
 
     def _prepare_replacement_mode(self) -> None:
+        self._prepare_stage_mode(self.target_mode, "replacement")
+
+    def _prepare_creation_mode(self) -> None:
+        # A created file gets the mode a checkout gives a non-executable
+        # file.  Without a readable umask the private stage mode is kept.
+        desired = _created_text_file_mode()
+        if desired is not None:
+            self._prepare_stage_mode(desired, "creation")
+
+    def _prepare_stage_mode(self, desired: int | None, kind: str) -> None:
         descriptor = self.stage_descriptor
-        desired = self.target_mode
         if descriptor is None or desired is None or self.stage_sha256 is None:
             raise MutationHostLifecycleError(
-                "replacement permission authority is unavailable"
+                f"{kind} permission authority is unavailable"
             )
         chmod_error: BaseException | None = None
         try:
@@ -5264,7 +5290,7 @@ class _ParentPublicationTransaction:
         metadata = os.fstat(descriptor)
         if stat.S_IMODE(metadata.st_mode) != desired:
             raise MutationHostLifecycleError(
-                "replacement permission update outcome is uncertain"
+                f"{kind} permission update outcome is uncertain"
             ) from chmod_error
         self.stage_identity = _stat_identity(metadata)
         self._verify_stage(self.stage_sha256)
@@ -5272,11 +5298,11 @@ class _ParentPublicationTransaction:
             os.fsync(descriptor)
         except BaseException as exc:
             raise MutationHostLifecycleError(
-                "replacement permission fsync outcome is uncertain"
+                f"{kind} permission fsync outcome is uncertain"
             ) from exc
         if self._stage_descriptor_identity() != self.stage_identity:
             raise MutationHostQualificationError(
-                "replacement metadata changed during permission fsync"
+                f"{kind} metadata changed during permission fsync"
             )
         self._verify_stage(self.stage_sha256)
 
@@ -5696,6 +5722,7 @@ class _ParentPublicationTransaction:
                 raise ValueError(
                     f"destination appeared during publication: {self.leaf}"
                 )
+            self._prepare_creation_mode()
             self.publication_kind = "create"
             self.phase = "create_attempted"
             publication_error: BaseException | None = None
