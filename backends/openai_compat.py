@@ -360,6 +360,8 @@ class _ForcedFinalOutcome:
     # earlier attempt of this finalization was discarded before it arrived.
     usage_complete: bool
     retried: bool
+    # The finish reason the forced reply itself reported, if any.
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -377,10 +379,20 @@ class PlannerDraftFinalization:
     ``record_forced`` receives the text the model ended with and the forced
     reply's text (``None`` when no reply came back). The turn-limit
     finalization is recorded the same way.
+
+    When the tool loop's last reply was cut at the output limit and the
+    forced reply came back with text, finished with a reported reason other
+    than the output limit, and stayed within the call's budget,
+    ``keeps_after_cut`` (if set) receives that text and finish reason and
+    returns ``True`` to keep the text as the call's answer: the call then
+    ends normally instead of with the max-turns signal. Anything else, a
+    failing check included, keeps the max-turns signal as without it. It is
+    never consulted after a turn-limit, tool-limit or budget end.
     """
 
     accepts: Callable[[str], str | None]
     record_forced: Callable[[str, str | None], None]
+    keeps_after_cut: Callable[[str, str | None], bool] | None = None
 
 
 _PLANNER_DRAFT_FINALIZATION: ContextVar[PlannerDraftFinalization | None] = (
@@ -465,6 +477,29 @@ def _record_forced_draft(
         opt_in.record_forced(natural, forced)
     except Exception:  # noqa: BLE001 - the record is recorded only
         pass
+
+
+def _draft_keeps_after_cut(
+    opt_in: PlannerDraftFinalization, forced: _ForcedFinalOutcome,
+) -> bool:
+    """Whether an opted-in draft keeps a forced reply that followed a cut.
+
+    Only a reply with text that finished with a reported reason other than
+    the output limit is offered; a failing check keeps the max-turns signal.
+    """
+
+    keeps = opt_in.keeps_after_cut
+    if (
+        keeps is None
+        or not forced.text
+        or forced.finish_reason is None
+        or forced.finish_reason == "length"
+    ):
+        return False
+    try:
+        return keeps(forced.text, forced.finish_reason) is True
+    except Exception:  # noqa: BLE001 - the opt-in never fails the call
+        return False
 
 
 @dataclass
@@ -2917,6 +2952,19 @@ class OpenAIBackend:
                             transcript.append(Message(
                                 role="assistant", content=forced.text,
                             ))
+                        if (
+                            finish_reason == "length"
+                            and draft_opt_in is not None
+                            and (
+                                invocation.budget_usd is None
+                                or total_cost_usd <= invocation.budget_usd
+                            )
+                            and _draft_keeps_after_cut(draft_opt_in, forced)
+                        ):
+                            # An opted-in planner draft whose reply was cut
+                            # and whose forced reply finished keeps that
+                            # reply, if its check accepts it, as its answer.
+                            stop_reason = "end_turn"
                 break
 
             # Echo the assistant's tool-call turn back verbatim so the
@@ -3444,7 +3492,8 @@ class OpenAIBackend:
             "usage",
             name="complete" if usage_complete else "incomplete",
         )
-        control.finish_reasons.append(_response_finish_reason(response))
+        finish_reason = _response_finish_reason(response)
+        control.finish_reasons.append(finish_reason)
         evidence = _ForcedFinalOutcome(
             text="",
             input_tokens=fin_tok,
@@ -3454,6 +3503,7 @@ class OpenAIBackend:
             model_identity_error=model_identity_error,
             usage_complete=usage_complete,
             retried=retried,
+            finish_reason=finish_reason,
         )
         stopped = control.stopped()
         if stopped is not None:
@@ -3476,6 +3526,7 @@ class OpenAIBackend:
             model_identity_error=model_identity_error,
             usage_complete=usage_complete,
             retried=retried,
+            finish_reason=finish_reason,
         ), None
 
     def _usage(

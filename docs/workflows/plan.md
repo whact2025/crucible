@@ -56,8 +56,17 @@ fence, and a cut fence are not unwrapped, whatever the reply's finish reason
 correction, a synthesis and `--review-candidate` are decoded strictly as
 before; a fenced text is refused there. This covers every OpenAI-compatible
 competition draft, benchmark or not; other routes never consult it.
-Otherwise the forced call runs unchanged, and its
-record keeps the slice ids of the text the planner ended with and of the
+When the planner's reply was cut at its output limit, the forced call still
+runs, and the call ends with the max-turns signal as before unless the forced
+reply finished with a reported reason other than that limit, kept within the
+call's budget, and that same strict decoder accepts it as written (no fence is
+unwrapped); the draft is then that reply, and it is noted, reviewed, compared
+and corrected like any other draft. A forced reply that is cut again, fenced
+or refused by the decoder still ends with the max-turns signal; an end at the
+turn limit, a tool limit or the budget, and every other role, keep their
+ending as before. Planning still never goes on after a cut reply.
+Whenever the ended-with text is not taken, the forced call runs unchanged, and
+its record keeps the slice ids of the text the planner ended with and of the
 forced reply, the reference ids the ended-with text declared, and the slice
 ids the reply lost. The record covers every adapter attempt of the draft, a
 retried one included; a lost id that the reviewed plan still holds is not
@@ -599,8 +608,12 @@ when its adapter consulted the opt-in above (`natural_end_kept`,
 `natural_reference_ids`, `forced_slice_ids` and `lost_slice_ids`; an
 unreadable text records `null` ids and no lost ids; an unwrapped natural end
 adds `natural_end_chars_outside`, `natural_end_as_written_sha256`,
-`natural_end_body_sha256` and `natural_end_as_written_ref`), and
+`natural_end_body_sha256` and `natural_end_as_written_ref`; a forced call
+after a cut reply whose forced reply finished adds `after_output_cut`,
+`forced_finish_reason` and `kept_after_cut`), and
 `draft_notes` (id, category, location) when a decoded draft has notes.
+`kept_after_cut_count` counts the drafts kept after a cut reply and is
+present only in a run that has one.
 `natural_end_unwrap_count` counts the unwrapped drafts of the run, so per
 route; it is 0 on a route that never consults the opt-in. Like
 `forced_calls`, the unwrap keys cover every attempt of the draft: if the

@@ -4302,6 +4302,319 @@ def test_a_draft_nested_too_deep_to_read_is_forced_and_recorded_without_ids(tmp_
 
 
 # ----------------------------------------------------------------------
+# Planner draft: a finished forced reply after a cut reply
+# ----------------------------------------------------------------------
+
+
+def _cut_opt_in(records, offered, *, keeps=True):
+    def keeps_after_cut(text, finish_reason):
+        offered.append((text, finish_reason))
+        return keeps
+
+    return openai_compat.PlannerDraftFinalization(
+        accepts=lambda _text: None,
+        record_forced=lambda natural, forced: records.append((natural, forced)),
+        keeps_after_cut=keeps_after_cut,
+    )
+
+
+def _cut_then_forced(forced_finish_reason="stop"):
+    return [
+        _tool_round(),
+        _stub_response('{"answer":"na', finish_reason="length"),
+        _stub_response('{"answer":"final"}', finish_reason=forced_finish_reason),
+    ]
+
+
+def test_a_planner_draft_keeps_a_finished_forced_reply_after_a_cut():
+    script = _cut_then_forced()
+    _plain, today = _recorded_requests(copy.deepcopy(script))
+    records, offered = [], []
+    result, requests = _recorded_requests(
+        script, opt_in=_cut_opt_in(records, offered),
+    )
+
+    # The same requests are sent; only the ending changes.
+    assert requests == today
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == '{"answer":"final"}'
+    assert [message.content for message in result.transcript][-1] == (
+        '{"answer":"final"}'
+    )
+    assert records == [('{"answer":"na', '{"answer":"final"}')]
+    assert offered == [('{"answer":"final"}', "stop")]
+    assert not any(
+        event.kind == "limit" and event.name == "max_turns"
+        for event in result.execution_trace.events
+    )
+
+
+@pytest.mark.parametrize("forced_finish_reason", ["length", None])
+def test_a_forced_reply_that_did_not_finish_after_a_cut_still_fails(
+    forced_finish_reason,
+):
+    records, offered = [], []
+    result, _requests = _recorded_requests(
+        _cut_then_forced(forced_finish_reason),
+        opt_in=_cut_opt_in(records, offered),
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert offered == []
+    assert records == [('{"answer":"na', '{"answer":"final"}')]
+
+
+def test_a_forced_reply_its_check_refuses_after_a_cut_still_fails():
+    records, offered = [], []
+    result, _requests = _recorded_requests(
+        _cut_then_forced(), opt_in=_cut_opt_in(records, offered, keeps=False),
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert offered == [('{"answer":"final"}', "stop")]
+
+
+@pytest.mark.parametrize("keeps", [1, "yes", None])
+def test_only_a_true_check_keeps_a_forced_reply_after_a_cut(keeps):
+    result, _requests = _recorded_requests(
+        _cut_then_forced(), opt_in=_cut_opt_in([], [], keeps=keeps),
+    )
+
+    assert isinstance(result.error, MaxTurnsExceeded)
+
+
+def test_a_failing_keep_check_after_a_cut_never_fails_the_call_otherwise():
+    def broken(*_args):
+        raise RecursionError("check failed")
+
+    result, _requests = _recorded_requests(
+        _cut_then_forced(),
+        opt_in=openai_compat.PlannerDraftFinalization(
+            accepts=lambda _text: None,
+            record_forced=lambda *_args: None,
+            keeps_after_cut=broken,
+        ),
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+
+
+def test_a_turn_limit_end_is_not_kept_even_when_its_forced_reply_finished():
+    records, offered = [], []
+    result, requests = _recorded_requests(
+        [_tool_round(finish_reason="length"), _stub_response('{"answer":"forced"}')],
+        max_turns=1,
+        opt_in=_cut_opt_in(records, offered),
+    )
+
+    assert len(requests) == 2
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert offered == []
+    assert records == [("", '{"answer":"forced"}')]
+
+
+def test_a_natural_end_that_does_not_decode_is_forced_as_today():
+    records, offered = [], []
+    script = [
+        _tool_round(),
+        _stub_response("not a plan"),
+        _stub_response('{"answer":"final"}'),
+    ]
+    _plain, today = _recorded_requests(copy.deepcopy(script))
+    result, requests = _recorded_requests(
+        script, opt_in=_cut_opt_in(records, offered),
+    )
+
+    assert requests == today
+    assert result.error is None
+    assert result.final_message == '{"answer":"final"}'
+    # No cut: the keep check is never consulted.
+    assert offered == []
+
+
+def test_a_tool_limit_end_is_not_kept():
+    from crucible.tools._dispatch_budget import ToolDispatchBudgetExceeded
+
+    class _LimitedToolSet(_StubToolSet):
+        def dispatch(self, name, args):
+            raise ToolDispatchBudgetExceeded("tool-call limit reached")
+
+    backend = OpenAIBackend(model="x", capability="read_only")
+    backend.attach_toolset(_LimitedToolSet())
+    backend._client = _stub_client(_tool_round(finish_reason="length"))
+    offered = []
+    with openai_compat.planner_draft_finalization(_cut_opt_in([], offered)):
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=5, budget_usd=None,
+            response_schema=_ANSWER_SCHEMA,
+            policy=_policy(2, timeout_seconds=600.0),
+        ))
+
+    assert result.stop_reason == "tool_budget_exhausted"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert offered == []
+
+
+@pytest.mark.parametrize("over", ["between_rounds", "forced_reply"])
+def test_a_budget_end_is_not_kept_after_a_cut(over, monkeypatch, tmp_path):
+    # A budget end needs a model with a positive price.
+    pricing = tmp_path / "priced.yaml"
+    pricing.write_text(
+        "priced:\n  input_per_mtok: 1\n  output_per_mtok: 1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    script = (
+        [_tool_round(in_tokens=10_000_000, out_tokens=10_000_000)]
+        if over == "between_rounds"
+        else [
+            _tool_round(),
+            _stub_response('{"answer":"na', finish_reason="length"),
+            _stub_response(
+                '{"answer":"final"}', in_tokens=10_000_000, out_tokens=10_000_000,
+            ),
+        ]
+    )
+    steps = iter(script)
+    backend = OpenAIBackend(model="priced", capability="read_only")
+    backend.attach_toolset(_StubToolSet())
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: next(steps)),
+        ),
+    )
+    offered = []
+    with openai_compat.planner_draft_finalization(_cut_opt_in([], offered)):
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=5, budget_usd=0.01,
+            response_schema=_ANSWER_SCHEMA,
+            policy=_policy(2, timeout_seconds=600.0),
+        ))
+
+    assert next(steps, None) is None
+    assert result.stop_reason == "budget_exhausted"
+    assert result.error is not None
+    assert result.error.kind == "budget_exhausted"
+    assert offered == []
+
+
+def test_an_identity_rejection_of_the_forced_reply_stays_ahead_of_the_keep():
+    backend = OpenAIBackend(
+        model="x", expected_served_model="x", capability="read_only",
+    )
+    backend.attach_toolset(_StubToolSet())
+    steps = iter([
+        _tool_round(),
+        _stub_response('{"answer":"na', finish_reason="length"),
+        _stub_response('{"answer":"final"}', model="substituted-model"),
+    ])
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: next(steps)),
+        ),
+    )
+    offered = []
+    with openai_compat.planner_draft_finalization(_cut_opt_in([], offered)):
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=5, budget_usd=None,
+            response_schema=_ANSWER_SCHEMA,
+            policy=_policy(2, timeout_seconds=600.0),
+        ))
+
+    assert result.stop_reason == "model_mismatch"
+    assert result.final_message == ""
+    assert offered == []
+
+
+def test_a_judging_role_without_the_opt_in_still_fails_after_a_cut():
+    script = _cut_then_forced()
+    result, requests = _recorded_requests(script)
+
+    assert len(requests) == 3
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert result.final_message == '{"answer":"final"}'
+
+
+def test_an_implementer_after_a_cut_is_unchanged_even_inside_the_opt_in():
+    # A call without a response schema never reaches the forced finalization,
+    # so even an active draft opt-in cannot keep anything for it.
+    replies = [_lookup_reply("r1"), _cut_reply(), _patch_reply("w1")]
+    plain_backend, _plain_tools, plain_calls = _scripted_cut_backend(
+        copy.deepcopy(replies)
+    )
+    plain = _invoke_cut_script(plain_backend, opt_in=False, max_turns=8)
+    backend, _toolset, calls = _scripted_cut_backend(replies)
+    offered = []
+    with openai_compat.planner_draft_finalization(_cut_opt_in([], offered)):
+        result = _invoke_cut_script(backend, opt_in=False, max_turns=8)
+
+    assert offered == []
+    assert len(calls) == len(plain_calls)
+    assert result.stop_reason == plain.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert isinstance(plain.error, MaxTurnsExceeded)
+    assert result.final_message == plain.final_message
+
+
+@pytest.mark.parametrize("max_turns", [5, 1])
+def test_a_draft_without_a_cut_reply_is_the_same_with_or_without_the_keep(
+    tmp_path, max_turns,
+):
+    from dataclasses import replace
+
+    from crucible.workflows import _plan_competition as competition
+    from tests.test_plan_selection import _spec
+
+    script = (
+        [_tool_round(), _stub_response("not a plan"), _stub_response('{"answer":"f"}')]
+        if max_turns == 5
+        else [_tool_round(), _stub_response('{"answer":"f"}')]
+    )
+    seen = []
+    for keep in (True, False):
+        record = {}
+        opt_in = competition._draft_finalization(_spec(), tmp_path, record)
+        if not keep:
+            opt_in = replace(opt_in, keeps_after_cut=None)
+        result, requests = _recorded_requests(
+            copy.deepcopy(script), max_turns=max_turns, opt_in=opt_in,
+        )
+        seen.append((
+            requests,
+            record,
+            result.final_message,
+            result.stop_reason,
+            type(result.error),
+            [(event.kind, event.name) for event in result.execution_trace.events],
+        ))
+
+    assert seen[0] == seen[1]
+
+
+def test_the_forced_outcome_carries_its_own_finish_reason():
+    backend = OpenAIBackend(model="x", capability="read_only")
+    backend._client = _stub_client(
+        _stub_response('{"answer":"final"}', finish_reason="length")
+    )
+    control = openai_compat._InvocationControl(
+        timeout_seconds=600.0, close_event=threading.Event(),
+    )
+    forced, error = backend._force_final_answer(
+        backend._client, [], _policy(1, timeout_seconds=600.0), 0.0,
+        budget_usd=None, control=control,
+    )
+
+    assert error is None
+    assert forced.finish_reason == "length"
+
+
+# ----------------------------------------------------------------------
 # Output-limit continuation (per-call opt-in of the single-call path)
 # ----------------------------------------------------------------------
 

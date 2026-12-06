@@ -494,6 +494,12 @@ def _draft_finalization(
     lost; no other part of either text is kept, and a text that cannot be read
     records ``None``. The record covers every adapter attempt of the draft,
     including the forced call of an attempt that was retried.
+
+    A forced reply that followed a reply cut at the output limit and finished
+    with a reason other than that limit is kept as the draft's answer only
+    when the same strict decoder accepts it as written (no fence is
+    unwrapped); its forced call then also records ``after_output_cut``, the
+    reply's ``forced_finish_reason`` and whether it was ``kept_after_cut``.
     """
 
     from ._plan_selection import _decode_authored_dag
@@ -549,7 +555,27 @@ def _draft_finalization(
             }
         )
 
-    return PlannerDraftFinalization(accepts=accepts, record_forced=record_forced)
+    def keeps_after_cut(forced: str, finish_reason: str | None) -> bool:
+        # The strict decode every forced reply gets: no fence is unwrapped
+        # and the natural-end check above is never used.
+        kept = (
+            finish_reason is not None
+            and finish_reason != "length"
+            and decodes(forced)
+        )
+        if record["forced_calls"]:
+            record["forced_calls"][-1].update(
+                after_output_cut=True,
+                forced_finish_reason=finish_reason,
+                kept_after_cut=kept,
+            )
+        return kept
+
+    return PlannerDraftFinalization(
+        accepts=accepts,
+        record_forced=record_forced,
+        keeps_after_cut=keeps_after_cut,
+    )
 
 
 def _draft_note_checks(
@@ -2486,6 +2512,14 @@ def run_plan_competition(
                 )
                 if consulted:
                     row["finalization"] = record
+                if any(
+                    call.get("kept_after_cut") is True
+                    for call in record.get("forced_calls", ())
+                ):
+                    # Only a run with such a draft carries the count.
+                    report["kept_after_cut_count"] = (
+                        report.get("kept_after_cut_count", 0) + 1
+                    )
                 written = draft_as_written.get(child.child_id, {}).get("text")
                 if record.get("natural_end_unwrapped") and written is not None:
                     # raw_ref holds the unwrapped body; the text as the model
