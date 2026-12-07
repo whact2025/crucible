@@ -87,7 +87,12 @@ id/digest, abstain, or propose a full synthesis. Its evidence must ground the
 root Spec, every compared DAG, and each draft's final Critic and Judge record,
 each by a cited span wholly inside that field. It is offered JSON-path evidence
 only, never source anchors; a reply that cites an anchor is refused and retried
-within the comparison's bounded retries, never dropped. A synthesis must pass
+within the comparison's bounded retries, never dropped. A deterministic
+validator verdict with a Low finding enters the comparison packet as a
+`validator_summary` in its review entry, under the same record ref: its
+decision, coverage, finding counts by category and by severity, and every
+finding at Medium or above, whole and in order; the stored record and the
+acceptance checks keep the full verdict. A synthesis must pass
 fresh Critic, Judge, and deterministic gates. Only a draft whose latest Critic and
 latest Judge verdicts (after its correction, when it had one) are both
 rulings enters the comparison: complete coverage, and not a review
