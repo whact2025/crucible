@@ -4146,6 +4146,84 @@ def _declared_test_paths(*, cwd: str, directive) -> tuple[str, ...]:
     return tuple(conventional)
 
 
+def _nested_package_between(cwd: str, workdir: str, relative: str) -> bool:
+    """Whether a ``package.json`` sits between a listed file and ``workdir``.
+
+    Without a probe profile the exact probe runs jest in the attack file's
+    nearest package folder; a listed file under a nested package would be
+    played from another folder than the listing's.
+    """
+    folder = PurePosixPath(relative).parent.as_posix()
+    while folder not in {"", "."} and folder != workdir:
+        if (Path(cwd) / folder / "package.json").is_file():
+            return True
+        folder = PurePosixPath(folder).parent.as_posix()
+    return False
+
+
+def _attack_placement_seeds(
+    *,
+    tier,
+    cwd: str,
+    breach_language: str,
+    breach_tests,
+    breach_metadata,
+    own_executed: tuple[str, ...],
+    accepted_predecessor_reference: dict[str, object] | None,
+) -> tuple[tuple[str, ...], dict[str, object] | None]:
+    """Test files to place a JS/TS attack file beside, and their record.
+
+    Only when the tier's own slices declare no test file and its gate ran
+    none: the files an accepted earlier tier's gate ran, then the files the
+    clean preflight's listing recorded as collected. Any other case, and any
+    failure, gives ``((), None)``: today's placement, and no record.
+    """
+    try:
+        if (
+            breach_language not in ("typescript", "javascript")
+            or breach_tests is not None
+            or breach_workflow._lib0_breach(breach_language, breach_metadata)
+            or own_executed
+        ):
+            return (), None
+        for slice_ in tier.slices:
+            if slice_.directive.verify_mode == "tests" and _declared_test_paths(
+                cwd=cwd, directive=slice_.directive,
+            ):
+                return (), None
+        metadata = breach_metadata if isinstance(breach_metadata, dict) else {}
+        if (
+            accepted_predecessor_reference is None
+            and _build_verify.CLEAN_LISTED_TEST_FILES_KEY not in metadata
+        ):
+            return (), None
+        predecessor = breach_workflow.accepted_reference_executed_paths(
+            accepted_predecessor_reference
+        )
+        listed, state, truncated, workdir, profile = (
+            breach_workflow.clean_listed_test_paths(breach_metadata)
+        )
+        kept: list[str] = []
+        dropped = 0
+        for relative in listed:
+            if not profile and _nested_package_between(cwd, workdir, relative):
+                dropped += 1
+                continue
+            kept.append(relative)
+        seeds = tuple(dict.fromkeys((*predecessor, *kept)))
+        record: dict[str, object] = {
+            "schema_version": "crucible.tier-attack-file-placement.v1",
+            "seeded_from_accepted_tiers": len(predecessor),
+            "seeded_from_clean_preflight": len(kept),
+            "clean_preflight_listing": state,
+            "clean_preflight_truncated": truncated,
+            "clean_preflight_dropped_nested_package": dropped,
+        }
+        return seeds, record
+    except Exception:  # noqa: BLE001 - seeding fails closed to today's placement
+        return (), None
+
+
 def _declared_progress_test_paths(*, cwd: str, directive) -> tuple[str, ...]:
     """Return the conservative union of every declared test-like path.
 
@@ -13336,6 +13414,19 @@ def _run_tier_locked_body(
                 extra_parameters.get("deepswe_metadata")
                 if isinstance(extra_parameters, dict) else None
             )
+            attack_placement_seeds, attack_placement_record = (
+                _attack_placement_seeds(
+                    tier=tier,
+                    cwd=cwd,
+                    breach_language=breach_language,
+                    breach_tests=args.breach_tests,
+                    breach_metadata=breach_metadata,
+                    own_executed=tuple(breach_executed_test_paths),
+                    accepted_predecessor_reference=(
+                        accepted_predecessor_reference
+                    ),
+                )
+            )
             predicted_rust_targets: tuple = ()
             try:
                 # A DeepSWE Rust diff over several packages gets one
@@ -13383,6 +13474,7 @@ def _run_tier_locked_body(
                         ),
                         rust_mapped=rust_mapped,
                         executed_test_paths=breach_executed_test_paths,
+                        observed_test_paths=attack_placement_seeds,
                     )
                 if breach_language == "rust" and not predicted_rust_targets:
                     # Kept for the final binding's sealed Rust selection.
@@ -13470,6 +13562,23 @@ def _run_tier_locked_body(
                         f"{predicted_path}"
                     ) from exc
             predicted_breach_test_relative = predicted_relatives[0]
+            if attack_placement_record is not None:
+                placement_basis, beside_observed = (
+                    breach_workflow.attack_placement_basis(
+                        predicted_breach_test_relative,
+                        language=breach_language,
+                        diff_files=breach_diff_files,
+                        observed=attack_placement_seeds,
+                    )
+                )
+                attack_placement_record["test_file"] = (
+                    predicted_breach_test_relative
+                )
+                attack_placement_record["beside_observed"] = beside_observed
+                attack_placement_record["basis"] = placement_basis
+                summary["phase_3_attack_file_placement"] = (
+                    attack_placement_record
+                )
             try:
                 breach_workflow._validate_go_breach_test_file(
                     breach_language, breach_metadata,
@@ -13728,6 +13837,8 @@ def _run_tier_locked_body(
                 # The child places the attack file as predicted above.
                 for executed_path in dict.fromkeys(breach_executed_test_paths):
                     breach_argv.extend(["--executed-test-path", executed_path])
+                for observed_path in attack_placement_seeds:
+                    breach_argv.extend(["--observed-test-path", observed_path])
             # Keep nested Breach build and verification calls under the
             # same explicit timeout caps as the owning Tier.
             if args.build_timeout_s is not None:
@@ -13809,6 +13920,14 @@ def _run_tier_locked_body(
                 if extra_parameters else None
             )
             if isinstance(deepswe_metadata, dict):
+                # The clean preflight's test-file listing is placement input
+                # only; the child places from its command line.
+                if _build_verify.CLEAN_LISTED_TEST_FILES_KEY in deepswe_metadata:
+                    deepswe_metadata = {
+                        key: value
+                        for key, value in deepswe_metadata.items()
+                        if key != _build_verify.CLEAN_LISTED_TEST_FILES_KEY
+                    }
                 deepswe_metadata_path = run_dir / "deepswe_metadata.json"
                 deepswe_metadata_path.write_text(
                     json.dumps(deepswe_metadata, indent=2),
