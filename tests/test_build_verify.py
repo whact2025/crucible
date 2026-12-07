@@ -37,6 +37,7 @@ import textwrap
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -52,10 +53,17 @@ from assay import (
 from crucible.common.runners.capabilities import (
     DECLARED_VERIFICATION_CHECKPOINT_V1,
     EXACT_PYTEST_OBSERVATION_V1,
+    FLAKY_BASE_EVIDENCE_V1,
     trusted_runner_has_capability,
+)
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    FLAKY_BASE_EVIDENCE_VALUE,
+    build_request,
 )
 from crucible.workflows import _build_verify as build_verify_module
 from crucible.workflows._build_verify import (
+    RunnerResult,
     _run_runner,
     _validate_runner_path,
     build_and_verify,
@@ -5841,3 +5849,358 @@ def test_validate_runner_path_rejects_bad_inputs(bad_path: str):
 ])
 def test_validate_runner_path_accepts_good_inputs(good_path: str):
     _validate_runner_path(good_path)  # no raise
+
+
+# ----------------------------------------------------------------------
+# Base evidence mode of the dev_verify runner (inert: nothing calls it)
+# ----------------------------------------------------------------------
+
+_EVIDENCE_IDS = ("tests/test_widget.py::test_one",)
+_REPO_ROOT = Path(build_verify_module.__file__).resolve().parents[1]
+
+
+def _evidence_spec(runner: str | None = _DEEPSWE_DEV_VERIFY_RUNNER, **kwargs):
+    spec = SimpleNamespace(
+        intent="Run the widget tests.",
+        project_context=SimpleNamespace(
+            runners={} if runner is None else {"dev_verify": runner},
+            runner_parameters=kwargs.pop("runner_parameters", {}),
+        ),
+        constraints=(),
+    )
+    for key, value in kwargs.items():
+        setattr(spec, key, value)
+    return spec
+
+
+def _captured_runner(monkeypatch, result=None) -> list[dict]:
+    captured: list[dict] = []
+
+    def _runner(role, runner, payload, **kwargs):
+        captured.append({"role": role, "runner": runner, "payload": payload,
+                         **kwargs})
+        return result
+
+    monkeypatch.setattr(build_verify_module, "_run_runner", _runner)
+    return captured
+
+
+def _evidence_call(spec, **overrides):
+    kwargs = {
+        "slice_id": "s1",
+        "cwd": "/workspace",
+        "log_dir": None,
+        "timeout": 60.0,
+        "extra_parameters": {"deepswe_metadata": {"container_id": "c1"}},
+        "slice_directive": None,
+        "ids": _EVIDENCE_IDS,
+        "budgets": (10,),
+        "writer_epoch_members": None,
+    }
+    kwargs.update(overrides)
+    return build_verify_module.dev_verify_flaky_base_evidence(spec, **kwargs)
+
+
+def test_flaky_base_evidence_capability_is_granted_to_the_deepswe_runner_only():
+    assert trusted_runner_has_capability(
+        _DEEPSWE_DEV_VERIFY_RUNNER, FLAKY_BASE_EVIDENCE_V1,
+    )
+    for runner in (
+        _SWEBENCH_DEV_VERIFY_RUNNER,
+        "crucible.common.runners.lang.python",
+        "crucible.common.runners.polyglot",
+        "third_party.claims_support",
+    ):
+        assert not trusted_runner_has_capability(runner, FLAKY_BASE_EVIDENCE_V1)
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_dev_verify_refuses_a_base_evidence_request_in_its_parameters(
+    monkeypatch, trusted,
+):
+    captured = _captured_runner(monkeypatch)
+    extra = {
+        "deepswe_metadata": {"container_id": "c1"},
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(_EVIDENCE_IDS, (10,)),
+    }
+    if trusted:
+        extra = trusted_runner_overrides(extra)
+    with pytest.raises(ValueError, match=FLAKY_BASE_EVIDENCE_REQUEST_KEY):
+        build_verify_module.dev_verify(
+            _evidence_spec(), cwd="/workspace", extra_parameters=extra,
+        )
+    assert captured == []
+
+
+def test_a_normal_development_gate_sends_no_base_evidence_request(
+    monkeypatch, tmp_path: Path,
+):
+    captured = _captured_runner(monkeypatch, RunnerResult(
+        role="dev_verify",
+        runner=_DEEPSWE_DEV_VERIFY_RUNNER,
+        returncode=0,
+        values={"returncode": 0.0, "tests_passed": 3.0, "tests_failed": 0.0},
+        raw_output=b"{}",
+        stderr=b"",
+        duration_s=0.1,
+    ))
+    outcome = build_and_verify(
+        _evidence_spec(),
+        slice_id="s1",
+        cwd=str(tmp_path),
+        gate="dev_verify",
+        extra_parameters={"deepswe_metadata": {"container_id": "c1"}},
+    )
+    assert outcome.classification == "success"
+    (call,) = captured
+    assert set(call["payload"]) == {"bench_id", "parameters", "env"}
+    assert call["payload"]["bench_id"] == "dev_verify_s1"
+    assert set(call["payload"]["parameters"]) == {"deepswe_metadata"}
+    assert FLAKY_BASE_EVIDENCE_REQUEST_KEY not in json.dumps(call["payload"])
+
+
+@pytest.mark.parametrize("returncode", [0, 1, 2])
+def test_a_base_evidence_payload_is_never_a_gate_outcome(
+    monkeypatch, tmp_path: Path, returncode,
+):
+    _captured_runner(monkeypatch, RunnerResult(
+        role="dev_verify",
+        runner=_DEEPSWE_DEV_VERIFY_RUNNER,
+        returncode=returncode,
+        values={
+            "returncode": float(returncode),
+            FLAKY_BASE_EVIDENCE_VALUE: 1.0,
+        },
+        raw_output=b"{}",
+        stderr=b"",
+        duration_s=0.1,
+    ))
+    outcome = build_and_verify(
+        _evidence_spec(),
+        slice_id="s1",
+        cwd=str(tmp_path),
+        gate="dev_verify",
+        extra_parameters={"deepswe_metadata": {"container_id": "c1"}},
+    )
+    assert outcome.classification == "dev_verify_unavailable"
+    assert outcome.dev_verify is not None
+
+
+def test_base_evidence_call_refuses_a_runner_without_the_capability(
+    monkeypatch,
+):
+    captured = _captured_runner(monkeypatch)
+    for runner in (
+        _SWEBENCH_DEV_VERIFY_RUNNER, "third_party.claims_support", None,
+    ):
+        with pytest.raises(ValueError, match="flaky base evidence capability"):
+            _evidence_call(_evidence_spec(runner))
+    assert captured == []
+
+
+@pytest.mark.parametrize(
+    ("ids", "budgets"),
+    [
+        pytest.param(("a", "b", "c", "d"), (1, 1, 1, 1), id="four-ids"),
+        pytest.param(("a",), (11,), id="budget-eleven"),
+        pytest.param(("a\x00",), (1,), id="control-character"),
+    ],
+)
+def test_base_evidence_call_refuses_an_invalid_request_before_launch(
+    monkeypatch, ids, budgets,
+):
+    captured = _captured_runner(monkeypatch)
+    with pytest.raises(ValueError):
+        _evidence_call(_evidence_spec(), ids=ids, budgets=budgets)
+    assert captured == []
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        build_verify_module.DECLARED_VERIFICATION_SURFACE_KEY,
+        build_verify_module.ACCEPTED_VERIFICATION_REFERENCE_KEY,
+        build_verify_module.PLAN_BUILD_SETTINGS_KEY,
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    ],
+)
+def test_base_evidence_call_refuses_a_preset_workflow_control(
+    monkeypatch, control,
+):
+    captured = _captured_runner(monkeypatch)
+    extra = trusted_runner_overrides({
+        "deepswe_metadata": {"container_id": "c1"},
+        control: {"preset": True},
+    })
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"a base evidence call takes no workflow-owned control from its "
+            r"parameters .*it adds only its own request: \['"
+            + re.escape(control)
+        ),
+    ):
+        _evidence_call(_evidence_spec(), extra_parameters=extra)
+    assert captured == []
+
+
+def test_base_evidence_call_payload(monkeypatch, tmp_path: Path):
+    result = RunnerResult(
+        role="dev_verify",
+        runner=_DEEPSWE_DEV_VERIFY_RUNNER,
+        returncode=1,
+        values={"returncode": 1.0, FLAKY_BASE_EVIDENCE_VALUE: 1.0},
+        raw_output=b"{}",
+        stderr=b"",
+        duration_s=0.1,
+    )
+    captured = _captured_runner(monkeypatch, result)
+    spec = _evidence_spec(
+        tier_dag=TierDAG(tiers=(), build_settings=("widgets",)),
+        intent="Build the widget with the widgets tag.",
+    )
+    ids = _EVIDENCE_IDS + ("tests/test_widget.py::test_two",)
+    returned = _evidence_call(
+        spec, ids=ids, budgets=(10, 0), cwd=str(tmp_path),
+    )
+    assert returned is result
+    (call,) = captured
+    assert call["role"] == "dev_verify"
+    assert call["runner"] == _DEEPSWE_DEV_VERIFY_RUNNER
+    assert call["timeout"] == 60.0
+    payload = call["payload"]
+    assert payload["bench_id"] == "dev_verify_flaky_base_evidence_s1"
+    # No declared surface, no plan build settings, no accepted reference.
+    assert set(payload["parameters"]) == {
+        "deepswe_metadata", FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    }
+    assert payload["parameters"][FLAKY_BASE_EVIDENCE_REQUEST_KEY] == (
+        build_request(ids, (10, 0))
+    )
+
+
+def test_runner_result_log_name_is_outside_equality_and_repr():
+    base = RunnerResult(
+        role="dev_verify", runner="r", returncode=0, values={},
+        raw_output=b"", stderr=b"", duration_s=0.0,
+    )
+    named = replace(base, log_name="dev_verify_1_abcd1234.log")
+    assert named == base
+    assert repr(named) == repr(base)
+    assert base.log_name is None
+    assert named.log_name == "dev_verify_1_abcd1234.log"
+
+
+def test_run_runner_reports_the_immutable_log_it_wrote(
+    runner_pkg: str, tmp_path: Path,
+):
+    logs = tmp_path / "logs"
+    result = _run_runner(
+        "build", f"{runner_pkg}.ok", {"parameters": {}},
+        cwd=str(tmp_path), timeout=5, log_dir=logs,
+    )
+    assert result.log_name is not None
+    assert re.fullmatch(r"build_\d+_[0-9a-f]{8}\.log", result.log_name)
+    assert (logs / result.log_name).is_file()
+    unlogged = _run_runner(
+        "build", f"{runner_pkg}.ok", {"parameters": {}},
+        cwd=str(tmp_path), timeout=5, log_dir=None,
+    )
+    assert unlogged.log_name is None
+
+
+def _flaky_references(tree: ast.AST) -> list[str]:
+    found: list[str] = []
+    for node in ast.walk(tree):
+        texts: list[str] = []
+        if isinstance(node, ast.Name):
+            texts.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            texts.append(node.attr)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            texts.append(node.value)
+        elif isinstance(node, ast.ImportFrom):
+            texts.append(node.module or "")
+            texts.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.Import):
+            texts.extend(alias.name for alias in node.names)
+        found.extend(
+            text for text in texts
+            if "flaky_base_evidence" in text.lower() or "flaky_replay" in text
+        )
+    return found
+
+
+def test_no_workflow_tool_or_product_module_reaches_the_base_evidence_mode():
+    """Inert: only the protocol, the gate layer and the runner know the mode."""
+
+    allowed = {
+        _REPO_ROOT / "workflows" / "_build_verify.py",
+        _REPO_ROOT / "products" / "deepswe" / "runners"
+        / "deepswe_dev_verify.py",
+    }
+    scanned = 0
+    offenders: dict[str, list[str]] = {}
+    for root in ("workflows", "tools", "products"):
+        for path in sorted((_REPO_ROOT / root).rglob("*.py")):
+            if path in allowed or ".venv" in path.parts:
+                continue
+            scanned += 1
+            references = _flaky_references(
+                ast.parse(path.read_text(encoding="utf-8"))
+            )
+            if references:
+                offenders[str(path.relative_to(_REPO_ROOT))] = references
+    assert scanned > 100
+    assert offenders == {}
+
+
+def test_the_gate_layer_sets_the_request_only_inside_its_own_call():
+    path = _REPO_ROOT / "workflows" / "_build_verify.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    owner = "dev_verify_flaky_base_evidence"
+    (function,) = (
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == owner
+    )
+    inside = {id(node) for node in ast.walk(function)}
+
+    def _names(node: ast.AST) -> set[str]:
+        return {
+            child.id for child in ast.walk(node) if isinstance(child, ast.Name)
+        } | {
+            child.attr for child in ast.walk(node)
+            if isinstance(child, ast.Attribute)
+        }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            called = node.func
+            name = (
+                called.id if isinstance(called, ast.Name)
+                else called.attr if isinstance(called, ast.Attribute)
+                else ""
+            )
+            assert name != owner, "the gate layer calls the evidence mode"
+            if name == "build_request":
+                assert id(node) in inside
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = (
+                node.targets if isinstance(node, ast.Assign) else [node.target]
+            )
+            for target in targets:
+                if (
+                    isinstance(target, ast.Subscript)
+                    and "FLAKY_BASE_EVIDENCE_REQUEST_KEY" in _names(target.slice)
+                ):
+                    assert id(node) in inside
+        if isinstance(node, ast.Dict):
+            for key in node.keys:
+                if key is None:
+                    continue
+                assert "FLAKY_BASE_EVIDENCE_REQUEST_KEY" not in _names(key)
+                assert not (
+                    isinstance(key, ast.Constant)
+                    and key.value == FLAKY_BASE_EVIDENCE_REQUEST_KEY
+                )
+    assert owner not in build_verify_module.__all__

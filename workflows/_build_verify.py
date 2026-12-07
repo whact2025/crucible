@@ -72,13 +72,20 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 
 import psutil
 
 from crucible.common.runners.capabilities import (
     DECLARED_VERIFICATION_CHECKPOINT_V1,
+    FLAKY_BASE_EVIDENCE_V1,
     trusted_runner_has_capability,
+)
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    FLAKY_BASE_EVIDENCE_VALUE,
+    build_request,
 )
 from crucible.common.process_supervisor_contract import (
     TargetHeldDataDescriptor,
@@ -1015,6 +1022,11 @@ class RunnerResult:
     # including a translated timeout or background-descendant failure, must
     # carry it.
     process_settlement_digest: str | None = None
+    # Name of the immutable log this call wrote, when it wrote one.  In
+    # memory only: not part of equality or repr.
+    log_name: str | None = dataclass_field(
+        default=None, compare=False, repr=False,
+    )
 
     def __post_init__(self) -> None:
         if (
@@ -3053,6 +3065,7 @@ def _run_runner(
             stderr=stderr,
             duration_s=time.monotonic() - start,
             process_settlement_digest=_process_settlement_digest(),
+            log_name=None if log_path is None else log_path.name,
         )
 
     duration = time.monotonic() - start
@@ -3133,6 +3146,7 @@ def _run_runner(
         stderr=stderr,
         duration_s=duration,
         process_settlement_digest=process_settlement_digest,
+        log_name=None if log_path is None else log_path.name,
     )
 
 
@@ -3490,6 +3504,7 @@ def dev_verify(
             DECLARED_VERIFICATION_SURFACE_KEY,
             ACCEPTED_VERIFICATION_REFERENCE_KEY,
             PLAN_BUILD_SETTINGS_KEY,
+            FLAKY_BASE_EVIDENCE_REQUEST_KEY,
         )
         if key in parameters
     )
@@ -3564,6 +3579,74 @@ def dev_verify(
         cwd=cwd, timeout=timeout, log_dir=log_dir,
         writer_epoch_members=writer_epoch_members,
     )
+
+
+def dev_verify_flaky_base_evidence(
+    spec,
+    *,
+    slice_id: str | None,
+    cwd: str,
+    log_dir: Path | None,
+    timeout: float | None,
+    extra_parameters: dict | None,
+    slice_directive,
+    ids: tuple[str, ...],
+    budgets: tuple[int, ...],
+    writer_epoch_members: tuple[WriterEpochStorage, ...] | None,
+) -> RunnerResult:
+    """Ask the ``dev_verify`` runner for clean-base plays of the gate's suite.
+
+    The runner plays the gate's own suite command on the clean-base
+    container, at most ``budgets[i]`` times for ``ids[i]``, and returns the
+    record of ``crucible.common.runners.flaky_replay``; it plays nothing on
+    the candidate.  The parameters are the gate's own envelope without a
+    declared surface, plan build settings or accepted reference; the request
+    is the only key added.  Only a runner the trusted registry grants
+    ``FLAKY_BASE_EVIDENCE_V1`` is launched.
+    """
+
+    runner = (spec.project_context.runners or {}).get("dev_verify")
+    if not trusted_runner_has_capability(runner, FLAKY_BASE_EVIDENCE_V1):
+        raise ValueError(
+            "dev_verify runner does not have the trusted flaky base "
+            "evidence capability"
+        )
+    request = build_request(ids, budgets)
+    parameters = _inject_languages(
+        spec,
+        extra_parameters,
+        _resolve_languages(spec, slice_directive),
+        slice_id=slice_id,
+    )
+    forbidden_controls = sorted(
+        key
+        for key in (
+            DECLARED_VERIFICATION_SURFACE_KEY,
+            ACCEPTED_VERIFICATION_REFERENCE_KEY,
+            PLAN_BUILD_SETTINGS_KEY,
+            FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+        )
+        if key in parameters
+    )
+    if forbidden_controls:
+        raise ValueError(
+            "a base evidence call takes no workflow-owned control from its "
+            "parameters (no declared surface, accepted reference, plan build "
+            "settings or evidence request); it adds only its own request: "
+            f"{forbidden_controls!r}"
+        )
+    parameters[FLAKY_BASE_EVIDENCE_REQUEST_KEY] = request
+    payload = {
+        "bench_id": f"dev_verify_flaky_base_evidence_{slice_id or 'all'}",
+        "parameters": parameters,
+        "env": {},
+    }
+    with build_lock(Path(cwd)):
+        return _run_runner(
+            "dev_verify", runner, payload,
+            cwd=cwd, timeout=timeout, log_dir=log_dir,
+            writer_epoch_members=writer_epoch_members,
+        )
 
 
 @dataclass(frozen=True)
@@ -3810,6 +3893,19 @@ def build_and_verify(
         "dev_verify_failed" if gate == "dev_verify" else "verify_failed"
     )
 
+    if (
+        gate == "dev_verify"
+        and v is not None
+        and FLAKY_BASE_EVIDENCE_VALUE in v.values
+    ):
+        # A base evidence payload carries no test counts; it is never an
+        # outcome of a gate.
+        return BuildVerifyOutcome(
+            classification="dev_verify_unavailable",
+            build=b,
+            verify=None,
+            dev_verify=v,
+        )
     if v is None:
         # No gate runner declared: build alone is the contract.
         _settle_no_process_writer_epoch(

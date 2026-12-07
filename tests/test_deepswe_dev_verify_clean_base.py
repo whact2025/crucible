@@ -33,6 +33,12 @@ import pytest
 from crucible.common.runners.declared_verification import (
     accepted_verification_reference_payload,
 )
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_OUTPUT_KEY,
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    build_request,
+    parse_record,
+)
 from crucible.products.deepswe.runners import deepswe_dev_verify as runner
 from crucible.products.deepswe.runners import dev_verify_outcome as outcome
 from crucible.workflows import _build_verify as build_verify
@@ -1461,3 +1467,113 @@ def test_the_unavailable_exception_is_not_a_candidate_runner_error():
     assert not issubclass(
         runner._DeclaredBaseUnavailable, (OSError, TypeError, ValueError),
     )
+
+
+# --- the base evidence mode beside the clean-base producer ------------------
+
+_EVIDENCE_ID = "tests/test_api.py::test_contract"
+
+
+def _evidence_parameters() -> dict:
+    return {
+        "role": "dev_verify",
+        "deepswe_metadata": _metadata("python"),
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request((_EVIDENCE_ID,), (10,)),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(json.loads(FIXTURE.read_text())))
+def test_runs_without_a_base_evidence_request_are_byte_identical(
+    monkeypatch, clean_base, name,
+):
+    """The golden runs, recorded before the mode existed, never enter it."""
+
+    def _never(*_args, **_kwargs):
+        raise AssertionError("the base evidence mode was entered")
+
+    monkeypatch.setattr(runner, "_run_flaky_base_evidence", _never)
+    expected = json.loads(FIXTURE.read_text())[name]
+    observed = _observe(monkeypatch, name)
+
+    assert observed["rc"] == expected["rc"]
+    assert observed["calls"] == expected["calls"]
+    assert json.dumps(observed["payload"], sort_keys=True) == json.dumps(
+        expected["payload"], sort_keys=True,
+    )
+    assert FLAKY_BASE_EVIDENCE_OUTPUT_KEY not in observed["payload"]
+
+
+def test_base_evidence_plays_never_touch_the_baseline_cache(
+    monkeypatch, clean_base,
+):
+    (clean_base / "kept-entry.json").write_text("{}")
+
+    def _listing() -> list[tuple[str, bytes]]:
+        return sorted(
+            (
+                str(path.relative_to(clean_base)),
+                path.read_bytes() if path.is_file() else b"",
+            )
+            for path in clean_base.rglob("*")
+        )
+
+    before = _listing()
+    box = Box(paths=(), suites={
+        "candidate": (0, _PYTEST_PASS, ""),
+        "baseline": (1, _PYTEST_FAILURE, ""),
+    })
+    rc, payload = _run(monkeypatch, box, _evidence_parameters())
+    record = parse_record(payload[FLAKY_BASE_EVIDENCE_OUTPUT_KEY])
+
+    assert rc == 0
+    assert record.ids[0].status == "found"
+    assert [container for container, _command in box.calls] == ["baseline"]
+    assert _listing() == before
+
+
+def test_a_gate_after_evidence_that_left_the_base_dirty_reports_it_unavailable(
+    monkeypatch, clean_base,
+):
+    """The record says the base was left dirty; the next gate that probes the
+    same clean base (here on a cache miss) ends unavailable, not red."""
+
+    state = {"dirty": False}
+
+    def _route(container_id: str, _command: str) -> Answer | None:
+        if container_id == "baseline":
+            state["dirty"] = True
+        return None
+
+    monkeypatch.setattr(
+        runner, "_probe_clean_baseline_container",
+        lambda _b, **_k: (
+            "baseline worktree cleanliness does not match clean-base "
+            "authority" if state["dirty"] else ""
+        ),
+    )
+    box = Box(
+        paths=(),
+        suites={
+            "candidate": (1, _PYTEST_FAILURE, ""),
+            "baseline": (1, _PYTEST_FAILURE, ""),
+        },
+        route=_route,
+    )
+    rc, payload = _run(monkeypatch, box, _evidence_parameters())
+    record = parse_record(payload[FLAKY_BASE_EVIDENCE_OUTPUT_KEY])
+    assert rc == 2
+    assert record.status == "base_unavailable"
+    assert record.clean_after is False
+    assert record.ids[0].evidence is None
+
+    box.calls.clear()
+    rc, payload = _run(monkeypatch, box, {
+        "role": "dev_verify",
+        "deepswe_metadata": _metadata("python"),
+    })
+    values = payload["values"]
+    assert rc == 2
+    assert values["dev_verify_baseline_unavailable"] == 1.0
+    assert _unavailable(values)
+    assert not _retriable(values)
+    assert [container for container, _command in box.calls] == ["candidate"]

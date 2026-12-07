@@ -23,6 +23,11 @@ DECLARED_VERIFICATION_CHECKPOINT_V1 = (
 EXACT_PYTEST_OBSERVATION_V1 = (
     "crucible.runner-capability.exact-pytest-observation.v1"
 )
+# Plays of the gate's suite command on the clean-base container, on request
+# (``crucible.common.runners.flaky_replay``).
+FLAKY_BASE_EVIDENCE_V1 = (
+    "crucible.runner-capability.flaky-base-evidence.v1"
+)
 
 _TRUSTED_RUNNER_CAPABILITIES: dict[str, frozenset[str]] = {
     "crucible.common.runners.lang.python": frozenset({
@@ -33,6 +38,7 @@ _TRUSTED_RUNNER_CAPABILITIES: dict[str, frozenset[str]] = {
     }),
     "crucible.products.deepswe.runners.deepswe_dev_verify": frozenset({
         DECLARED_VERIFICATION_CHECKPOINT_V1,
+        FLAKY_BASE_EVIDENCE_V1,
     }),
 }
 
@@ -54,6 +60,7 @@ def trusted_runner_has_capability(runner: object, capability: str) -> bool:
 __all__ = [
     "DECLARED_VERIFICATION_CHECKPOINT_V1",
     "EXACT_PYTEST_OBSERVATION_V1",
+    "FLAKY_BASE_EVIDENCE_V1",
     "trusted_runner_capabilities",
     "trusted_runner_has_capability",
 ]

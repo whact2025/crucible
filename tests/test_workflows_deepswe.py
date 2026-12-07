@@ -9410,6 +9410,57 @@ def test_checkpoint_fingerprint_binds_python_dev_verify_protocol(
     assert changed != baseline
 
 
+@pytest.mark.parametrize(
+    ("source_file", "bound"),
+    [
+        ("workflows/_build_verify.py", True),
+        ("products/deepswe/runners/deepswe_dev_verify.py", True),
+        # Read by those two; not themselves in the recipe.
+        ("common/runners/flaky_replay.py", False),
+        ("common/runners/parameters.py", False),
+        ("common/runners/capabilities.py", False),
+    ],
+)
+def test_checkpoint_fingerprint_and_the_gate_layer_and_runner_sources(
+    tmp_path: Path,
+    monkeypatch,
+    source_file: str,
+    bound: bool,
+):
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    baseline = wf._deepswe_checkpoint_fingerprint(
+        inst,
+        args=ns,
+        child_budget_usd=3.0,
+    )
+    original_file_digest = wf.file_digest
+
+    def _changed_source_digest(path):
+        digest = original_file_digest(path)
+        if Path(path).as_posix().endswith(source_file):
+            return {**digest, "sha256": "e" * 64}
+        return digest
+
+    monkeypatch.setattr(wf, "file_digest", _changed_source_digest)
+    changed = wf._deepswe_checkpoint_fingerprint(
+        inst,
+        args=ns,
+        child_budget_usd=3.0,
+    )
+
+    assert (changed != baseline) is bound
+
+
 def test_checkpoint_fingerprint_binds_development_verifier_preflight(
     tmp_path: Path,
     monkeypatch,

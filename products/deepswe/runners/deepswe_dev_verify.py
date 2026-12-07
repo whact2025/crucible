@@ -156,6 +156,18 @@ from crucible.common.runners.declared_verification import (
     parse_accepted_verification_reference,
     parse_declared_verification_surface,
 )
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_OUTPUT_KEY,
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    FLAKY_BASE_EVIDENCE_VALUE,
+    BaseEvidenceId,
+    BaseEvidencePlay,
+    BaseEvidenceRecord,
+    BaseIdentity,
+    IdEvidence,
+    parse_request,
+    record_payload,
+)
 from crucible.common.runners.parameters import (
     PLAN_BUILD_SETTINGS_KEY,
     PLAN_BUILD_SETTINGS_SCHEMA,
@@ -6462,6 +6474,320 @@ def _unobserved_gate_failure(
     return breach_observation_failure("infrastructure", diagnostic)
 
 
+# Base evidence mode: commands that leave a clean-base play without a run.
+_FLAKY_UNRUNNABLE_RCS = frozenset({
+    CONTAINMENT_NOT_STARTED_RC,
+    CONTAINMENT_UNUSABLE_RC,
+    127,
+})
+# A further play starts only while twice the longest play so far plus this
+# margin remains of the runner's window.
+_FLAKY_TIME_MARGIN_SEC = 30.0
+
+
+def _emit_flaky_base_evidence(
+    stdout: Any,
+    *,
+    returncode: int,
+    record: BaseEvidenceRecord,
+    wall_seconds: float,
+) -> int:
+    """Write the one payload of the base evidence mode and return its rc."""
+
+    found = sum(1 for entry in record.ids if entry.status == "found")
+    values = {
+        "returncode": float(returncode),
+        FLAKY_BASE_EVIDENCE_VALUE: 1.0,
+        f"{FLAKY_BASE_EVIDENCE_VALUE}_plays": float(len(record.plays)),
+        f"{FLAKY_BASE_EVIDENCE_VALUE}_found": float(found),
+    }
+    if returncode == 2:
+        values["dev_verify_infrastructure_unavailable"] = 1.0
+        if record.status == "refused":
+            values["dev_verify_runner_configuration_unavailable"] = 1.0
+        else:
+            values["dev_verify_baseline_unavailable"] = 1.0
+    payload = {
+        "values": values,
+        "wall_seconds": wall_seconds,
+        "raw_output": (
+            f"flaky base evidence: status={record.status} "
+            f"clean_after={str(record.clean_after).lower()} "
+            f"plays={len(record.plays)} found={found}"
+        ),
+        FLAKY_BASE_EVIDENCE_OUTPUT_KEY: record_payload(record),
+    }
+    json.dump(payload, stdout)
+    stdout.write("\n")
+    return returncode
+
+
+def _run_flaky_base_evidence(
+    parameters: dict[str, Any],
+    stdout: Any,
+    *,
+    language: str,
+    metadata: dict[str, Any],
+    command: str,
+    container_id: str,
+    gate_created_paths: tuple[str, ...],
+    deadline: _RunnerDeadline,
+    runner_started: float,
+) -> int:
+    """Play the gate's suite command on the clean base for requested ids.
+
+    Each play is preceded by the clean-base producer's probe and followed by
+    its residue removal; at most each id's budget of plays is made, and an
+    id stops at its first failure in a counted play.  A play that did not
+    run, ended with another process status, parsed invalid or incomplete,
+    or used another parser is no evidence and no failure of any id.  The
+    baseline cache is never read or written, and the candidate's container
+    is never used.  After the last play the clean base is probed once more;
+    when it is not shown clean, nothing of the call counts.
+    """
+
+    def elapsed() -> float:
+        return time.monotonic() - runner_started
+
+    def refused() -> int:
+        return _emit_flaky_base_evidence(
+            stdout,
+            returncode=2,
+            record=BaseEvidenceRecord(
+                status="refused",
+                clean_after=False,
+                base_identity=None,
+                plays=(),
+                ids=(),
+            ),
+            wall_seconds=elapsed(),
+        )
+
+    try:
+        ids, budgets = parse_request(
+            parameters.get(FLAKY_BASE_EVIDENCE_REQUEST_KEY)
+        )
+    except ValueError:
+        return refused()
+    if parameters.get("breach_observations") or any(
+        key in parameters
+        for key in (
+            DECLARED_VERIFICATION_SURFACE_KEY,
+            ACCEPTED_VERIFICATION_REFERENCE_KEY,
+            PLAN_BUILD_SETTINGS_KEY,
+        )
+    ):
+        return refused()
+    budget = dict(zip(ids, budgets, strict=True))
+
+    def id_entries(status: str, found: dict[str, IdEvidence], played):
+        entries = []
+        for test_id in ids:
+            if budget[test_id] == 0:
+                entries.append(BaseEvidenceId(
+                    test_id, 0, 0, "not_requested", None,
+                ))
+            elif status not in {"complete", "time_exhausted"}:
+                entries.append(BaseEvidenceId(
+                    test_id, budget[test_id], played[test_id], status, None,
+                ))
+            elif test_id in found:
+                entries.append(BaseEvidenceId(
+                    test_id, budget[test_id], played[test_id], "found",
+                    found[test_id],
+                ))
+            else:
+                entries.append(BaseEvidenceId(
+                    test_id,
+                    budget[test_id],
+                    played[test_id],
+                    "not_found"
+                    if played[test_id] == budget[test_id]
+                    else "time_exhausted",
+                    None,
+                ))
+        return tuple(entries)
+
+    baseline, _baseline_error = _baseline_metadata(
+        metadata,
+        candidate_container_id=container_id,
+    )
+    if baseline is None:
+        return _emit_flaky_base_evidence(
+            stdout,
+            returncode=2,
+            record=BaseEvidenceRecord(
+                status="base_unavailable",
+                clean_after=False,
+                base_identity=None,
+                plays=(),
+                ids=id_entries(
+                    "base_unavailable", {}, {test_id: 0 for test_id in ids},
+                ),
+            ),
+            wall_seconds=elapsed(),
+        )
+    raw_parser_hint = metadata.get("dev_verify_parser")
+    parser_hint = (
+        raw_parser_hint.strip()
+        if isinstance(raw_parser_hint, str) and raw_parser_hint.strip()
+        else None
+    )
+    identity = BaseIdentity(
+        image_digest=baseline["image_digest"],
+        base_commit=baseline["base_commit"],
+        command_sha256=hashlib.sha256(command.encode("utf-8")).hexdigest(),
+        language=language,
+        parser=parser_hint or "",
+    )
+    raw_expected_parser = metadata.get(CLEAN_PARSER_KIND_KEY)
+    expected_parser = (
+        raw_expected_parser
+        if isinstance(raw_expected_parser, str) and raw_expected_parser
+        else None
+    )
+    played = {test_id: 0 for test_id in ids}
+    found: dict[str, IdEvidence] = {}
+    plays: list[BaseEvidencePlay] = []
+    status = "complete"
+    clean_after = False
+    longest_play = 0.0
+    first_parser: str | None = None
+    try:
+        while True:
+            pending = [
+                test_id for test_id in ids
+                if test_id not in found and played[test_id] < budget[test_id]
+            ]
+            if not pending:
+                break
+            if plays and deadline.remaining() < (
+                2.0 * longest_play + _FLAKY_TIME_MARGIN_SEC
+            ):
+                status = "time_exhausted"
+                break
+            if _probe_clean_baseline_container(baseline, deadline=deadline):
+                status = "base_unavailable"
+                break
+            # Charged before it starts: a play that ends in an exception
+            # still used the budget of every id it was made for.
+            for test_id in pending:
+                played[test_id] += 1
+            started = time.monotonic()
+            rc, exec_stdout, exec_stderr = _run_docker_exec(
+                baseline["baseline_container_id"],
+                command,
+                deadline=deadline,
+            )
+            wall = time.monotonic() - started
+            longest_play = max(longest_play, wall)
+            residue_error = _baseline_gate_residue_error(
+                baseline,
+                gate_created_paths,
+                deadline=deadline,
+            )
+            outcome = parse_test_outcome(
+                language=language,
+                command=command,
+                actual_returncode=rc,
+                stdout=exec_stdout,
+                stderr=exec_stderr,
+                parser_hint=parser_hint,
+            )
+            tests_run = outcome.tests_run
+            if residue_error:
+                reason = "gate_residue"
+            elif rc not in {0, 1}:
+                reason = "process_status"
+            elif (
+                not outcome.structurally_valid
+                or not isinstance(tests_run, int)
+                or tests_run <= 0
+            ):
+                reason = "invalid_parse"
+            elif not outcome.failure_set_complete:
+                reason = "incomplete_failure_set"
+            elif (
+                expected_parser is not None
+                and outcome.parser_kind != expected_parser
+            ) or (
+                first_parser is not None
+                and outcome.parser_kind != first_parser
+            ):
+                reason = "parser_differs"
+            else:
+                reason = "counted"
+                first_parser = first_parser or outcome.parser_kind
+            failing = [failure[0] for failure in outcome.failures]
+            observed = bounded_failing_test_ids(failing)
+            summary = dict(outcome.summary)
+            play = BaseEvidencePlay(
+                index=len(plays) + 1,
+                process_returncode=rc,
+                counted=reason == "counted",
+                reason=reason,
+                parser_kind=outcome.parser_kind,
+                tests_run=tests_run,
+                tests_failed=(
+                    summary.get("tests_failed", 0)
+                    + summary.get("tests_errored", 0)
+                ),
+                output_sha256=outcome.output_sha256,
+                wall_seconds=wall,
+                failing_ids=tuple(observed),
+                failing_ids_truncated=observed != failing,
+            )
+            plays.append(play)
+            if play.counted and isinstance(tests_run, int):
+                by_id = {failure[0]: failure for failure in outcome.failures}
+                for test_id in pending:
+                    if test_id in by_id:
+                        found[test_id] = IdEvidence(
+                            play=play.index,
+                            fingerprint=by_id[test_id][2],
+                            output_sha256=play.output_sha256,
+                            parser_kind=play.parser_kind,
+                            tests_run=tests_run,
+                            wall_seconds=wall,
+                        )
+            if residue_error or rc in _FLAKY_UNRUNNABLE_RCS:
+                status = "base_unavailable"
+                break
+        clean_after = not _probe_clean_baseline_container(
+            baseline,
+            deadline=deadline,
+        )
+        if not clean_after:
+            status = "base_unavailable"
+    except _RunnerDeadlineExceeded:
+        status, clean_after = "deadline", False
+    except (OSError, _ContainedCommandNotStarted):
+        status, clean_after = "base_unavailable", False
+    entries = id_entries(status, found, played)
+    if status == "deadline":
+        returncode = 124
+    elif status == "base_unavailable":
+        returncode = 2
+    elif all(
+        entry.status in {"found", "not_requested"} for entry in entries
+    ):
+        returncode = 0
+    else:
+        returncode = 1
+    return _emit_flaky_base_evidence(
+        stdout,
+        returncode=returncode,
+        record=BaseEvidenceRecord(
+            status=status,
+            clean_after=clean_after,
+            base_identity=identity,
+            plays=tuple(plays),
+            ids=entries,
+        ),
+        wall_seconds=elapsed(),
+    )
+
+
 def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
     runner_started = time.monotonic()
     raw_metadata = parameters.get("deepswe_metadata")
@@ -6615,6 +6941,22 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             runner_started=runner_started,
         )
         return 2
+
+    # Base evidence mode, only on the workflow's own top-level request (no
+    # Spec overlay can carry the key): clean-base plays of this command, no
+    # candidate play.
+    if FLAKY_BASE_EVIDENCE_REQUEST_KEY in parameters:
+        return _run_flaky_base_evidence(
+            parameters,
+            stdout,
+            language=language,
+            metadata=metadata,
+            command=command,
+            container_id=str(container_id),
+            gate_created_paths=gate_created_paths,
+            deadline=deadline,
+            runner_started=runner_started,
+        )
 
     # The accepted plan's build settings: the gate runs its own command and
     # then the runner-owned Go form once more per setting.
