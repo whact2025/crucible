@@ -614,11 +614,20 @@ def test_residue_after_a_rule_base_play_ends_the_probes_unavailable(
 # --- today's paths keep their bytes ----------------------------------------
 
 
-def _observe(monkeypatch, cache, box_factory, parameters, censuses, on: bool):
+def _observe(
+    monkeypatch, cache, box_factory, parameters, censuses, on: bool,
+    *, accepted: bool = False,
+):
     # Each observation starts from an empty clean-base cache.
     for entry in cache.iterdir():
         entry.unlink()
     monkeypatch.setattr(runner, "_BASE_LEFTOVER_RULE_ENABLED", on)
+    # The rule's accepted-path extension is switched on its own: off, and
+    # on (only together with the rule), where an unmarked reference keeps
+    # today's path.
+    monkeypatch.setattr(
+        runner, "_BASE_LEFTOVER_ACCEPTED_PATH_ENABLED", on and accepted,
+    )
     box = box_factory()
     rc, payload, supervisor = _run_supervised(
         monkeypatch, box, json.loads(json.dumps(parameters)), censuses,
@@ -658,19 +667,27 @@ def _accepted_parameters() -> dict:
     ids=["base-absent", "accepted-predecessor", "all-valid", "floor-path",
          "candidate-failing", "candidate-signal", "candidate-large-status"],
 )
+@pytest.mark.parametrize(
+    "accepted", [False, True], ids=["extension-off", "extension-on"],
+)
 def test_runs_outside_the_rule_keep_their_bytes(
-    monkeypatch, clean_base, factory, parameters, same_calls,
+    monkeypatch, clean_base, factory, parameters, same_calls, accepted,
 ):
     censuses: dict[str, list[Spec]] = {
         "candidate": [_census(4)], "baseline": [_census(4)],
     }
     off = _observe(monkeypatch, clean_base, factory, parameters, censuses, False)
-    on = _observe(monkeypatch, clean_base, factory, parameters, censuses, True)
+    on = _observe(
+        monkeypatch, clean_base, factory, parameters, censuses, True,
+        accepted=accepted,
+    )
 
     assert on[0] == off[0]
     assert json.dumps(on[1], sort_keys=True) == json.dumps(off[1], sort_keys=True)
     assert not _leftover_keys(on[1]["values"])
     assert "base_leftovers=" not in on[1]["raw_output"]
+    # No reference outside a judgment holds the accepted-path mark.
+    assert "judged_under" not in json.dumps(on[1])
     if same_calls:
         assert on[2] == off[2]
     else:
@@ -699,9 +716,11 @@ def test_the_existing_floor_rule_plays_its_base_without_a_census(
 # --- limit L1: the judged file binds the next tier --------------------------
 
 
-def test_a_judged_file_binds_the_next_tier_on_the_accepted_path(
+def test_with_the_extension_off_a_judged_file_binds_the_next_tier(
     monkeypatch, clean_base, rule_on,
 ):
+    # The rule's accepted-path extension is switched off here.
+    monkeypatch.setattr(runner, "_BASE_LEFTOVER_ACCEPTED_PATH_ENABLED", False)
     first = _python_box([_py(3, rc=125)], [_py(2, rc=125)])
     rc, payload, _supervisor = _run_supervised(
         monkeypatch, first, _parameters("python", _PY_FILE),

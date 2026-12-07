@@ -158,10 +158,30 @@ zero. A `judged` line means the play's results were compared with the clean
 base's floor and the census bounded what it left: no live process and no more
 already-exited processes than the larger clean-base count. The rule accepts,
 by decision, one residual: an already-exited leftover of the candidate's own
-within that count, on a declared file that exists at the clean base. Its
-known limit: a later tier plays a judged file on the accepted-predecessor
-path, where the rule does not apply, so a version that still ends under the
-leftover verdict fails there as before. The rule was switched on after a
+within that count, on a declared file that exists at the clean base. A
+later tier plays a judged file on the accepted-predecessor path. The rule's
+accepted-path extension (see [Tier](tier.md)) is on, with its own switch
+that is active only together with the rule's; it was switched on after a
+model-free replay of kept plays in the real container judged every measured
+repeat of a judged file's leaking play on that path and refused every
+injected case. With it off the rule does not apply there, so a version that
+still ends under the leftover verdict fails there as before; a marked entry
+read with the extension off (switched off between tiers of one run) ends the
+probes unavailable, an infrastructure outcome, not model feedback. With it
+on, a judged file's reference entry is marked (`judged_under`), the census
+is also asked for on a later tier's play of a marked file whose accepted
+focused command is unchanged (a changed command fails the accepted command
+check with no census), and such a play that ends under the leftover verdict
+is judged under the same conditions with two fresh clean-base plays of that
+gate, then compared with the judged version as the accepted path compares
+(refusal `accepted_not_met`); it reports
+`status=accepted_base_leftover_match`, its record line ends in
+`path_kind=accepted`, and every refusal keeps the
+status and return code it has with the extension off. Those clean-base plays
+run in the clean-base container that serves every tier, attested only in
+part, as for the rule. Its remaining limit: a judged file whose play is
+valid in a later tier is unmarked from there on, so a still later play that
+leaves the leftovers again fails as before. The rule was switched on after a
 model-free replay of kept plays in the real container: every measured play
 read no live leftover in every repeat, also under added load; each injected
 case (a live leftover, a count above the base's, a nonzero or signalled
