@@ -41,6 +41,14 @@ _QUOTA_ENFORCEMENT_OUTCOMES = frozenset(
 _LEASE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 _SHA256_PREFIX = "sha256:"
 _SHA256_LENGTH = len(_SHA256_PREFIX) + 64
+# Time bound for the helper's ``reserve`` command. Reserve walks every inode
+# of the guarded roots twice and tags each one, so its duration grows with the
+# file count of the populated workspaces; large monorepo checkouts need far
+# more than the 30 s that bounds the helper's ``reconcile``, ``release`` and
+# ``retire`` commands, which read ledger and quota state without walking
+# trees. The bound stays fixed and finite: a helper that hangs still ends
+# entry with the reserve's own typed error.
+KERNEL_QUOTA_RESERVE_TIMEOUT_SECONDS = 600
 
 
 class StorageQuotaExceeded(RuntimeError):
@@ -376,7 +384,9 @@ class KernelQuotaBackend:
         for path in paths:
             command.extend(["--path", str(path)])
         try:
-            result = run_process_tree(command, timeout=30)
+            result = run_process_tree(
+                command, timeout=KERNEL_QUOTA_RESERVE_TIMEOUT_SECONDS,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             raise StorageQuotaBackendUnavailable(
                 f"kernel quota helper failed to start: {exc}"

@@ -4863,6 +4863,82 @@ def test_post_architect_quota_failure_is_secondary_and_retryable(
     assert wf._lifecycle_record(summary)["status_policy"] == "retryable"
 
 
+@pytest.mark.parametrize("lease_issued", (False, True))
+def test_quota_entry_failure_keeps_its_own_error_and_stops_before_any_model_call(
+    tmp_path: Path,
+    monkeypatch,
+    lease_issued: bool,
+):
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    from crucible.common.storage_quota import (
+        StorageQuotaBackendUnavailable,
+        StorageQuotaCleanupError,
+    )
+
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    entry_error = (
+        "kernel quota helper failed to start: Command ['quota-helper', "
+        "'reserve'] timed out after 600 seconds"
+    )
+
+    class _Quota:
+        exceeded = False
+        peak_growth_bytes = 0
+
+        def __init__(self, *_args, **_kwargs):
+            self.kernel_lease = None
+
+        def __enter__(self):
+            if lease_issued:
+                self.kernel_lease = object()
+            raise StorageQuotaBackendUnavailable(entry_error)
+
+        def __exit__(self, _exc_type, _exc, _traceback):
+            calls.setdefault("quota_exit", []).append(self.kernel_lease)
+            raise StorageQuotaCleanupError(
+                "storage quota monitor was never started"
+            )
+
+    def _architect(**_kwargs):
+        calls.setdefault("architect", []).append(True)
+        raise AssertionError("no model work may start after a failed reserve")
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _architect)
+    monkeypatch.setattr(wf, "DirectoryGrowthQuota", _Quota)
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "quota-entry"),
+        cost=CostAccumulator(),
+    )
+
+    assert summary["status"] == "storage_quota_exceeded"
+    assert summary["failure_phase"] == "storage_quota"
+    assert "architect" not in calls
+    assert "authoring" not in calls
+    if lease_issued:
+        # An issued lease is still settled; its cleanup outcome is real.
+        assert len(calls["quota_exit"]) == 1
+        assert summary["failure_kind"] == "StorageQuotaCleanupError"
+    else:
+        assert "quota_exit" not in calls
+        assert summary["failure_kind"] == "StorageQuotaBackendUnavailable"
+        assert summary["error"] == entry_error
+
+
 def test_unproven_tier_journal_settlement_blocks_full_candidate_capture(
     tmp_path: Path,
     monkeypatch,

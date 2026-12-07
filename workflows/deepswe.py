@@ -3805,7 +3805,7 @@ def _run_task_cascade(
         # workspace baseline. Monitor every writable bind mount across the
         # complete authoring + verifier lifetime; Docker writable-layer
         # storage flags do not cover those mounts.
-        storage_quota = DirectoryGrowthQuota(
+        entering_quota = DirectoryGrowthQuota(
             (
                 workspace_root,
                 task_log_root,
@@ -3815,7 +3815,17 @@ def _run_task_cascade(
             on_exceeded=_kill_active_container,
             require_kernel=True,
         )
-        storage_quota.__enter__()
+        try:
+            entering_quota.__enter__()
+        except BaseException:
+            # Bind for cleanup only what entry left to settle: an issued
+            # kernel lease. Without one there is nothing to release, and
+            # exiting an un-entered quota would replace the entry's own
+            # error with a cleanup error.
+            if entering_quota.kernel_lease is not None:
+                storage_quota = entering_quota
+            raise
+        storage_quota = entering_quota
 
         # Phase A — AUTHORING container. No /tests, no /solution:
         # the cascade's dev_verify gate runs the Defender's

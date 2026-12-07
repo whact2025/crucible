@@ -690,3 +690,113 @@ def test_growth_quota_fails_when_kernel_is_required_without_helper(
         DirectoryGrowthQuota(
             (tmp_path,), limit_bytes=1024, require_kernel=True,
         )
+
+
+def _helper_taking(seconds: float, calls: list[tuple[list[str], dict]]):
+    """Fake process runner: a helper that needs ``seconds`` of fake time.
+
+    No real time passes. The fake honours the caller's bound exactly as
+    ``run_process_tree`` does: past the bound it raises ``TimeoutExpired``.
+    """
+
+    def run(args, **kwargs):
+        calls.append((list(args), dict(kwargs)))
+        timeout = kwargs["timeout"]
+        if "reserve" in args and seconds > timeout:
+            raise subprocess.TimeoutExpired(list(args), timeout)
+        stdout = (_TOKEN.encode("ascii") + b"\n") if "reserve" in args else b""
+        return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr=b"")
+
+    return run
+
+
+def test_kernel_quota_reserve_bound_admits_a_helper_slower_than_thirty_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import crucible.common.storage_quota as quota_module
+
+    calls: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(quota_module, "run_process_tree", _helper_taking(45.0, calls))
+
+    lease = KernelQuotaBackend(("quota-helper",)).reserve(
+        (tmp_path,), limit_bytes=4096,
+    )
+
+    assert lease == KernelQuotaLease(_TOKEN)
+    assert calls[0][1] == {"timeout": 600}
+
+
+def test_kernel_quota_reserve_bound_stays_finite_with_its_typed_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import crucible.common.storage_quota as quota_module
+
+    assert quota_module.KERNEL_QUOTA_RESERVE_TIMEOUT_SECONDS == 600
+    calls: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(quota_module, "run_process_tree", _helper_taking(601.0, calls))
+
+    with pytest.raises(
+        StorageQuotaBackendUnavailable,
+        match="failed to start: .*timed out after 600 seconds",
+    ) as raised:
+        KernelQuotaBackend(("quota-helper",)).reserve(
+            (tmp_path,), limit_bytes=4096,
+        )
+
+    assert type(raised.value) is StorageQuotaBackendUnavailable
+    assert len(calls) == 1
+
+
+def test_kernel_quota_helper_calls_differ_only_in_the_reserve_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import crucible.common.storage_quota as quota_module
+
+    calls: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(quota_module, "run_process_tree", _helper_taking(1.0, calls))
+    backend = KernelQuotaBackend(("quota-helper", "--config", "helper.json"))
+
+    backend.reconcile()
+    lease = backend.reserve((tmp_path, tmp_path / "logs"), limit_bytes=4096)
+    backend.release(lease)
+    backend.retire(lease)
+
+    owner_start = quota_module._process_start_token(os.getpid())
+    assert calls == [
+        (
+            [
+                "quota-helper", "--config", "helper.json", "reconcile",
+                "--owner-host", socket.gethostname(),
+            ],
+            {"timeout": 30},
+        ),
+        (
+            [
+                "quota-helper", "--config", "helper.json", "reserve",
+                "--owner-host", socket.gethostname(),
+                "--owner-pid", str(os.getpid()),
+                "--owner-start-token", owner_start,
+                "--limit-bytes", "4096",
+                "--path", str(tmp_path),
+                "--path", str(tmp_path / "logs"),
+            ],
+            {"timeout": 600},
+        ),
+        (
+            [
+                "quota-helper", "--config", "helper.json", "release",
+                f"--token={_TOKEN}",
+            ],
+            {"timeout": 30},
+        ),
+        (
+            [
+                "quota-helper", "--config", "helper.json", "retire",
+                f"--token={_TOKEN}",
+            ],
+            {"timeout": 30},
+        ),
+    ]
