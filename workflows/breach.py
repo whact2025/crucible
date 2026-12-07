@@ -3597,6 +3597,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=argparse.SUPPRESS,
     )
+    # Tier names test files an earlier gate or the clean preflight's listing
+    # observed when its own slices declared none
+    # (``_mirror_js_ts_test_file_observed``).
+    p.add_argument(
+        "--observed-test-path",
+        action="append",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     p.add_argument("--build-timeout-s", type=float, default=None,
                    help="Per-round build-phase subprocess timeout in "
                         "seconds. Default matches "
@@ -4049,6 +4058,104 @@ def executed_declared_test_paths(outcome: object) -> tuple[str, ...]:
     )
 
 
+def accepted_reference_executed_paths(reference: object) -> tuple[str, ...]:
+    """Test files an accepted earlier tier's gate ran, from its checkpoint.
+
+    ``reference`` is the accepted predecessor verification reference the
+    tier loaded; only files whose focused run ran at least one test count.
+    ``None`` or anything that does not parse gives no path.
+    """
+    if reference is None:
+        return ()
+    from crucible.common.runners.declared_verification import (  # noqa: PLC0415
+        parse_accepted_verification_reference,
+    )
+
+    try:
+        parsed = parse_accepted_verification_reference(reference)
+    except (RecursionError, TypeError, ValueError):
+        return ()
+    return tuple(
+        item.path for item in parsed.outcomes
+        if type(item.outcome.get("tests_run")) is int
+        and item.outcome["tests_run"] > 0
+    )
+
+
+_CLEAN_LISTED_TEST_FILES_SCHEMA = "crucible.deepswe-clean-listed-test-files.v1"
+_CLEAN_LISTED_TEST_FILES_FIELDS = frozenset({
+    "schema_version", "source", "workdir", "probe_profile",
+    "paths", "path_count", "paths_truncated",
+})
+_MAX_CLEAN_LISTED_TEST_FILES = 256
+_MAX_CLEAN_LISTED_TEST_FILE_BYTES = 65_536
+
+
+def clean_listed_test_paths(
+    deepswe_metadata: object,
+) -> tuple[tuple[str, ...], str, bool, str, bool]:
+    """Read the clean preflight's listing of collected test files, if any.
+
+    Returns ``(paths, state, truncated, workdir, probe_profile)`` with
+    ``state`` ``"absent"`` (no record), ``"recorded"`` (a record of exactly
+    the expected shape) or ``"invalid"`` (anything else, which gives no
+    path). Never raises.
+    """
+    absent: tuple[tuple[str, ...], str, bool, str, bool] = (
+        (), "absent", False, "", False,
+    )
+    invalid: tuple[tuple[str, ...], str, bool, str, bool] = (
+        (), "invalid", False, "", False,
+    )
+    try:
+        key = _build_verify.CLEAN_LISTED_TEST_FILES_KEY
+        if not isinstance(deepswe_metadata, dict) or key not in deepswe_metadata:
+            return absent
+        from crucible.common.runners.declared_verification import (  # noqa: PLC0415
+            normalize_declared_path,
+        )
+
+        record = deepswe_metadata[key]
+        if (
+            not isinstance(record, dict)
+            or set(record) != _CLEAN_LISTED_TEST_FILES_FIELDS
+            or record["schema_version"] != _CLEAN_LISTED_TEST_FILES_SCHEMA
+            or record["source"] != "list_tests"
+        ):
+            return invalid
+        workdir = record["workdir"]
+        probe_profile = record["probe_profile"]
+        paths = record["paths"]
+        path_count = record["path_count"]
+        truncated = record["paths_truncated"]
+        if (
+            type(workdir) is not str
+            or (workdir and normalize_declared_path(workdir) != workdir)
+            or type(probe_profile) is not bool
+            or type(paths) is not list
+            or not 1 <= len(paths) <= _MAX_CLEAN_LISTED_TEST_FILES
+            or any(type(path) is not str for path in paths)
+        ):
+            return invalid
+        prefix = f"{workdir}/" if workdir else ""
+        if (
+            any(normalize_declared_path(path) != path for path in paths)
+            or any(not path.startswith(prefix) for path in paths)
+            or len(set(paths)) != len(paths)
+            or paths != sorted(paths, key=lambda path: (path.count("/"), path))
+            or sum(len(path.encode("utf-8")) for path in paths)
+            > _MAX_CLEAN_LISTED_TEST_FILE_BYTES
+            or type(path_count) is not int
+            or path_count < len(paths)
+            or type(truncated) is not bool
+            or truncated != (path_count > len(paths))
+        ):
+            return invalid
+        return tuple(paths), "recorded", truncated, workdir, probe_profile
+    except Exception:  # noqa: BLE001 - an unreadable record names no path
+        return invalid
+
+
 def _mirror_js_ts_test_file(
     cwd: str,
     src_dir: "str | None",
@@ -4107,6 +4214,99 @@ def _mirror_js_ts_test_file(
     return best[1] if best is not None else None
 
 
+def _mirror_js_ts_test_file_observed(
+    cwd: str,
+    src_dir: "str | None",
+    observed_test_paths: Sequence[str],
+) -> "Path | None":
+    """Mirror a test file beside one the runner is known to collect.
+
+    Used when the tier's own slices declared no test file and its gate ran
+    none: ``observed_test_paths`` are files an accepted earlier tier's gate
+    ran, or files the clean preflight's listing recorded as collected. The
+    order is ``_mirror_js_ts_test_file``'s with them as the executed set (a
+    test file near the diff's source first, then one of them, then the
+    shallowest). When that choice is neither near the source nor beside an
+    observed file, an observed test file the walk did not reach (its folder
+    bound) is placed beside directly, under the walk's own folder filter.
+    """
+    import os  # noqa: PLC0415
+    import posixpath  # noqa: PLC0415
+
+    observed = {
+        posixpath.normpath(str(path).replace("\\", "/"))
+        for path in observed_test_paths
+    }
+    chosen = _mirror_js_ts_test_file(cwd, src_dir, tuple(sorted(observed)))
+    if chosen is not None:
+        rel = os.path.relpath(chosen.parent, cwd)
+        near = src_dir is not None and (
+            rel == src_dir or rel.startswith(src_dir + os.sep)
+        )
+        folder = "" if rel == "." else rel.replace(os.sep, "/")
+        if near or folder in {posixpath.dirname(path) for path in observed}:
+            return chosen
+    root = Path(cwd)
+    for path in sorted(observed, key=lambda path: (path.count("/"), path)):
+        parts = PurePosixPath(path).parts
+        if not parts or PurePosixPath(path).is_absolute() or ".." in parts:
+            continue
+        if any(
+            part in _SCAN_SKIP_DIRS or part.startswith(".")
+            for part in parts[:-1]
+        ):
+            continue
+        match = _JS_TS_TEST_RE.search(parts[-1])
+        if not match:
+            continue
+        candidate = root.joinpath(*parts)
+        if any(
+            root.joinpath(*parts[:depth]).is_symlink()
+            for depth in range(1, len(parts) + 1)
+        ) or not candidate.is_file():
+            continue
+        return candidate.parent / f"breach{match.group('sep')}.{match.group('ext')}"
+    return chosen
+
+
+def attack_placement_basis(
+    predicted_relative: str,
+    *,
+    language: str,
+    diff_files: tuple[str, ...],
+    observed: Sequence[str],
+) -> tuple[str, bool]:
+    """Say why a seeded JS/TS attack file sits where it was predicted.
+
+    Returns ``(basis, beside_observed)``: ``"no_observation"`` without
+    observed files, ``"beside_observed"`` in the folder of one,
+    ``"near_source"`` in or below the diff's source folder (the walk's own
+    rule, under which a root-level source folder is near nothing), else
+    ``"observed_not_placeable"``.
+    """
+    import posixpath  # noqa: PLC0415
+
+    folder = posixpath.dirname(predicted_relative)
+    beside = folder in {posixpath.dirname(path) for path in observed}
+    exts = (
+        (".ts", ".tsx") if language == "typescript"
+        else (".js", ".jsx", ".mjs", ".cjs")
+    )
+    src_dir = _first_source_dir(diff_files, exts)
+    # The walk names the root ".", so a root-level source folder ("") is
+    # near no folder there; the same mapping keeps this label to its rule.
+    walk_folder = "." if folder == "" else folder
+    if not observed:
+        return "no_observation", beside
+    if beside:
+        return "beside_observed", beside
+    if src_dir is not None and (
+        walk_folder == src_dir or walk_folder.startswith(src_dir + "/")
+    ):
+        return "near_source", beside
+    return "observed_not_placeable", beside
+
+
 def _first_source_dir(diff_files: tuple[str, ...], exts: tuple[str, ...]) -> str | None:
     """Repo-relative directory of the first diff file whose path ends in
     one of ``exts`` and is NOT itself a test/declaration file. Returns
@@ -4144,6 +4344,7 @@ def _resolve_test_file(
     deepswe_metadata: dict | None = None,
     rust_mapped: _RustDiffPackages | None = None,
     executed_test_paths: Sequence[str] = (),
+    observed_test_paths: Sequence[str] = (),
 ) -> Path:
     """Resolve the per-run breach test file path, anchored at cwd.
 
@@ -4169,8 +4370,10 @@ def _resolve_test_file(
     fall back to a repo-root / ``tests/`` path (best-effort). For ts/js,
     ``executed_test_paths`` names the test files the tier's gate ran; when
     the source directory holds no test file, the mirrored directory is one
-    of theirs before any other (see ``_mirror_js_ts_test_file``). Other
-    languages ignore it.
+    of theirs before any other (see ``_mirror_js_ts_test_file``). Without
+    them, ``observed_test_paths`` (test files observed outside this tier's
+    own gate) take that place (``_mirror_js_ts_test_file_observed``). Other
+    languages ignore both.
     """
     if language == "dotnet":
         raise ValueError("breach has no exact per-test observation adapter for 'dotnet'")
@@ -4242,7 +4445,11 @@ def _resolve_test_file(
         # own runner (jest/vitest *.test.*, mocha *_tests.*, …) discovers
         # the breach test. Falls through to the jest/vitest default only
         # when the project has no recognizable test file to copy.
-        mirrored = _mirror_js_ts_test_file(cwd, d, executed_test_paths)
+        mirrored = (
+            _mirror_js_ts_test_file_observed(cwd, d, observed_test_paths)
+            if observed_test_paths and not executed_test_paths
+            else _mirror_js_ts_test_file(cwd, d, executed_test_paths)
+        )
         if mirrored is not None:
             return mirrored
         name = f"breach.test.{ext}"
@@ -4989,6 +5196,9 @@ def _prepare_breach_execution(
             rust_mapped=rust_mapped,
             executed_test_paths=tuple(
                 getattr(args, "executed_test_path", None) or ()
+            ),
+            observed_test_paths=tuple(
+                getattr(args, "observed_test_path", None) or ()
             ),
         )
         rust_mapped = None

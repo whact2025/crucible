@@ -741,6 +741,33 @@ def test_empty_spec_runner_parameters_preserve_runtime_metadata():
     }
 
 
+def test_runner_input_never_carries_the_clean_preflight_test_file_listing():
+    from crucible.workflows._mutation_journal import GATE_REWRITTEN_PATHS_KEY
+
+    spec = _spec({})
+    metadata = {"container_id": "c" * 64, "language": "typescript"}
+    listing = {"paths": ["__tests__/a.test.ts"], "workdir": ""}
+    key = build_verify_module.CLEAN_LISTED_TEST_FILES_KEY
+    plain = runner_parameters(spec, {"deepswe_metadata": dict(metadata)})
+
+    assert key == "dev_verify_clean_listed_test_files"
+    assert runner_parameters(
+        spec, {"deepswe_metadata": {**metadata, key: listing}},
+    ) == plain
+    # The gate-rewritten record is still stripped, alone or beside it.
+    assert runner_parameters(
+        spec,
+        {"deepswe_metadata": {
+            **metadata, key: listing, GATE_REWRITTEN_PATHS_KEY: ["a.py"],
+        }},
+    ) == plain
+    assert runner_parameters(
+        spec,
+        {"deepswe_metadata": {**metadata, GATE_REWRITTEN_PATHS_KEY: ["a.py"]}},
+    ) == plain
+    assert plain == {"deepswe_metadata": metadata}
+
+
 def test_runtime_metadata_cannot_replace_resolved_languages():
     spec = _spec({})
     with pytest.raises(ValueError, match="workflow-owned"):

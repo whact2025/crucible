@@ -206,7 +206,13 @@ target and each breach run read the placement again from the clean base. Any
 other JavaScript or TypeScript attack file copies the folder and naming of an
 existing test file: one in or below the folder of the diff's first source
 file, else one the tier's gate ran in this run, else the shallowest in the
-tree.
+tree. When the tier's slices declare no test file and its gate ran none, the
+test files that the slices of accepted earlier tiers declared, and whose
+focused runs ran at least one test, take the place of the tier's own (one the
+folder walk did not reach is still placed beside if it passes the walk's
+folder filter), and the tier summary's `phase_3_attack_file_placement`
+records how many seeds each source gave and why the file sits where it does;
+a first tier has no such files and keeps the order above.
 
 A Go gate entry is a runner-owned form, not a command string: the runner
 renders the gate from it, and the exact observation of an attack runs `go
