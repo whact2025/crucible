@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from assay import (
+    ExecutionCompleteness,
     Invocation,
     PlanOutcome,
     Usage,
@@ -26,6 +27,7 @@ from assay import (
 )
 from assay.corpus.runs import RunResult
 from assay.corpus.store import Corpus
+from assay.types.findings import ReviewCoverage, Verdict
 import pytest
 
 from crucible.backends import server_error_bound as seb
@@ -546,6 +548,227 @@ def test_the_tier_bound_counts_against_the_cumulative_budget(
     summary = _architect_summary(corpus)
     assert summary["status"] == "budget_exhausted"
     assert summary["tier_results"][0]["budget_remaining_usd"] == 0.0
+
+
+# --- verdicts that made no model call in the run-wide record walk -----------
+
+
+def _no_call_verdict(corpus: Corpus, rubric: str = "architect_gate", kind="validate"):
+    """The shape of a deterministic verdict: no backend, usage or evidence."""
+
+    return Verdict(
+        rubric=rubric, decision="pass", findings=(),
+        artifact_ref=corpus.put_artifact(b"x", kind="review_inputs", name_hint=rubric),
+        artifact_commit=None, reasoning="",
+        coverage=ReviewCoverage(complete=True, sources_reviewed=("spec",), omissions=()),
+        backend_name=None, transcript_ref=None, cost_usd=0.0, execution=None,
+        kind=kind,
+    )
+
+
+def _bounded_impl(corpus: Corpus, result=None):
+    result = result or srv_result()
+    usage = result.usage
+    impl = _make_impl(corpus, slice_id="s0", cost=usage.cost_usd,
+                      input_tokens=usage.input_tokens, output_tokens=usage.output_tokens)
+    return replace(
+        impl,
+        execution=replace(impl.execution, backend="openai_compat", model=MODEL),
+        execution_completeness=result.completeness,
+        pricing_evidence=result.pricing_evidence,
+        cache_creation_tokens=0, cache_read_tokens=0,
+        cost_bounds=usage.cost_bounds,
+    )
+
+
+def _record_walk(corpus: Corpus, *, impls=(), verdicts=()) -> CostAccumulator:
+    base = corpus.latest_spec()
+    current = base.with_appended_refs(
+        implementation_refs=tuple(
+            corpus.put_record(impl, kind="implementations") for impl in impls
+        ),
+        verdict_refs=tuple(
+            corpus.put_record(verdict, kind="verdicts") for verdict in verdicts
+        ),
+    )
+    costs = CostAccumulator(server_error_admission=True)
+    arch._record_spec_delta_into_costs(
+        costs, corpus=corpus, prior_spec=base, current_spec=current,
+        pre_verdict_ref_count=len(base.verdict_refs),
+        pre_implementation_ref_count=len(base.implementation_refs),
+    )
+    return costs
+
+
+def test_record_walk_skips_verdicts_without_a_model_call_beside_a_bound(tmp_path: Path):
+    corpus = _make_corpus(tmp_path)
+    costs = _record_walk(
+        corpus, impls=(_bounded_impl(corpus),),
+        verdicts=(
+            _no_call_verdict(corpus, "architect_gate"),
+            _no_call_verdict(corpus, "candidate_validation"),
+            _no_call_verdict(corpus, "critic_inflation", kind="inflation"),
+            _no_call_verdict(corpus, "plan_selection", kind="judge"),
+        ),
+    )
+    summary = costs.to_dict()
+    assert sorted(summary["by_role"]) == ["implementer"]
+    assert [call["role"] for call in summary["pricing_evidence_by_call"]] == ["implementer"]
+    assert summary["server_error_cost_bound"]["covered"] is True
+    assert server_error_summary_covered(summary) is not None
+
+
+_COMPLETE = ExecutionCompleteness(
+    token_usage_complete=True, cost_complete=True,
+    terminal_complete=True, trace_complete=True,
+)
+_LOST_USAGE = ExecutionCompleteness(
+    token_usage_complete=False, cost_complete=False,
+    terminal_complete=True, trace_complete=True,
+)
+
+
+@pytest.mark.parametrize("change", [
+    {"backend_name": "openai_compat"},
+    {"model_name": MODEL},
+    {"input_tokens": 5},
+    {"output_tokens": 5},
+    {"cost_usd": 0.001},
+    {"pricing_evidence": UsagePricingEvidence(segments=(), complete=False)},
+    {"execution_completeness": _COMPLETE},
+    # A call that failed before any usage was known, as review records it.
+    {"backend_name": "openai_compat", "model_name": MODEL,
+     "execution_completeness": _LOST_USAGE,
+     "pricing_evidence": UsagePricingEvidence(segments=(), complete=False)},
+], ids=["backend", "model", "input", "output", "cost", "evidence", "completeness",
+        "failed_call"])
+def test_record_walk_books_a_verdict_with_any_call_field_as_before(tmp_path: Path, change):
+    corpus = _make_corpus(tmp_path)
+    verdict = replace(_no_call_verdict(corpus, "plan_judge", kind="judge"), **change)
+    costs = _record_walk(corpus, impls=(_bounded_impl(corpus),), verdicts=(verdict,))
+    summary = costs.to_dict()
+    assert summary["by_role"]["plan_judge"]["calls"] == 1
+    # The record has no evidence a bound explains, so the coverage fails.
+    assert summary["server_error_cost_bound"]["covered"] is False
+    assert server_error_summary_covered(summary) is None
+
+
+def test_record_walk_books_a_verdict_that_carries_only_a_cost_bound(tmp_path: Path):
+    corpus = _make_corpus(tmp_path)
+    verdict = replace(
+        _no_call_verdict(corpus, "plan_judge", kind="judge"),
+        cost_bounds=srv_result().usage.cost_bounds,
+    )
+    costs = _record_walk(corpus, impls=(_bounded_impl(corpus),), verdicts=(verdict,))
+    assert costs.to_dict()["by_role"]["plan_judge"]["calls"] == 1
+
+
+@pytest.mark.parametrize("cache", [(3, 0), (0, 3)], ids=["creation", "read"])
+def test_record_walk_books_a_verdict_with_cache_counts_and_no_input(
+    tmp_path: Path, cache,
+):
+    # The cache counts make it a record, not a verdict without a call; the
+    # accumulator then refuses cache counts that exceed the input tokens.
+    corpus = _make_corpus(tmp_path)
+    verdict = replace(
+        _no_call_verdict(corpus, "plan_judge", kind="judge"),
+        cache_creation_tokens=cache[0], cache_read_tokens=cache[1],
+    )
+    with pytest.raises(ValueError, match="cache-token subsets"):
+        _record_walk(corpus, impls=(_bounded_impl(corpus),), verdicts=(verdict,))
+
+
+def _install_validated_walk(monkeypatch, tmp_path: Path, *, tier_result, planning_result):
+    # The architect gate validates the plan against the checkout; the slice
+    # file must exist for it to pass and write its deterministic verdict.
+    (tmp_path / "s0.py").write_text("value = 1\n", encoding="utf-8")
+    _install_walk(monkeypatch, tier_result=tier_result)
+
+    class _Pool:
+        def get(self, *args, **kwargs):
+            return _Backend(planning_result)
+
+    @contextmanager
+    def _pool(*args, **kwargs):
+        yield _Pool()
+
+    monkeypatch.setattr(arch, "backend_pool", _pool)
+
+
+def _run_validated(corpus: Corpus, tmp_path: Path, *, ledger: bool = True) -> int:
+    return arch.run_architect(
+        planner_count=1, spec=Path(corpus.spec_dir), cwd=str(tmp_path),
+        budget_usd=1.0, skip_validate=False,
+        development_budget_policy=_policy() if ledger else None,
+    )
+
+
+def _delta_verdicts(corpus: Corpus) -> list[Verdict]:
+    return [
+        corpus.get_record(ref, as_type=Verdict)
+        for ref in corpus.latest_spec().verdict_refs
+    ]
+
+
+def test_b1_with_plan_validation_on_a_recovered_server_error_still_ends_complete(
+    tmp_path: Path, monkeypatch,
+):
+    corpus = _make_corpus(tmp_path)
+    _install_validated_walk(
+        monkeypatch, tmp_path, tier_result=srv_result(), planning_result=srv_result(),
+    )
+
+    rc = _run_validated(corpus, tmp_path)
+
+    summary = _architect_summary(corpus)
+    # Validation ran and wrote a verdict that made no model call.
+    gates = [v for v in _delta_verdicts(corpus) if v.rubric == "architect_gate"]
+    assert gates and all(
+        v.backend_name is None and v.pricing_evidence is None for v in gates
+    )
+    assert summary["status"] == "complete", summary.get("status")
+    assert rc == 0
+    costs = summary["costs"]
+    assert "architect_gate" not in costs["record_rollup_by_role"]
+    assert costs["pricing_rollup_incomplete"] is True
+    block = costs["server_error_cost_bound"]
+    assert block["covered"] is True and block["lost_attempts"] == 2
+    assert server_error_summary_covered(costs) is not None
+
+
+@pytest.mark.parametrize("planning", ["bound", "exact"])
+def test_b1_with_plan_validation_on_an_unexplained_tier_record_still_ends_on_accounting(
+    tmp_path: Path, monkeypatch, planning,
+):
+    corpus = _make_corpus(tmp_path)
+    _install_validated_walk(
+        monkeypatch, tmp_path, tier_result=_unbounded_incomplete(),
+        planning_result=srv_result() if planning == "bound" else _exact_result(),
+    )
+
+    rc = _run_validated(corpus, tmp_path)
+
+    assert any(v.rubric == "architect_gate" for v in _delta_verdicts(corpus))
+    assert rc != 0
+    assert _architect_summary(corpus)["status"] == "budget_accounting_incomplete"
+
+
+@pytest.mark.parametrize("ledger", [True, False])
+def test_b1_with_plan_validation_on_and_no_server_error_ends_complete(
+    tmp_path: Path, monkeypatch, ledger,
+):
+    corpus = _make_corpus(tmp_path)
+    _install_validated_walk(
+        monkeypatch, tmp_path, tier_result=_exact_result(), planning_result=_exact_result(),
+    )
+
+    rc = _run_validated(corpus, tmp_path, ledger=ledger)
+
+    summary = _architect_summary(corpus)
+    assert any(v.rubric == "architect_gate" for v in _delta_verdicts(corpus))
+    assert summary["status"] == "complete", summary.get("status")
+    assert rc == 0
+    assert "server_error_cost_bound" not in summary["costs"]
 
 
 # --- the plan workflow -----------------------------------------------------

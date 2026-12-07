@@ -2514,6 +2514,36 @@ def _is_trusted_tier_final_workspace_binding(
     return True
 
 
+def _is_verdict_without_model_call(verdict: Verdict) -> bool:
+    """Whether a verdict carries no model call at all.
+
+    Deterministic verdicts (validation gates, staged candidate validation,
+    the critic-inflation check, a selection verdict issued without review)
+    name no backend and carry no usage, cost or pricing evidence. A
+    model-backed verdict always names its backend, including one whose call
+    failed before any usage was known, so it is never taken for this case.
+    Every field must be empty: any backend, model, token count, cost, bound,
+    completeness or pricing evidence keeps the verdict an ordinary record.
+    """
+
+    cost = verdict.cost_usd
+    return bool(
+        verdict.backend_name is None
+        and verdict.model_name is None
+        and type(verdict.input_tokens) is int
+        and verdict.input_tokens == 0
+        and type(verdict.output_tokens) is int
+        and verdict.output_tokens == 0
+        and verdict.cache_creation_tokens in (None, 0)
+        and verdict.cache_read_tokens in (None, 0)
+        and type(cost) in (int, float)
+        and cost == 0.0
+        and verdict.pricing_evidence is None
+        and verdict.cost_bounds is None
+        and verdict.execution_completeness is None
+    )
+
+
 def _record_spec_delta_into_costs(
     costs: CostAccumulator,
     *,
@@ -2539,6 +2569,10 @@ def _record_spec_delta_into_costs(
     A ``<kind>_<rubric>`` composite would stutter for the common
     case (``critic_plan_critic``). Operators inspecting ``by_role``
     in ``summary.json`` see one entry per rubric.
+
+    A verdict that made no model call (``_is_verdict_without_model_call``)
+    is skipped like a trusted final workspace binding: it is not a backend
+    call, so it is neither attributed nor counted as a pricing gap.
 
     ``prior_spec`` is used to sanity-assert the spec's verdict/impl
     refs prefix matches what we recorded at baseline — protects
@@ -2609,6 +2643,8 @@ def _record_spec_delta_into_costs(
             costs.note_unloaded_ref()
             continue
         if not isinstance(verdict, Verdict):
+            continue
+        if _is_verdict_without_model_call(verdict):
             continue
         costs.record(
             role=verdict.rubric or verdict.kind or "review",

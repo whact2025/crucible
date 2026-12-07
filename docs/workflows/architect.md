@@ -176,6 +176,9 @@ the [benchmark guide](../BENCHMARKS.md)), does not end the walk as incomplete
 accounting: its worst case is charged against the remaining budget and the walk
 goes on. The summary keeps raw `accounting_debt` true beside a
 `server_error_cost_bound` block with the range and the count of lost attempts.
+The run-wide record rollup skips verdicts that made no model call (deterministic
+validation verdicts with no backend, tokens, cost or pricing evidence), so they
+are neither attributed nor taken for an unexplained gap.
 
 A validation-repair re-plan that nobody ruled on keeps its own typed status
 under exit `2` (for example `planner_infrastructure_failure` when the Planner
