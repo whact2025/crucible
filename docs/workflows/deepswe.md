@@ -443,6 +443,49 @@ changed `--budget-usd-per-instance` halts the resume with
 `lifecycle_identity_conflict`. Only `--rerun` or `--rerun-status` authorizes a
 new invocation; `--task-id <task> --rerun` limits it to the halted task.
 
+The development runner has a second mode, base evidence, that no workflow step
+uses yet. It runs only when the workflow itself adds the
+`dev_verify_flaky_base_evidence_request` parameter (one to three test ids, each
+with a budget of zero to ten plays); that key is a workflow-owned control,
+refused in the canonical Spec at every level, in every slice and language
+overlay, in untrusted extra parameters and in an ordinary development gate;
+inside the runtime metadata it is ignored, since the runner reads it only from
+its top-level parameters. The mode plays the gate's own suite command on the
+clean-base container and never on the candidate: before each play the
+clean-base probe of the baseline producer (image label, commit, an empty
+status), after it the producer's removal of gate-created paths, then the gate's
+parser. An id stops at its first failure in a counted play, and a play counts
+only with process status 0 or 1, a structurally valid parse with a complete
+failure set and tests run, and the parser of the clean preflight and of the
+call's first counted play. A play that did not run, ended with another status
+(a timeout or the exec supervisor's leftover verdict among them), parsed
+invalid or incomplete, used another parser or left residue is no evidence and
+no failure of any id; one that did not run or left residue ends the call. The
+baseline cache is neither read nor written. After the last play the clean base
+is probed once more (also when every budget is zero, the call's only probe);
+the record says whether it was left clean (`clean_after`), and when it was not,
+the call is `base_unavailable` and none of its findings count. A later gate
+that probes the same clean base, on a baseline cache miss or for a declared
+test file, then reports it unavailable. The record (`flaky_base_evidence`,
+schema `crucible.runner-flaky-base-evidence.v1`) lists every play with its
+index, process status, whether and why it counted, parser, counts, output
+digest, wall time and failing ids, also of a play that did not count; the
+failing ids are observations, never evidence for another id, and at most the
+first 20 per play are kept, each shortened to 300 characters, with
+`failing_ids_truncated` set when any was left out or changed. Per id it lists
+the budget asked for, the plays charged (a play that ended in an exception
+still charged), and `found` with the failing play's index, failure fingerprint
+and output digest, or why not (`not_requested` exactly for a zero budget). A
+further play starts only while twice the longest play so far plus 30 seconds
+remain of the call's window (else `time_exhausted`). The gate's time limit
+applies to each call on its own, not to a gate's calls together. A call that
+reaches the end of its window reports `deadline` and no evidence. A call ended
+from outside in the middle of its plays (the outer limit on the runner process,
+or the harness ending the task) leaves no record and no evidence; the clean
+base may then hold what the interrupted play created, which the next probe of
+it finds. A payload of this mode carries no test counts and is never the
+classification `success` of a gate.
+
 ## Options
 
 `uv run crucible deepswe --help` reports accepted values, defaults, mutual

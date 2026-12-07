@@ -17,6 +17,10 @@ from types import SimpleNamespace
 import pytest
 from assay import TierDAG
 
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    build_request,
+)
 from crucible.common.runners.parameters import (
     PLAN_BUILD_SETTINGS_KEY,
     PLAN_BUILD_SETTINGS_SCHEMA,
@@ -480,3 +484,63 @@ def test_handoff_gate_carries_the_plan_settings(
 def test_settings_survive_a_plan_rewrite_that_replaces_tiers():
     dag = TierDAG(tiers=(), build_settings=("widgets",))
     assert dataclasses.replace(dag, tiers=()).build_settings == ("widgets",)
+
+
+# --- the base evidence request is a workflow-owned control too ---------------
+
+_EVIDENCE_REQUEST = build_request(("tests/test_widget.py::test_one",), (10,))
+
+
+@pytest.mark.parametrize(
+    "runner_parameters",
+    [
+        pytest.param({FLAKY_BASE_EVIDENCE_REQUEST_KEY: _EVIDENCE_REQUEST},
+                     id="top-level"),
+        pytest.param({"per_slice": {"s1": {
+            FLAKY_BASE_EVIDENCE_REQUEST_KEY: _EVIDENCE_REQUEST}}},
+                     id="per-slice"),
+        pytest.param({"per_language": {"python": {
+            FLAKY_BASE_EVIDENCE_REQUEST_KEY: _EVIDENCE_REQUEST}}},
+                     id="per-language"),
+        pytest.param({"per_slice": {"s1": {"per_language": {"python": {
+            FLAKY_BASE_EVIDENCE_REQUEST_KEY: _EVIDENCE_REQUEST}}}}},
+                     id="per-slice-per-language"),
+    ],
+)
+def test_no_spec_overlay_can_carry_a_base_evidence_request(
+    monkeypatch, runner_parameters,
+):
+    assert FLAKY_BASE_EVIDENCE_REQUEST_KEY in WORKFLOW_CONTROL_KEYS
+    with pytest.raises(ValueError, match="workflow-owned"):
+        validate_static(runner_parameters)
+    with pytest.raises(ValueError, match="workflow-owned"):
+        for_slice(runner_parameters, "s1")
+    launched: list[object] = []
+    monkeypatch.setattr(
+        _build_verify, "_run_runner", lambda *a, **_k: launched.append(a),
+    )
+    for gate in (_build_verify.dev_verify,
+                 _build_verify.dev_verify_flaky_base_evidence):
+        kwargs = {
+            "slice_id": "s1",
+            "cwd": "/workspace",
+            "extra_parameters": {"deepswe_metadata": {"container_id": "c1"}},
+        }
+        if gate is _build_verify.dev_verify_flaky_base_evidence:
+            kwargs.update(
+                log_dir=None, timeout=None, slice_directive=None,
+                ids=("tests/test_widget.py::test_one",), budgets=(10,),
+                writer_epoch_members=None,
+            )
+        with pytest.raises(ValueError, match="workflow-owned"):
+            gate(_spec(runner_parameters=runner_parameters), **kwargs)
+    assert launched == []
+
+
+def test_runner_side_language_projection_refuses_the_evidence_request():
+    with pytest.raises(ValueError, match="workflow-owned"):
+        for_language(
+            {"per_language": {"python": {
+                FLAKY_BASE_EVIDENCE_REQUEST_KEY: _EVIDENCE_REQUEST}}},
+            "python",
+        )
