@@ -20,9 +20,11 @@ import shlex
 import socket
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, Literal, Mapping
 
 from crucible.common.benchmark_runtime import canonical_fingerprint, run_process_tree
@@ -49,6 +51,27 @@ _SHA256_LENGTH = len(_SHA256_PREFIX) + 64
 # trees. The bound stays fixed and finite: a helper that hangs still ends
 # entry with the reserve's own typed error.
 KERNEL_QUOTA_RESERVE_TIMEOUT_SECONDS = 600
+# Rest between two monitor samples: max(poll_seconds, factor * the duration of
+# the last sample's walk). A walk of at most poll_seconds / factor keeps the
+# fixed poll exactly; on larger trees the monitor walks at most
+# 1 / (factor + 1) of the time. Fixed: no option or environment reads it.
+_MONITOR_REST_FACTOR = 4
+# A cancellable walk consults its stop check before every directory listing
+# and at least once per this many examined entries.
+_WALK_STOP_CHECK_ENTRIES = 256
+_monotonic = time.monotonic
+
+
+def _monitor_rest_seconds(poll_seconds: float, walk_seconds: float) -> float:
+    return max(poll_seconds, _MONITOR_REST_FACTOR * walk_seconds)
+
+
+class _MonitorWalkStopped(Exception):
+    """The monitor's walk gave up because the quota is closing.
+
+    Deliberately neither an ``OSError`` nor a quota error: only the monitor's
+    own sample path raises and handles it.
+    """
 
 
 class StorageQuotaExceeded(RuntimeError):
@@ -536,21 +559,38 @@ def _process_start_token(pid: int) -> str | None:
         return None
 
 
-def _allocated_bytes(paths: tuple[Path, ...]) -> int:
+def _allocated_bytes(
+    paths: tuple[Path, ...],
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
     """Return allocated bytes without following symlinks or double-counting.
 
     ``st_blocks`` reflects actual filesystem allocation (unlike apparent file
     size) and therefore handles sparse build artifacts correctly.  Inodes are
     de-duplicated so hard-linked package caches cannot inflate the reading.
+    Each entry is examined by exactly one lstat; the directory test is that
+    lstat's mode, so nothing behind a symbolic link is ever examined.  A
+    directory replaced by a non-directory between its lstat and its listing
+    makes the listing raise, which fails closed.  When ``should_stop`` is
+    given, the walk consults it before every listing and periodically between
+    entries and raises ``_MonitorWalkStopped`` once it reports a stop.
     """
 
     seen: set[tuple[int, int]] = set()
     total = 0
-    stack = list(paths)
+    stack = [os.fspath(path) for path in paths]
+    examined = 0
     while stack:
         path = stack.pop()
+        examined += 1
+        if (
+            should_stop is not None
+            and examined % _WALK_STOP_CHECK_ENTRIES == 0
+            and should_stop()
+        ):
+            raise _MonitorWalkStopped
         try:
-            stat = path.stat(follow_symlinks=False)
+            stat = os.lstat(path)
         except FileNotFoundError:
             continue
         inode = (stat.st_dev, stat.st_ino)
@@ -558,11 +598,13 @@ def _allocated_bytes(paths: tuple[Path, ...]) -> int:
             continue
         seen.add(inode)
         total += stat.st_blocks * 512
-        if not path.is_dir() or path.is_symlink():
+        if not S_ISDIR(stat.st_mode):
             continue
+        if should_stop is not None and should_stop():
+            raise _MonitorWalkStopped
         try:
             with os.scandir(path) as entries:
-                stack.extend(Path(entry.path) for entry in entries)
+                stack.extend(entry.path for entry in entries)
         except FileNotFoundError:
             # A concurrent build may remove a directory between stat/scandir.
             continue
@@ -642,10 +684,24 @@ class DirectoryGrowthQuota:
     def exceeded(self) -> bool:
         return self._tripped.is_set()
 
-    def _sample(self) -> None:
+    def _sample(self, should_stop: Callable[[], bool] | None = None) -> float:
+        """Take one sample; return the duration of its walk in seconds.
+
+        A cancellable (monitor) sample that finds the stop already reported,
+        or whose walk gives up, raises ``_MonitorWalkStopped`` before it
+        records anything. The final sample at exit passes no check.
+        """
+
         invoke_callback = False
         with self._sample_lock:
-            current = _allocated_bytes(self.paths)
+            if should_stop is not None and should_stop():
+                raise _MonitorWalkStopped
+            walk_started = _monotonic()
+            if should_stop is None:
+                current = _allocated_bytes(self.paths)
+            else:
+                current = _allocated_bytes(self.paths, should_stop)
+            walk_seconds = _monotonic() - walk_started
             growth = max(0, current - self.baseline_bytes)
             self.peak_growth_bytes = max(self.peak_growth_bytes, growth)
             if growth > self.limit_bytes and not self._tripped.is_set():
@@ -659,13 +715,19 @@ class DirectoryGrowthQuota:
                     # The quota violation is authoritative. Cleanup failures
                     # are reported by the owning container lifecycle.
                     pass
+        return walk_seconds
 
     def _run(self) -> None:
         self._monitor_entered.set()
         try:
-            while not self._stop.wait(self.poll_seconds):
+            rest = self.poll_seconds
+            while not self._stop.wait(rest):
                 try:
-                    self._sample()
+                    walk_seconds = self._sample(self._stop.is_set)
+                except _MonitorWalkStopped:
+                    # Closing: the exit's final sample, taken before the stop
+                    # was set, is the authoritative last figure.
+                    return
                 except OSError as exc:
                     # Losing visibility into untrusted writable state defeats the
                     # quota.  Stop the sandbox immediately and surface the scan
@@ -679,6 +741,7 @@ class DirectoryGrowthQuota:
                             except Exception:
                                 pass
                     return
+                rest = _monitor_rest_seconds(self.poll_seconds, walk_seconds)
         except BaseException as exc:
             # Thread exceptions otherwise disappear after ``join``.  A dead
             # monitor is not positive sampling authority, even when the final
