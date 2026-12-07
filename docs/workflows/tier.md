@@ -83,6 +83,36 @@ rules on the standing findings under its unchanged checks. The retry's
 `review_retry` event lists `review_retry_selected_slices` only when the
 retry left a slice out.
 
+A gating `diff_scope` or `tier_completeness` review that returns
+`inconclusive` with no finding of any source, and whose only ground is
+incomplete coverage, is asked once more when the program's own measures say
+the artifact was delivered whole: every character was reviewed and is the
+count the tier sent, the review was not split into chunks, the review library
+elided nothing from any source, and the call carried exactly one payload per
+source. The re-ask sends the same rubric, artifact and context, with those
+measures stated after the rubric's request; it gives no instruction about
+coverage or the decision. It is one logical review call made like any other,
+with the same form repairs and output-limit re-ask, so at most
+`1 + --response-retry-budget` provider attempts plus one output-limit re-ask.
+Each gating rubric gets at most one re-ask per tier run, feedback retries
+included, and only when the remaining budget and the role's remaining
+development-budget capacity are each at least the first verdict's cost;
+otherwise the tier ends as before. The re-ask's verdict then decides as any
+review does: a pass continues, a `revise` enters the review-feedback retry
+with its findings, and a second inconclusive ends `review_failed`. A re-ask
+that is lost, whose form repairs run out, or that its own budget stops after
+admission ends `review_inconclusive` like any review without a verdict. Two
+residual risks remain. First, that end is an infrastructure failure, so the
+tier does not get the pre-breach fallback that a ruled failure could still
+reach, and the review pass stops before any later gating rubric runs. Second,
+the re-ask uses one call of the gating role's per-tier allowance, which a
+later review in the same run may then lack. `phase_4_reviews` gains a second
+row for the rubric with `review_reask_reason`
+(`coverage_claim_on_whole_artifact`), `review_reask_measures` and
+`review_reask_call_attempts`; an event before the call records the reason and
+the measures, and the re-ask's verdict is attached like any other. Fallback
+and post-conflict re-reviews never re-ask.
+
 Before final acceptance, Tier recaptures exact shipping bytes and checks their
 plan binding, adversarial state, scope, and final gate evidence. Budget, model
 transport, incomplete accounting, failed review, or unresolved writer settlement

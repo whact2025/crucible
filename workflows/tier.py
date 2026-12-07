@@ -275,6 +275,15 @@ from assay.primitives.review import MAX_CHUNK_RESPONSE_RETRY_BUDGET
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIER_RESPONSE_RETRY_BUDGET = MAX_CHUNK_RESPONSE_RETRY_BUDGET
+# The gating rubrics whose inconclusive verdict with no finding, on an
+# artifact the program measured as delivered whole, gets one re-ask per tier
+# run (see ``_coverage_reask_measures``).
+_COVERAGE_REASK_RUBRICS = frozenset({"diff_scope", "tier_completeness"})
+COVERAGE_REASK_REASON: Literal["coverage_claim_on_whole_artifact"] = (
+    "coverage_claim_on_whole_artifact"
+)
+# The omission text the review library adds for every source it elided.
+_ASSAY_ELISION_OMISSION_PREFIX = "Assay elided "
 _HANDLED_TOOL_MUTATION_TERMINAL_ATTR = (
     "_crucible_tier_tool_mutation_terminal_handled"
 )
@@ -3837,6 +3846,174 @@ def _review_no_verdict_domain(
     if domain is None:
         return None
     return "budget" if is_budget_failure_verdict(verdict) else domain
+
+
+def _plain_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _coverage_reask_measures(
+    verdict,
+    *,
+    rubric_name: str,
+    advisory_rubrics: tuple[str, ...],
+    artifact: bytes,
+    context: Mapping[str, str] | None,
+    corpus,
+) -> dict[str, int | bool] | None:
+    """The delivery measures when a gating review stopped on coverage alone.
+
+    Returns a record only for this exact shape: a gating ``diff_scope`` or
+    ``tier_completeness`` verdict that is ``inconclusive`` with zero findings
+    of any source (so no harness truncation finding and no failure domain),
+    whose coverage is incomplete only by the reviewer's own omissions, while
+    the program's measures say the artifact was delivered whole: every
+    character reviewed and sent, no elision omission from the review library,
+    no chunk ledger, and exactly one payload per source in the call
+    telemetry. Anything missing or unreadable returns ``None``, so the tier
+    ends as it did before. Pure: reads only, never writes, logs or raises.
+    """
+
+    if (
+        rubric_name not in _COVERAGE_REASK_RUBRICS
+        or rubric_name in advisory_rubrics
+    ):
+        return None
+    try:
+        if verdict.decision != "inconclusive" or len(verdict.findings) != 0:
+            return None
+        coverage = verdict.coverage
+        if coverage.complete is not False:
+            return None
+        omissions = tuple(coverage.omissions)
+        if not omissions or any(
+            not isinstance(item, str)
+            or item.startswith(_ASSAY_ELISION_OMISSION_PREFIX)
+            for item in omissions
+        ):
+            return None
+        chars_total = _plain_int(coverage.artifact_chars_total)
+        chars_reviewed = _plain_int(coverage.artifact_chars_reviewed)
+        if (
+            chars_total is None
+            or chars_reviewed is None
+            or chars_total <= 0
+            or chars_reviewed != chars_total
+        ):
+            return None
+        chars_sent = len(artifact.decode("utf-8", errors="replace"))
+        if chars_sent != chars_total:
+            return None
+        if "review_source_manifest" in verdict.artifacts:
+            return None
+        ref = verdict.artifacts.get("review_call_telemetry")
+        if ref is None:
+            return None
+        telemetry = json.loads(corpus.get_artifact(ref))
+        attempts = (
+            telemetry.get("attempts") if isinstance(telemetry, dict) else None
+        )
+        if not isinstance(attempts, list) or not attempts:
+            return None
+        last = attempts[-1]
+        payload_count = _plain_int(
+            last.get("source_payload_count") if isinstance(last, dict) else None
+        )
+        payload_expected = 1 + len(context or {})
+        if payload_count is None or payload_count != payload_expected:
+            return None
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return None
+    return {
+        "artifact_chars_reviewed": chars_reviewed,
+        "artifact_chars_total": chars_total,
+        "artifact_chars_sent": chars_sent,
+        "source_payload_count": payload_count,
+        "source_payload_expected": payload_expected,
+        "chunk_manifest": False,
+        "elision_omission_count": 0,
+        "finding_count": 0,
+        "omission_count": len(omissions),
+    }
+
+
+def _review_call_attempt_count(verdict, corpus) -> int | None:
+    """Provider attempts of one logical review call, from its telemetry.
+
+    Counts the first response, every form repair and any output-limit
+    re-ask of that call; ``None`` when the telemetry cannot be read.
+    """
+
+    try:
+        ref = verdict.artifacts.get("review_call_telemetry")
+        if ref is None:
+            return None
+        telemetry = json.loads(corpus.get_artifact(ref))
+        attempts = (
+            telemetry.get("attempts") if isinstance(telemetry, dict) else None
+        )
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return None
+    return len(attempts) if isinstance(attempts, list) else None
+
+
+def _coverage_reask_rubric(rubric, measures: Mapping[str, int | bool]):
+    """The same rubric with the delivery measures stated in its user template.
+
+    Name, system prompt, decisions, severity floor, completeness requirement,
+    criteria and response contract stay as loaded. The statement holds only
+    what the predicate checked, and no brace, so the library's later
+    ``format`` leaves it as written.
+    """
+
+    suffix = (
+        "\n\n=== CRUCIBLE HARNESS DELIVERY MEASURES ===\n"
+        "The harness measured what this request delivered to you. The "
+        f"artifact holds {int(measures['artifact_chars_total'])} characters, "
+        f"and all {int(measures['artifact_chars_reviewed'])} of them are in "
+        "this prompt. The review was not split into chunks, and the library "
+        "that built this prompt elided no characters from any source.\n"
+    )
+    return _replace(rubric, user_template=rubric.user_template + suffix)
+
+
+def _coverage_reask_admitted(
+    costs: CostAccumulator,
+    *,
+    rubric_name: str,
+    first_cost_usd: object,
+    development_budget_ledger: DevelopmentBudgetLedger | None,
+) -> bool:
+    """Whether one more review like the first fits what is left.
+
+    The remaining budget and the role's remaining capacity must each be at
+    least the first verdict's cost. Otherwise no re-ask is made and the tier
+    ends as it did before, with the first verdict's failed review.
+    """
+
+    if _paid_work_terminal_status(costs) is not None:
+        return False
+    if (
+        not isinstance(first_cost_usd, (int, float))
+        or isinstance(first_cost_usd, bool)
+        or not math.isfinite(first_cost_usd)
+        or first_cost_usd < 0.0
+    ):
+        return False
+    remaining = costs.remaining()
+    if remaining is not None and remaining < first_cost_usd:
+        return False
+    if development_budget_ledger is not None:
+        try:
+            capacity = development_budget_ledger.role_dispatch_capacity(
+                rubric_name,
+                requested_cost_usd=remaining,
+            )
+        except ValueError:
+            return False
+        if capacity <= 0.0 or capacity < first_cost_usd:
+            return False
+    return True
 
 
 def _has_complete_priced_execution(impl: Implementation) -> bool:
@@ -14580,6 +14757,9 @@ def _run_tier_locked_body(
         # A feedback retry that changes nothing is re-reviewed as the same
         # bytes, and that ruling still stands when the re-review is lost.
         review_rejected_candidates: set[bytes] = set()
+        # Gating rubrics whose one coverage re-ask this tier run has spent;
+        # never reset by a feedback retry.
+        review_coverage_reask_spent: set[str] = set()
         review_attempt = 0
         review_conflict_pending: dict[str, object] | None = None
         review_conflict_attempted = False
@@ -14852,6 +15032,118 @@ def _run_tier_locked_body(
                         "finding_count": len(verdict.findings),
                         "review_attempt": review_attempt,
                     })
+                    reask_measures = (
+                        _coverage_reask_measures(
+                            verdict,
+                            rubric_name=rubric_name,
+                            advisory_rubrics=(
+                                args.review_policy.advisory_rubrics
+                            ),
+                            artifact=artifacts[rubric_name],
+                            context=rubric_ctx,
+                            corpus=corpus,
+                        )
+                        if (
+                            not verdict.passed
+                            and not infrastructure_failure
+                            and rubric_name not in review_coverage_reask_spent
+                        )
+                        else None
+                    )
+                    if reask_measures is not None and _coverage_reask_admitted(
+                        costs,
+                        rubric_name=rubric_name,
+                        first_cost_usd=verdict.cost_usd,
+                        development_budget_ledger=getattr(
+                            args,
+                            "development_budget_ledger",
+                            None,
+                        ),
+                    ):
+                        # One re-ask of the same review, with the delivery
+                        # measures stated. Its verdict then takes the
+                        # unchanged branches below; the union is not booked
+                        # as ruled against before it resolves.
+                        review_coverage_reask_spent.add(rubric_name)
+                        handle.write_event({
+                            "phase": 4,
+                            "rubric": rubric_name,
+                            "review_reask": COVERAGE_REASK_REASON,
+                            "review_attempt": review_attempt,
+                            "review_reask_measures": reask_measures,
+                        })
+                        logger.info(
+                            "tier %s: gating rubric %s returned inconclusive "
+                            "with no finding on a whole artifact (%d of %d "
+                            "characters, one payload per source); re-asking "
+                            "once",
+                            args.tier_id,
+                            rubric_name,
+                            reask_measures["artifact_chars_reviewed"],
+                            reask_measures["artifact_chars_total"],
+                        )
+                        verdict = review(
+                            artifacts[rubric_name],
+                            _coverage_reask_rubric(rubric, reask_measures),
+                            diagnostic_cost_policy=args.diagnostic_cost_policy,
+                            server_error_admission=costs.server_error_admission,
+                            backend=review_backend, corpus=corpus,
+                            max_turns=args.max_turns,
+                            budget_usd=costs.remaining(),
+                            context=rubric_ctx,
+                            chunk_chars=AUTONOMOUS_REVIEW_CHUNK_CHARS,
+                            response_retry_budget=args.response_retry_budget,
+                        )
+                        _record_completed_call(
+                            handle,
+                            summary,
+                            costs,
+                            role=rubric_name,
+                            usage=verdict,
+                            backend_name=review_backend.name,
+                            model=review_backend.model,
+                        )
+                        infrastructure_failure = (
+                            is_review_infrastructure_failure(verdict)
+                        )
+                        cur_spec, _ = persist_and_attach(
+                            corpus,
+                            verdict,
+                            kind="verdicts",
+                            attachment="verdict",
+                        )
+                        cur_spec_digest = _persisted_spec_digest(
+                            corpus, cur_spec
+                        )
+                        review_row = {
+                            "rubric": rubric_name,
+                            "passed": verdict.passed,
+                            "infrastructure_failure": infrastructure_failure,
+                            "finding_count": len(verdict.findings),
+                            "cost_usd": verdict.cost_usd,
+                            "review_attempt": review_attempt,
+                        }
+                        if rubric_name in review_view_digests:
+                            review_row["review_diff_sha256"] = (
+                                review_view_digests[rubric_name]
+                            )
+                        review_row["review_reask_reason"] = (
+                            COVERAGE_REASK_REASON
+                        )
+                        review_row["review_reask_measures"] = reask_measures
+                        review_row["review_reask_call_attempts"] = (
+                            _review_call_attempt_count(verdict, corpus)
+                        )
+                        summary["phase_4_reviews"].append(review_row)
+                        handle.write_event({
+                            "phase": 4,
+                            "rubric": rubric_name,
+                            "passed": verdict.passed,
+                            "infrastructure_failure": infrastructure_failure,
+                            "finding_count": len(verdict.findings),
+                            "review_attempt": review_attempt,
+                            "review_reask_reason": COVERAGE_REASK_REASON,
+                        })
                     if not verdict.passed:
                         if rubric_name in args.review_policy.advisory_rubrics:
                             # Advisory rubric (e.g. spec_clarity): findings are
