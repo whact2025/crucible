@@ -128,6 +128,16 @@ _TAP_TYPE_RE = re.compile(r"^\s*type:\s*['\"]?(?P<type>test|suite)['\"]?\s*$")
 _TAP_LOCATION_RE = re.compile(
     r"^\s*location:\s*['\"]?(?P<location>.+?)['\"]?\s*$"
 )
+# The ava-tap runner prints its plan once, at column 0, after its results.
+_AVA_TAP_PLAN_RE = re.compile(r"^1\.\.(?P<count>\d{1,9})\s*$")
+_TAP_BAIL_OUT_RE = re.compile(r"^\s*Bail out!")
+# The only directive forms the runner was seen to print: the last token, in
+# upper case, with nothing after it. Used with fullmatch.
+_AVA_TAP_EXACT_DIRECTIVE_RE = re.compile(r"\s+# (?P<directive>SKIP|TODO)")
+# Directive-shaped text on a line that is not a result line.
+_AVA_TAP_STRAY_DIRECTIVE_RE = re.compile(
+    r"\s+#\s*(?P<directive>SKIP|TODO)\b.*$", re.IGNORECASE
+)
 # lib0/testing names a test by its module key and its uncamelized function
 # name, which holds no colon.
 _LIB0_HEADER_RE = re.compile(
@@ -1664,6 +1674,99 @@ def strict_tap_test_records(
     return tuple(records)
 
 
+def _ava_tap_todo_summary(lines: list[str]) -> dict[str, int] | None:
+    """Count an ava-tap stream that holds a to-do under the runner's totals.
+
+    The runner leaves a to-do out of its ``# tests`` figure and counts it in
+    its ``# fail`` figure, so such a stream never meets the generic sum. This
+    returns the summary when, and only when, the stream holds at least one
+    to-do and every figure the runner printed matches the counted result
+    lines: the one plan equals all result lines and comes after them;
+    ``# tests`` equals plain ok, plain not ok and skip; ``# fail`` equals
+    plain not ok and to-do; ``# pass`` equals plain ok; ``# skip`` is printed
+    exactly when a skip exists and equals the skips. Every to-do and skip
+    must be in the exact form the runner prints (``not ok N - title # TODO``,
+    ``ok N - title # SKIP``). Any other shape (a subtest, an indented result,
+    a bail-out, another summary kind, a repeated summary or plan, a
+    directive-shaped text off a result line) returns ``None``: the stream
+    stays refused. Lines are classified exactly as
+    :func:`strict_tap_test_records` classifies them, so plain not ok equals
+    the failed records.
+    """
+
+    plain_ok = plain_not_ok = todo = skip = 0
+    plans: list[tuple[int, int]] = []
+    kinds: dict[str, int] = {}
+    values: dict[str, int] = {}
+    last_result = -1
+    for index, line in enumerate(lines):
+        if _TAP_SUBTEST_RE.match(line) or _TAP_BAIL_OUT_RE.match(line):
+            return None
+        if plan := _AVA_TAP_PLAN_RE.match(line):
+            plans.append((index, int(plan.group("count"))))
+            continue
+        if summary_line := _TAP_SUMMARY_RE.match(line):
+            kind = summary_line.group("kind").lower()
+            kinds[kind] = kinds.get(kind, 0) + 1
+            values[kind] = int(summary_line.group("count"))
+            continue
+        result = _TAP_RESULT_RE.match(line)
+        if result is None:
+            if _AVA_TAP_STRAY_DIRECTIVE_RE.search(line) is not None:
+                return None
+            continue
+        if result.group("indent"):
+            return None
+        word = result.group("result").lower()
+        title = (result.group("title") or "").strip()
+        directive_match = _TAP_DIRECTIVE_RE.search(title)
+        directive = ""
+        if directive_match is not None:
+            if _AVA_TAP_EXACT_DIRECTIVE_RE.fullmatch(directive_match.group(0)) is None:
+                return None
+            directive = directive_match.group("directive").upper()
+        if not directive:
+            if word == "ok":
+                plain_ok += 1
+            else:
+                plain_not_ok += 1
+        elif directive == "TODO" and word == "not ok":
+            todo += 1
+        elif directive == "SKIP" and word == "ok":
+            skip += 1
+        else:
+            return None
+        last_result = index
+
+    if todo < 1:
+        return None
+    if not set(kinds) <= {"tests", "pass", "fail", "skip"}:
+        return None
+    if not (kinds.get("tests") == kinds.get("pass") == kinds.get("fail") == 1):
+        return None
+    if kinds.get("skip", 0) != (1 if skip > 0 else 0):
+        return None
+    if len(plans) != 1 or plans[0][0] <= last_result:
+        return None
+    if plans[0][1] != plain_ok + plain_not_ok + todo + skip:
+        return None
+    if values["tests"] != plain_ok + plain_not_ok + skip:
+        return None
+    if values["fail"] != plain_not_ok + todo:
+        return None
+    if values["pass"] != plain_ok:
+        return None
+    if skip and values["skip"] != skip:
+        return None
+    return {
+        "tests_passed": plain_ok,
+        "tests_failed": plain_not_ok,
+        "tests_errored": 0,
+        "tests_skipped": skip,
+        "tests_expected_failed": todo,
+    }
+
+
 def _tap_outcome(
     actual_returncode: int,
     stdout: str,
@@ -1699,20 +1802,28 @@ def _tap_outcome(
         terminal.get(key, 0)
         for key in ("pass", "fail", "cancelled", "skipped", "todo")
     )
-    if accounted != terminal["tests"]:
-        return _invalid(
-            parser_kind,
-            actual_returncode,
-            combined,
-            "TAP terminal accounting did not equal its test total",
+    if accounted == terminal["tests"]:
+        summary = {
+            "tests_passed": terminal.get("pass", 0),
+            "tests_failed": terminal.get("fail", 0),
+            "tests_errored": terminal.get("cancelled", 0),
+            "tests_skipped": terminal.get("skipped", 0),
+            "tests_expected_failed": terminal.get("todo", 0),
+        }
+    else:
+        # The ava-tap runner counts a to-do in its fail figure and not in its
+        # test total; only that arithmetic, checked line by line, is fitted.
+        fitted = (
+            _ava_tap_todo_summary(lines) if parser_kind == "ava-tap" else None
         )
-    summary = {
-        "tests_passed": terminal.get("pass", 0),
-        "tests_failed": terminal.get("fail", 0),
-        "tests_errored": terminal.get("cancelled", 0),
-        "tests_skipped": terminal.get("skipped", 0),
-        "tests_expected_failed": terminal.get("todo", 0),
-    }
+        if fitted is None:
+            return _invalid(
+                parser_kind,
+                actual_returncode,
+                combined,
+                "TAP terminal accounting did not equal its test total",
+            )
+        summary = fitted
     records = strict_tap_test_records(stdout, stderr, node_style=node_style)
     failures = tuple(
         (

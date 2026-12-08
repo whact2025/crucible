@@ -35,6 +35,38 @@ def _floor(*plays: outcome.TestOutcome):
     return outcome.clean_base_floor(plays)
 
 
+# A made-up ava-tap play holding only a to-do: the runner leaves it out of
+# its test total and counts it in its fail figure.
+_AVA_TODO_ONLY = (
+    "TAP version 13\n"
+    "not ok 1 - zz t # TODO\n"
+    "\n1..1\n# tests 0\n# pass 0\n# fail 1\n"
+)
+
+
+def _tap(stdout: str, rc: int, parser_hint: str) -> outcome.TestOutcome:
+    return outcome.parse_test_outcome(
+        language="javascript", command="cd /app && npx ava --tap",
+        actual_returncode=rc, stdout=stdout, stderr="",
+        parser_hint=parser_hint,
+    )
+
+
+def test_counted_ava_tap_todo_plays_give_a_floor():
+    plays = [_tap(_AVA_TODO_ONLY, 125, "ava-tap") for _ in range(2)]
+    assert not any(play.structurally_valid for play in plays)
+
+    floor = _floor(*plays)
+
+    assert floor is not None
+    assert floor.parser_kind == "ava-tap"
+    assert floor.tests_run == 1
+    assert dict(floor.non_passing)["tests_expected_failed"] == 1
+    # The same plays read under the node-tap kind keep today's refusal,
+    # which parses no count and so gives no floor.
+    assert _floor(*(_tap(_AVA_TODO_ONLY, 125, "node-tap") for _ in range(2))) is None
+
+
 def test_the_floor_takes_the_highest_count_and_the_lowest_non_passing():
     first = _pytest("33 passed, 2 skipped, 1 deselected in 1.0s", 125)
     second = _pytest("32 passed, 1 skipped, 3 deselected in 1.0s", 125)

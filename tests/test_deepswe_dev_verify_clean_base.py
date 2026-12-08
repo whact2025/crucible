@@ -1577,3 +1577,112 @@ def test_a_gate_after_evidence_that_left_the_base_dirty_reports_it_unavailable(
     assert _unavailable(values)
     assert not _retriable(values)
     assert [container for container, _command in box.calls] == ["candidate"]
+
+
+# --- an ava-tap declared file holding a to-do --------------------------------
+#
+# The runner leaves a to-do out of its test total and counts it in its fail
+# figure; such a play is read under the runner's own totals.  Made-up titles.
+
+
+def _ava_todo(
+    passing: int, todo: int, rc: int = 0, *, skip: int = 0,
+) -> Answer:
+    lines = [f"ok {index} - zz case {index}" for index in range(1, passing + 1)]
+    lines += [
+        f"ok {passing + index} - zz skipped {index} # SKIP"
+        for index in range(1, skip + 1)
+    ]
+    lines += [
+        f"not ok {passing + skip + index} - zz later {index} # TODO"
+        for index in range(1, todo + 1)
+    ]
+    skip_line = f"# skip {skip}\n" if skip else ""
+    stream = (
+        "TAP version 13\n" + "".join(line + "\n" for line in lines)
+        + f"\n1..{passing + skip + todo}\n# tests {passing + skip}\n"
+        f"# pass {passing}\n{skip_line}# fail {todo}\n"
+    )
+    return rc, stream, ""
+
+
+@pytest.mark.parametrize(
+    ("candidate", "status"),
+    [
+        (_ava_todo(2, 1), "passed"),
+        (_ava_todo(2, 1, skip=1), "passed"),
+        (_ava_todo(0, 1), "structurally_invalid"),
+    ],
+    ids=["todo", "todo-and-skip", "todo-only"],
+)
+def test_a_new_ava_file_with_a_todo_is_judged_without_a_base(
+    monkeypatch, clean_base, candidate, status,
+):
+    language, path, metadata, workdir, output = _LANES["ava-tap"]
+    suite = (0, *output(5))
+    box = Box(
+        paths=(path,),
+        suites={"candidate": suite, "baseline": suite},
+        focused={("candidate", path): [candidate]},
+        states={("baseline", path): "absent"},
+        workdir=workdir,
+    )
+    parameters = _parameters(language, path, **metadata)
+
+    _rc, payload = _run(monkeypatch, box, parameters)
+
+    raw = payload["raw_output"]
+    assert f"path={path} status={status} parser=ava-tap" in raw, raw
+    if status == "passed":
+        assert "baseline=absent comparison=none" in raw
+        values = payload["values"]
+        assert values["dev_verify_declared_test_baseline_files_absent"] == 1.0
+    assert _plays(box, "baseline", path) == 0
+
+
+def test_counted_ava_base_plays_with_a_todo_give_the_floor(
+    monkeypatch, clean_base,
+):
+    box, parameters, path = _lane_box(
+        "ava-tap", [_ava_todo(2, 1)], [_ava_todo(2, 1, rc=125)],
+    )
+
+    rc, payload = _run(monkeypatch, box, parameters)
+
+    assert rc == 0, payload["raw_output"]
+    raw = payload["raw_output"]
+    assert f"path={path} status=clean_base_floor_match" in raw
+    record = _record(raw, path)
+    assert "floor_tests_run=3 " in record
+    assert "judged=candidate_against_floor" in record
+    assert _plays(box, "baseline", path) == 2
+
+
+def test_the_same_base_plays_under_the_node_kind_give_no_floor(
+    monkeypatch, clean_base,
+):
+    box, parameters, path = _lane_box(
+        "node-tap", [_passing("node-tap", 2)], [_ava_todo(2, 1, rc=125)],
+    )
+
+    rc, payload = _run(monkeypatch, box, parameters)
+
+    assert rc == 2
+    record = _record(payload["raw_output"], path)
+    assert "judged=unavailable unavailable_kind=no_base_count" in record
+
+
+def test_a_passing_test_turned_todo_is_refused_by_the_floor(
+    monkeypatch, clean_base,
+):
+    box, parameters, path = _lane_box(
+        "ava-tap", [_ava_todo(1, 2)], [_ava_todo(2, 1, rc=125)],
+    )
+
+    rc, payload = _run(monkeypatch, box, parameters)
+
+    assert rc == 1
+    raw = payload["raw_output"]
+    assert f"path={path} status=failed" in raw
+    assert "your play has 2 tests_expected_failed, more than the 1" in raw
+    assert _retriable(payload["values"])
