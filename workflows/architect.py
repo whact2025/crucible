@@ -130,6 +130,7 @@ from ._plan_provenance import (
     validate_plan_digest_format,
     validate_reaccept_plan_digest,
 )
+from ._plan_test_path_probe import PlanTestPathProbe
 from ._plan_validation import build_pre_review_candidate_validator
 from ._plan_competition import (
     DEFAULT_PLANNER_COUNT, planner_count_arg, run_plan_competition,
@@ -3442,6 +3443,7 @@ def run_architect(
     read_only_tasks: tuple[ArchitectReadOnlyTask, ...] = (),
     orchestration_cancel_event: threading.Event | None = None,
     development_budget_policy: DevelopmentBudgetPolicy | None = None,
+    plan_test_path_probe: PlanTestPathProbe | None = None,
 ) -> int:
     """Programmatic entry to crucible's architect workflow.
 
@@ -3474,6 +3476,11 @@ def run_architect(
     ``max_draft_corrections`` (0 or 1, default 1) is the one guarded
     correction each competition draft that fails only deterministic checks
     may get; single-track planning keeps its own correction and ignores it.
+
+    ``plan_test_path_probe`` (programmatic only, default None) is handed to
+    the plan competition's candidate validator as its test-path probe; see
+    ``run_plan_competition``. Single-track planning and a run that skips
+    validation get no probe. With None every call is as before.
 
     ``orchestration_policy`` plus ``read_only_tasks`` enables the bounded
     ORC-01 planning pilot. It is programmatic and off by default. Every child
@@ -3703,6 +3710,7 @@ def run_architect(
         read_only_tasks=read_only_tasks,
         orchestration_cancel_event=orchestration_cancel_event,
         development_budget_ledger=development_budget_ledger,
+        plan_test_path_probe=plan_test_path_probe,
     )
     checkpoints = _ArchitectCheckpointDispatcher(checkpoint_hook)
     corpus = Corpus(args.spec)
@@ -4661,6 +4669,15 @@ def run_architect(
                         cancel_event=args.orchestration_cancel_event,
                         reference_repairs=reference_repairs,
                         max_draft_corrections=args.max_draft_corrections,
+                        # Passed only when given, so a run without a probe
+                        # calls the competition exactly as before.
+                        **(
+                            {"test_path_probe": args.plan_test_path_probe}
+                            if getattr(args, "plan_test_path_probe", None)
+                            is not None
+                            and not args.skip_validate
+                            else {}
+                        ),
                     )
                 else:
                     plan_outcome = run_plan(

@@ -4983,3 +4983,220 @@ def test_the_workflow_page_states_when_a_plan_is_revised_and_how_it_is_paid():
         "single-track planning and `--review-candidate` never revise",
     ):
         assert words in page, words
+
+
+# ---------- the test-path probe in the competition ----------
+
+
+def _new_test(path):
+    """The draft's one slice creates a new test file at ``path``."""
+
+    def edit(payload):
+        directive = payload["tiers"][0]["slices"][0]["directive"]
+        directive["creates_paths"] = [path]
+        directive["blast_radius"]["max_files"] = 3
+
+    return edit
+
+
+def _probe(**host):
+    from crucible.workflows._plan_test_path_probe import PlanTestPathProbeEngine
+    from tests.test_workflows_plan_validation import _FakeHost
+
+    fake = _FakeHost(**host)
+    return fake, PlanTestPathProbeEngine(fake)
+
+
+def _probe_run(tmp_path, *, trips=("plan_2",), host=None, options=None, **kwargs):
+    """A competition with a probe; ``trips`` name the drafts that create a
+    new test file in the folder the fake gate's enumerating test lists."""
+
+    fake, engine = _probe(**(host or {}))
+    edits = dict(kwargs.pop("draft_edit", None) or {})
+    for label in trips:
+        edits.setdefault(label, _new_test(f"tests/ci/test_{label}.py"))
+    pool, ledger, corpus, spec, outcome, report = _run(
+        tmp_path,
+        draft_edit=edits,
+        options={
+            "test_path_probe": engine,
+            "candidate_validator": lambda _dag: (),
+            **(options or {}),
+        },
+        **kwargs,
+    )
+    return fake, engine, pool, corpus, outcome, report
+
+
+def _moved(label, path):
+    return _reply(_payload(label, _new_test(path)))
+
+
+def test_without_a_probe_the_competition_reviews_and_records_as_before(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, options={"test_path_probe": None},
+    )
+    other = tmp_path / "other"
+    other.mkdir()
+    plain_pool, _, _, _, plain, plain_report = _run(other)
+
+    assert outcome.accepted and plain.accepted
+    labels = [label for label, _result in pool.order]
+    assert labels == [label for label, _result in plain_pool.order]
+    assert [label for label in labels if not label.startswith("plan_")] == [
+        "comparison"
+    ]
+    assert "test_path_probe" not in report
+    assert all("test_path_probe" not in row for row in report["candidates"])
+    assert set(report) == set(plain_report)
+    for key in ("status", "selected_id", "budget_shares", "correction_count"):
+        assert report[key] == plain_report[key]
+
+
+def test_a_probe_without_new_test_paths_changes_no_review(tmp_path):
+    fake, engine, pool, _, outcome, report = _probe_run(tmp_path, trips=())
+    other = tmp_path / "other"
+    other.mkdir()
+    plain_pool, _, _, _, plain, _plain_report = _run(other)
+
+    assert outcome.accepted and plain.accepted
+    assert [label for label, _ in pool.order] == [
+        label for label, _ in plain_pool.order
+    ]
+    assert fake.calls == [] and engine.plays_used == 0
+    totals = report["test_path_probe"]
+    assert totals["plays"] == 0 and totals["send_backs"] == 0
+    rows = {row["id"]: row for row in report["candidates"]}
+    for name in ("plan_1", "plan_2", "plan_3"):
+        assert rows[name]["test_path_probe"]["verdict"] == "not_applicable"
+        assert rows[name]["test_path_probe"]["mode"] == "blocking"
+
+
+def test_a_tripping_draft_gets_one_correction_to_a_verified_target(tmp_path):
+    target = "tests/unit/test_plan_2.py"
+    fake, engine, pool, corpus, outcome, report = _probe_run(
+        tmp_path, correct={"plan_2": _moved("plan_2", target)},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    entry = rows["plan_2"]["correction"]
+    assert entry["status"] == "corrected"
+    assert [finding["id"] for finding in entry["findings_sent"]] == [
+        "test_path_trips_existing__t0__plan_2"
+    ]
+    assert entry["delta"] == [
+        {"tier": "t0", "slice": "plan_2", "field": "creates_paths"}
+    ]
+    # The deterministic finding and its targets survive the Corpus round
+    # trip of the candidate's validation verdict.
+    first_gate = _first_gate(corpus, entry)
+    (finding,) = corpus.get_record(first_gate, as_type=competition.Verdict).findings
+    assert finding.category == "test_path_trips_existing"
+    assert finding.evidence[0].location == "t0.plan_2.creates_paths"
+    assert finding.targets == ("tests/test_plan_2.py", target)
+    # The planner receives the targets in its one correction request.
+    (lease,) = _labels(pool, "plan_2_correction")
+    (call,) = lease.invocations
+    assert target in call.user and "tests/test_plan_2.py" in call.user
+    # The first review never reached the reviewers; the recheck did.
+    assert not _reviewed(pool, "plan_2")
+    assert _reviewed(pool, "plan_2_corrected") == {
+        "plan_2_corrected_critic", "plan_2_corrected_judge",
+    }
+    summary = rows["plan_2"]["test_path_probe"]
+    assert summary["verdict"] == "hit" and summary["mode"] == "blocking"
+    assert summary["tripping_paths"] == ["tests/ci/test_plan_2.py"]
+    assert summary["failing_test_ids"] == ["tests/test_cfg.py::test_lists_every_suite"]
+    assert summary["sent_back"] is True
+    assert summary["cleared_by_correction"] is True
+    assert summary["corrected"]["verdict"] == "clean"
+    assert summary["corrected"]["mode"] == "record_only"
+    assert summary["rescue"] is None
+    totals = report["test_path_probe"]
+    assert totals["send_backs"] == 1 and totals["cleared_by_correction"] == 1
+    assert totals["still_tripping_after_correction"] == 0
+    assert totals["rescues"] == 0 and report["correction_count"] == 1
+    # Probe, confirming group, alternatives; then the moved path once.
+    assert [purpose for purpose, _paths in fake.calls] == [
+        "probe", "group", "alternatives", "probe",
+    ]
+    assert totals["plays"] == engine.plays_used == 4
+    assert totals["planning_stop_after_send_back"] is False
+    for name in ("plan_1", "plan_3"):
+        assert rows[name]["test_path_probe"]["sent_back"] is False
+
+
+def test_a_corrected_draft_that_still_trips_is_recorded_and_never_sent_back_again(
+    tmp_path,
+):
+    # Unscripted, the planner sends its draft again: the path stays.
+    fake, _engine, pool, _, outcome, report = _probe_run(tmp_path)
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_2"]["correction"]["status"] == "unchanged"
+    summary = rows["plan_2"]["test_path_probe"]
+    assert summary["corrected"]["verdict"] == "hit"
+    assert summary["corrected"]["mode"] == "record_only"
+    assert summary["cleared_by_correction"] is False
+    totals = report["test_path_probe"]
+    assert totals["still_tripping_after_correction"] == 1
+    assert report["correction_count"] == 1
+    assert len(_labels(pool, "_correction")) == 1
+    # Record only: the recheck reached its reviewers, from the cache.
+    assert _reviewed(pool, "plan_2_corrected")
+    assert len(fake.calls) == 3
+
+
+def test_the_probe_is_off_without_draft_corrections(tmp_path):
+    fake, engine, pool, _, outcome, report = _probe_run(
+        tmp_path, options={"max_draft_corrections": 0},
+    )
+
+    assert outcome.accepted
+    assert fake.calls == [] and engine.plays_used == 0
+    assert report["test_path_probe"]["reviews"] == {}
+    assert all("test_path_probe" not in row for row in report["candidates"])
+    assert _reviewed(pool, "plan_2")
+
+
+def test_drafts_with_the_same_new_test_path_share_one_play(tmp_path):
+    same = _new_test("tests/ci/test_same.py")
+    fake, engine, _, _, outcome, report = _probe_run(
+        tmp_path,
+        trips=(),
+        host={"trips": {}},
+        draft_edit={"plan_1": same, "plan_2": same},
+    )
+
+    assert outcome.accepted
+    assert fake.calls == [("probe", ("tests/ci/test_same.py",))]
+    rows = {row["id"]: row for row in report["candidates"]}
+    assert rows["plan_1"]["test_path_probe"]["plays"] == 1
+    assert rows["plan_2"]["test_path_probe"]["plays"] == 0
+    assert rows["plan_2"]["test_path_probe"]["verdict"] == "clean"
+    assert report["test_path_probe"]["plays"] == engine.plays_used == 1
+
+
+def test_a_finding_beside_the_probe_goes_to_the_same_one_correction(tmp_path):
+    validator = _loose_validator()
+    target = "tests/unit/test_plan_2.py"
+    _fake, _engine, pool, _, outcome, report = _probe_run(
+        tmp_path,
+        draft_edit={
+            "plan_2": lambda p: (_new_test("tests/ci/test_plan_2.py")(p), _loosely(p))
+        },
+        correct={"plan_2": _moved("plan_2", target)},
+        options={"candidate_validator": validator},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = {row["id"]: row for row in report["candidates"]}
+    entry = rows["plan_2"]["correction"]
+    assert sorted(finding["category"] for finding in entry["findings_sent"]) == [
+        "read_only_source_invalid", "test_path_trips_existing",
+    ]
+    assert len(_labels(pool, "_correction")) == 1
+    assert rows["plan_2"]["test_path_probe"]["sent_back"] is True
+    assert report["test_path_probe"]["send_backs"] == 1

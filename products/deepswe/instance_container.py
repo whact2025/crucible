@@ -922,6 +922,22 @@ def pull_image(image: str) -> str:
         raise InstanceContainerSetupError(str(exc)) from exc
 
 
+def resolve_present_image(image: str) -> str:
+    """Resolve the digest of an image already on this host, without a pull.
+
+    For a tag reference Docker is asked only for a local ``image inspect``:
+    no pull runs and no local tag moves, and an image that is not present
+    fails the inspect. A reference already pinned by digest is used as given,
+    with no inspect. An operator-configured image verification hook
+    (``CRUCIBLE_IMAGE_VERIFY_COMMAND``), when set, then runs on the digest as
+    for every resolve; what that command contacts is up to the operator.
+    """
+    try:
+        return resolve_immutable_image(image, run_docker=_run_docker)
+    except ImmutableImageError as exc:
+        raise InstanceContainerSetupError(str(exc)) from exc
+
+
 def populate_workspace_from_image(
     image: str,
     host_workspace: Path,

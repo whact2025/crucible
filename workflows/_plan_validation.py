@@ -9,7 +9,7 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from assay.primitives.validate import validate as assay_validate
 from assay.types.findings import Finding
@@ -17,6 +17,12 @@ from assay.types.rule_context import RuleContext
 from assay import ValidationRuleset
 
 from crucible.rules import available as available_rules
+from crucible.workflows._plan_test_path_probe import (
+    PlanTestPathProbe,
+    PlanTestPathProbeRestoreError,
+    ProbeResult,
+    probe_findings,
+)
 
 
 def build_pre_review_candidate_validator(
@@ -60,6 +66,49 @@ def build_pre_review_candidate_validator(
         )
 
     return validate_candidate
+
+
+ProbeMode = Literal["off", "blocking", "record_only"]
+
+
+def with_test_path_probe(
+    validator: Callable[[Any], tuple[Finding, ...]],
+    probe: PlanTestPathProbe | None,
+    *,
+    mode: Callable[[], ProbeMode],
+    record: Callable[[ProbeResult], None],
+) -> Callable[[Any], tuple[Finding, ...]]:
+    """Add the test-path probe to a candidate validator.
+
+    Without a probe the validator itself is returned. Otherwise the probe runs
+    after the validator whenever ``mode()`` is not ``"off"``, also when the
+    validator found something, so that one correction can carry every
+    finding; its result goes to ``record``. Only in ``"blocking"`` mode are
+    its findings appended. A probe that cannot verify a restore raises
+    :class:`PlanTestPathProbeRestoreError` after its record was passed to
+    ``record``; the caller must end the run closed.
+    """
+
+    if probe is None:
+        return validator
+
+    def validate(candidate_dag: Any) -> tuple[Finding, ...]:
+        findings = tuple(validator(candidate_dag))
+        current = mode()
+        if current == "off":
+            return findings
+        try:
+            result = probe.probe(candidate_dag)
+        except PlanTestPathProbeRestoreError as error:
+            if error.result is not None:
+                record(error.result)
+            raise
+        record(result)
+        if current != "blocking":
+            return findings
+        return (*findings, *probe_findings(candidate_dag, result))
+
+    return validate
 
 
 # The declared review-context field that carries recorded-only planner-draft
@@ -154,8 +203,10 @@ def with_planner_draft_notes(
 
 __all__ = [
     "PLANNER_DRAFT_NOTES_FIELD",
+    "ProbeMode",
     "build_pre_review_candidate_validator",
     "planner_draft_notes_context",
     "planner_draft_notes_rubric",
     "with_planner_draft_notes",
+    "with_test_path_probe",
 ]

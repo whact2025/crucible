@@ -278,6 +278,49 @@ names how the correction ended, unless a plan revision after it (below) is
 accepted; a revision that publishes nothing adds how it ended to that reason.
 There is never a second correction.
 
+A caller may add a test-path probe to the candidate validator (programmatic
+only; Architect passes it on, and the DeepSWE product turns it on with
+`--plan-test-path-probe on`; it is off by default and absent from `crucible
+plan`). It is model-free and runs only when draft corrections are allowed.
+Before a candidate is reviewed, it writes the smallest placeholder file the
+project's test runner accepts at each new test path the candidate creates,
+plays the project's own development check once with them present, and
+restores the checkout exactly. Only a test that did not fail on the clean
+base, fails with the placeholders present, and lives in a file no slice of the
+candidate may write counts; a trip is confirmed by a second play, and
+alternative test paths are shown harmless by one more play. Anything it
+cannot establish (no safe placeholder, an unsafe path, a build or collection
+failure, an incomparable run, a change in skipped or other non-passing counts,
+a worsened or unnamed failure, a flaky or interacting result, no harmless
+alternative, its play or wall-time cap) is inconclusive and changes nothing.
+A confirmed trip on the first review of a draft or of a synthesis is one
+Critical deterministic finding per slice that declares a tripping path,
+located at that slice's `creates_paths` and naming the harmless alternatives
+as its only targets; it goes, with any other deterministic finding, to the
+one guarded correction, which may move the path to a target and change the
+slice's intent, nothing else. A corrected, rescued or revised candidate is
+probed for the record only, so nothing is sent back twice. When a plan the
+probe alone sent back is left without a reviewed corrected candidate (the
+correction made no call, was refused by the guard, overran, had no budget or
+no readable reply), and the competition would otherwise have no plan, the
+plan as proposed is reviewed once more, labelled `<id>_probe_rescue`, record
+only: a draft only when no draft entering the comparison was accepted, a
+synthesis always. A probed synthesis's correction and recheck are paid from
+half of what its phase has left, the other half kept for that rescue, and a
+correction or recheck with no allowance left ends without a stop; an overrun
+still stops as above. A corrected candidate the reviewers refuse ends as any
+corrected draft does. A probe that cannot verify its restore ends the
+competition at once with `plan_test_path_probe_restore_failed`, keeps its
+record and raises. Each probe result is stored as a `plan_test_path_probes`
+artifact; each probed row (and `synthesis`) carries a `test_path_probe`
+summary (verdict, reason, mode, paths, failing ids, plays, record ref, whether
+it was sent back, whether the correction cleared it, and any rescue), and the
+report's `test_path_probe` totals count plays, wall time, send-backs,
+clearings, rescues, inconclusive reasons, candidates Assay's own gates refused
+before the probe saw them, any restore error, and whether a run that sent a
+plan back ended without one. Without a probe the report has none of these
+keys.
+
 A competition that would otherwise end with no plan because the reviewers sent
 every plan back gets a plan revision: the planner route revises a sent-back
 plan once, and the revised plan gets a whole fresh fixed-candidate review. It

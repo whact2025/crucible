@@ -69,6 +69,7 @@ _RECIPE_PATHS = (
     "workflows/_plan_provenance.py",
     "workflows/_plan_selection.py",
     "workflows/_plan_source_snapshot.py",
+    "workflows/_plan_test_path_probe.py",
     "workflows/_plan_validation.py",
     "workflows/_planner_session.py",
     "workflows/_readonly_scheduler.py",

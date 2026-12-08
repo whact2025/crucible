@@ -61,7 +61,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, cast
 
 from crucible.common.authority_io import (
     AuthorityIOError,
@@ -76,6 +76,41 @@ from crucible.products.deepswe.secure_artifacts import RewardTestInventory
 class DeepSWEInstanceError(ValueError):
     """Raised when a manifest entry, task.toml, or per-task file
     fails canonical-shape validation."""
+
+
+class DeepSWEHiddenContentNotLoaded(DeepSWEInstanceError):
+    """A metadata-only instance was asked for a patch it never read."""
+
+
+class _HiddenContentNotLoaded:
+    """Stands in for a patch that a metadata-only load did not read.
+
+    Any use of it as text, bytes, a path, a key or a copy raises
+    :class:`DeepSWEHiddenContentNotLoaded`, so code that asks for hidden
+    content fails closed instead of reading an empty patch.
+    """
+
+    __slots__ = ()
+
+    def _refuse(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise DeepSWEHiddenContentNotLoaded(
+            "a metadata-only DeepSWE instance carries no solution or test patch"
+        )
+
+    __str__ = __bytes__ = __format__ = __fspath__ = _refuse
+    __len__ = __bool__ = __iter__ = __contains__ = __getitem__ = _refuse
+    __add__ = __radd__ = __mul__ = __rmul__ = __mod__ = _refuse
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __hash__ = _refuse
+    __copy__ = __deepcopy__ = __reduce__ = __reduce_ex__ = __getstate__ = _refuse
+
+    def __getattr__(self, name: str) -> Any:
+        return self._refuse()
+
+    def __repr__(self) -> str:
+        return "<hidden content not loaded>"
+
+
+_HIDDEN_CONTENT_NOT_LOADED = _HiddenContentNotLoaded()
 
 
 @dataclass(frozen=True)
@@ -1235,6 +1270,7 @@ def _construct_instance(
     task_directory_fd: int,
     solution_directory_fd: int | None,
     tests_directory_fd: int | None,
+    metadata_only: bool = False,
 ) -> DeepSWEInstance:
     """Compose a DeepSWEInstance from a manifest entry + the
     per-task files at ``task_dir``."""
@@ -1381,19 +1417,23 @@ def _construct_instance(
         label="instruction.md",
     )
 
-    # solution.patch + test.patch are audit-only; missing → empty.
-    gold = _read_text_optional(
-        solution_directory_fd,
-        "solution.patch",
-        task_id=task_id,
-        label="solution/solution.patch",
-    )
-    test_patch = _read_text_optional(
-        tests_directory_fd,
-        "test.patch",
-        task_id=task_id,
-        label="tests/test.patch",
-    )
+    if metadata_only:
+        # Neither patch is read; any later use of one raises.
+        gold = test_patch = cast(str, _HIDDEN_CONTENT_NOT_LOADED)
+    else:
+        # solution.patch + test.patch are audit-only; missing → empty.
+        gold = _read_text_optional(
+            solution_directory_fd,
+            "solution.patch",
+            task_id=task_id,
+            label="solution/solution.patch",
+        )
+        test_patch = _read_text_optional(
+            tests_directory_fd,
+            "test.patch",
+            task_id=task_id,
+            label="tests/test.patch",
+        )
 
     return DeepSWEInstance(
         task_id=task_id,
@@ -1768,7 +1808,11 @@ def _load_dataset_from_open_root(
     return tuple(instances), selected_identity
 
 
-def load_dataset(manifest_path: Path) -> tuple[DeepSWEInstance, ...]:
+def load_dataset(
+    manifest_path: Path,
+    *,
+    metadata_only_task_id: str | None = None,
+) -> tuple[DeepSWEInstance, ...]:
     """Load + validate the DeepSWE corpus from a local clone.
 
     ``manifest_path`` points at ``tasks/manifest.json`` inside the
@@ -1781,7 +1825,14 @@ def load_dataset(manifest_path: Path) -> tuple[DeepSWEInstance, ...]:
     The manifest's declared ``task_count`` is cross-checked against
     ``len(tasks)``; mismatch raises (this would indicate corpus
     corruption mid-curation).
+
+    With ``metadata_only_task_id`` the result is that one task alone, found
+    through the manifest. No task's ``solution/`` or ``tests/`` folder is
+    opened, and neither patch is read: the instance's two patch fields
+    raise :class:`DeepSWEHiddenContentNotLoaded` on any use.
     """
+    if metadata_only_task_id is not None:
+        return (_load_metadata_only_task(manifest_path, metadata_only_task_id),)
     with _open_dataset_read_authority(manifest_path) as (
         tasks_root,
         tasks_root_fd,
@@ -1794,6 +1845,63 @@ def load_dataset(manifest_path: Path) -> tuple[DeepSWEInstance, ...]:
             selected_tests_task_id=None,
         )
         return instances
+
+
+def _load_metadata_only_task(manifest_path: Path, task_id: str) -> DeepSWEInstance:
+    """One task's metadata; never a lookup in any ``solution/`` or ``tests/``."""
+
+    task_id = _validate_task_id(task_id)
+    with _open_dataset_read_authority(manifest_path) as (
+        tasks_root,
+        tasks_root_fd,
+        manifest_payload,
+    ):
+        entries = _decode_dataset_manifest(
+            tasks_root / "manifest.json",
+            manifest_payload,
+        )
+        matches = [entry for entry in entries if entry["task_id"] == task_id]
+        if not matches:
+            raise DeepSWEInstanceError(
+                f"task {task_id!r}: not in the dataset manifest"
+            )
+        opened_task = _open_dataset_directory(
+            tasks_root_fd,
+            task_id,
+            task_id=task_id,
+            label="task directory",
+            required=True,
+        )
+        assert opened_task is not None
+        task_fd, task_before = opened_task
+        try:
+            instance = _construct_instance(
+                matches[0],
+                task_directory_fd=task_fd,
+                solution_directory_fd=None,
+                tests_directory_fd=None,
+                metadata_only=True,
+            )
+            _verify_dataset_directory(
+                tasks_root_fd,
+                task_id,
+                task_fd,
+                task_before,
+                task_id=task_id,
+                label="task directory",
+            )
+        finally:
+            os.close(task_fd)
+        return instance
+
+
+def instance_hidden_content_loaded(instance: DeepSWEInstance) -> bool:
+    """False only for an instance whose two patches were never read."""
+
+    return not (
+        instance.gold_solution_patch is _HIDDEN_CONTENT_NOT_LOADED
+        and instance.test_patch is _HIDDEN_CONTENT_NOT_LOADED
+    )
 
 
 def load_dataset_with_tests_identity(
@@ -2047,11 +2155,13 @@ def filter_instances(
 
 
 __all__ = [
+    "DeepSWEHiddenContentNotLoaded",
     "DeepSWEInstance",
     "DeepSWEInstanceError",
     "DeepSWETestsSnapshot",
     "DeepSWETestsTreeIdentity",
     "fingerprint_task_tests_tree",
+    "instance_hidden_content_loaded",
     "load_dataset",
     "load_dataset_with_tests_identity",
     "load_snapshot_test_inventory",

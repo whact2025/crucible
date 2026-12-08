@@ -19,7 +19,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, fields, is_dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Literal, Mapping
 
 from assay import (
     BackendExecutionEvent,
@@ -86,6 +86,13 @@ from ._plan_draft_notes import (
     lost_slice_notes,
 )
 from ._plan_provenance import _workspace_head_identity
+from ._plan_test_path_probe import (
+    PLAN_TEST_PATH_PROBE_SCHEMA,
+    PROBE_FINDING_CATEGORY,
+    PlanTestPathProbe,
+    PlanTestPathProbeRestoreError,
+    ProbeResult,
+)
 from ._readonly_scheduler import (
     ReadOnlyChildRequest,
     ReadOnlyCleanupError,
@@ -858,6 +865,41 @@ def _repair_fields(repairs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+# The ends of a correction that leave no reviewed corrected candidate. Only
+# after one of them may a plan the test-path probe alone sent back be reviewed
+# as it was drafted.
+_PROBE_RESCUE_CORRECTION_ENDS = frozenset(
+    {"no_grant", "budget_exhausted", "guard_rejected", "invalid_reply", "no_reply"}
+)
+
+
+def _probe_only(findings: tuple[Finding, ...] | None) -> bool:
+    return bool(findings) and all(
+        finding.category == PROBE_FINDING_CATEGORY for finding in findings or ()
+    )
+
+
+def _probe_sent_back(findings: tuple[Finding, ...] | None) -> bool:
+    return any(
+        finding.category == PROBE_FINDING_CATEGORY for finding in findings or ()
+    )
+
+
+class _ProbeLineage:
+    """The test-path probe's mode, results and records in one competition."""
+
+    def __init__(self) -> None:
+        self.mode: Literal["off", "blocking", "record_only"] = "off"
+        self.current: str | None = None
+        self.results: dict[str, ProbeResult] = {}
+        # One summary per reviewed candidate id; None when the probe was off.
+        self.entries: dict[str, dict[str, Any] | None] = {}
+
+    def record(self, result: ProbeResult) -> None:
+        if self.current is not None:
+            self.results[self.current] = result
+
+
 def run_plan_competition(
     spec: Any,
     *,
@@ -883,6 +925,7 @@ def run_plan_competition(
     reference_repairs: list[dict[str, Any]] | None = None,
     max_draft_corrections: int = 1,
     max_plan_revisions: int = 1,
+    test_path_probe: PlanTestPathProbe | None = None,
 ) -> PlanOutcome:
     """Stage one competition result; never advance Corpus manifest authority.
 
@@ -957,6 +1000,24 @@ def run_plan_competition(
     not accepted leaves the run's ruling standing; a revised merged plan that
     is refused again gives the run that refusal's status. With 0 the
     competition, its shares and its record are as without revisions.
+
+    ``test_path_probe`` (default None: no probe, and the competition, its
+    calls and its record are as without it) adds a model-free probe to the
+    candidate validator. It places placeholder files at a candidate's new
+    test paths, plays the project's own check once and restores the checkout
+    exactly. Only with draft corrections allowed does it run: its findings
+    block the first review of a draft and of a synthesis, which then gets the
+    one guarded correction above; a corrected, rescued or revised candidate
+    is probed for the record only, so it is never sent back twice. When a plan
+    the probe alone sent back is left without a reviewed corrected candidate
+    and the competition would otherwise have no plan, the plan as drafted is
+    reviewed once more (a rescue), record only: a draft when no draft entering
+    the comparison was accepted, a synthesis always, paid from half of its
+    phase kept back before the correction, so the probe alone never ends a
+    run with a budget stop. A probe that cannot verify its restore ends the
+    competition at once with ``plan_test_path_probe_restore_failed`` and
+    raises. The report gains ``test_path_probe`` totals, and each probed
+    row its ``test_path_probe`` summary.
     """
     from . import plan as plan_workflow
     from ._plan_selection import (
@@ -989,6 +1050,22 @@ def run_plan_competition(
         from ._plan_validation import build_pre_review_candidate_validator
 
         validator = build_pre_review_candidate_validator(spec=spec, project_root=root)
+    probe_state: _ProbeLineage | None = None
+    # The first review of each draft and of a synthesis: the only reviews
+    # whose probe findings block.
+    first_review_ids = frozenset(
+        {*(f"plan_{i + 1}" for i in range(planner_count)), "synthesis"}
+    )
+    if test_path_probe is not None:
+        from ._plan_validation import with_test_path_probe
+
+        lineage = probe_state = _ProbeLineage()
+        validator = with_test_path_probe(
+            validator,
+            test_path_probe,
+            mode=lambda: lineage.mode,
+            record=lineage.record,
+        )
 
     def validate_candidate(dag):
         private_findings: list[Finding] = []
@@ -1063,6 +1140,28 @@ def run_plan_competition(
     }
     if max_draft_corrections:
         report.update(correction_count=0, corrections_admitted=0)
+    if test_path_probe is not None:
+        # Only a run given a probe carries its totals.
+        probe_identity = dict(test_path_probe.identity)
+        report["test_path_probe"] = {
+            "schema": PLAN_TEST_PATH_PROBE_SCHEMA,
+            "identity": probe_identity,
+            "plays": 0,
+            "play_cap": probe_identity.get("play_cap"),
+            "wall_seconds": 0.0,
+            "send_backs": 0,
+            "cleared_by_correction": 0,
+            "still_tripping_after_correction": 0,
+            "rescues": 0,
+            "rescues_accepted": 0,
+            "rescue_budget_exhausted": 0,
+            "planning_stop_after_send_back": False,
+            "inconclusive": {},
+            "not_probed": {},
+            "restore_error": None,
+            # Every probed review by candidate id, revisions included.
+            "reviews": {},
+        }
     candidate_repairs: dict[str, list[dict[str, Any]]] = {}
     # The blocking findings of a candidate that only the candidate validator
     # or Assay's pre-review gates rejected, by candidate id.
@@ -1192,6 +1291,17 @@ def run_plan_competition(
         report["cost_usd"] = (
             physical_total if authoritative_cost is None else authoritative_cost
         )
+        if test_path_probe is not None:
+            totals = report["test_path_probe"]
+            totals["plays"] = int(getattr(test_path_probe, "plays_used", 0))
+            totals["wall_seconds"] = float(
+                getattr(test_path_probe, "wall_seconds", 0.0)
+            )
+            # A run that sent a plan back and then ended without one.
+            totals["planning_stop_after_send_back"] = bool(
+                totals["send_backs"]
+                and report["status"] not in {"running", "accepted"}
+            )
         (run_dir / "plan_competition.json").write_text(
             json.dumps(report, sort_keys=True, indent=2),
             encoding="utf-8",
@@ -1372,6 +1482,111 @@ def run_plan_competition(
             if not managed.closed:
                 raise cleanup_failure()
 
+    def start_probe(candidate_id: str) -> str | None:
+        # The probe's mode for one review: blocking on the first review of a
+        # draft or synthesis when its one correction is allowed, record only
+        # on every later review, off without corrections.
+        if probe_state is None:
+            return None
+        probe_state.mode = (
+            "off"
+            if not max_draft_corrections
+            else "blocking"
+            if candidate_id in first_review_ids
+            else "record_only"
+        )
+        probe_state.current = candidate_id
+        return probe_state.mode
+
+    def settle_probe(candidate_id: str, mode: str | None, reviewed: bool) -> None:
+        # Keep what the probe found for this review; a restore it could not
+        # verify stops the competition before anything else uses the tree.
+        if probe_state is None or test_path_probe is None:
+            return
+        probe_state.mode, probe_state.current = "off", None
+        totals = report["test_path_probe"]
+        result = probe_state.results.get(candidate_id)
+        entry: dict[str, Any] | None = None
+        if result is not None:
+            record_ref = corpus.put_artifact(
+                json.dumps(
+                    result.to_payload(), sort_keys=True, separators=(",", ":")
+                ).encode("utf-8"),
+                kind="plan_test_path_probes",
+                name_hint=f"{candidate_id}.json",
+            )
+            entry = {
+                "verdict": result.verdict,
+                "reason": result.reason,
+                "mode": mode,
+                "new_test_paths": list(result.new_test_paths),
+                "tripping_paths": sorted(
+                    {path for group in result.groups for path in group.paths}
+                ),
+                "failing_test_ids": sorted(
+                    {
+                        test_id
+                        for group in result.groups
+                        for test_id in group.failing_test_ids
+                    }
+                ),
+                "plays": sum(1 for play in result.plays if not play.cached),
+                "record_ref": str(record_ref),
+            }
+            if result.verdict == "inconclusive":
+                counts = totals["inconclusive"]
+                counts[result.reason] = counts.get(result.reason, 0) + 1
+        elif reviewed and mode in {"blocking", "record_only"}:
+            # Assay's own pre-review gates refused the candidate before the
+            # validator ran, so the probe never saw it.
+            entry = {"verdict": None, "mode": mode, "not_probed": "assay_gate"}
+            counts = totals["not_probed"]
+            counts["assay_gate"] = counts.get("assay_gate", 0) + 1
+        probe_state.entries[candidate_id] = entry
+        if entry is not None:
+            totals["reviews"][candidate_id] = entry
+        if test_path_probe.restore_error is not None:
+            totals["restore_error"] = test_path_probe.restore_error
+            raise PlanTestPathProbeRestoreError(
+                test_path_probe.restore_error, result=result
+            )
+
+    def probe_lineage(child_id: str, row: dict[str, Any]) -> bool:
+        # The draft row's probe summary, from its first review and any
+        # corrected recheck, counted once. True when the probe alone sent
+        # the draft back and its correction left no reviewed candidate.
+        assert probe_state is not None
+        first = probe_state.entries.get(child_id)
+        if first is None:
+            return False
+        totals = report["test_path_probe"]
+        findings = gate_rejections.get(child_id)
+        sent_back = _probe_sent_back(findings)
+        corrected = probe_state.entries.get(child_id + "_corrected")
+        summary: dict[str, Any] = {
+            **first,
+            "sent_back": sent_back,
+            "cleared_by_correction": None,
+            "rescue": None,
+        }
+        if corrected is not None:
+            summary["corrected"] = corrected
+        if sent_back:
+            totals["send_backs"] += 1
+            verdict = corrected.get("verdict") if corrected is not None else None
+            if verdict == "hit":
+                summary["cleared_by_correction"] = False
+                totals["still_tripping_after_correction"] += 1
+            elif verdict in {"clean", "not_applicable"}:
+                summary["cleared_by_correction"] = True
+                totals["cleared_by_correction"] += 1
+        row["test_path_probe"] = summary
+        return (
+            _probe_only(findings)
+            and row.get("correction", {}).get("status")
+            in _PROBE_RESCUE_CORRECTION_ENDS
+        )
+
     def review_candidate(
         candidate_id: str,
         dag: Any,
@@ -1394,6 +1609,8 @@ def run_plan_competition(
             ) as judge,
         ):
             repairs = candidate_repairs.setdefault(candidate_id, [])
+            probe_mode = start_probe(candidate_id)
+            reviewed = False
             try:
                 outcome = plan_workflow.run_plan(
                     spec,
@@ -1420,6 +1637,7 @@ def run_plan_competition(
                         else {}
                     ),
                 )
+                reviewed = True
 
             finally:
                 # A recorded repair is counted even when review raises.
@@ -1428,6 +1646,9 @@ def run_plan_competition(
                 )
                 if reference_repairs is not None:
                     reference_repairs.extend(repairs)
+                # Kept, and a failed restore ends the competition, whether
+                # the review returned or raised.
+                settle_probe(candidate_id, probe_mode, reviewed)
         add_refs(outcome.spec.verdict_refs[len(spec.verdict_refs) :])
         if outcome.status == "candidate_validation_rejected":
             gates = [
@@ -1760,10 +1981,17 @@ def run_plan_competition(
         return None
 
     def correct_synthesis(
-        outcome: PlanOutcome, phase_left: Callable[[], float]
+        outcome: PlanOutcome,
+        phase_left: Callable[[], float],
+        *,
+        allowance_stops: bool = True,
     ) -> tuple[PlanOutcome | None, tuple[str, str] | None]:
         """The one guarded correction of a gate-rejected synthesis and its
-        whole recheck: the outcome that stands, and a stop when one fired."""
+        whole recheck: the outcome that stands, and a stop when one fired.
+
+        With ``allowance_stops`` false (a synthesis the test-path probe alone
+        sent back), no allowance left for the call or for the recheck ends the
+        correction without a stop; an overrun still stops."""
 
         row = report["synthesis"]
         try:
@@ -1792,7 +2020,9 @@ def run_plan_competition(
         if cancelled():
             return None, ("cancelled", "cancelled during the synthesis correction")
         if corrected is None:
-            if entry["status"] == "budget_exhausted":
+            if entry["status"] == "budget_exhausted" and (
+                allowance_stops or entry["cost_usd"] != 0
+            ):
                 return None, (
                     "budget_exhausted",
                     "no budget allowance left for the synthesis correction"
@@ -1809,6 +2039,15 @@ def run_plan_competition(
         dag, notes, first_gate = corrected
         cap = phase_left()
         if cap <= 0:
+            if not allowance_stops:
+                return (
+                    replace(
+                        outcome,
+                        reason=f"{outcome.reason}; no allowance was left to "
+                        "review its corrected plan",
+                    ),
+                    None,
+                )
             return None, (
                 "budget_exhausted",
                 "no budget allowance left to review the corrected synthesis",
@@ -1833,6 +2072,68 @@ def run_plan_competition(
         )
         save_progress()
         return rechecked, synthesis_stop(rechecked, cap, before)
+
+    def probe_synthesis(
+        outcome: PlanOutcome, original: Any, phase_left: Callable[[], float]
+    ) -> tuple[PlanOutcome | None, tuple[str, str] | None, dict[str, Any] | None]:
+        """A synthesis the test-path probe alone sent back: its one correction
+        and recheck are paid from half of what the phase has left, the other
+        half is kept to review the plan as proposed when the correction left
+        no reviewed candidate. Returns the outcome, a stop, and the rescue."""
+
+        assert probe_state is not None
+        reserve = phase_left() / 2
+
+        def corrected_left() -> float:
+            return max(0.0, phase_left() - reserve)
+
+        outcome_after, stop = correct_synthesis(
+            outcome, corrected_left, allowance_stops=False
+        )
+        if stop is not None or "synthesis_corrected" in probe_state.entries:
+            return outcome_after, stop, None
+        row = report["synthesis"]
+        totals = report["test_path_probe"]
+        if cancelled():
+            return None, ("cancelled", "cancelled during synthesis review"), None
+        cap = phase_left()
+        if cap <= 0:
+            totals["rescue_budget_exhausted"] += 1
+            return (
+                outcome_after,
+                None,
+                {"status": "budget_exhausted", "accepted": False, "candidate_ref": ""},
+            )
+        totals["rescues"] += 1
+        before = len(calls)
+        rescued = review_candidate("synthesis_probe_rescue", original, cap)
+        row.update(
+            status=rescued.status,
+            accepted=rescued.accepted,
+            candidate_ref=str(rescued.candidate_ref or ""),
+            verdict_refs=[
+                str(ref) for ref in rescued.spec.verdict_refs[len(spec.verdict_refs) :]
+            ],
+            **_repair_fields(
+                [
+                    *candidate_repairs["synthesis"],
+                    *candidate_repairs["synthesis_probe_rescue"],
+                ]
+            ),
+        )
+        if rescued.accepted:
+            totals["rescues_accepted"] += 1
+        save_progress()
+        return (
+            rescued,
+            synthesis_stop(rescued, cap, before),
+            {
+                "status": rescued.status,
+                "accepted": rescued.accepted,
+                "candidate_ref": str(rescued.candidate_ref or ""),
+                "probe": probe_state.entries.get("synthesis_probe_rescue"),
+            },
+        )
 
     def last_reviews(row: dict[str, Any]) -> tuple[Any, Any]:
         # The last Critic and the last Judge verdict of a reviewed row.
@@ -2491,6 +2792,68 @@ def run_plan_competition(
                 "source identity changed during independent drafting",
             )
         else:
+            # Drafts the probe alone sent back and their correction left
+            # without a reviewed candidate: (id, plan as drafted, notes).
+            probe_rescues: list[tuple[str, Any, Any]] = []
+
+            def admit_reviewed(
+                child_id: str, outcome: PlanOutcome, refs: Any, row: dict[str, Any]
+            ) -> None:
+                # A reviewed draft enters the comparison, or is left out when
+                # its review ended without a ruling.
+                if outcome.candidate_dag is not None:
+                    reviews = [
+                        (str(ref), corpus.get_record(ref, as_type=Verdict))
+                        for ref in refs
+                    ]
+                    kinds = {verdict.kind for _ref, verdict in reviews}
+                    # The latest review, after any correction, decides. A
+                    # review stopped after a reviewer ruled against the draft
+                    # lost nothing: the missing role is not a lost ruling.
+                    lost = review_without_ruling(
+                        reviews,
+                        stopped=outcome.decision == "inconclusive"
+                        and not _ruled_against(outcome),
+                    )
+                    if lost is not None:
+                        # No ruling: the others are compared without this
+                        # draft, which is never selected, merged or revised.
+                        role, lost_ref, lost_verdict = lost
+                        if lost_verdict is not None and (
+                            is_review_infrastructure_failure(lost_verdict)
+                        ):
+                            loss = plan_workflow._review_control_failure_status(
+                                role, lost_verdict, corpus
+                            )
+                        elif outcome.decision == "inconclusive":
+                            loss = outcome.status
+                        else:
+                            loss = f"{role}_review_incomplete"
+                        row["excluded_from_comparison"] = {
+                            "reason": "no_ruling",
+                            "role": role,
+                            "loss": loss,
+                            "ruled_against": _ruled_against(outcome),
+                            **(
+                                {"verdict_ref": lost_ref}
+                                if lost_ref is not None
+                                else {}
+                            ),
+                        }
+                        left_out[child_id] = loss
+                        report["left_out"] = list(left_out)
+                        save_progress()
+                    elif {"critic", "judge"} <= kinds:
+                        eligible.append(
+                            PlanSelectionCandidate(
+                                id=child_id,
+                                dag=outcome.candidate_dag,
+                                accepted=outcome.accepted,
+                                verdict_refs=tuple(str(ref) for ref in refs),
+                                reason=outcome.reason,
+                            )
+                        )
+
             for child in drafted.children:
                 row: dict[str, Any] = {
                     "id": child.child_id,
@@ -2652,62 +3015,117 @@ def run_plan_competition(
                         break
                     dag, notes, first_gate = corrected
                     review_id = child.child_id + "_corrected"
+                if (
+                    probe_state is not None
+                    and probe_lineage(child.child_id, row)
+                    and not stopped
+                ):
+                    # Reviewed again only if no draft entering the
+                    # comparison is accepted, after every draft.
+                    probe_rescues.append((child.child_id, dag, notes))
                 if stopped:
                     break
-                if outcome.candidate_dag is not None:
-                    reviews = [
-                        (str(ref), corpus.get_record(ref, as_type=Verdict))
-                        for ref in refs
-                    ]
-                    kinds = {verdict.kind for _ref, verdict in reviews}
-                    # The latest review, after any correction, decides. A
-                    # review stopped after a reviewer ruled against the draft
-                    # lost nothing: the missing role is not a lost ruling.
-                    lost = review_without_ruling(
-                        reviews,
-                        stopped=outcome.decision == "inconclusive"
-                        and not _ruled_against(outcome),
-                    )
-                    if lost is not None:
-                        # No ruling: the others are compared without this
-                        # draft, which is never selected, merged or revised.
-                        role, lost_ref, lost_verdict = lost
-                        if lost_verdict is not None and (
-                            is_review_infrastructure_failure(lost_verdict)
-                        ):
-                            loss = plan_workflow._review_control_failure_status(
-                                role, lost_verdict, corpus
-                            )
-                        elif outcome.decision == "inconclusive":
-                            loss = outcome.status
-                        else:
-                            loss = f"{role}_review_incomplete"
-                        row["excluded_from_comparison"] = {
-                            "reason": "no_ruling",
-                            "role": role,
-                            "loss": loss,
-                            "ruled_against": _ruled_against(outcome),
-                            **(
-                                {"verdict_ref": lost_ref}
-                                if lost_ref is not None
-                                else {}
-                            ),
-                        }
-                        left_out[child.child_id] = loss
-                        report["left_out"] = list(left_out)
-                        save_progress()
-                    elif {"critic", "judge"} <= kinds:
-                        eligible.append(
-                            PlanSelectionCandidate(
-                                id=child.child_id,
-                                dag=outcome.candidate_dag,
-                                accepted=outcome.accepted,
-                                verdict_refs=tuple(str(ref) for ref in refs),
-                                reason=outcome.reason,
-                            )
-                        )
+                admit_reviewed(child.child_id, outcome, refs, row)
             else:
-                if eligible and not cancelled() and source_unchanged():
+                rescue_stopped = False
+                if probe_rescues and not any(
+                    candidate.accepted for candidate in eligible
+                ):
+                    # The probe alone would leave the comparison without an
+                    # accepted draft: each such draft is reviewed once more
+                    # as drafted, record only.
+                    totals = report["test_path_probe"]
+                    rows = {row["id"]: row for row in report["candidates"]}
+                    for child_id, original, original_notes in probe_rescues:
+                        row = rows[child_id]
+                        cap = remaining(_REVIEW_SHARE / planner_count)
+                        if cancelled():
+                            status, reason = (
+                                "cancelled",
+                                "stopped before candidate review",
+                            )
+                            rescue_stopped = True
+                            break
+                        if cap <= 0:
+                            row["test_path_probe"]["rescue"] = {
+                                "status": "budget_exhausted",
+                                "accepted": False,
+                                "candidate_ref": "",
+                            }
+                            totals["rescue_budget_exhausted"] += 1
+                            save_progress()
+                            continue
+                        totals["rescues"] += 1
+                        rescue_id = child_id + "_probe_rescue"
+                        calls_before_review = len(calls)
+                        rescued = review_candidate(
+                            rescue_id, original, cap, original_notes, None
+                        )
+                        diagnostic_dag, diagnostic_ref = (
+                            rescued.candidate_dag,
+                            rescued.candidate_ref,
+                        )
+                        outcomes[child_id] = rescued
+                        refs = rescued.spec.verdict_refs[len(spec.verdict_refs) :]
+                        row.update(
+                            status=rescued.status,
+                            accepted=rescued.accepted,
+                            candidate_ref=str(rescued.candidate_ref or ""),
+                            digest=str(hash_record(rescued.candidate_dag))
+                            if rescued.candidate_dag
+                            else None,
+                            verdict_refs=[str(ref) for ref in refs],
+                            reason=rescued.reason,
+                            **_repair_fields(
+                                [
+                                    *candidate_repairs[child_id],
+                                    *candidate_repairs[rescue_id],
+                                ]
+                            ),
+                        )
+                        row["test_path_probe"]["rescue"] = {
+                            "status": rescued.status,
+                            "accepted": rescued.accepted,
+                            "candidate_ref": str(rescued.candidate_ref or ""),
+                            "probe": probe_state.entries.get(rescue_id)
+                            if probe_state is not None
+                            else None,
+                        }
+                        if rescued.accepted:
+                            totals["rescues_accepted"] += 1
+                        save_progress()
+                        # The stops of any candidate review apply unchanged.
+                        if cancelled():
+                            status, reason = (
+                                "cancelled",
+                                "cancelled during candidate review",
+                            )
+                            rescue_stopped = True
+                            break
+                        if (
+                            len(calls) > calls_before_review
+                            and not (
+                                complete(rescued.execution_completeness)
+                                or server_error_since(calls_before_review)
+                            )
+                        ) or not receipts_complete():
+                            status, reason = (
+                                "budget_accounting_incomplete",
+                                "a candidate review lacks complete execution evidence",
+                            )
+                            rescue_stopped = True
+                            break
+                        if rescued.cost_usd > cap + 1e-12:
+                            status, reason = (
+                                "budget_exhausted",
+                                "a candidate review exceeded its reserved budget share",
+                            )
+                            rescue_stopped = True
+                            break
+                        admit_reviewed(child_id, rescued, refs, row)
+                if rescue_stopped:
+                    pass
+                elif eligible and not cancelled() and source_unchanged():
                     cap = remaining(_SELECTION_SHARE)
                     if cap > 0:
                         calls_before_comparison = len(calls)
@@ -2831,9 +3249,20 @@ def run_plan_competition(
                                     ),
                                 }
                                 stop = synthesis_stop(winner, cap, before)
+                                synthesis_rescue = None
                                 # At most one correction, only of a plan that
                                 # a deterministic gate alone rejected.
                                 if (
+                                    stop is None
+                                    and probe_state is not None
+                                    and max_draft_corrections
+                                    and _probe_only(gate_rejections.get("synthesis"))
+                                    and winner.candidate_dag is not None
+                                ):
+                                    winner, stop, synthesis_rescue = probe_synthesis(
+                                        winner, selection.candidate_dag, phase_left
+                                    )
+                                elif (
                                     stop is None
                                     and max_draft_corrections
                                     and "synthesis" in gate_rejections
@@ -2842,6 +3271,12 @@ def run_plan_competition(
                                     winner, stop = correct_synthesis(
                                         winner, phase_left
                                     )
+                                if probe_state is not None:
+                                    probe_lineage("synthesis", report["synthesis"])
+                                    if synthesis_rescue is not None:
+                                        report["synthesis"]["test_path_probe"][
+                                            "rescue"
+                                        ] = synthesis_rescue
                                 if stop is not None:
                                     (status, reason), winner = stop, None
                         else:
@@ -2941,6 +3376,15 @@ def run_plan_competition(
                 status, reason = named
     except _CompetitionCancelled as exc:
         status, reason, winner = "cancelled", str(exc), None
+    except PlanTestPathProbeRestoreError as exc:
+        # The candidate checkout may hold placeholder residue: nothing after
+        # this may review, select or publish from it.
+        status, reason, winner = (
+            "plan_test_path_probe_restore_failed",
+            f"the test-path probe did not verify its restore: {exc}"[:2000],
+            None,
+        )
+        raise
     except BackendCleanupError:
         status, reason = (
             "cleanup_failed",

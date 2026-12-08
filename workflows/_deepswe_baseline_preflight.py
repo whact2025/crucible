@@ -1205,8 +1205,20 @@ def run_development_verifier_preflight(
     restoration_callback: (
         Callable[[DevelopmentPreflightRestorationReceipt], None] | None
     ) = None,
+    before_gate: Callable[[Path], None] | None = None,
+    clean_probe: bool = True,
+    journal_label: str = "dev_verify_preflight",
+    gate_slice_id: str = "__preflight__",
 ) -> BuildVerifyOutcome:
-    """Qualify and exactly restore both writable public-test checkouts."""
+    """Qualify and exactly restore both writable public-test checkouts.
+
+    With the default keywords this is the clean preflight. ``before_gate``
+    receives the resolved candidate checkout after both journals began and
+    before the gate run, so the rollback removes whatever it writes and the
+    receipt does not name those paths as gate-created. ``clean_probe`` marks
+    the run as the clean preflight for the runner; ``journal_label`` prefixes
+    the two journal slice ids and ``gate_slice_id`` is the gate run's slice id.
+    """
 
     from crucible.workflows import (  # noqa: PLC0415
         _build_verify,
@@ -1223,7 +1235,7 @@ def run_development_verifier_preflight(
         )
     preflight_parameters = dict(extra_parameters)
     raw_metadata = preflight_parameters.get("deepswe_metadata")
-    if isinstance(raw_metadata, dict):
+    if clean_probe and isinstance(raw_metadata, dict):
         preflight_parameters["deepswe_metadata"] = {
             **raw_metadata,
             "dev_verify_clean_probe": True,
@@ -1333,7 +1345,7 @@ def run_development_verifier_preflight(
                 journal = _mutation_journal.WorkspaceMutationJournal.begin(
                     cwd=workspace,
                     journal_root=journal_root,
-                    slice_id=f"dev_verify_preflight__{label}",
+                    slice_id=f"{journal_label}__{label}",
                     scope=scope,
                     sequence=sequence,
                     spec=spec,
@@ -1371,9 +1383,18 @@ def run_development_verifier_preflight(
                     residue_before[label] = _preflight_gate_residue(workspace)
 
             preflight_ready = True
+            if before_gate is not None:
+                try:
+                    before_gate(resolved[0])
+                finally:
+                    if "candidate" in residue_before:
+                        # What the caller wrote is not the gate's residue.
+                        residue_before["candidate"] = _preflight_gate_residue(
+                            resolved[0]
+                        )
             return _build_verify.build_and_verify(
                 spec,
-                slice_id="__preflight__",
+                slice_id=gate_slice_id,
                 cwd=str(candidate_workspace),
                 log_dir=log_dir,
                 extra_parameters=preflight_parameters,

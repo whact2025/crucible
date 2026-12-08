@@ -2495,3 +2495,190 @@ def test_runner_never_sees_the_rewrite_record(
         "language": "python",
     }
     assert extra_parameters == before
+
+
+# ---------- a caller that writes into the candidate before the gate run ----------
+
+
+_PLACEHOLDERS = ("pkg/new_test.py", "tests/unit/new_test.py")
+
+
+def _run_preflight_with(
+    preflight: _Preflight,
+    gate: Callable[[Path], None],
+    monkeypatch,
+    **keywords,
+) -> tuple[BuildVerifyOutcome, dict[str, object], list[str]]:
+    """Run the real preflight with ``keywords``; record the gate's arguments."""
+
+    from crucible.workflows import _build_verify
+
+    seen: dict[str, object] = {}
+    journal_ids: list[str] = []
+    begin = journals.WorkspaceMutationJournal.begin
+
+    def _begin(*args, **kwargs):
+        journal_ids.append(kwargs["slice_id"])
+        return begin(*args, **kwargs)
+
+    def _gate(*_args, **kwargs):
+        seen.update(kwargs)
+        seen["placeholders_seen"] = {
+            workspace.name: tuple(
+                relative
+                for relative in _PLACEHOLDERS
+                if (workspace / relative).exists()
+            )
+            for workspace in preflight.workspaces
+        }
+        for workspace in preflight.workspaces:
+            gate(workspace)
+        return BuildVerifyOutcome(
+            "success",
+            build=None,
+            verify=None,
+            dev_verify=None,
+        )
+
+    monkeypatch.setattr(journals.WorkspaceMutationJournal, "begin", _begin)
+    monkeypatch.setattr(_build_verify, "build_and_verify", _gate)
+    outcome = baseline_preflight.run_development_verifier_preflight(
+        spec=None,
+        candidate_workspace=preflight.candidate,
+        baseline_workspace=preflight.baseline,
+        log_dir=preflight._tmp_path / "logs",
+        journal_root=preflight._tmp_path / "task-corpus" / "runs" / "probe",
+        extra_parameters={
+            "deepswe_metadata": {
+                "language": "python",
+                "container_id": "candidate-container",
+                "baseline_container_id": "baseline-container",
+            },
+        },
+        restoration_callback=preflight.receipts.append,
+        **keywords,
+    )
+    return outcome, seen, journal_ids
+
+
+def _write_placeholders(written_to: list[Path]) -> Callable[[Path], None]:
+    def write(root: Path) -> None:
+        written_to.append(root)
+        for relative in _PLACEHOLDERS:
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"")
+
+    return write
+
+
+@pytest.mark.parametrize("custom", [False, True], ids=["defaults", "custom"])
+def test_preflight_keywords_name_the_gate_run_and_its_journals(
+    tmp_path: Path,
+    monkeypatch,
+    custom: bool,
+):
+    preflight = _Preflight(tmp_path, monkeypatch)
+    keywords = (
+        {
+            "clean_probe": False,
+            "journal_label": "probe_label",
+            "gate_slice_id": "__probe_gate__",
+        }
+        if custom
+        else {}
+    )
+
+    outcome, seen, journal_ids = _run_preflight_with(
+        preflight, lambda _workspace: None, monkeypatch, **keywords,
+    )
+
+    assert outcome.classification == "success"
+    metadata = seen["extra_parameters"]["deepswe_metadata"]
+    if custom:
+        assert seen["slice_id"] == "__probe_gate__"
+        assert "dev_verify_clean_probe" not in metadata
+        assert journal_ids == ["probe_label__candidate", "probe_label__baseline"]
+    else:
+        # The clean preflight's arguments and journal ids, unchanged.
+        assert seen["slice_id"] == "__preflight__"
+        assert metadata["dev_verify_clean_probe"] is True
+        assert journal_ids == [
+            "dev_verify_preflight__candidate",
+            "dev_verify_preflight__baseline",
+        ]
+    assert seen["gate"] == "dev_verify"
+    assert seen["cwd"] == str(preflight.candidate)
+    preflight.assert_restored()
+
+
+def test_preflight_restores_exactly_what_a_caller_wrote_before_the_gate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows._outcome import workspace_state_digest
+
+    preflight = _Preflight(tmp_path, monkeypatch)
+    digests = {
+        workspace: workspace_state_digest(workspace)
+        for workspace in preflight.workspaces
+    }
+    written_to: list[Path] = []
+
+    outcome, seen, _journal_ids = _run_preflight_with(
+        preflight,
+        _RESIDUE["file"].create,
+        monkeypatch,
+        before_gate=_write_placeholders(written_to),
+        clean_probe=False,
+    )
+
+    assert outcome.classification == "success"
+    # Only the candidate received the files, and the gate run saw them there.
+    assert written_to == [preflight.candidate.resolve()]
+    assert seen["placeholders_seen"] == {
+        "candidate": _PLACEHOLDERS,
+        "baseline": (),
+    }
+    for workspace in preflight.workspaces:
+        assert workspace_state_digest(workspace) == digests[workspace]
+        assert not any((workspace / path).exists() for path in _PLACEHOLDERS)
+        assert not (workspace / "tests").exists()
+    preflight.assert_restored()
+    # The receipt names what the gate run created, not what the caller wrote.
+    assert len(preflight.receipts) == 1
+    assert [
+        item.gate_created_paths for item in preflight.receipts[0].workspaces
+    ] == [("gate-created.lock",), ("gate-created.lock",)]
+
+
+def test_preflight_restores_when_the_caller_fails_before_the_gate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    preflight = _Preflight(tmp_path, monkeypatch)
+    written_to: list[Path] = []
+    write = _write_placeholders(written_to)
+
+    def _write_then_fail(root: Path) -> None:
+        write(root)
+        raise OSError("placeholder write failed")
+
+    gate_runs: list[Path] = []
+    with pytest.raises(OSError, match="placeholder write failed"):
+        _run_preflight_with(
+            preflight,
+            gate_runs.append,
+            monkeypatch,
+            before_gate=_write_then_fail,
+            clean_probe=False,
+        )
+
+    assert gate_runs == []
+    assert written_to == [preflight.candidate.resolve()]
+    preflight.assert_restored()
+    # Both checkouts were restored exactly, so the receipt still comes.
+    assert len(preflight.receipts) == 1
+    assert [
+        item.gate_created_paths for item in preflight.receipts[0].workspaces
+    ] == [(), ()]

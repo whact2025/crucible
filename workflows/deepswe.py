@@ -128,6 +128,7 @@ from crucible.products.deepswe.dataset import (
     DeepSWETestsTreeIdentity,
     filter_instances,
     fingerprint_task_tests_tree,
+    instance_hidden_content_loaded,
     load_dataset,
     load_snapshot_test_inventory,
     load_task_test_inventory,
@@ -147,6 +148,7 @@ from crucible.products.deepswe.instance_container import (
     pull_image,
     reconcile_orphans,
     remove_rust_build_output_directory,
+    resolve_present_image,
     start_authoring_container,
     start_patch_render_container,
     start_verifier_container,
@@ -226,6 +228,7 @@ from crucible.workflows._plan_competition import (
     planner_count_arg,
     validate_competition_admission,
 )
+from crucible.workflows._plan_test_path_probe import PlanTestPathProbeRestoreError
 from crucible.workflows._benchmark_planning import (
     BENCHMARK_PLANNING_BUDGET_SHARE,
     BenchmarkPlanningPolicy,
@@ -700,6 +703,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run the cascade per task (plan → tier → breach → review "
              "→ verify) in a serial task loop.",
     )
+    mode.add_argument(
+        "--replay-test-path-probe", type=Path, default=None,
+        metavar="PLAN_JSON",
+        help="Model-free: set up one --task-id's checkouts and clean "
+             "preflight as the cascade does, play the plan test-path probe "
+             "once on this kept plan (a serialized TierDAG), write its "
+             "record and stop. No backend, no planning, no hidden tests.",
+    )
     # --single-call (below) is the only alternative execution: one implementer
     # invocation captured and graded by the cascade's own code.
     p.add_argument(
@@ -775,6 +786,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Check that every Go test file the cascade adds builds without "
              "the other added test files (benchmark product only; "
              "default: on).",
+    )
+    p.add_argument(
+        "--plan-test-path-probe", choices=("on", "off"), default="off",
+        help="Probe each competition candidate's new test paths with "
+             "placeholder files before its review, and send a plan whose "
+             "test paths alone make existing tests fail back for its one "
+             "guarded correction (benchmark product only; default: off). "
+             "Bound in the task checkpoint.",
     )
     p.add_argument(
         "--replan", action="store_true",
@@ -3514,6 +3533,156 @@ def _run_single_call_authoring(
     return int(rc), error, settlement
 
 
+def _plan_test_path_probe_totals(
+    architect_run_dir: Path | None, probe: Any,
+) -> dict[str, Any]:
+    """The task's probe record: the competition's totals when it wrote them."""
+
+    totals: Any = None
+    if architect_run_dir is not None:
+        try:
+            report = json.loads(
+                (Path(architect_run_dir) / "plan_competition.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            totals = report.get("test_path_probe") if isinstance(report, dict) else None
+        except (OSError, ValueError):
+            totals = None
+    record: dict[str, Any] = {
+        "enabled": True,
+        "competition_report": isinstance(totals, dict),
+    }
+    if isinstance(totals, dict):
+        record.update(totals)
+    else:
+        # No competition ran (a reused plan) or its report is unreadable.
+        record.update(
+            plays=int(getattr(probe, "plays_used", 0)),
+            wall_seconds=float(getattr(probe, "wall_seconds", 0.0)),
+            restore_error=getattr(probe, "restore_error", None),
+        )
+    return record
+
+
+def _keeps_task_image(replay_plan: Any) -> bool:
+    """A model-free probe replay leaves the task image on the host."""
+
+    return replay_plan is not None
+
+
+def _finish_test_path_probe_replay(
+    summary: dict[str, Any],
+    probe: Any,
+    dag: Any,
+    task_run_dir: Path,
+    *,
+    inst: DeepSWEInstance,
+) -> None:
+    """Play the probe once on a kept plan and write the replay record."""
+
+    from assay.canonical import hash_record  # noqa: PLC0415
+
+    from crucible.products.deepswe.plan_test_path_probe import (  # noqa: PLC0415
+        replay_record,
+    )
+
+    if instance_hidden_content_loaded(inst):
+        raise DeepSWEInstanceError(
+            "deepswe: a probe replay plays no task that carries hidden content"
+        )
+    result = None
+    restore_error = None
+    try:
+        result = probe.probe(dag)
+    except PlanTestPathProbeRestoreError as exc:
+        restore_error = str(exc)[:500]
+        result = exc.result
+    record = replay_record(
+        dag,
+        plan_sha256=str(hash_record(dag)),
+        result=result,
+        restore_error=restore_error,
+    )
+    record["hidden_content_not_loaded"] = not instance_hidden_content_loaded(inst)
+    record["task_image_kept"] = _keeps_task_image(dag)
+    path = task_run_dir / "plan-test-path-probe" / "replay.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, sort_keys=True, indent=2), encoding="utf-8")
+    summary["plan_test_path_probe_replay"] = {
+        "record": str(path),
+        "restore_verified": restore_error is None,
+        "verdict": None if result is None else result.verdict,
+        "reason": None if result is None else result.reason,
+    }
+
+
+def _replay_test_path_probe_mode(args: argparse.Namespace) -> int:
+    """Model-free replay of the plan test-path probe on one kept plan."""
+
+    from crucible.workflows.plan import _decode_review_candidate  # noqa: PLC0415
+
+    if len(args.task_id) != 1:
+        logger.error("deepswe: probe replay needs exactly one --task-id")
+        return 2
+    try:
+        # Metadata only: no task's solution/ or tests/ folder is looked up.
+        filtered = filter_instances(
+            load_dataset(args.dataset, metadata_only_task_id=args.task_id[0]),
+            task_ids=args.task_id,
+            repos=args.repo or None,
+            languages=args.language or None,
+            categories=args.category or None,
+            limit=args.limit,
+        )
+    except (FileNotFoundError, DeepSWEInstanceError) as exc:
+        logger.error("deepswe: probe replay cannot load the task: %s", exc)
+        return 2
+    if len(filtered) != 1:
+        logger.error("deepswe: probe replay needs exactly one --task-id")
+        return 2
+    try:
+        dag = _decode_review_candidate(Path(args.replay_test_path_probe).read_bytes())
+    except (OSError, ValueError) as exc:
+        logger.error("deepswe: probe replay cannot read the plan: %s", exc)
+        return 2
+    run_dir = (
+        Path(args.spec)
+        / "runs"
+        / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_deepswe_probe_replay"
+    )
+    run_dir.mkdir(parents=True, exist_ok=False)
+    summary = _run_task_cascade(
+        filtered[0], args=args, run_dir=run_dir, cost=CostAccumulator(),
+        replay_plan=dag,
+    )
+    replay = summary.get("plan_test_path_probe_replay")
+    print(json.dumps(
+        {"task_id": filtered[0].task_id, "status": summary.get("status"),
+         "cleanup_status": summary.get("cleanup_status"),
+         "replay": replay},
+        sort_keys=True,
+    ))
+    return 0 if _probe_replay_succeeded(summary) else 1
+
+
+def _probe_replay_succeeded(summary: dict[str, Any]) -> bool:
+    """A replay passes only with a verified restore, a complete cleanup and
+    no storage-quota failure, primary or secondary."""
+
+    replay = summary.get("plan_test_path_probe_replay")
+    quota_failed = summary.get("failure_phase") == "storage_quota" or any(
+        isinstance(failure, dict) and failure.get("phase") == "storage_quota"
+        for failure in summary.get("secondary_failures") or ()
+    )
+    return (
+        isinstance(replay, dict)
+        and replay.get("restore_verified") is True
+        and summary.get("cleanup_status") == "complete"
+        and not quota_failed
+    )
+
+
 def _run_task_cascade(
     inst: DeepSWEInstance,
     *,
@@ -3521,6 +3690,7 @@ def _run_task_cascade(
     run_dir: Path,
     cost: CostAccumulator,
     child_budget_usd: float | None = None,
+    replay_plan: Any = None,
 ) -> dict[str, Any]:
     """Run one DeepSWE task end-to-end with isolated execution capabilities.
     Returns a per-task summary dict for the run-level summary.json.
@@ -3570,8 +3740,11 @@ def _run_task_cascade(
     workspace_root = run_dir / "workspaces" / inst.task_id
     authoring_log_dir.mkdir(parents=True, exist_ok=True)
     baseline_log_dir.mkdir(parents=True, exist_ok=True)
-    instance_log_dir.mkdir(parents=True, exist_ok=True)
-    private_root.mkdir(parents=True, exist_ok=True)
+    if replay_plan is None:
+        # A model-free probe replay stops before the hidden verifier, so it
+        # creates neither hidden folder and no tool lists them.
+        instance_log_dir.mkdir(parents=True, exist_ok=True)
+        private_root.mkdir(parents=True, exist_ok=True)
     workspace_root.mkdir(parents=True, exist_ok=True)
     instance_spec_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3675,17 +3848,29 @@ def _run_task_cascade(
     verifier_patch: VerifierPatchReport | None = None
     tests_identity: DeepSWETestsTreeIdentity | None = None
     try:
-        validate_competition_admission(args.planner_count, assigned_task_budget)
-        immutable_image = pull_image(inst.docker_image)
+        if replay_plan is None:
+            validate_competition_admission(args.planner_count, assigned_task_budget)
+        # A probe replay resolves the tag already on the host by a local
+        # inspect and pulls no tag, so no tag moves. Each of its container
+        # starts below runs a pull of this digest unconditionally, exactly as
+        # an ordinary run's starts do, and that pull contacts the registry.
+        # It never removes the task image.
+        immutable_image = (
+            pull_image(inst.docker_image)
+            if replay_plan is None
+            else resolve_present_image(inst.docker_image)
+        )
         inst = dataclasses.replace(inst, docker_image=immutable_image)
         summary["image_digest"] = immutable_image
-        tests_identity = fingerprint_task_tests_tree(args.dataset, inst.task_id)
-        summary["tests_source_identity"] = tests_identity.to_payload()
-        # Fail fast, before any container or provider spend, on a whitelist
-        # the grade could never be bound to. The live tree is not authority:
-        # the inventory that binds the reward is read from the private
-        # snapshot immediately before the hidden verifier.
-        load_task_test_inventory(args.dataset, inst.task_id)
+        if replay_plan is None:
+            # A model-free probe replay reads no hidden test tree.
+            tests_identity = fingerprint_task_tests_tree(args.dataset, inst.task_id)
+            summary["tests_source_identity"] = tests_identity.to_payload()
+            # Fail fast, before any container or provider spend, on a
+            # whitelist the grade could never be bound to. The live tree is
+            # not authority: the inventory that binds the reward is read from
+            # the private snapshot immediately before the hidden verifier.
+            load_task_test_inventory(args.dataset, inst.task_id)
 
         # Workspaces are deliberately outside the directory bind-mounted at
         # /logs. Otherwise the model can reach sibling baseline/pristine
@@ -3780,11 +3965,15 @@ def _run_task_cascade(
             labels=_settlement_labels(phase="grading-workspace-population"),
             register_container=register_container,
         )
-        summary["checkpoint_fingerprint"] = _deepswe_checkpoint_fingerprint(
-            inst,
-            args=args,
-            child_budget_usd=summary["budget_usd"],
-            tests_identity=tests_identity,
+        summary["checkpoint_fingerprint"] = (
+            _deepswe_checkpoint_fingerprint(
+                inst,
+                args=args,
+                child_budget_usd=summary["budget_usd"],
+                tests_identity=tests_identity,
+            )
+            if replay_plan is None
+            else None
         )
 
         def _kill_active_container() -> None:
@@ -3809,7 +3998,7 @@ def _run_task_cascade(
             (
                 workspace_root,
                 task_log_root,
-                private_root,
+                *((private_root,) if replay_plan is None else ()),
             ),
             limit_bytes=inst.storage_mb * 1024 * 1024,
             on_exceeded=_kill_active_container,
@@ -4112,6 +4301,47 @@ def _run_task_cascade(
             ] = "off"
             architect_parameters["deepswe_metadata"] = architect_metadata
             kwargs["extra_parameters"] = architect_parameters
+        if replay_plan is not None or (
+            getattr(args, "plan_test_path_probe", "off") == "on"
+            and not single_call_mode
+        ):
+            if replay_plan is None and args.planner_count < 2:
+                # Single-track planning has no competition to probe in.
+                summary["plan_test_path_probe"] = {
+                    "enabled": True,
+                    "verdict": "not_applicable",
+                    "reason": "single_track",
+                }
+            else:
+                from crucible.products.deepswe.plan_test_path_probe import (  # noqa: PLC0415
+                    build_plan_test_path_probe,
+                )
+
+                # One engine for the task's whole competition, over the
+                # final gate parameters the slices will use.
+                probe = build_plan_test_path_probe(
+                    spec=instance_corpus.latest_spec(),
+                    host_workspace=host_workspace,
+                    baseline_workspace=baseline_workspace,
+                    corpus_spec_dir=instance_corpus.spec_dir,
+                    log_root=task_run_dir / "plan-test-path-probe",
+                    journal_root=(
+                        instance_spec_dir
+                        / "runs"
+                        / f"{run_dir.name}-plan-test-path-probe"
+                    ),
+                    extra_parameters=kwargs["extra_parameters"],
+                    language=inst.language,
+                    parser_kind=clean_parser_kind,
+                    preflight_values=summary["dev_verify_preflight"]["values"],
+                )
+                if replay_plan is not None:
+                    _finish_test_path_probe_replay(
+                        summary, probe, replay_plan, task_run_dir, inst=inst,
+                    )
+                    return summary
+                kwargs["plan_test_path_probe"] = probe
+                summary["plan_test_path_probe"] = {"enabled": True}
         if kwargs["breach_policy"].enabled:
             # The tier's admission, asked with the inputs Architect will pass
             # to it: a task the adversarial phase would refuse at tier entry
@@ -4314,8 +4544,14 @@ def _run_task_cascade(
                 if isinstance(kind, str) and kind:
                     summary["architect_failure_kind"] = kind
 
+            if "plan_test_path_probe" in kwargs:
+                summary["plan_test_path_probe"] = _plan_test_path_probe_totals(
+                    child_run_dir, kwargs["plan_test_path_probe"],
+                )
             if rc != 0 or architect_error is not None:
                 primary_phase = summary.get("architect_failure_phase") or "architect"
+                if isinstance(architect_error, PlanTestPathProbeRestoreError):
+                    primary_phase = "plan_test_path_probe"
                 primary_kind = (
                     summary.get("architect_failure_kind")
                     or summary.get("architect_detail_status")
@@ -4416,6 +4652,35 @@ def _run_task_cascade(
                 # verifier authority.
                 summary["status"] = "candidate_failed"
                 return summary
+        if isinstance(architect_error, PlanTestPathProbeRestoreError):
+            # The checkout may hold placeholders no model wrote: it is never
+            # captured, replayed or graded.
+            probe_error = (
+                "the plan test-path probe did not verify its restore: "
+                f"{architect_error}"
+            )
+            summary["status"] = "candidate_failed"
+            summary["failure_phase"] = "plan_test_path_probe"
+            summary["failure_kind"] = type(architect_error).__name__
+            summary["error"] = probe_error[:2000]
+            candidate = DeepSWECandidate.failed(probe_error)
+            summary["candidate_capture_status"] = candidate.status.value
+            summary["candidate"] = candidate.to_payload()
+            try:
+                summary.update(_persist_candidate_only_outcome(
+                    instance_corpus,
+                    inst,
+                    candidate,
+                    status="candidate_failed",
+                    run_dir=run_dir,
+                    checkpoint_record=_lifecycle_record(summary),
+                ))
+            except Exception as persist_exc:
+                raise _HiddenOraclePersistenceError(
+                    "test-path probe failure evidence could not be committed "
+                    f"for {inst.task_id}"
+                ) from persist_exc
+            return summary
         # Image Git, not host Git, defines the bytes the hidden verifier will
         # emit. Render directly from the now-quiescent author workspace in a
         # no-tests container, with a streaming hard cap before persistence.
@@ -4876,7 +5141,7 @@ def _run_task_cascade(
             cleanup_calls.append((render_id, None, "render"))
         if verifier_id:
             cleanup_calls.append((verifier_id, None, "verifier"))
-        if summary["container_id"]:
+        if summary["container_id"] and not _keeps_task_image(replay_plan):
             cleanup_calls.append((None, inst.docker_image, "image"))
         for container_id, image, label in cleanup_calls:
             try:
@@ -5502,7 +5767,7 @@ def _deepswe_checkpoint_fingerprint(
     if tests_identity is None:
         tests_identity = fingerprint_task_tests_tree(args.dataset, inst.task_id)
     return canonical_fingerprint({
-        "schema": "crucible.deepswe.checkpoint.v5",
+        "schema": "crucible.deepswe.checkpoint.v6",
         # Includes instruction, hidden verifier inputs, resource policy, base
         # commit, and the immutable image digest.  Only the hash is persisted.
         "task": dataclasses.asdict(inst),
@@ -5524,6 +5789,7 @@ def _deepswe_checkpoint_fingerprint(
                 child_budget_usd, planner_count=args.planner_count,
             ),
             "include_breach": not args.no_include_breach,
+            "plan_test_path_probe": getattr(args, "plan_test_path_probe", "off"),
             **({"go_test_file_deps": "off"}
                if getattr(args, "go_test_file_deps", "on") == "off" else {}),
             "replan": args.replan,
@@ -5597,6 +5863,12 @@ def _deepswe_checkpoint_fingerprint(
                 )
             },
             "prompt": file_digest(product_root / "prompts.py"),
+            "plan_test_path_probe": file_digest(
+                product_root / "plan_test_path_probe.py"
+            ),
+            "test_path_placeholders": file_digest(
+                product_root / "plan_test_path_placeholders.py"
+            ),
             "spec_synthesis": file_digest(product_root / "spec_synthesis.py"),
             "dev_verify": file_digest(product_root / "dev_verify_overrides.py"),
             "dev_verify_runner": file_digest(
@@ -7704,6 +7976,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.implement:
         return _run_implement_mode(args)
+    if args.replay_test_path_probe is not None:
+        return _replay_test_path_probe_mode(args)
 
     try:
         filtered = _load_and_filter(args)

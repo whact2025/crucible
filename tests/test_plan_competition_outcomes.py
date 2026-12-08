@@ -2305,3 +2305,353 @@ def test_a_claude_draft_retried_after_a_first_request_api_error_is_reviewed(
     assert run.report["drafts"]["evidence_complete"] is True
     assert run.rows["plan_1"] == "accepted"
     assert "plan_1_critic" in run.calls
+
+
+# ---------- the test-path probe: restore, rescue and records ----------
+
+
+def _probe_rows(report):
+    return {row["id"]: row for row in report["candidates"]}
+
+
+def _restore_fails(play, purpose, count):
+    from crucible.workflows._plan_test_path_probe import (
+        PlanTestPathProbeRestoreError,
+    )
+
+    raise PlanTestPathProbeRestoreError("journal restore returned False")
+
+
+def _leaves_residue(play, purpose, count):
+    # A product whose play cannot say the checkout was restored.
+    raise OSError("state digest after the play differs from before")
+
+
+@pytest.mark.parametrize("failure", [_restore_fails, _leaves_residue])
+def test_a_probe_restore_failure_ends_the_competition_closed_and_keeps_its_record(
+    tmp_path, failure,
+):
+    from crucible.workflows._plan_test_path_probe import (
+        PlanTestPathProbeRestoreError,
+    )
+
+    fake, engine = harness._probe(play_edit=failure)
+    workspace, root, corpus, spec = harness._repo(tmp_path)
+    pool = harness.Pool(
+        draft_edit={"plan_1": harness._new_test("tests/ci/test_plan_1.py")},
+    )
+    ledger = CostAccumulator()
+    with pytest.raises(PlanTestPathProbeRestoreError):
+        competition.run_plan_competition(
+            spec,
+            pool=pool,
+            corpus=corpus,
+            cwd=str(root),
+            run_dir=corpus.spec_dir / "runs/competition",
+            planner_role="plan_planner",
+            critic_role="plan_critic",
+            judge_role="plan_judge",
+            critic_rubric=load("plan_critic"),
+            judge_rubric=load("plan_judge"),
+            budget_usd=10,
+            enable_source_tools=True,
+            wrap_backend=lambda role, backend, _tools: plan._CompletedPlanCallBackend(
+                backend, role=role, costs=ledger
+            ),
+            call_ledger=ledger,
+            candidate_validator=lambda _dag: (),
+            test_path_probe=engine,
+        )
+
+    report = json.loads(
+        (corpus.spec_dir / "runs/competition/plan_competition.json").read_text()
+    )
+    assert report["status"] == "plan_test_path_probe_restore_failed"
+    assert "did not verify its restore" in report["reason"]
+    totals = report["test_path_probe"]
+    assert totals["restore_error"] == engine.restore_error
+    assert engine.restore_error
+    record = totals["reviews"]["plan_1"]
+    assert (record["verdict"], record["reason"]) == ("inconclusive", "restore_failed")
+    stored = json.loads(corpus.get_artifact(record["record_ref"]))
+    assert stored["restore_error"] == engine.restore_error
+    assert stored["reason"] == "restore_failed"
+    # Nothing reviewed anything after the failed play.
+    assert len(fake.calls) == 1
+    assert not [
+        backend.label
+        for backend in pool.backends
+        if backend.invocations
+        and (backend.label.endswith("_critic") or backend.label.endswith("_judge"))
+    ]
+
+
+def _send_back_others(monkeypatch, *labels):
+    harness._send_back(monkeypatch, [f"{label}_judge" for label in labels])
+
+
+def test_a_draft_the_probe_alone_left_without_a_plan_is_reviewed_once_more(
+    tmp_path, monkeypatch,
+):
+    # The correction gains a path no finding names: the guard refuses it.
+    _send_back_others(monkeypatch, "plan_2", "plan_3")
+    fake, _engine, pool, _, _outcome_, report = harness._probe_run(
+        tmp_path,
+        trips=("plan_1",),
+        correct={
+            "plan_1": harness._moved("plan_1", "tests/other/test_plan_1.py"),
+        },
+    )
+
+    rows = _probe_rows(report)
+    assert rows["plan_1"]["correction"]["status"] == "guard_rejected"
+    summary = rows["plan_1"]["test_path_probe"]
+    assert summary["sent_back"] is True
+    assert summary["rescue"]["status"] == rows["plan_1"]["status"]
+    assert summary["rescue"]["accepted"] is True
+    assert summary["rescue"]["probe"]["mode"] == "record_only"
+    assert summary["rescue"]["probe"]["verdict"] == "hit"
+    assert harness._reviewed(pool, "plan_1_probe_rescue") == {
+        "plan_1_probe_rescue_critic", "plan_1_probe_rescue_judge",
+    }
+    totals = report["test_path_probe"]
+    assert (totals["rescues"], totals["rescues_accepted"]) == (1, 1)
+    # The rescue was probed from the cache: no play beyond the first three.
+    assert len(fake.calls) == 3
+
+
+def test_no_rescue_while_another_draft_entering_the_comparison_was_accepted(
+    tmp_path,
+):
+    _fake, _engine, pool, _, outcome, report = harness._probe_run(
+        tmp_path,
+        trips=("plan_1",),
+        correct={
+            "plan_1": harness._moved("plan_1", "tests/other/test_plan_1.py"),
+        },
+    )
+
+    assert outcome.accepted
+    rows = _probe_rows(report)
+    assert rows["plan_1"]["correction"]["status"] == "guard_rejected"
+    assert rows["plan_1"]["test_path_probe"]["rescue"] is None
+    assert report["test_path_probe"]["rescues"] == 0
+    assert not harness._labels(pool, "plan_1_probe_rescue_critic")
+
+
+def test_a_corrected_draft_its_reviewers_refuse_gets_no_rescue(
+    tmp_path, monkeypatch,
+):
+    _send_back_others(monkeypatch, "plan_1_corrected", "plan_2", "plan_3")
+    _fake, _engine, pool, _, _outcome_, report = harness._probe_run(
+        tmp_path,
+        trips=("plan_1",),
+        correct={
+            "plan_1": harness._moved("plan_1", "tests/unit/test_plan_1.py"),
+        },
+        options={"max_plan_revisions": 0},
+    )
+
+    rows = _probe_rows(report)
+    assert rows["plan_1"]["correction"]["status"] == "corrected"
+    assert rows["plan_1"]["test_path_probe"]["cleared_by_correction"] is True
+    assert rows["plan_1"]["test_path_probe"]["rescue"] is None
+    assert report["test_path_probe"]["rescues"] == 0
+    assert not harness._labels(pool, "plan_1_probe_rescue_critic")
+    assert report["test_path_probe"]["planning_stop_after_send_back"] is (
+        report["status"] != "accepted"
+    )
+
+
+def _synthesis_probe_run(tmp_path, **kwargs):
+    return harness._probe_run(
+        tmp_path,
+        trips=(),
+        synthesis=True,
+        synthesized=harness._payload(
+            "combined", harness._new_test("tests/ci/test_combined.py")
+        ),
+        **kwargs,
+    )
+
+
+def test_a_synthesis_correction_without_allowance_is_no_stop_and_is_rescued(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(competition, "_DRAFT_CORRECTION_SHARE", 0.0)
+    _fake, _engine, pool, _, outcome, report = _synthesis_probe_run(tmp_path)
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    synthesis = report["synthesis"]
+    assert synthesis["correction"]["status"] == "budget_exhausted"
+    assert synthesis["correction"]["cost_usd"] == 0
+    assert not harness._labels(pool, "synthesis_correction")
+    assert synthesis["test_path_probe"]["verdict"] == "hit"
+    assert synthesis["test_path_probe"]["mode"] == "blocking"
+    assert synthesis["test_path_probe"]["rescue"]["accepted"] is True
+    assert synthesis["accepted"] is True
+    assert harness._reviewed(pool, "synthesis_probe_rescue")
+    totals = report["test_path_probe"]
+    assert (totals["rescues"], totals["rescues_accepted"]) == (1, 1)
+    assert totals["planning_stop_after_send_back"] is False
+
+
+def test_a_synthesis_rescue_is_paid_from_the_half_kept_back(tmp_path, monkeypatch):
+    # A 0.50 USD phase: the correction may spend 0.25, the rescue keeps 0.25.
+    monkeypatch.setattr(competition, "_SYNTHESIS_REVIEW_SHARE", 0.125)
+    _fake, _engine, pool, _, outcome, report = _synthesis_probe_run(
+        tmp_path,
+        correct={
+            "synthesis": harness._reply(
+                harness._payload(
+                    "combined", harness._new_test("tests/unit/test_combined.py")
+                ),
+                cost=0.25,
+            ),
+        },
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    synthesis = report["synthesis"]
+    assert synthesis["correction"]["status"] == "corrected"
+    # The correction spent its half: no allowance was left for the recheck,
+    # which is no stop; the plan as proposed was reviewed from the reserve.
+    assert not harness._reviewed(pool, "synthesis_corrected")
+    assert harness._reviewed(pool, "synthesis_probe_rescue")
+    assert synthesis["test_path_probe"]["rescue"]["accepted"] is True
+    assert report["status"] == "accepted"
+
+
+def test_a_corrected_synthesis_its_reviewers_refuse_gets_no_rescue(
+    tmp_path, monkeypatch,
+):
+    harness._send_back(monkeypatch, ["synthesis_corrected_judge"])
+    _fake, _engine, pool, _, outcome, report = _synthesis_probe_run(
+        tmp_path,
+        correct={
+            "synthesis": harness._moved("combined", "tests/unit/test_combined.py"),
+        },
+        options={"max_plan_revisions": 0},
+    )
+
+    synthesis = report["synthesis"]
+    assert synthesis["correction"]["status"] == "corrected"
+    assert harness._reviewed(pool, "synthesis_corrected")
+    # The reviewers' ruling on the corrected plan stands: no rescue review.
+    assert synthesis["accepted"] is False
+    assert synthesis["test_path_probe"]["rescue"] is None
+    assert not harness._labels(pool, "synthesis_probe_rescue_critic")
+    assert not harness._labels(pool, "synthesis_probe_rescue_judge")
+    totals = report["test_path_probe"]
+    assert (totals["rescues"], totals["rescue_budget_exhausted"]) == (0, 0)
+    assert not outcome.accepted
+    assert report["status"] != "accepted"
+
+
+def test_a_synthesis_the_probe_and_another_finding_rejected_takes_the_ordinary_correction(
+    tmp_path, monkeypatch,
+):
+    # Not the probe alone: no reserve and no allowance relief, so a budget
+    # denial of the one correction stays a typed stop.
+    monkeypatch.setattr(competition, "_DRAFT_CORRECTION_SHARE", 0.0)
+    _fake, _engine, pool, corpus, outcome, report = harness._probe_run(
+        tmp_path,
+        trips=(),
+        synthesis=True,
+        synthesized=harness._payload(
+            "combined",
+            harness._new_test("tests/ci/test_combined.py"),
+            harness._loosely,
+        ),
+        correct={
+            "synthesis": lambda _invocation: pytest.fail("no allowance is left"),
+        },
+        options={"candidate_validator": harness._loose_validator()},
+    )
+
+    synthesis = report["synthesis"]
+    assert synthesis["test_path_probe"]["verdict"] == "hit"
+    assert synthesis["test_path_probe"]["sent_back"] is True
+    entry = synthesis["correction"]
+    first_gate = corpus.get_record(
+        harness._first_gate(corpus, entry), as_type=competition.Verdict
+    )
+    assert sorted(finding.category for finding in first_gate.findings) == [
+        "read_only_source_invalid", "test_path_trips_existing",
+    ]
+    assert entry["status"] == "budget_exhausted" and entry["cost_usd"] == 0
+    assert (outcome.status, outcome.reason) == (
+        "budget_exhausted",
+        "no budget allowance left for the synthesis correction",
+    )
+    assert synthesis["test_path_probe"]["rescue"] is None
+    assert not harness._labels(pool, "synthesis_probe_rescue_critic")
+    assert report["test_path_probe"]["rescues"] == 0
+
+
+def test_the_probe_records_are_complete_and_decode(tmp_path):
+    from crucible.workflows._plan_test_path_probe import PLAN_TEST_PATH_PROBE_SCHEMA
+
+    _fake, engine, _, corpus, _outcome_, report = harness._probe_run(
+        tmp_path,
+        correct={
+            "plan_2": harness._moved("plan_2", "tests/unit/test_plan_2.py"),
+        },
+    )
+
+    totals = report["test_path_probe"]
+    assert set(totals) == {
+        "schema", "identity", "plays", "play_cap", "wall_seconds", "send_backs",
+        "cleared_by_correction", "still_tripping_after_correction", "rescues",
+        "rescues_accepted", "rescue_budget_exhausted",
+        "planning_stop_after_send_back", "inconclusive", "not_probed",
+        "restore_error", "reviews",
+    }
+    assert totals["schema"] == PLAN_TEST_PATH_PROBE_SCHEMA
+    assert totals["identity"] == dict(engine.identity)
+    assert totals["play_cap"] == 12
+    assert isinstance(totals["wall_seconds"], float)
+    assert set(totals["reviews"]) == {
+        "plan_1", "plan_2", "plan_3", "plan_2_corrected",
+    }
+    summary = _probe_rows(report)["plan_2"]["test_path_probe"]
+    assert set(summary) == {
+        "verdict", "reason", "mode", "new_test_paths", "tripping_paths",
+        "failing_test_ids", "plays", "record_ref", "sent_back",
+        "cleared_by_correction", "rescue", "corrected",
+    }
+    for entry in totals["reviews"].values():
+        stored = json.loads(corpus.get_artifact(entry["record_ref"]))
+        assert stored["schema"] == PLAN_TEST_PATH_PROBE_SCHEMA
+        assert (stored["verdict"], stored["reason"]) == (
+            entry["verdict"], entry["reason"],
+        )
+    hit = json.loads(corpus.get_artifact(summary["record_ref"]))
+    assert [group["paths"] for group in hit["groups"]] == [["tests/ci/test_plan_2.py"]]
+    assert [play["purpose"] for play in hit["plays"]] == [
+        "probe", "group", "alternatives",
+    ]
+
+
+def test_a_candidate_assays_own_gate_refused_is_counted_as_not_probed(tmp_path):
+    def transform(dag):
+        if any(slice_.id == "plan_2" for tier in dag.tiers for slice_ in tier.slices):
+            raise ValueError("fixture transform refusal")
+        return dag
+
+    fake, _engine, _, _, _outcome_, report = harness._probe_run(
+        tmp_path, options={"candidate_transform": transform},
+    )
+
+    rows = _probe_rows(report)
+    assert rows["plan_2"]["status"] == "candidate_transform_failed"
+    assert rows["plan_2"]["test_path_probe"] == {
+        "verdict": None,
+        "mode": "blocking",
+        "not_probed": "assay_gate",
+        "sent_back": False,
+        "cleared_by_correction": None,
+        "rescue": None,
+    }
+    assert report["test_path_probe"]["not_probed"] == {"assay_gate": 1}
+    assert fake.calls == []

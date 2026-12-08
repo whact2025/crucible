@@ -29,7 +29,9 @@ guarded correction a draft that fails only deterministic checks may get
 (`--max-draft-corrections`, 0 or 1, default 1; single-track planning keeps its
 own correction). When the reviewers sent every plan back, the planner route
 revises a sent-back plan once and the revised plan gets a whole fresh review
-(see [Plan](plan.md)); Architect has no option for it. All discarded
+(see [Plan](plan.md)); Architect has no option for it. A programmatic caller
+may hand the competition a test-path probe (`plan_test_path_probe`, default
+none; see [Plan](plan.md)); the command line has no option for it. All discarded
 attempts and comparison calls consume the same Architect budget as subsequent
 implementation. A positive finite budget is required when multiple planners
 actually run; retained-plan reuse and ordinary solution exact reacceptance do

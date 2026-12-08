@@ -10,6 +10,8 @@ shape matches the manifest and task schema accepted by the loader.
 
 from __future__ import annotations
 
+import builtins
+import io
 import json
 import os
 from pathlib import Path
@@ -1576,3 +1578,327 @@ def test_filter_empty_iterables_no_op(tmp_path: Path):
         categories=[],
     )
     assert len(filtered) == 4
+
+
+# ---------- metadata-only load (the model-free probe replay) ----------
+
+_HIDDEN_FOLDER_NAMES = frozenset({"solution", "tests"})
+
+
+def _replaymode_dataset(tmp_path: Path) -> Path:
+    """Two made-up tasks, each with both hidden folders present."""
+    tasks_root = tmp_path / "tasks"
+    tasks_root.mkdir()
+    entries = []
+    for task_id, ext_id in (
+        ("made-up-first-task", "khmadeupfirst"),
+        ("made-up-second-task", "khmadeupsecond"),
+    ):
+        _write_task_dir(
+            tasks_root,
+            task_id=task_id,
+            ext_id=ext_id,
+            repository_url="https://github.com/made/up",
+            instruction=f"Instruction of {task_id}.",
+            docker_image_override=f"registry.example/made-up:{ext_id}",
+        )
+        entries.append(_manifest_entry(task_id, ext_id=ext_id, repo="made/up"))
+    return _write_manifest(tasks_root, entries)
+
+
+def _trip_on_hidden_folders(monkeypatch, tasks_root: Path) -> list[str]:
+    """Make every lookup of a hidden folder (or of a path through one) beneath
+    ``tasks_root`` raise, and record every name looked up beneath it.
+
+    A name counts as beneath the root when its path is, or when it is looked
+    up relative to a descriptor opened on the root or beneath it.
+    """
+
+    touched: list[str] = []
+    root = tasks_root.resolve()
+    root_metadata = os.stat(root)
+    root_identity = (root_metadata.st_dev, root_metadata.st_ino)
+    beneath: set[int] = set()
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+
+    def _names(path: object, dir_fd: object) -> tuple[str, ...]:
+        if not isinstance(path, (str, bytes, os.PathLike)):
+            return ()
+        candidate = Path(os.fsdecode(path))
+        if dir_fd is None:
+            # With no descriptor a relative path resolves against the working
+            # directory (``os.chdir`` or ``os.fchdir`` included).
+            candidate = Path(os.path.abspath(candidate))
+        if candidate.is_absolute():
+            try:
+                return candidate.relative_to(root).parts
+            except ValueError:
+                return ()
+        return candidate.parts if dir_fd in beneath else ()
+
+    def _check(path: object, dir_fd: object) -> tuple[str, ...]:
+        names = _names(path, dir_fd)
+        touched.extend(names)
+        if _HIDDEN_FOLDER_NAMES & set(names):
+            raise PermissionError(f"hidden folder looked up: {path!r}")
+        return names
+
+    def _open(path, *args, **kwargs):
+        dir_fd = kwargs.get("dir_fd")
+        names = _check(path, dir_fd)
+        descriptor = real_open(path, *args, **kwargs)
+        opened = real_fstat(descriptor)
+        if (
+            names
+            or dir_fd in beneath
+            or (opened.st_dev, opened.st_ino) == root_identity
+        ):
+            beneath.add(descriptor)
+        return descriptor
+
+    def _close(descriptor):
+        beneath.discard(descriptor)
+        return real_close(descriptor)
+
+    def _guard(real, default_path=None):
+        # ``os.scandir()`` and ``os.listdir()`` with no path read ``"."``.
+        def _call(*args, **kwargs):
+            path = args[0] if args else kwargs.get("path", default_path)
+            _check(path, kwargs.get("dir_fd"))
+            return real(*args, **kwargs)
+
+        return _call
+
+    def _guard_file_open(real):
+        # ``open()``, ``io.open``, ``Path.open`` and ``Path.read_text`` /
+        # ``read_bytes`` take a path, never a ``dir_fd``. A relative path
+        # resolves against the working directory (``os.chdir`` or
+        # ``os.fchdir`` onto a descriptor beneath the root included), so it
+        # is made absolute first and goes through the same check. A path
+        # given as a descriptor was opened through the guarded ``os.open``.
+        def _call(file, *args, **kwargs):
+            if isinstance(file, (str, bytes, os.PathLike)):
+                _check(os.path.abspath(os.fspath(file)), None)
+            return real(file, *args, **kwargs)
+
+        return _call
+
+    class _GuardedFileIO(io.FileIO):
+        # ``io.FileIO`` opens a path without ``open()``; a subclass keeps
+        # ``isinstance`` checks against it working.
+        def __init__(self, file, *args, **kwargs):
+            if isinstance(file, (str, bytes, os.PathLike)):
+                _check(os.path.abspath(os.fspath(file)), None)
+            super().__init__(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _open)
+    monkeypatch.setattr(os, "close", _close)
+    for name in ("stat", "lstat"):
+        monkeypatch.setattr(os, name, _guard(getattr(os, name)))
+    for name in ("scandir", "listdir"):
+        monkeypatch.setattr(os, name, _guard(getattr(os, name), "."))
+    monkeypatch.setattr(builtins, "open", _guard_file_open(builtins.open))
+    monkeypatch.setattr(io, "open", _guard_file_open(io.open))
+    monkeypatch.setattr(io, "FileIO", _GuardedFileIO)
+    return touched
+
+
+def test_replaymode_guard_trips_on_a_hidden_read_through_open(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The guard catches a hidden file read through ``open()`` and
+    ``pathlib`` as well as through ``os``."""
+
+    _replaymode_dataset(tmp_path)
+    task = tmp_path / "tasks" / "made-up-first-task"
+    reads = (
+        lambda: (task / "tests" / "test.patch").read_text(encoding="utf-8"),
+        lambda: (task / "solution" / "solution.patch").read_bytes(),
+        lambda: (task / "tests" / "test.patch").open("rb").close(),
+        lambda: open(task / "solution" / "solution.patch", "rb").close(),
+        lambda: io.open(str(task / "tests" / "test.patch"), "rb").close(),
+    )
+    touched = _trip_on_hidden_folders(monkeypatch, tmp_path / "tasks")
+
+    for read in reads:
+        with pytest.raises(PermissionError, match="hidden folder looked up"):
+            read()
+
+    # A relative path through the working directory is caught as well.
+    monkeypatch.chdir(task)
+    with pytest.raises(PermissionError, match="hidden folder looked up"):
+        Path("tests/test.patch").read_text(encoding="utf-8")
+    # A file that is not in a hidden folder still opens, and is recorded.
+    assert (task / "task.toml").read_bytes()
+    assert "task.toml" in touched
+
+
+def test_replaymode_guard_trips_on_fileio_and_relative_os_paths(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The guard catches ``io.FileIO``, and a relative ``os.open``,
+    ``os.stat`` or ``os.scandir`` with no directory descriptor after a
+    ``chdir`` or ``fchdir`` into the task."""
+
+    _replaymode_dataset(tmp_path)
+    task = tmp_path / "tasks" / "made-up-first-task"
+    touched = _trip_on_hidden_folders(monkeypatch, tmp_path / "tasks")
+    missed: list[str] = []
+
+    def _trips(label: str, read) -> None:
+        try:
+            result = read()
+        except PermissionError as exc:
+            if "hidden folder looked up" not in str(exc):
+                raise
+            return
+        if hasattr(result, "close"):
+            result.close()
+        elif isinstance(result, int):
+            os.close(result)
+        missed.append(label)
+
+    _trips("io.FileIO", lambda: io.FileIO(str(task / "tests" / "test.patch"), "rb"))
+    monkeypatch.chdir(task)
+    _trips("os.open", lambda: os.open("solution/solution.patch", os.O_RDONLY))
+    _trips("os.stat", lambda: os.stat("tests"))
+    _trips("os.scandir", lambda: os.scandir("solution"))
+    monkeypatch.chdir(tmp_path)
+    descriptor = os.open(task, os.O_RDONLY)
+    try:
+        os.fchdir(descriptor)
+        _trips("os.stat after fchdir", lambda: os.stat("tests"))
+    finally:
+        os.chdir(tmp_path)
+        os.close(descriptor)
+
+    assert missed == []
+    # A relative path outside the hidden folders opens, and is recorded.
+    os.chdir(task)
+    try:
+        os.stat("task.toml")
+    finally:
+        os.chdir(tmp_path)
+    assert "task.toml" in touched
+
+
+def test_replaymode_load_opens_no_hidden_folder_of_any_task(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    manifest = _replaymode_dataset(tmp_path)
+    touched = _trip_on_hidden_folders(monkeypatch, tmp_path / "tasks")
+
+    # The ordinary load opens every task's hidden folders, so it fails here.
+    with pytest.raises(DeepSWEInstanceError, match="solution directory"):
+        load_dataset(manifest)
+    assert "solution" in touched
+    touched.clear()
+
+    (instance,) = load_dataset(
+        manifest, metadata_only_task_id="made-up-second-task",
+    )
+
+    assert instance.task_id == "made-up-second-task"
+    assert instance.instruction == "Instruction of made-up-second-task."
+    assert not _HIDDEN_FOLDER_NAMES & set(touched)
+    # Nothing of the other task is touched: the manifest finds the task.
+    assert "made-up-first-task" not in touched
+    assert "made-up-second-task" in touched
+
+
+def test_replaymode_load_needs_a_task_of_the_manifest(tmp_path: Path) -> None:
+    manifest = _replaymode_dataset(tmp_path)
+
+    with pytest.raises(DeepSWEInstanceError, match="not in the dataset manifest"):
+        load_dataset(manifest, metadata_only_task_id="made-up-absent-task")
+    with pytest.raises(DeepSWEInstanceError, match="kebab-case"):
+        load_dataset(manifest, metadata_only_task_id="../made-up-first-task")
+
+
+def test_replaymode_instance_carries_no_patch_and_refuses_every_read(
+    tmp_path: Path,
+) -> None:
+    import copy
+    import dataclasses
+
+    manifest = _replaymode_dataset(tmp_path)
+    ordinary = {i.task_id: i for i in load_dataset(manifest)}["made-up-first-task"]
+    (metadata_only,) = load_dataset(
+        manifest, metadata_only_task_id="made-up-first-task",
+    )
+    refused = dataset_module.DeepSWEHiddenContentNotLoaded
+    loaded = dataset_module.instance_hidden_content_loaded
+
+    assert issubclass(refused, DeepSWEInstanceError)
+    assert loaded(ordinary) is True
+    assert loaded(metadata_only) is False
+    # Every non-hidden field is the ordinary load's.
+    for field in dataclasses.fields(DeepSWEInstance):
+        if field.name in {"gold_solution_patch", "test_patch"}:
+            continue
+        assert getattr(metadata_only, field.name) == getattr(ordinary, field.name)
+    # The ordinary load did read both patches; the metadata-only one has none.
+    assert "diff --git" in ordinary.gold_solution_patch
+    assert "diff --git" in ordinary.test_patch
+    for patch in (metadata_only.gold_solution_patch, metadata_only.test_patch):
+        for use in (
+            str, len, bool, bytes, hash, os.fspath, copy.copy, copy.deepcopy,
+            lambda value: f"{value}",
+            lambda value: value + "",
+            lambda value: "" + value,
+            lambda value: "diff" in value,
+            lambda value: value == "",
+            lambda value: value.strip(),
+            lambda value: value.encode(),
+            lambda value: value.splitlines(),
+            lambda value: list(value),
+            lambda value: value[0],
+        ):
+            with pytest.raises(refused, match="no solution or test patch"):
+                use(patch)
+    # Replacing another field keeps the instance metadata-only.
+    moved = dataclasses.replace(metadata_only, docker_image="made-up@sha256:" + "0" * 64)
+    assert loaded(moved) is False
+    assert "hidden content not loaded" in repr(metadata_only)
+
+
+def test_replaymode_off_ordinary_load_is_unchanged_field_by_field(
+    tmp_path: Path,
+) -> None:
+    import dataclasses
+
+    manifest = _replaymode_dataset(tmp_path)
+
+    instances = load_dataset(manifest)
+
+    assert load_dataset(manifest, metadata_only_task_id=None) == instances
+    assert [dataclasses.asdict(i) for i in instances] == [
+        {
+            "task_id": task_id,
+            "ext_id": ext_id,
+            "repo": "made/up",
+            "repository_url": "https://github.com/made/up",
+            "language": "python",
+            "category": "feature_request",
+            "display_title": "Title",
+            "display_description": "Description",
+            "base_commit_hash": "0123456789abcdef0123456789abcdef01234567",
+            "docker_image": f"registry.example/made-up:{ext_id}",
+            "cpus": 2,
+            "memory_mb": 8192,
+            "storage_mb": 20480,
+            "build_timeout_sec": 1800.0,
+            "allow_internet": False,
+            "verifier_timeout_sec": 1800.0,
+            "agent_timeout_sec": 5400.0,
+            "instruction": f"Instruction of {task_id}.",
+            "gold_solution_patch": (
+                "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+            ),
+            "test_patch": "diff --git a/test b/test\n@@ -1 +1 @@\n-a\n+b\n",
+        }
+        for task_id, ext_id in (
+            ("made-up-first-task", "khmadeupfirst"),
+            ("made-up-second-task", "khmadeupsecond"),
+        )
+    ]

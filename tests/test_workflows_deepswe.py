@@ -2510,6 +2510,12 @@ def _patch_container_lifecycle(
 
     monkeypatch.setattr(wf, "pull_image", _pull)
 
+    def _present(image):
+        calls.setdefault("present", []).append(image)
+        return image.split(":", 1)[0] + "@sha256:" + "a" * 64
+
+    monkeypatch.setattr(wf, "resolve_present_image", _present)
+
     def _populate(
         image,
         ws,
@@ -11321,7 +11327,7 @@ def test_single_call_flag_absent_keeps_the_cascade_namespace(tmp_path: Path):
         "backend_limit_mode", "backend_limit_deadline_seconds",
         "diagnostic_cost_policy", "planner_tool_call_limit",
         "planner_tool_result_bytes", "max_patch_bytes", "no_include_breach",
-        "go_test_file_deps",
+        "go_test_file_deps", "plan_test_path_probe", "replay_test_path_probe",
         "replan", "rerun", "rerun_status", "lifecycle_out", "skip_disk_check",
     }
 
@@ -11624,7 +11630,7 @@ def _checkpoint_payload(monkeypatch, inst, args, budget: float) -> tuple[str, di
 
     def _record(value):
         if isinstance(value, dict) and value.get("schema") == (
-            "crucible.deepswe.checkpoint.v5"
+            "crucible.deepswe.checkpoint.v6"
         ):
             captured["payload"] = value
         return real(value)
@@ -11641,7 +11647,7 @@ _CASCADE_EXECUTION_KEYS = {
     "max_turns", "max_patch_bytes", "child_budget_usd", "planning_envelope",
     "include_breach", "replan", "planner_source_tool_budget",
     "development_budget_policy", "backend_pricing",
-    "image_verification_policy", "hidden_tests",
+    "image_verification_policy", "hidden_tests", "plan_test_path_probe",
 }
 
 
@@ -13272,3 +13278,817 @@ def test_single_call_child_declared_accounting_debt_unreadable(tmp_path: Path):
     assert wf._implement_child_declares_accounting_debt(tmp_path) is True
     (tmp_path / "summary.json").write_text("{not json")
     assert wf._implement_child_declares_accounting_debt(tmp_path) is True
+
+
+# ---------- the plan test-path probe setting ----------
+
+
+def test_plan_test_path_probe_setting_defaults_off_and_refuses_other_values(
+    tmp_path: Path,
+):
+    base = ["--spec", str(tmp_path / "s"), "--dataset", str(tmp_path / "d"),
+            "--list"]
+    parsed = wf._parse_args(base)
+    assert parsed.plan_test_path_probe == "off"
+    assert parsed.replay_test_path_probe is None
+    assert wf._parse_args(
+        [*base, "--plan-test-path-probe", "on"]
+    ).plan_test_path_probe == "on"
+    with pytest.raises(SystemExit) as exc:
+        wf._parse_args([*base, "--plan-test-path-probe", "maybe"])
+    assert exc.value.code == 2
+    # The model-free replay is a mode of its own.
+    with pytest.raises(SystemExit):
+        wf._parse_args([
+            "--spec", str(tmp_path / "s"), "--dataset", str(tmp_path / "d"),
+            "--implement", "--replay-test-path-probe", str(tmp_path / "plan.json"),
+        ])
+
+
+def test_plan_test_path_probe_setting_moves_the_checkpoint(
+    tmp_path: Path, monkeypatch,
+):
+    manifest = _build_corpus(tmp_path)
+    argv = ["--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+            "--implement", "--budget-usd-per-instance", "12"]
+    off = wf._parse_args(argv)
+    on = wf._parse_args([*argv, "--plan-test-path-probe", "on"])
+    inst = wf._load_and_filter(off)[0]
+
+    off_fp, off_payload = _checkpoint_payload(monkeypatch, inst, off, 12.0)
+    on_fp, on_payload = _checkpoint_payload(monkeypatch, inst, on, 12.0)
+
+    assert off_payload["schema"] == "crucible.deepswe.checkpoint.v6"
+    assert off_payload["execution"]["plan_test_path_probe"] == "off"
+    assert on_payload["execution"]["plan_test_path_probe"] == "on"
+    assert off_fp != on_fp
+    for name, module in (
+        ("plan_test_path_probe", "plan_test_path_probe.py"),
+        ("test_path_placeholders", "plan_test_path_placeholders.py"),
+    ):
+        assert off_payload["recipe"][name] == wf.file_digest(
+            Path(wf.__file__).resolve().parents[1] / "products" / "deepswe" / module
+        )
+
+
+def test_the_probe_and_the_attack_phase_meet_only_in_the_checkpoint_recipe(
+    tmp_path: Path, monkeypatch,
+):
+    """The test-path probe plans; the attack phase runs after the plan.
+
+    Neither imports the other, so a change of one cannot change the other's
+    behaviour. They meet in one place: the checkpoint recipe binds both, each
+    under its own key, and the probe setting does not move the attack
+    phase's digest.
+    """
+
+    import ast
+
+    root = Path(wf.__file__).resolve().parents[1]
+    probe_modules = (
+        "workflows/_plan_test_path_probe.py",
+        "workflows/_plan_validation.py",
+        "workflows/_plan_competition.py",
+        "products/deepswe/plan_test_path_probe.py",
+        "products/deepswe/plan_test_path_placeholders.py",
+    )
+
+    def imported(relative: str) -> set[str]:
+        tree = ast.parse((root / relative).read_text(encoding="utf-8"))
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names.add(node.module)
+                names.update(f"{node.module}.{alias.name}" for alias in node.names)
+        return names
+
+    for relative in probe_modules:
+        assert not any(
+            name.split(".")[-1] in ("breach", "_attack_deferral")
+            for name in imported(relative)
+        ), relative
+    for name in imported("workflows/breach.py"):
+        leaf = name.split(".")[-1]
+        assert leaf not in (
+            "_plan_test_path_probe", "plan_test_path_probe",
+            "plan_test_path_placeholders",
+        ), name
+
+    manifest = _build_corpus(tmp_path)
+    argv = ["--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+            "--implement", "--budget-usd-per-instance", "12"]
+    off = wf._parse_args(argv)
+    on = wf._parse_args([*argv, "--plan-test-path-probe", "on"])
+    inst = wf._load_and_filter(off)[0]
+    _off_fp, off_payload = _checkpoint_payload(monkeypatch, inst, off, 12.0)
+    _on_fp, on_payload = _checkpoint_payload(monkeypatch, inst, on, 12.0)
+
+    attack = wf.file_digest(root / "workflows" / "breach.py")
+    assert off_payload["recipe"]["breach_workflow"] == attack
+    assert on_payload["recipe"]["breach_workflow"] == attack
+    assert off_payload["recipe"]["plan_test_path_probe"] == wf.file_digest(
+        root / "products" / "deepswe" / "plan_test_path_probe.py"
+    )
+
+
+def _probe_admission_task(tmp_path, monkeypatch, *extra: str):
+    parse = wf._parse_args
+    monkeypatch.setattr(
+        wf, "_parse_args",
+        lambda argv: parse([*argv, *extra]),
+    )
+    return _breach_admission_task(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [(), ("--plan-test-path-probe", "off")],
+    ids=["default", "explicit-off"],
+)
+def test_an_off_run_passes_architect_what_it_passed_before(
+    tmp_path: Path, monkeypatch, extra,
+):
+    competition = ("--planner-count", "3", "--budget-usd-per-instance", "12")
+    summary, architect_calls, _calls = _probe_admission_task(
+        tmp_path, monkeypatch, *competition, *extra,
+    )
+
+    (kwargs,) = architect_calls
+    assert "plan_test_path_probe" not in kwargs
+    assert "plan_test_path_probe" not in summary
+    assert set(kwargs) == _ARCHITECT_KWARGS_BEFORE_THE_PROBE
+    metadata = kwargs["extra_parameters"]["deepswe_metadata"]
+    assert not any("probe" in key and "clean" not in key for key in metadata)
+
+
+# The keyword names DeepSWE passed run_architect before the probe existed.
+_ARCHITECT_KWARGS_BEFORE_THE_PROBE = {
+    "spec", "cwd", "backend_config", "budget_usd", "backend_limit_mode",
+    "backend_limit_deadline_seconds", "diagnostic_cost_policy",
+    "development_budget_policy", "max_turns", "planner_count",
+    "planning_policy", "planner_tool_call_limit", "planner_tool_result_bytes",
+    "planner_tool_call_tranches", "include_review", "critic_rubric",
+    "enable_source_tools", "replan", "restart", "fresh_lineage",
+    "breach_policy", "review_policy", "breach_issue_text", "extra_parameters",
+    "checkpoint_hook", "impl_system_prompt", "persistent_workspace",
+}
+
+
+def test_an_on_run_hands_architect_one_probe_over_the_final_gate_parameters(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.products.deepswe.plan_test_path_probe import (
+        DeepSWEPlanTestPathProbeHost,
+    )
+    from crucible.workflows._plan_test_path_probe import PlanTestPathProbeEngine
+
+    summary, architect_calls, _calls = _probe_admission_task(
+        tmp_path, monkeypatch,
+        "--planner-count", "3", "--budget-usd-per-instance", "12",
+        "--plan-test-path-probe", "on",
+    )
+
+    (kwargs,) = architect_calls
+    probe = kwargs["plan_test_path_probe"]
+    assert isinstance(probe, PlanTestPathProbeEngine)
+    host = probe._host
+    assert isinstance(host, DeepSWEPlanTestPathProbeHost)
+    assert host.parser_kind == "pytest"
+    assert host._extra_parameters == kwargs["extra_parameters"]
+    assert host._root == Path(kwargs["cwd"])
+    assert host._root != host._baseline
+    assert host._journal_root.name.endswith("-plan-test-path-probe")
+    assert set(kwargs) - _ARCHITECT_KWARGS_BEFORE_THE_PROBE == {
+        "plan_test_path_probe"
+    }
+    assert summary["plan_test_path_probe"] == {
+        "enabled": True,
+        "competition_report": False,
+        "plays": 0,
+        "wall_seconds": 0.0,
+        "restore_error": None,
+    }
+    assert probe.plays_used == 0
+
+
+def test_an_on_run_with_one_planner_records_single_track(
+    tmp_path: Path, monkeypatch,
+):
+    summary, architect_calls, _calls = _probe_admission_task(
+        tmp_path, monkeypatch, "--plan-test-path-probe", "on",
+    )
+
+    (kwargs,) = architect_calls
+    assert "plan_test_path_probe" not in kwargs
+    assert summary["plan_test_path_probe"] == {
+        "enabled": True,
+        "verdict": "not_applicable",
+        "reason": "single_track",
+    }
+
+
+def test_a_probe_restore_failure_consumes_no_verifier_authority(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.workflows._plan_test_path_probe import (
+        PlanTestPathProbeRestoreError,
+    )
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--implement", "--planner-count", "1",
+    ])
+    inst = wf._load_and_filter(ns)[0]
+    candidate = wf.candidate_from_image_patch(
+        b"placeholder residue\n",
+        files_modified=("tests/ci/test_new.py",),
+        raw_diff_bytes=20,
+        max_bytes=ns.max_patch_bytes,
+    )
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls, candidate=candidate)
+    # Even a settlement that claims an implemented tier grades nothing.
+    _patch_partial_tier_settlement(monkeypatch)
+
+    def _restore_failed(**kwargs):
+        raise PlanTestPathProbeRestoreError("journal restore returned False")
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _restore_failed)
+    monkeypatch.setattr(
+        wf, "prepare_candidate_replay",
+        lambda *args, **kwargs: pytest.fail("probe residue must not be replayed"),
+    )
+    monkeypatch.setattr(
+        wf, "_run_dataset_verify",
+        lambda *args, **kwargs: pytest.fail("probe residue must not be graded"),
+    )
+    from crucible.common.cost import CostAccumulator
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "probe-restore"),
+        cost=CostAccumulator(),
+    )
+
+    assert summary["status"] == "candidate_failed"
+    assert summary["failure_phase"] == "plan_test_path_probe"
+    assert summary["failure_kind"] == "PlanTestPathProbeRestoreError"
+    assert "did not verify its restore" in summary["error"]
+    assert summary["candidate_capture_status"] == "failed"
+    assert "verifier" not in calls or not calls["verifier"]
+
+
+def test_the_task_record_copies_the_competition_totals(tmp_path: Path):
+    run_dir = tmp_path / "architect-run"
+    run_dir.mkdir()
+    totals = {"schema": "crucible.plan-test-path-probe.v1", "plays": 4,
+              "send_backs": 1}
+    (run_dir / "plan_competition.json").write_text(
+        json.dumps({"status": "accepted", "test_path_probe": totals}),
+        encoding="utf-8",
+    )
+
+    class _Probe:
+        plays_used, wall_seconds, restore_error = 2, 1.5, None
+
+    assert wf._plan_test_path_probe_totals(run_dir, _Probe()) == {
+        "enabled": True, "competition_report": True, **totals,
+    }
+    assert wf._plan_test_path_probe_totals(None, _Probe()) == {
+        "enabled": True, "competition_report": False, "plays": 2,
+        "wall_seconds": 1.5, "restore_error": None,
+    }
+
+
+def test_a_replay_writes_one_record_and_stops(tmp_path: Path):
+    from crucible.workflows._plan_test_path_probe import (
+        PlanTestPathProbeEngine,
+        PlanTestPathProbeRestoreError,
+    )
+    from tests.test_workflows_plan_validation import _FakeHost, _plain_dag
+
+    (tmp_path / "data").mkdir()
+    (inst,) = wf.load_dataset(
+        _build_corpus(tmp_path / "data"), metadata_only_task_id="task-py-1",
+    )
+    summary: dict = {}
+    engine = PlanTestPathProbeEngine(_FakeHost())
+    wf._finish_test_path_probe_replay(
+        summary, engine, _plain_dag(), tmp_path, inst=inst,
+    )
+
+    record = json.loads(
+        (tmp_path / "plan-test-path-probe" / "replay.json").read_text()
+    )
+    assert summary["plan_test_path_probe_replay"]["verdict"] == "hit"
+    assert summary["plan_test_path_probe_replay"]["restore_verified"] is True
+    assert record["result"]["reason"] == "trip_confirmed"
+    assert record["correction"]["passed"] is True
+
+    class _Broken:
+        def probe(self, _dag):
+            raise PlanTestPathProbeRestoreError("restore not verified")
+
+    failed: dict = {}
+    other = tmp_path / "other"
+    wf._finish_test_path_probe_replay(
+        failed, _Broken(), _plain_dag(), other, inst=inst,
+    )
+    assert failed["plan_test_path_probe_replay"]["restore_verified"] is False
+
+
+def _replaymode_setup(tmp_path: Path, monkeypatch):
+    """A kept plan, the fake corpus and every stub a probe replay needs."""
+    from crucible.workflows import _deepswe_baseline_preflight
+    from tests.test_deepswe_plan_test_path_probe import _fake_preflight, _outcome
+    from tests.test_plan_competition import _new_test, _payload
+
+    manifest = _build_corpus(tmp_path)
+    plan_path = tmp_path / "kept-plan.json"
+    plan_path.write_text(
+        json.dumps(_payload("s0", _new_test("tests/ci/test_new.py"))),
+        encoding="utf-8",
+    )
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    populate = wf.populate_workspace_from_image
+
+    def _populate_checkout(image, ws, **kwargs):
+        result = populate(image, ws, **kwargs)
+        if Path(ws).name in {"candidate", "baseline"}:
+            _git_repo(Path(ws), {"tests/test_cfg.py": "value = 1\n"})
+        return result
+
+    monkeypatch.setattr(wf, "populate_workspace_from_image", _populate_checkout)
+    monkeypatch.setattr(
+        wf, "_run_dev_verify_preflight",
+        lambda **_kwargs: BuildVerifyOutcome(
+            "success", build=None, verify=None,
+            dev_verify=RunnerResult(
+                role="dev_verify",
+                runner="crucible.products.deepswe.runners.deepswe_dev_verify",
+                returncode=0,
+                values={"returncode": 0.0},
+                raw_output=json.dumps({
+                    "values": {"returncode": 0.0},
+                    "raw_output": (
+                        "project output\n"
+                        "[crucible dev-verify outcome]\nparser=pytest\n"
+                        "structurally_valid=true\n"
+                    ),
+                }).encode(),
+                stderr=b"",
+                duration_s=0.0,
+            ),
+        ),
+    )
+    plays, play_calls = _fake_preflight(_outcome())
+    monkeypatch.setattr(
+        _deepswe_baseline_preflight, "run_development_verifier_preflight", plays,
+    )
+    for name in ("fingerprint_task_tests_tree", "load_task_test_inventory"):
+        monkeypatch.setattr(
+            wf, name,
+            lambda *args, **kwargs: pytest.fail("a probe replay reads no hidden tests"),
+        )
+    monkeypatch.setattr(
+        "crucible.workflows.architect.run_architect",
+        lambda **kwargs: pytest.fail("a probe replay runs no planning"),
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: pytest.fail("a probe replay builds no backend"),
+    )
+
+    return manifest, plan_path, calls, play_calls
+
+
+def _replaymode_main(tmp_path: Path, manifest: Path, plan_path: Path) -> int:
+    return wf.main([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--task-id", "task-py-1",
+        "--replay-test-path-probe", str(plan_path),
+    ])
+
+
+def test_the_replay_mode_probes_a_kept_plan_without_hidden_tests_or_architect(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    manifest, plan_path, _calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+
+    rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    assert rc == 0
+    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert printed["task_id"] == "task-py-1"
+    assert printed["cleanup_status"] == "complete"
+    replay = printed["replay"]
+    assert replay["restore_verified"] is True
+    record = json.loads(Path(replay["record"]).read_text())
+    assert record["schema"] == "crucible.deepswe.plan-test-path-probe-replay.v1"
+    assert record["result"]["new_test_paths"] == ["tests/ci/test_new.py"]
+    assert record["restore_verified"] is True
+    # The kept plan's one new test path was played once in the candidate.
+    assert play_calls, (record["result"]["verdict"], record["result"]["reason"])
+    assert "tests/ci/test_new.py" in play_calls[0]["seen"]
+    assert play_calls[0]["clean_probe"] is False
+
+
+# ---------- probe replay: no hidden read, image kept ----------
+
+
+def _replaymode_record(tmp_path: Path) -> dict:
+    (path,) = (tmp_path / "s" / "runs").glob(
+        "*_deepswe_probe_replay/instances/task-py-1/plan-test-path-probe/replay.json"
+    )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_replaymode_reads_no_hidden_folder_of_any_task(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    from crucible.products.deepswe.dataset import DeepSWEInstanceError
+    from tests.test_deepswe_dataset import _trip_on_hidden_folders
+
+    manifest, plan_path, _calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+    ordinary = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--task-id", "task-py-1",
+    ])
+    touched = _trip_on_hidden_folders(monkeypatch, manifest.parent)
+
+    # The ordinary load opens every task's hidden folders: here it fails.
+    with pytest.raises(DeepSWEInstanceError):
+        wf._load_and_filter(ordinary)
+    assert "solution" in touched
+    touched.clear()
+
+    rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    assert rc == 0, capsys.readouterr()
+    assert not {"solution", "tests"} & set(touched)
+    assert "task-py-1" in touched
+    assert not {"task-py-2", "task-go-1", "task-rs-1"} & set(touched)
+    assert play_calls
+
+
+def test_replaymode_keeps_the_task_image_and_says_so(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    manifest, plan_path, calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+
+    rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    assert rc == 0, capsys.readouterr()
+    assert play_calls
+    # The containers the replay started are still stopped; the image stays.
+    assert calls["teardown"] == [("authoring-cid", None), ("baseline-cid", None)]
+    record = _replaymode_record(tmp_path)
+    assert record["hidden_content_not_loaded"] is True
+    assert record["task_image_kept"] is True
+
+
+def test_replaymode_off_tears_down_exactly_as_before(tmp_path: Path, monkeypatch):
+    from crucible.common.cost import CostAccumulator
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--implement", "--planner-count", "1",
+    ])
+    inst = wf._load_and_filter(ns)[0]
+    calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+
+    def _stop(**_kwargs):
+        raise RuntimeError("made-up stop after the containers started")
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _stop)
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(tmp_path / "s" / "runs" / "ordinary"),
+        cost=CostAccumulator(),
+    )
+
+    assert summary["failure_kind"] == "RuntimeError"
+    # Today's teardown for this stop: the one image removal.
+    assert calls["teardown"] == [(None, summary["image_digest"])]
+    # Off means off: the ordinary run still pulls, and still creates and
+    # watches its private folder and hidden-verifier log folder.
+    assert calls["pull"] == [inst.docker_image]
+    assert "present" not in calls
+    task_run_dir = tmp_path / "s" / "runs" / "ordinary" / "instances" / inst.task_id
+    (quota_paths, _limit), = calls["quota"]
+    assert (task_run_dir / "private").resolve() in {Path(p).resolve() for p in quota_paths}
+    assert (task_run_dir / "private").is_dir()
+    assert (task_run_dir / "logs" / "hidden-verifier").is_dir()
+
+
+def test_replaymode_fails_closed_when_its_path_asks_for_a_patch(
+    tmp_path: Path, monkeypatch, caplog,
+):
+    manifest, plan_path, _calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+    synthesize = wf.synthesize_starter_spec
+
+    def _asks_for_the_test_patch(inst, **kwargs):
+        str(inst.test_patch)
+        return synthesize(inst, **kwargs)
+
+    monkeypatch.setattr(wf, "synthesize_starter_spec", _asks_for_the_test_patch)
+
+    with caplog.at_level("WARNING"):
+        rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    assert rc == 1
+    assert play_calls == []
+    assert "DeepSWEHiddenContentNotLoaded" in caplog.text
+    assert not list((tmp_path / "s" / "runs").glob(
+        "*_deepswe_probe_replay/instances/task-py-1/plan-test-path-probe/replay.json"
+    ))
+
+
+def test_replaymode_refuses_to_play_an_instance_with_hidden_content(
+    tmp_path: Path,
+):
+    from crucible.products.deepswe.dataset import DeepSWEInstanceError
+    from crucible.workflows._plan_test_path_probe import PlanTestPathProbeEngine
+    from tests.test_workflows_plan_validation import _FakeHost, _plain_dag
+
+    manifest = _build_corpus(tmp_path)
+    ordinary = wf.load_dataset(manifest)[0]
+    engine = PlanTestPathProbeEngine(_FakeHost())
+    summary: dict = {}
+
+    with pytest.raises(DeepSWEInstanceError, match="hidden content"):
+        wf._finish_test_path_probe_replay(
+            summary, engine, _plain_dag(), tmp_path / "run", inst=ordinary,
+        )
+
+    assert engine.plays_used == 0
+    assert summary == {}
+    assert not (tmp_path / "run" / "plan-test-path-probe" / "replay.json").exists()
+
+
+def _replaymode_task_run_dir(tmp_path: Path) -> Path:
+    (run_dir,) = (tmp_path / "s" / "runs").glob("*_deepswe_probe_replay")
+    return run_dir / "instances" / "task-py-1"
+
+
+def _replaymode_printed(capsys) -> dict:
+    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def test_replaymode_fails_when_cleanup_fails(tmp_path: Path, monkeypatch, capsys):
+    manifest, plan_path, calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+
+    def _teardown(cid, image=None):
+        calls.setdefault("teardown", []).append((cid, image))
+        if cid == "authoring-cid":
+            raise RuntimeError("made-up stop failure")
+
+    monkeypatch.setattr(wf, "teardown_instance_container", _teardown)
+
+    rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    printed = _replaymode_printed(capsys)
+    assert play_calls
+    # The restore itself was verified; the failed cleanup still fails the run.
+    assert printed["replay"]["restore_verified"] is True
+    assert printed["cleanup_status"] == "failed"
+    assert rc == 1
+
+
+def test_replaymode_fails_when_the_storage_quota_was_exceeded(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    manifest, plan_path, _calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+
+    class _OverQuota:
+        exceeded = False
+        peak_growth_bytes = 1
+
+        def __init__(self, paths, *, limit_bytes, on_exceeded, require_kernel):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            raise wf.StorageQuotaExceeded("made-up quota overrun")
+
+    monkeypatch.setattr(wf, "DirectoryGrowthQuota", _OverQuota)
+
+    rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    printed = _replaymode_printed(capsys)
+    assert play_calls
+    assert printed["replay"]["restore_verified"] is True
+    assert printed["cleanup_status"] == "complete"
+    assert printed["status"] == "storage_quota_exceeded"
+    assert rc == 1
+
+
+def test_replaymode_success_needs_restore_cleanup_and_no_quota_failure():
+    good = {
+        "plan_test_path_probe_replay": {"restore_verified": True},
+        "cleanup_status": "complete",
+        "failure_phase": None,
+        "secondary_failures": [],
+    }
+    assert wf._probe_replay_succeeded(good) is True
+    for change in (
+        {"plan_test_path_probe_replay": None},
+        {"plan_test_path_probe_replay": {"restore_verified": False}},
+        {"cleanup_status": "failed"},
+        {"cleanup_status": "pending"},
+        {"failure_phase": "storage_quota"},
+        {"secondary_failures": [{"phase": "storage_quota", "kind": "x", "error": "y"}]},
+    ):
+        assert wf._probe_replay_succeeded({**good, **change}) is False, change
+
+
+def test_replaymode_uses_the_present_image_without_a_pull(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    manifest, plan_path, calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+
+    rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    assert rc == 0, capsys.readouterr()
+    assert play_calls
+    assert "pull" not in calls
+    assert len(calls["present"]) == 1
+    assert "@sha256:" not in calls["present"][0]
+
+
+def test_replaymode_present_image_is_resolved_by_a_local_inspect_only(monkeypatch):
+    import subprocess
+
+    from crucible.products.deepswe import instance_container
+
+    image = "registry.example/made-up:replay"
+    digest = "registry.example/made-up@sha256:" + "b" * 64
+    docker_calls: list[list[str]] = []
+
+    def _run_docker(args, **_kwargs):
+        docker_calls.append(list(args))
+        return subprocess.CompletedProcess(
+            ["docker", *args], 0, stdout=json.dumps([digest]), stderr="",
+        )
+
+    monkeypatch.delenv("CRUCIBLE_IMAGE_VERIFY_COMMAND", raising=False)
+    monkeypatch.setattr(instance_container, "_run_docker", _run_docker)
+
+    assert instance_container.resolve_present_image(image) == digest
+    assert docker_calls == [
+        ["image", "inspect", "--format", "{{json .RepoDigests}}", image],
+    ]
+
+
+def test_replaymode_container_starts_pull_the_digest_and_no_tag(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    """The replay pulls no tag. Its baseline and authoring containers start
+    through the real container-start path, whose pull names the image's
+    digest, exactly as an ordinary run's starts do; an ordinary run still
+    pulls its tag once before them."""
+    import subprocess
+
+    from crucible.common.cost import CostAccumulator
+    from crucible.products.deepswe import instance_container
+
+    docker_calls: list[list[str]] = []
+
+    def _run_docker(args, **_kwargs):
+        args = list(args)
+        docker_calls.append(args)
+        if args[0] == "pull":
+            stdout = ""
+        elif args[0] == "run":
+            stdout = (
+                "baseline-cid" if "io.crucible.phase=baseline" in args
+                else "authoring-cid"
+            )
+        elif args[:3] == ["inspect", "--format", "{{.State.Running}}"]:
+            stdout = "true"
+        elif args[:4] == ["image", "inspect", "--format", "{{json .Config.Env}}"]:
+            stdout = json.dumps(["PATH=/usr/local/bin:/usr/bin:/bin"])
+        else:
+            pytest.fail(f"unexpected docker call: {args}")
+        return subprocess.CompletedProcess(
+            ["docker", *args], 0, stdout=stdout, stderr="",
+        )
+
+    def _start_through_the_real_path():
+        recorded = wf.start_authoring_container
+
+        def _start(inst, **kwargs):
+            recorded(inst, **kwargs)
+            (Path(kwargs["host_workspace"]) / ".git").mkdir(exist_ok=True)
+            return instance_container.start_authoring_container(inst, **kwargs)
+
+        monkeypatch.setattr(wf, "start_authoring_container", _start)
+
+    def _pulls() -> list[list[str]]:
+        return [call for call in docker_calls if call[0] == "pull"]
+
+    monkeypatch.delenv("CRUCIBLE_IMAGE_VERIFY_COMMAND", raising=False)
+    monkeypatch.setattr(instance_container, "_run_docker", _run_docker)
+
+    # An ordinary run: one pull of the tag, then the containers start.
+    ordinary_root = tmp_path / "ordinary"
+    ordinary_root.mkdir()
+    ns = wf._parse_args([
+        "--spec", str(ordinary_root / "s"),
+        "--dataset", str(_build_corpus(ordinary_root)),
+        "--implement", "--planner-count", "1",
+    ])
+    inst = wf._load_and_filter(ns)[0]
+    ordinary_calls: dict = {}
+    _patch_container_lifecycle(monkeypatch, ordinary_root, ordinary_calls)
+    _start_through_the_real_path()
+
+    def _stop(**_kwargs):
+        raise RuntimeError("made-up stop after the containers started")
+
+    monkeypatch.setattr("crucible.workflows.architect.run_architect", _stop)
+
+    summary = wf._run_task_cascade(
+        inst,
+        args=ns,
+        run_dir=_prepare_parent_run(ordinary_root / "s" / "runs" / "ordinary"),
+        cost=CostAccumulator(),
+    )
+
+    assert summary["failure_kind"] == "RuntimeError"
+    assert ordinary_calls["pull"] == [inst.docker_image]
+    digest = summary["image_digest"]
+    assert "@sha256:" in digest
+    ordinary_pulls = _pulls()
+    assert ordinary_pulls == [["pull", digest], ["pull", digest]]
+
+    # Replay mode: no pull of a tag; the same starts pull the same digest.
+    docker_calls.clear()
+    replay_root = tmp_path / "replay"
+    replay_root.mkdir()
+    manifest, plan_path, calls, play_calls = _replaymode_setup(
+        replay_root, monkeypatch,
+    )
+    _start_through_the_real_path()
+
+    rc = _replaymode_main(replay_root, manifest, plan_path)
+
+    assert rc == 0, capsys.readouterr()
+    assert play_calls
+    assert "pull" not in calls
+    assert calls["present"] == [inst.docker_image]
+    replay_pulls = _pulls()
+    assert all("@sha256:" in call[1] for call in replay_pulls)
+    assert replay_pulls == ordinary_pulls
+
+
+def test_replaymode_creates_and_watches_no_hidden_folder(
+    tmp_path: Path, monkeypatch, capsys,
+):
+    manifest, plan_path, calls, play_calls = _replaymode_setup(tmp_path, monkeypatch)
+
+    rc = _replaymode_main(tmp_path, manifest, plan_path)
+
+    assert rc == 0, capsys.readouterr()
+    assert play_calls
+    task_run_dir = _replaymode_task_run_dir(tmp_path)
+    assert (task_run_dir / "logs" / "authoring").is_dir()
+    assert not (task_run_dir / "private").exists()
+    assert not (task_run_dir / "logs" / "hidden-verifier").exists()
+    (quota_paths, _limit), = calls["quota"]
+    assert (task_run_dir / "private").resolve() not in {
+        Path(p).resolve() for p in quota_paths
+    }
+
+
+def test_replaymode_record_states_hidden_content_not_loaded_and_image_kept(
+    tmp_path: Path,
+):
+    from crucible.workflows._plan_test_path_probe import PlanTestPathProbeEngine
+    from tests.test_workflows_plan_validation import _FakeHost, _plain_dag
+
+    (inst,) = wf.load_dataset(
+        _build_corpus(tmp_path), metadata_only_task_id="task-py-1",
+    )
+    summary: dict = {}
+    wf._finish_test_path_probe_replay(
+        summary, PlanTestPathProbeEngine(_FakeHost()), _plain_dag(),
+        tmp_path / "run", inst=inst,
+    )
+
+    record = json.loads(
+        (tmp_path / "run" / "plan-test-path-probe" / "replay.json").read_text()
+    )
+    assert record["hidden_content_not_loaded"] is True
+    assert record["task_image_kept"] is True

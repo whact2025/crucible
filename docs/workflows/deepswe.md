@@ -113,6 +113,23 @@ gate run leaves outside the slice's scope, and a recorded path whose bytes,
 target, kind, mode, xattrs or link count differ from the baseline, still
 fails the slice.
 
+With `--plan-test-path-probe on` and a plan competition, the same transaction
+is played again during planning for each candidate that creates new test
+paths (see the plan workflow page): placeholder files are written into the
+candidate checkout only, after both journals began, the gate runs with them
+present, and both checkouts are restored and the candidate's state digest
+checked. The clean preflight's own candidate run is the probe's control for
+the test count and the skipped and other non-passing counts. A probe play
+costs a whole transaction (journals and restores of both checkouts and the
+gate run), up to 12 plays per task; no play starts after one hour of plays.
+Its logs are under
+`plan-test-path-probe/play-NNN` in the task's run directory; the task summary
+carries `plan_test_path_probe` with the competition's totals. A play whose
+restore cannot be verified ends the task `candidate_failed` with
+`failure_phase` `plan_test_path_probe`: nothing is captured, replayed or
+graded. With the default `off`, no probe runs and the task summary has no
+such key.
+
 A slice's declared JavaScript or TypeScript test file is probed on its own
 beside the full suite, except a type-test file (`*.test-d.ts` or
 `*.test-d.tsx`), which the gate output names as `status=not_selected` without
@@ -517,9 +534,11 @@ exclusions, and the precise invocation scope.
 | `--max-patch-bytes` | Absolute candidate/model.patch byte cap (default: 64 MiB; bounded above by 512 MiB). |
 | `--max-turns` | Turn limit of every planner and implementer invocation, including the one `--single-call` invocation (default 90). |
 | `--no-include-breach` | Disable the breach loop for this run. Default ON via DEEPSWE_BREACH_POLICY.enabled=True. |
+| `--plan-test-path-probe` | `on` or `off` (default): whether each competition candidate's new test paths are probed with placeholder files before its review, and a plan whose test paths alone make existing tests fail is sent back for its one guarded correction. Bound in the task checkpoint; no effect with `--planner-count 1` or `--single-call`. |
 | `--planner-count` | Independent complete proposals per task, 1–8; default 3 sharing one task's planning allowance. Explicit 1 selects the single-track path. |
 | `--planner-tool-call-limit` | Planner tool call limit. See parser help for accepted values and defaults. |
 | `--planner-tool-result-bytes` | Planner tool result bytes. See parser help for accepted values and defaults. |
+| `--replay-test-path-probe` | Model-free replay of the test-path probe: with one `--task-id` and a kept plan (a serialized TierDAG), set up the checkouts and the clean preflight as the cascade does, probe the plan once, write `plan-test-path-probe/replay.json` under the task's run directory, and stop. No backend, no planning, no hidden tests: the task is loaded from its metadata alone, with no task's `solution/` or `tests/` folder opened and neither patch read (any use of one fails the replay). The containers it started are stopped but the task image is kept; `replay.json` states both (`hidden_content_not_loaded`, `task_image_kept`). For a tag reference the image must already be on the host: the replay resolves it to its digest by a local inspect and pulls no tag; a reference already pinned by digest is used as given. When its baseline and authoring containers start, each start runs `docker pull` of that digest unconditionally, exactly as an ordinary run's starts do; that pull contacts the registry, so the host needs registry reach, but a pull by digest cannot move a tag. The replay never removes the task image. The run creates no `private/` or `logs/hidden-verifier/` folder. Exit 0 only when the restore was verified, cleanup completed and no storage-quota failure was recorded; the printed line carries `cleanup_status`. |
 | `--replan` | Explicitly regenerate each task's DAG with the selected planner count and DeepSWE rubric. A changed benchmark planning identity already forces fresh planning during an authorized attempt. |
 | `--repo` | Whitelist by repo (owner/name short form, e.g. ``abs-lang/abs``); repeatable. |
 | `--rerun` | Re-execute every selected task even when its canonical checkpoint is reusable. |

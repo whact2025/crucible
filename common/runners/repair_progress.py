@@ -15,8 +15,9 @@ from typing import Mapping
 REPAIR_FAILURE_SET_OUTPUT_KEY = "repair_failure_set"
 REPAIR_FAILURE_SET_SCHEMA = "crucible.runner-repair-failure-set.v1"
 # Ids of the parsed failures a gate did not forgive as unchanged clean-base
-# failures, for the head of a repair diagnostic. Informational only: no gate,
-# signature, or progress decision reads them.
+# failures, for the head of a repair diagnostic. No gate, signature, or
+# progress decision reads them. The plan test-path probe reads them only when
+# they are complete: unshortened, and exactly as many as the failures counted.
 FAILING_TEST_IDS_OUTPUT_KEY = "failing_test_ids"
 FAILING_TEST_IDS_MAX_COUNT = 20
 FAILING_TEST_ID_MAX_CHARS = 300

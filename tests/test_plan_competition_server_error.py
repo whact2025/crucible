@@ -141,7 +141,10 @@ class _ServerErrorPool(Pool):
         return backend
 
 
-def _run(tmp_path, *, admission, server_error_label, output_limit=1000, **kwargs):
+def _run(
+    tmp_path, *, admission, server_error_label, output_limit=1000, options=None,
+    **kwargs,
+):
     workspace, root, corpus, spec = _repo(tmp_path)
     pool = _ServerErrorPool(
         server_error_label=server_error_label, output_limit=output_limit, **kwargs,
@@ -166,6 +169,7 @@ def _run(tmp_path, *, admission, server_error_label, output_limit=1000, **kwargs
         ),
         call_ledger=ledger,
         cancel_event=pool.cancel_event,
+        **(options or {}),
     )
     report = json.loads(
         (corpus.spec_dir / "runs/competition/plan_competition.json").read_text()
@@ -527,3 +531,33 @@ def test_the_architect_refuses_the_same_plan_when_its_report_has_no_block(
     assert pool.upper is not None
     assert corpus.latest_spec() == base
     assert tier_calls == []
+
+
+def test_the_probe_records_leave_the_server_error_block_and_its_binding_alone(
+    tmp_path,
+):
+    from tests.test_plan_competition import _new_test, _probe
+
+    fake, engine = _probe(trips={})
+    _, _, _, outcome, report = _run(
+        tmp_path,
+        admission=True,
+        server_error_label="plan_1_critic",
+        draft_edit={"plan_1": _new_test("tests/ci/test_plan_1.py")},
+        options={"test_path_probe": engine},
+    )
+    corpus = _corpus_of(tmp_path)
+    policy = BenchmarkPlanningPolicy()
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert fake.calls == [("probe", ("tests/ci/test_plan_1.py",))]
+    assert report["test_path_probe"]["reviews"]["plan_1"]["verdict"] == "clean"
+    # The block is the one a run without a probe writes, counted the same way.
+    assert set(report["server_error_publication"]) == {
+        "policy", "admitted_calls", "lost_attempts", "excess_usd", "cost_upper_usd",
+    }
+    assert report["server_error_publication"]["admitted_calls"] == 1
+    assert report["server_error_publication"]["lost_attempts"] == 1
+    # The binder's recount accepts the published report, probe records and all.
+    bound = bind_benchmark_planning_policy(corpus, outcome.spec, policy)
+    assert benchmark_plan_matches_policy(corpus, bound, policy)
