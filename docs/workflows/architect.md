@@ -43,6 +43,12 @@ accepted terminal, DAG, count, budget share, execution identity, and source
 recipe. A matching stamp permits normal plan reuse without planning calls;
 a mismatch requires fresh planning. Typed benchmark policy rejects exact digest
 reacceptance, and `replan=True` requests a fresh benchmark plan.
+A competition published under an admitted recovered server error (its report's
+`server_error_publication` block names the policy, the counts and the worst
+case) is stamped like a complete one only after the binder decodes every
+stored call record again and finds each complete or covered by that exact
+policy with its trace replayed against the price row, with the block's counts
+and worst case equal to that recount; any other incomplete report is refused.
 Planning applies the runner reference repair described in [Plan](plan.md) to
 every candidate, single-track or competing: a requirement reference that only
 lost whole backtick pairs or whole code-span double-quote pairs, at one unique
