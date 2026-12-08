@@ -109,7 +109,7 @@ def test_pytest_outcome_schema_tracks_failure_set_completeness():
         rc=1,
     )
 
-    assert outcome.PARSER_SCHEMA == "crucible.deepswe.dev-verify-outcome.v5"
+    assert outcome.PARSER_SCHEMA == "crucible.deepswe.dev-verify-outcome.v6"
     assert complete.failure_set_complete
     assert not truncated.failure_set_complete
     assert truncated.structurally_valid
@@ -138,7 +138,7 @@ def test_outcomes_parsed_before_file_scoped_jest_ids_are_refused():
         command="npx jest",
         language="typescript",
         parser_hint=None,
-    )["parser_schema"] == "crucible.deepswe.dev-verify-outcome.v5"
+    )["parser_schema"] == "crucible.deepswe.dev-verify-outcome.v6"
 
 
 @pytest.mark.parametrize(
@@ -4677,3 +4677,602 @@ def test_a_fitted_outcome_round_trips_through_its_payload():
 
     assert parsed.structurally_valid
     assert outcome.TestOutcome.from_payload(parsed.to_payload()) == parsed
+
+
+# --- source positions in failure fingerprints --------------------------------
+#
+# A test that fails on the clean base and fails again with the same id and
+# status is compared without the line and column numbers of its failure text:
+# an edit above it moves them. Only three forms are masked (a file reference
+# with a source extension, a Python frame's line, a Rust panic site); every
+# other difference is charged as before.
+
+
+def _forgiven(candidate, base) -> None:
+    assert base.structurally_valid, base.structural_error
+    assert candidate.structurally_valid, candidate.structural_error
+    assert [item[:2] for item in candidate.failures] == [
+        item[:2] for item in base.failures
+    ]
+    assert candidate.failures == base.failures
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "preexisting_only"
+    assert comparison.effective_returncode == 0
+    assert comparison.preexisting_failures == len(base.failures)
+    assert comparison.new_failures == 0
+    assert comparison.worsened_failures == 0
+    assert comparison.regressed_failure_ids == ()
+
+
+def _charged_as_worsened(candidate, base, failure_id: str) -> None:
+    assert base.structurally_valid, base.structural_error
+    assert candidate.structurally_valid, candidate.structural_error
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison == outcome.BaselineComparison(
+        "regressed",
+        1,
+        "candidate introduced or worsened clean-base failures",
+        baseline_returncode=1,
+        preexisting_failures=0,
+        new_failures=0,
+        worsened_failures=1,
+        regressed_failure_ids=(failure_id,),
+    )
+
+
+def _mocha_failure(number: int, title: str, body: tuple[str, ...]) -> str:
+    return (
+        f"\n  {number}) widget panel\n       {title}:\n"
+        + "".join(f"     {line}\n" for line in body)
+    )
+
+
+def _mocha(
+    *body: str,
+    passing: int = 1,
+    pending: int = 0,
+    extra: tuple[str, ...] = (),
+):
+    summary = [f"  {passing} passing (5ms)"]
+    if pending:
+        summary.append(f"  {pending} pending")
+    summary.append(f"  {1 + bool(extra)} failing")
+    text = "\n".join(summary) + "\n" + _mocha_failure(
+        1, "renders the label", body,
+    )
+    if extra:
+        text += _mocha_failure(2, "renders the icon", extra)
+    return _parse("javascript", text, rc=1, command="npx mocha")
+
+
+_MOCHA_ID = "widget panel > renders the label"
+_MOCHA_MESSAGE = "AssertionError: expected 'a' to equal 'b'"
+
+
+def _mocha_stack(
+    line: int,
+    column: int,
+    *,
+    file: str = "tests/panel_tests.js",
+    function: str = "Context.<anonymous>",
+    message: str = _MOCHA_MESSAGE,
+) -> tuple[str, ...]:
+    return (
+        message,
+        f"  at {function} ({file}:{line}:{column})",
+        "  at process.processImmediate (node:internal/timers:476:21)",
+    )
+
+
+def test_mocha_failure_moved_by_an_edit_above_it_is_preexisting():
+    base = _mocha(*_mocha_stack(42, 17))
+    moved = _mocha(*_mocha_stack(44, 9))
+
+    assert base.failures[0][0] == _MOCHA_ID
+    _forgiven(moved, base)
+
+
+def test_mocha_line_only_file_reference_moved_is_preexisting():
+    base = _mocha("Error: boom", "  at render (/srv/lib/panel.mjs:120)")
+    moved = _mocha("Error: boom", "  at render (/srv/lib/panel.mjs:131)")
+
+    _forgiven(moved, base)
+
+
+@pytest.mark.parametrize(
+    ("base_change", "candidate_change"),
+    [
+        ({}, {"file": "tests/other_tests.js"}),
+        ({}, {"function": "Context.layout"}),
+        ({}, {"message": "AssertionError: expected 'a' to equal 'c'"}),
+        (
+            {"message": "Error: connect ECONNREFUSED 127.0.0.1:5432"},
+            {"message": "Error: connect ECONNREFUSED 127.0.0.1:5433"},
+        ),
+        (
+            {"message": "Error: request to http://localhost:8080/ failed"},
+            {"message": "Error: request to http://localhost:8081/ failed"},
+        ),
+        (
+            {"message": "AssertionError: expected 4 rows, got 3"},
+            {"message": "AssertionError: expected 4 rows, got 5"},
+        ),
+        (
+            {"message": "AssertionError: expected 12:40 to equal 12:30"},
+            {"message": "AssertionError: expected 12:45 to equal 12:30"},
+        ),
+    ],
+    ids=[
+        "frame-file", "function", "message", "port", "address", "count",
+        "colon-numbers",
+    ],
+)
+def test_mocha_failure_text_beyond_positions_is_still_worsened(
+    base_change, candidate_change,
+):
+    base = _mocha(*_mocha_stack(42, 17, **base_change))
+    candidate = _mocha(*_mocha_stack(42, 17, **candidate_change))
+
+    _charged_as_worsened(candidate, base, _MOCHA_ID)
+
+
+def test_mocha_new_failing_id_is_still_charged():
+    base = _mocha(*_mocha_stack(42, 17))
+    candidate = _mocha(*_mocha_stack(42, 17), extra=_mocha_stack(60, 5))
+
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison == outcome.BaselineComparison(
+        "regressed",
+        1,
+        "candidate introduced or worsened clean-base failures",
+        baseline_returncode=1,
+        preexisting_failures=1,
+        new_failures=1,
+        worsened_failures=0,
+        regressed_failure_ids=("widget panel > renders the icon",),
+    )
+
+
+def test_mocha_fewer_tests_run_is_still_charged():
+    base = _mocha(*_mocha_stack(42, 17), passing=2)
+    candidate = _mocha(*_mocha_stack(42, 17), passing=1)
+
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "incomparable"
+    assert comparison.effective_returncode == 1
+    assert comparison.reason == (
+        "candidate did not execute every clean-base and expected attack test"
+    )
+
+
+def test_mocha_more_skipped_tests_is_still_charged():
+    base = _mocha(*_mocha_stack(42, 17), passing=2)
+    candidate = _mocha(*_mocha_stack(42, 17), passing=2, pending=1)
+
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "regressed"
+    assert comparison.effective_returncode == 1
+    assert comparison.reason == (
+        "candidate increased skipped or non-passing outcomes"
+    )
+    assert comparison.worsened_failures == 1
+
+
+def _node_tap(text: str = _NODE_TAP_FAILURE):
+    return _parse(
+        "javascript", text, rc=1, command="node --test --test-reporter=tap",
+    )
+
+
+def test_node_tap_failure_location_moved_is_preexisting():
+    base = _node_tap()
+    moved = _node_tap(_NODE_TAP_FAILURE.replace(
+        "/app/test/breach.test.js:5:3", "/app/test/breach.test.js:11:7",
+    ))
+
+    assert base.parser_kind == "node-tap"
+    _forgiven(moved, base)
+
+
+def test_node_tap_failure_message_changed_is_still_worsened():
+    base = _node_tap()
+    changed = _node_tap(
+        _NODE_TAP_FAILURE.replace("error: 'boom'", "error: 'boom at 3:4'")
+    )
+
+    _charged_as_worsened(changed, base, base.failures[0][0])
+
+
+def _libtest(panic_site: str, message: str = "left: 1, right: 2"):
+    return _parse(
+        "rust",
+        "running 2 tests\n"
+        "test parse::accepts_empty ... ok\n"
+        "test parse::quotes ... FAILED\n\n"
+        "failures:\n\n"
+        "---- parse::quotes stdout ----\n\n"
+        f"thread 'parse::quotes' (4242) panicked at {panic_site}:\n"
+        "assertion `left == right` failed\n"
+        f"  {message}\n"
+        "note: run with `RUST_BACKTRACE=1` environment variable to display "
+        "a backtrace\n\n\n"
+        "failures:\n"
+        "    parse::quotes\n\n"
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; "
+        "0 filtered out; finished in 0.01s\n",
+        rc=1,
+        command="cargo test",
+    )
+
+
+def test_libtest_panic_site_moved_is_preexisting():
+    base = _libtest("src/parse.rs:22:44")
+    moved = _libtest("src/parse.rs:31:9")
+
+    assert base.parser_kind == "rust-libtest"
+    _forgiven(moved, base)
+
+
+def test_libtest_panic_in_another_file_or_message_is_still_worsened():
+    base = _libtest("src/parse.rs:22:44")
+
+    _charged_as_worsened(
+        _libtest("src/lex.rs:22:44"), base, base.failures[0][0],
+    )
+    _charged_as_worsened(
+        _libtest("src/parse.rs:22:44", "left: 1, right: 3"),
+        base,
+        base.failures[0][0],
+    )
+
+
+def _go(*output: str):
+    package = "example.test/widget"
+    events = [{"Action": "run", "Package": package, "Test": "TestRender"}]
+    events.extend(
+        {
+            "Action": "output",
+            "Package": package,
+            "Test": "TestRender",
+            "Output": line + "\n",
+        }
+        for line in output
+    )
+    events.append({"Action": "fail", "Package": package, "Test": "TestRender"})
+    events.append({"Action": "pass", "Package": package, "Test": "TestLayout"})
+    return _parse(
+        "go",
+        "".join(json.dumps(event) + "\n" for event in events),
+        rc=1,
+        command="go test -json ./...",
+    )
+
+
+def test_go_failure_line_moved_is_preexisting():
+    base = _go(
+        "=== RUN   TestRender",
+        "    render_test.go:12: expected 3 rows, got 4",
+        "--- FAIL: TestRender (0.00s)",
+    )
+    moved = _go(
+        "=== RUN   TestRender",
+        "    render_test.go:19: expected 3 rows, got 4",
+        "--- FAIL: TestRender (0.00s)",
+    )
+
+    assert base.parser_kind == "go-json"
+    _forgiven(moved, base)
+
+
+def test_go_failure_count_changed_is_still_worsened():
+    base = _go("    render_test.go:12: expected 3 rows, got 4")
+    changed = _go("    render_test.go:12: expected 3 rows, got 5")
+
+    _charged_as_worsened(changed, base, "example.test/widget::TestRender")
+
+
+def _pytest(status: str, reason: str):
+    word = "error" if status == "ERROR" else "failed"
+    return _parse(
+        "python",
+        "================ short test summary info ================\n"
+        f"{status} tests/test_panel.py::test_render - {reason}\n"
+        f"================ 1 {word} in 0.10s ================\n",
+        rc=1,
+    )
+
+
+_PANEL_ID = "tests/test_panel.py::test_render"
+_PANEL_FRAME = 'File "/app/src/panel.py", line 31, in render'
+
+
+def test_python_frame_line_moved_is_preexisting():
+    base = _pytest("FAILED", _PANEL_FRAME)
+    moved = _pytest("FAILED", 'File "/app/src/panel.py", line 37, in render')
+
+    assert base.parser_kind == "pytest"
+    _forgiven(moved, base)
+
+
+def test_python_file_reference_moved_is_preexisting():
+    base = _pytest("FAILED", "src/panel.py:31: ValueError: bad size")
+    moved = _pytest("FAILED", "src/panel.py:40: ValueError: bad size")
+
+    _forgiven(moved, base)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        'File "/app/src/layout.py", line 31, in render',
+        'File "/app/src/panel.py", line 31, in layout',
+    ],
+    ids=["frame-file", "function"],
+)
+def test_python_frame_file_or_function_changed_is_still_worsened(changed):
+    base = _pytest("FAILED", _PANEL_FRAME)
+
+    _charged_as_worsened(_pytest("FAILED", changed), base, _PANEL_ID)
+
+
+def test_python_status_changed_is_still_worsened():
+    base = _pytest("FAILED", _PANEL_FRAME)
+
+    _charged_as_worsened(_pytest("ERROR", _PANEL_FRAME), base, _PANEL_ID)
+
+
+def test_lib0_failure_log_with_a_moved_file_reference_is_preexisting():
+    def lib0(line: int):
+        return _parse("javascript", _lib0(
+            ("widget", "resizes", "Failure",
+             f"X Values 1 and 2 don't match (tests/y-widget.tests.js:{line}:7)"),
+            ("widget", "renders", "Success", ""),
+        ), rc=1, parser_hint="lib0")
+
+    _forgiven(lib0(52), lib0(40))
+
+
+def test_jest_code_frame_gutter_numbers_are_not_masked():
+    # Jest and vitest print a code frame whose gutter numbers are not a file
+    # reference; they are outside the masked forms and stay charged.
+    def jest(first: int):
+        return _parse(
+            "typescript",
+            "FAIL src/panel.test.js\n"
+            "  ● panel › renders\n\n"
+            "    expect(received).toBe(expected)\n\n"
+            f"      {first} |   const panel = build();\n"
+            f"    > {first + 1} |   expect(panel.rows).toBe(3);\n"
+            "        |                      ^\n\n"
+            "      at Object.<anonymous> (src/panel.test.js:7:22)\n\n"
+            "Tests:       1 failed, 1 passed, 2 total\n",
+            rc=1,
+            command="npx jest",
+        )
+
+    base = jest(6)
+
+    _charged_as_worsened(jest(8), base, base.failures[0][0])
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("at run (lib/panel.ts:12:5)", "at run (lib/panel.ts:19:2)"),
+        ("at run (lib/panel.tsx:12)", "at run (lib/panel.tsx:30)"),
+        (
+            'File "lib/panel.py", line 3, in run',
+            'File "lib/panel.py", line 9, in run',
+        ),
+        # The panic form holds whatever path the harness names.
+        (
+            "panicked at generated/table.in:3:7:",
+            "panicked at generated/table.in:8:1:",
+        ),
+        # The older panic form quotes the message and names the location
+        # after it as a file reference, which is masked as one.
+        (
+            "panicked at 'row 3 missing', src/table.rs:3:7",
+            "panicked at 'row 3 missing', src/table.rs:8:1",
+        ),
+    ],
+)
+def test_source_positions_are_masked_in_the_fingerprint(before, after):
+    assert outcome._fingerprint(before) == outcome._fingerprint(after)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # Not an extension in the fixed list.
+        ("read data/rows.json:3:1", "read data/rows.json:4:1"),
+        ("see notes.txt:3", "see notes.txt:4"),
+        # Ports and addresses.
+        ("listening on 127.0.0.1:8080", "listening on 127.0.0.1:8081"),
+        (
+            "GET http://api.example.test:8080/",
+            "GET http://api.example.test:9090/",
+        ),
+        # Numbers in a message, with or without a colon.
+        ("expected 3:4", "expected 3:5"),
+        ("3 of 4 rows", "3 of 5 rows"),
+        # A line number outside a Python frame is message text.
+        ("parse error at line 12", "parse error at line 13"),
+        # A quoted panic message is message text, even shaped like a site.
+        (
+            "panicked at '10:15:30', src/clock.rs:3:7",
+            "panicked at '10:15:31', src/clock.rs:3:7",
+        ),
+        (
+            'panicked at "10:15:30", src/clock.rs:3:7',
+            'panicked at "10:15:31", src/clock.rs:3:7',
+        ),
+        # The path and the function of a frame stay.
+        ("at run (lib/panel.ts:12:5)", "at run (lib/other.ts:12:5)"),
+        ("at run (lib/panel.ts:12:5)", "at walk (lib/panel.ts:12:5)"),
+        ('File "a.py", line 3, in run', 'File "b.py", line 3, in run'),
+        ('File "a.py", line 3, in run', 'File "a.py", line 3, in walk'),
+        ("panicked at src/a.rs:3:7:", "panicked at src/b.rs:3:7:"),
+    ],
+)
+def test_text_beyond_source_positions_stays_in_the_fingerprint(before, after):
+    assert outcome._fingerprint(before) != outcome._fingerprint(after)
+
+
+def test_outcomes_with_position_sensitive_fingerprints_are_refused():
+    # v5 fingerprints kept source positions; an outcome stored under v5
+    # cannot be compared with one parsed now.
+    stored = _parse("python", _PYTEST_FAILURE, rc=1).to_payload()
+    stored["schema"] = "crucible.deepswe.dev-verify-outcome.v5"
+
+    with pytest.raises(ValueError, match="unsupported.*schema"):
+        outcome.TestOutcome.from_payload(stored)
+
+
+def test_a_cached_base_outcome_of_the_previous_schema_is_played_again(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    identity = outcome.baseline_identity(
+        image_digest="registry.test/image@sha256:" + "1" * 64,
+        base_commit="2" * 40,
+        command="cd /app && pytest -q",
+        language="python",
+        parser_hint="pytest",
+    )
+    previous_identity = {
+        **identity,
+        "parser_schema": "crucible.deepswe.dev-verify-outcome.v5",
+    }
+    stale = _parse("python", _PYTEST_FAILURE, rc=1).to_payload()
+    stale["schema"] = "crucible.deepswe.dev-verify-outcome.v5"
+    key = outcome.identity_key(identity)
+    previous_key = outcome.identity_key(previous_identity)
+    # An entry written before the raise sits under its own key; one under
+    # the current key that holds an old outcome is refused as well.
+    for name, written in ((previous_key, previous_identity), (key, identity)):
+        (tmp_path / f"{name}.json").write_text(
+            json.dumps({"identity": written, "outcome": stale}),
+            encoding="utf-8",
+        )
+    calls = 0
+
+    def produce():
+        nonlocal calls
+        calls += 1
+        return _parse("python", _PYTEST_WORSENED, rc=1)
+
+    baseline, cache_hit, observed_key, error = (
+        outcome.cached_baseline_outcome(identity, produce)
+    )
+
+    assert previous_key != key
+    assert observed_key == key
+    assert cache_hit is False
+    assert error == ""
+    assert calls == 1
+    assert baseline == _parse("python", _PYTEST_WORSENED, rc=1)
+    rewritten = json.loads((tmp_path / f"{key}.json").read_text("utf-8"))
+    assert rewritten["outcome"]["schema"] == outcome.PARSER_SCHEMA
+
+
+def test_an_accepted_outcome_of_the_previous_schema_is_refused():
+    test_file = "tests/test_declared.py"
+    reference = _accepted_python_reference(test_file, _PYTEST_PASS)
+    parameters = {"accepted_declared_verification_reference": reference}
+
+    accepted, _judged = runner._accepted_predecessor_outcomes(
+        parameters,
+        language="python",
+        parser_kind="pytest",
+        cumulative_test_files=(test_file,),
+    )
+    assert set(accepted) == {test_file}
+
+    reference["outcomes"][0]["outcome"]["schema"] = (
+        "crucible.deepswe.dev-verify-outcome.v5"
+    )
+    with pytest.raises(ValueError, match="unsupported.*schema"):
+        runner._accepted_predecessor_outcomes(
+            parameters,
+            language="python",
+            parser_kind="pytest",
+            cumulative_test_files=(test_file,),
+        )
+
+
+def test_a_judged_leftover_outcome_of_the_previous_schema_is_refused(
+    monkeypatch,
+):
+    # An entry judged under the base-leftover rule carries the rule's mark;
+    # with the mark stripped it meets the same strict decoder.
+    monkeypatch.setattr(runner, "_BASE_LEFTOVER_RULE_ENABLED", True)
+    monkeypatch.setattr(runner, "_BASE_LEFTOVER_ACCEPTED_PATH_ENABLED", True)
+    test_file = "tests/test_declared.py"
+    reference = _accepted_python_reference(test_file, _PYTEST_PASS)
+    reference["outcomes"][0]["outcome"][
+        runner._BASE_LEFTOVER_REFERENCE_MARK_KEY
+    ] = runner._BASE_LEFTOVER_MODE
+    parameters = {"accepted_declared_verification_reference": reference}
+
+    accepted, judged = runner._accepted_predecessor_outcomes(
+        parameters,
+        language="python",
+        parser_kind="pytest",
+        cumulative_test_files=(test_file,),
+    )
+    assert set(accepted) == {test_file}
+    assert judged == frozenset({test_file})
+
+    reference["outcomes"][0]["outcome"]["schema"] = (
+        "crucible.deepswe.dev-verify-outcome.v5"
+    )
+    with pytest.raises(ValueError, match="unsupported.*schema"):
+        runner._accepted_predecessor_outcomes(
+            parameters,
+            language="python",
+            parser_kind="pytest",
+            cumulative_test_files=(test_file,),
+        )
+
+
+def test_the_repair_roster_refuses_an_accepted_outcome_of_the_previous_schema():
+    test_file = "tests/test_declared.py"
+    reference = _accepted_python_reference(
+        test_file, _PYTEST_FAILURE, returncode=1,
+    )
+    candidate = _parse("python", _PYTEST_PASS)
+    values = {
+        "tests_passed": 1.0,
+        "tests_failed": 0.0,
+        "tests_errored": 0.0,
+        "dev_verify_tests_run": 1.0,
+        "dev_verify_structurally_valid": 1.0,
+        "dev_verify_declared_test_files_required": 1.0,
+        "dev_verify_declared_test_files_executed": 1.0,
+        "dev_verify_declared_test_files_passed": 0.0,
+        "dev_verify_declared_test_files_failed": 1.0,
+        "dev_verify_declared_test_files_structural_failures": 0.0,
+    }
+
+    def roster(declared_reference: dict) -> dict | None:
+        return runner._repair_failure_set_payload(
+            effective_rc=1,
+            values=values,
+            candidate=candidate,
+            command="python -m pytest -q",
+            declared_reference=declared_reference,
+        )
+
+    current = roster(reference)
+    assert current is not None
+    failure_set = parse_repair_failure_set(current)
+    assert len(failure_set.failures) == 1
+    assert failure_set.failures[0].failure_id.endswith(
+        '"tests/test_api.py::test_contract"]'
+    )
+
+    reference["outcomes"][0]["outcome"]["schema"] = (
+        "crucible.deepswe.dev-verify-outcome.v5"
+    )
+    assert roster(reference) is None

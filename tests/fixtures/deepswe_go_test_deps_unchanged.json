@@ -133,7 +133,7 @@
    ]
   ],
   "payload": {
-   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=cc0fd8df2d4f6ddc\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -237,7 +237,7 @@
     "schema_version": "crucible.deepswe-go-added-test-floor.v1",
     "truncated": false
    },
-   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=cc0fd8df2d4f6ddc\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -348,7 +348,7 @@
     "schema_version": "crucible.deepswe-go-added-test-floor.v1",
     "truncated": false
    },
-   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=cc0fd8df2d4f6ddc\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -427,7 +427,7 @@
     "predecessor_surface_sha256": "ef37e2d42d7d9c2135bbd26d896f7aecf2b3a4ad363b15db8f285157d6504a5d",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=23d69a8f7366d3a3\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "raw_output": "{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestB\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=cc0fd8df2d4f6ddc\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,

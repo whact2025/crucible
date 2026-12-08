@@ -119,6 +119,16 @@ beside the full suite, except a type-test file (`*.test-d.ts` or
 probing it, as it names an in-crate Rust test module; an absent one still
 fails the gate as any absent declared test file does.
 
+A test that already fails on the clean base is forgiven at a gate only when
+it fails again with the same id, status and failure fingerprint; any other
+difference charges it as worsened. The fingerprint masks hexadecimal numbers,
+durations, a Rust thread id and source positions: the line and column numbers
+of a file reference with a source extension (`src/panel.js:12:5`), the line of
+a Python frame (`File "...", line 12`) and the numbers of a Rust panic site.
+Paths, functions and message text stay in it, except numbers in message text
+that have the shape of one of these forms. The gutter line numbers of a Jest
+or Vitest code frame are not masked.
+
 A declared existing test file whose clean-base play was invalid gets a
 `path=<file> clean_base=unusable` record line with each play's verdict class,
 status and parsed test count, the floor used, and how the file was judged,

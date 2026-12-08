@@ -32,6 +32,9 @@ from crucible.common.runners.repair_progress import (
     RepairFailure,
     build_repair_failure_set,
 )
+from crucible.products.deepswe.runners.dev_verify_outcome import (
+    parse_test_outcome,
+)
 from crucible.workflows._build_verify import BuildVerifyOutcome, RunnerResult
 from crucible.workflows.tier import (
     _build_error_text,
@@ -577,6 +580,101 @@ def test_progress_extension_denies_nonmonotonic_failure_sets(current_failures):
         current_failures=_build_failure_snapshot(current),
         progress_extensions_used=0,
     )
+
+
+def _mocha_fingerprinted_failures(
+    *failures: tuple[str, str, str],
+) -> tuple[tuple[str, str, str], ...]:
+    """Parse a mocha report so each failure carries the check's own fingerprint.
+
+    Each failure is ``(title, message, stack frame)``.
+    """
+
+    text = f"  1 passing (5ms)\n  {len(failures)} failing\n"
+    for number, (title, message, frame) in enumerate(failures, start=1):
+        text += (
+            f"\n  {number}) widget panel\n       {title}:\n"
+            f"     {message}\n       at {frame}\n"
+        )
+    parsed = parse_test_outcome(
+        language="javascript",
+        command="npx mocha",
+        actual_returncode=1,
+        stdout=text,
+        stderr="",
+    )
+    assert parsed.structurally_valid, parsed.structural_error
+    assert len(parsed.failures) == len(failures)
+    return parsed.failures
+
+
+_LABEL_MESSAGE = "AssertionError: expected 'a' to equal 'b'"
+_ICON_FAILURE = (
+    "renders the icon",
+    "AssertionError: expected 'x' to equal 'y'",
+    "Context.<anonymous> (tests/panel_tests.js:60:5)",
+)
+
+
+@pytest.mark.parametrize(
+    ("survivor", "extended"),
+    [
+        pytest.param(
+            (
+                "renders the label",
+                _LABEL_MESSAGE,
+                "Context.<anonymous> (tests/panel_tests.js:44:9)",
+            ),
+            True,
+            id="survivor-moved-only",
+        ),
+        pytest.param(
+            (
+                "renders the label",
+                "AssertionError: expected 'a' to equal 'c'",
+                "Context.<anonymous> (tests/panel_tests.js:42:17)",
+            ),
+            False,
+            id="survivor-message-changed",
+        ),
+        pytest.param(
+            (
+                "renders the label",
+                _LABEL_MESSAGE,
+                "Context.<anonymous> (tests/other_tests.js:42:17)",
+            ),
+            False,
+            id="survivor-frame-file-changed",
+        ),
+    ],
+)
+def test_progress_extension_reads_survivors_through_the_position_mask(
+    survivor, extended,
+):
+    # Between two repair attempts the code changes, so a surviving failure's
+    # stack positions can move. The development check's fingerprint masks
+    # source positions, so a survivor that only moved still counts as the
+    # same failure and the one extra repair is granted; any other change of
+    # its text still refuses it.
+    previous = _declared_dev_verify_failure(
+        raw_output="two failures",
+        failures=_mocha_fingerprinted_failures(
+            (
+                "renders the label",
+                _LABEL_MESSAGE,
+                "Context.<anonymous> (tests/panel_tests.js:42:17)",
+            ),
+            _ICON_FAILURE,
+        ),
+        output_sha256="5" * 64,
+    )
+    current = _declared_dev_verify_failure(
+        raw_output="one failure",
+        failures=_mocha_fingerprinted_failures(survivor),
+        output_sha256="6" * 64,
+    )
+
+    assert _progress_extension_allowed(previous, current) is extended
 
 
 def test_progress_extension_denies_partial_replacement():
