@@ -116,9 +116,11 @@ settlement, or quota requirements to get past a setup failure. DeepSWE's disk
 override bypasses only free-disk admission, never its quota requirement.
 
 A recovered server error on the OpenAI-compatible route is booked at a stated
-worst case instead of stopping the run. When a request gets a retriable 500,
-502, 503, 504 or 529 reply that carries no usage, and the adapter's own retry of
-that request is served, the lost attempt is booked at an upper bound computed
+worst case instead of stopping the run. This applies to every route of the
+OpenAI-compatible backend, charged routes included. When a request gets a
+retriable 408, 500, 502, 503, 504 or 529 reply that carries no usage, and the
+adapter's own retry of that request is served, the lost attempt is booked at an
+upper bound computed
 before the send: the UTF-8 bytes of the request body plus an allowance of 8,192
 tokens at the route's uncached input rate, plus the sent `max_tokens` at its
 output rate. That worst case is debited from the task and aggregate budgets
@@ -126,11 +128,15 @@ before the run goes on; if it exceeds what is left, the run ends on budget.
 Before this, any discarded attempt that may have been billed made the call's
 accounting incomplete and stopped the run; that rule is changed for this one
 case only, because such a reply to a stateless request whose output limit was
-sent has a grounded upper bound, which other unknown attempts do not. Every
-other unknown still stops the run on accounting: a 429, 408 or 409 reply, a
-connection or timeout error, a server-error reply that carries usage (that
+sent has a grounded upper bound, which other unknown attempts do not. A 408
+request-timeout reply is bounded like a 504 gateway time-out: both are the
+route's reply to a sent request. Every other unknown still stops the run on
+accounting: a 409 reply, a connection or timeout error, a server-error or 408
+reply that carries usage (that
 usage is booked as reported), an unrecovered or mixed retry chain, a served
-retry larger than the bound, and a missing price row or output limit. A
+retry larger than the bound, and a missing price row or output limit. A 429
+reply is not among them: the adapter waits it out and retries, and it is not
+booked as a lost attempt. A
 recovered server error inside a review whose sources are too large for one
 prompt, so that they are reviewed in chunks, still stops that review on
 accounting. Under `--backend-limit-mode` such a call still revokes. On a zero-rate route the

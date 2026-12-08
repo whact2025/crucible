@@ -4,9 +4,9 @@
 """Pre-send upper bound of a recovered server-error attempt.
 
 The OpenAI-compatible adapter discards an attempt that got a retriable 5xx
-status reply (500, 502, 503, 504 or 529) with no usage and sends the same
-request again. The discarded attempt may have been billed, so the served
-result is incomplete accounting. Such an attempt has a grounded upper bound:
+status reply (500, 502, 503, 504 or 529) or a 408 request-timeout reply with
+no usage and sends the same request again. The discarded attempt may have
+been billed, so the served result is incomplete accounting. Such an attempt has a grounded upper bound:
 its input is bounded by the serialized request plus a stated template
 allowance, and its output by the ``max_tokens`` value that was sent. This
 module computes that bound before the send and checks a recorded bound
@@ -31,15 +31,20 @@ from .cost_bounds import EXACT_COST_BOUND_POLICY, SERVER_ERROR_BOUND_POLICY
 from .pricing import ModelPricing, pricing_for_model
 
 
-# Retriable server-error statuses whose discarded attempt may be bounded.
-# 429 (refused before service), 408 and 409 are not in the set.
-SERVER_ERROR_BOUND_STATUSES = frozenset({500, 502, 503, 504, 529})
+# Retriable status replies whose discarded attempt may be bounded: the five
+# server errors and 408. A 408 request-timeout reply is a reply to a sent,
+# stateless request, as a 504 gateway time-out is, so the same pre-send
+# bound holds for it. Left out: 429, a refusal before service that the
+# adapter waits on instead; 409, a conflict that says nothing of how much of
+# the request was served; and status-less connection and timeout errors,
+# which carry no reply from the route to read a status from.
+SERVER_ERROR_BOUND_STATUSES = frozenset({408, 500, 502, 503, 504, 529})
 # Stated allowance for chat-template and tool-preamble tokens a server adds
 # that are not bytes of the request body.
 SERVER_ERROR_TEMPLATE_ALLOWANCE_TOKENS = 8192
 SERVER_ERROR_BOUND_EVENT_PREFIX = "server_error_bound:"
 _EVENT_NAME = re.compile(
-    r"server_error_bound:(500|502|503|504|529):([1-9][0-9]{0,11}):([1-9][0-9]{0,11})"
+    r"server_error_bound:(408|500|502|503|504|529):([1-9][0-9]{0,11}):([1-9][0-9]{0,11})"
 )
 _BACKEND_NAME = "openai_compat"
 
