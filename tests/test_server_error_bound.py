@@ -219,8 +219,8 @@ def test_shape_refuses_a_segment_of_another_policy_beside_a_server_error_segment
 
 
 @pytest.mark.parametrize("change", [
-    "upper_off", "no_retry_after", "event_count", "status_429", "status_408",
-    "other_backend", "unpriced_model", "complete_flags", "no_terminal",
+    "upper_off", "no_retry_after", "event_count", "status_429", "status_409",
+    "status_400", "other_backend", "unpriced_model", "complete_flags", "no_terminal",
 ])
 def test_replay_rejects_a_bound_that_does_not_match_its_trace(change):
     result = srv_result()
@@ -232,7 +232,7 @@ def test_replay_rejects_a_bound_that_does_not_match_its_trace(change):
         events[2] = replace(events[2], kind="request")
     elif change == "event_count":
         events.insert(2, replace(events[1]))
-    elif change in {"status_429", "status_408"}:
+    elif change in {"status_429", "status_409", "status_400"}:
         events[1] = replace(events[1], name=events[1].name.replace("503", change[-3:]))
     elif change == "other_backend":
         result = replace(result, execution_trace=replace(trace, backend="other-backend"))
@@ -244,10 +244,38 @@ def test_replay_rejects_a_bound_that_does_not_match_its_trace(change):
         ))
     elif change == "no_terminal":
         result = replace(result, completeness=replace(result.completeness, terminal_complete=False))
-    if change in {"no_retry_after", "event_count", "status_429", "status_408"}:
+    if change in {"no_retry_after", "event_count", "status_429", "status_409", "status_400"}:
         events = [replace(e, sequence=i) for i, e in enumerate(events)]
         result = replace(result, execution_trace=replace(trace, events=tuple(events)))
     assert not seb.server_error_bound_call_covered(result)
+
+
+def test_the_bounded_statuses_are_the_five_server_errors_and_408():
+    assert seb.SERVER_ERROR_BOUND_STATUSES == frozenset({408, 500, 502, 503, 504, 529})
+
+
+def test_a_recovered_408_replays_and_is_debited_at_its_worst_case():
+    result = srv_result(lost=((408, 5000, 1000),))
+    upper = seb.request_upper_bound_usd(ROW, input_bound_tokens=5000, output_limit_tokens=1000)
+    assert seb.server_error_bound_call_covered(result)
+    assert seb.server_error_bound_debit(result) == pytest.approx(upper + _cost(100, 20))
+    assert dc.call_accounting_covered(result, policy=None)
+    assert dc.accounting_budget_debit(result, policy=None) == pytest.approx(upper + _cost(100, 20))
+
+
+def test_a_503_then_408_chain_replays_and_the_ledger_debits_both_bounds():
+    chain = ((503, 5000, 1000), (408, 6000, 1000))
+    ledger = DevelopmentBudgetLedger(_ledger_policy())
+    critic = ledger.wrap("critic", _Backend([srv_result(lost=chain)]))
+    assert critic.invoke(_invocation()).error is None
+    summary = ledger.to_summary()
+    uppers = [
+        seb.request_upper_bound_usd(ROW, input_bound_tokens=n, output_limit_tokens=limit)
+        for _status, n, limit in chain
+    ]
+    assert summary["authority_revoked"] is False
+    assert summary["server_error_lost_attempts"] == 2
+    assert summary["server_error_excess_usd"] == pytest.approx(round(math.fsum(uppers), 6))
 
 
 def test_a_record_without_a_trace_needs_a_replaying_ledger():

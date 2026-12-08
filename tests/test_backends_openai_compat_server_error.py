@@ -3,10 +3,11 @@
 
 """Recovered server-error attempts of ``OpenAIBackend`` booked at their bound.
 
-A retriable 500, 502, 503, 504 or 529 reply that carries no usage, read from
-the reply itself, and recovered within the adapter's own retry budget is
-attached to the served result as a typed bound computed before the send; the
-completeness flags stay false. Every other unknown keeps the call unbounded.
+A retriable 500, 502, 503, 504 or 529 reply, or a 408 request-timeout reply,
+that carries no usage, read from the reply itself, and recovered within the
+adapter's own retry budget is attached to the served result as a typed bound
+computed before the send; the completeness flags stay false. Every other
+unknown keeps the call unbounded.
 The client is stubbed and the clock is virtual: nothing sleeps and nothing
 goes out.
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,11 +32,18 @@ from crucible.backends.cost_bounds import (
 )
 from crucible.backends.openai_compat import OpenAIBackend
 from crucible.backends.pricing import pricing_for_model
+from crucible.common.cost import CostAccumulator, CostLimitExceeded
+from crucible.workflows._development_budget import DevelopmentBudgetLedger
 from crucible.workflows._diagnostic_cost import call_accounting_covered
 
 from .server_error_adapter_golden import (
     GOLDEN_PRICING_YAML,
     adapter_projections,
+)
+from .test_server_error_bound import (
+    _Backend as _LedgerBackend,
+    _invocation as _ledger_invocation,
+    _ledger_policy,
 )
 
 MODEL = "example-priced-model"
@@ -247,6 +256,48 @@ def _assert_unbounded(result):
     assert not call_accounting_covered(result, policy=None)
 
 
+def _assert_debited_range_not_rankable(result, uppers):
+    """The bound is debited, reported as a range with its count, not rankable."""
+
+    from crucible.workflows import deepswe as wf
+
+    lower = result.usage.cost_usd
+    excess = math.fsum(uppers)
+    costs = CostAccumulator(max_cost_usd=1.0, server_error_admission=True)
+    costs.record(
+        role="critic", usage=result.usage, backend_name="openai_compat",
+        model=MODEL, pricing_evidence=result.pricing_evidence,
+    )
+    assert costs.server_error_budget_covered
+    assert costs.budget_cost_usd == pytest.approx(lower + excess)
+    assert costs.remaining() == pytest.approx(1.0 - lower - excess)
+    summary = costs.to_dict()
+    assert summary["server_error_cost_bound"] == {
+        "policy": SERVER_ERROR_BOUND_POLICY,
+        "lost_attempts": len(uppers),
+        "server_error_excess_usd": pytest.approx(excess),
+        "cost_lower_usd": pytest.approx(lower),
+        "cost_upper_usd": pytest.approx(lower + excess),
+        "covered": True,
+    }
+    fields = wf._server_error_row_fields(summary, summary["total_usd"])
+    assert fields == {
+        "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
+        "cost_upper_bound_usd": pytest.approx(summary["total_usd"] + excess),
+        "server_error_lost_attempts": len(uppers),
+        "rankable": False,
+    }
+    ledger = DevelopmentBudgetLedger(_ledger_policy())
+    returned = ledger.wrap("critic", _LedgerBackend([result])).invoke(_ledger_invocation())
+    # The ledger passes the result through unchanged (a forced finalization
+    # keeps its own max-turns error).
+    assert returned.error is result.error
+    ledger_summary = ledger.to_summary()
+    assert ledger_summary["authority_revoked"] is False
+    assert ledger_summary["server_error_lost_attempts"] == len(uppers)
+    assert ledger_summary["server_error_excess_usd"] == pytest.approx(round(excess, 6))
+
+
 # ----------------------------------------------------------------------
 # Single shot
 # ----------------------------------------------------------------------
@@ -341,7 +392,6 @@ def test_status_attribute_without_the_reply_is_not_bounded(clock):
     [
         pytest.param(ConnectionError("refused"), id="connection"),
         pytest.param(TimeoutError("slow"), id="timeout"),
-        pytest.param(StatusError(408), id="408"),
         pytest.param(StatusError(409), id="409"),
     ],
 )
@@ -529,12 +579,26 @@ def test_tool_loop_served_reply_without_usage_beside_a_server_error(clock):
 def test_tool_loop_mixed_chain_is_unbounded(clock):
     result, _ = _play(
         clock,
-        [_tool_round(), StatusError(503), StatusError(408), _response("DONE")],
+        [_tool_round(), StatusError(503), StatusError(409), _response("DONE")],
         tools=True,
         max_turns=5,
     )
 
     _assert_unbounded(result)
+
+
+def test_tool_loop_503_then_408_then_served_books_both_bounds(clock):
+    result, sent = _play(
+        clock,
+        [_tool_round(), StatusError(503), StatusError(408), _response("DONE")],
+        tools=True,
+        max_turns=5,
+    )
+
+    first, second = _bound_of(sent[1]), _bound_of(sent[2])
+    _assert_bounded(result, [(503, *first), (408, *second)])
+    _assert_debited_range_not_rankable(result, [first[2], second[2]])
+    assert result.final_message == "DONE"
 
 
 def test_tool_loop_server_error_with_usage_books_it_unbounded(clock):
@@ -710,11 +774,310 @@ def test_continuation_two_cuts_each_with_a_server_error_book_two_bounds(clock):
 
 def test_continuation_server_error_then_timeout_stays_unbounded(clock):
     result, _ = _play_continued(
-        clock, [_cut(), StatusError(503), StatusError(408), _response("DONE")],
+        clock, [_cut(), StatusError(503), TimeoutError("slow"), _response("DONE")],
     )
 
     _assert_unbounded(result)
     assert result.final_message == "DONE"
+
+
+def test_continuation_server_error_then_408_books_both_bounds(clock):
+    result, sent = _play_continued(
+        clock, [_cut(), StatusError(503), StatusError(408), _response("DONE")],
+    )
+
+    first, second = _bound_of(sent[1]), _bound_of(sent[2])
+    _assert_bounded(result, [(503, *first), (408, *second)])
+    assert result.final_message == "DONE"
+
+
+# ----------------------------------------------------------------------
+# A 408 request-timeout reply is bounded like a gateway time-out
+# ----------------------------------------------------------------------
+
+
+def _408_mismatched_reply():
+    error = StatusError(408)
+    error.response = SimpleNamespace(status_code=504, headers={})
+    return error
+
+
+def test_single_shot_408_then_served_is_bounded_debited_and_not_rankable(clock):
+    result, sent = _play(clock, [StatusError(408), _response("answer")])
+
+    n, limit, upper = _bound_of(sent[0])
+    _assert_bounded(result, [(408, n, limit, upper)])
+    assert _events(result) == [
+        ("request", "single_shot"),
+        ("usage", f"server_error_bound:408:{n}:{limit}"),
+        ("retry", "transport"),
+        ("request", "single_shot"),
+        ("usage", "complete"),
+        ("terminal", "end_turn"),
+    ]
+    assert result.error is None
+    assert result.usage.cost_bounds.upper_bound_usd == pytest.approx(
+        result.usage.cost_usd + upper,
+    )
+    _assert_debited_range_not_rankable(result, [upper])
+
+
+def test_tool_loop_408_then_served_is_bounded_debited_and_not_rankable(clock):
+    result, sent = _play(
+        clock,
+        [_tool_round(), StatusError(408), _response("DONE")],
+        tools=True,
+        max_turns=5,
+    )
+
+    n, limit, upper = _bound_of(sent[1])
+    _assert_bounded(result, [(408, n, limit, upper)])
+    assert [s.policy for s in result.usage.cost_bounds.segments] == [
+        EXACT_COST_BOUND_POLICY, SERVER_ERROR_BOUND_POLICY, EXACT_COST_BOUND_POLICY,
+    ]
+    assert result.final_message == "DONE"
+    _assert_debited_range_not_rankable(result, [upper])
+
+
+def test_forced_finalization_408_then_served_is_bounded_debited_and_not_rankable(
+    clock,
+):
+    result, sent = _play(
+        clock,
+        [_tool_round(), StatusError(408), _response("forced answer")],
+        tools=True,
+        max_turns=1,
+    )
+
+    n, limit, upper = _bound_of(sent[1])
+    _assert_bounded(result, [(408, n, limit, upper)])
+    assert result.stop_reason == "max_turns"
+    assert result.final_message == "forced answer"
+    _assert_debited_range_not_rankable(result, [upper])
+
+
+def test_chat_with_tools_408_then_served_is_bounded(clock):
+    result, sent = _play(
+        clock,
+        [_tool_round(), StatusError(408), _response("DONE")],
+        chat=True,
+        max_turns=5,
+    )
+
+    n, limit, upper = _bound_of(sent[1])
+    _assert_bounded(result, [(408, n, limit, upper)])
+
+
+def test_single_shot_503_then_408_then_served_debits_both_bounds(clock):
+    result, sent = _play(
+        clock, [StatusError(503), StatusError(408), _response("answer")],
+    )
+
+    first, second = _bound_of(sent[0]), _bound_of(sent[1])
+    _assert_bounded(result, [(503, *first), (408, *second)])
+    _assert_debited_range_not_rankable(result, [first[2], second[2]])
+
+
+@pytest.mark.parametrize("site", ["single_shot", "tool_loop", "finalization"])
+def test_408_whose_reply_reports_another_status_is_not_bounded(clock, site):
+    def script(first):
+        if site == "single_shot":
+            return {"script": [first, _response("answer")]}
+        return {
+            "script": [_tool_round(), first, _response("DONE")],
+            "tools": True,
+            "max_turns": 5 if site == "tool_loop" else 1,
+        }
+
+    matching = script(StatusError(408))
+    probe, _ = _play(clock, matching.pop("script"), **matching)
+    mismatched = script(_408_mismatched_reply())
+    result, _ = _play(clock, mismatched.pop("script"), **mismatched)
+
+    assert probe.usage.cost_bounds is not None
+    _assert_unbounded(result)
+    assert _server_error_events(result) == []
+
+
+def test_408_status_attribute_without_the_reply_is_not_bounded(clock):
+    probe, _ = _play(clock, [StatusError(408), _response("answer")])
+    result, _ = _play(clock, [StatusError(408, reply=False), _response("answer")])
+
+    assert probe.usage.cost_bounds is not None
+    _assert_unbounded(result)
+    assert _server_error_events(result) == []
+
+
+def test_408_without_an_integer_output_limit_is_not_bounded(clock):
+    probe, _ = _play(clock, [StatusError(408), _response("answer")])
+    backend = OpenAIBackend(model=MODEL, capability="read_only")
+    backend._max_tokens = 1.5
+    result, _ = _play(
+        clock, [StatusError(408), _response("answer")], backend=backend,
+    )
+
+    assert probe.usage.cost_bounds is not None
+    _assert_unbounded(result)
+    assert _server_error_events(result) == []
+
+
+def test_408_without_a_price_row_is_not_bounded(clock, monkeypatch):
+    probe, _ = _play(clock, [StatusError(408), _response("answer")])
+
+    def _no_row(model):
+        raise ValueError("no price row")
+
+    monkeypatch.setattr(seb, "pricing_for_model", _no_row)
+    result, _ = _play(clock, [StatusError(408), _response("answer")])
+
+    assert probe.usage.cost_bounds is not None
+    _assert_unbounded(result)
+    assert _server_error_events(result) == []
+
+
+def test_408_bound_larger_than_the_budget_left_ends_on_budget(clock):
+    result, sent = _play(clock, [StatusError(408), _response("answer")])
+    _n, _limit, upper = _bound_of(sent[0])
+    assert result.usage.cost_bounds is not None
+    lower = result.usage.cost_usd
+
+    # The accumulator's cap trips on the worst case, not the observed cost.
+    cap = lower + upper / 2
+    costs = CostAccumulator(max_cost_usd=cap, server_error_admission=True)
+    with pytest.raises(CostLimitExceeded):
+        costs.record(
+            role="critic", usage=result.usage, backend_name="openai_compat",
+            model=MODEL, pricing_evidence=result.pricing_evidence,
+        )
+    assert costs.total_cost_usd < cap < costs.budget_cost_usd
+
+    # The ledger ends the role on budget before the next call is sent.
+    ledger = DevelopmentBudgetLedger(_ledger_policy(role_cap=cap))
+    raw = _LedgerBackend([result, result])
+    critic = ledger.wrap("critic", raw)
+    critic.invoke(_ledger_invocation())
+    blocked = critic.invoke(_ledger_invocation())
+    summary = ledger.to_summary()
+    assert summary["authority_revoked"] is False
+    assert summary["roles"]["critic"]["exhausted_by"] == "cost_usd"
+    assert blocked.error is not None and blocked.error.kind == "budget_exhausted"
+    assert len(raw.invocations) == 1
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param(
+            [StatusError(408), ConnectionError("refused"), _response("answer")],
+            id="408-then-connection",
+        ),
+        pytest.param(
+            [ConnectionError("refused"), StatusError(408), _response("answer")],
+            id="connection-then-408",
+        ),
+        pytest.param(
+            [StatusError(408), TimeoutError("slow"), _response("answer")],
+            id="408-then-timeout",
+        ),
+        pytest.param(
+            [StatusError(408), StatusError(409), _response("answer")],
+            id="408-then-409",
+        ),
+        pytest.param(
+            [StatusError(408), _response(""), _response("answer")],
+            id="408-then-empty",
+        ),
+        pytest.param(
+            [StatusError(408), _response("answer", usage=None)],
+            id="408-then-served-without-usage",
+        ),
+    ],
+)
+def test_408_beside_an_unbounded_unknown_in_the_same_call_halts(clock, script):
+    probe, _ = _play(clock, [StatusError(408), _response("answer")])
+    result, _ = _play(clock, script)
+
+    assert probe.usage.cost_bounds is not None
+    _assert_unbounded(result)
+
+
+def test_tool_loop_408_beside_an_unbounded_unknown_halts(clock):
+    result, _ = _play(
+        clock,
+        [_tool_round(), StatusError(408), ConnectionError("refused"), _response("DONE")],
+        tools=True,
+        max_turns=5,
+    )
+
+    _assert_unbounded(result)
+
+
+@pytest.mark.parametrize("site", ["single_shot", "tool_loop", "finalization"])
+def test_a_408_reply_that_carries_usage_books_it_unbounded(clock, site):
+    body = {"usage": {"prompt_tokens": 7, "completion_tokens": 3}}
+    if site == "single_shot":
+        result, _ = _play(clock, [StatusError(408, body=body), _response("answer")])
+        expected = [(7, 3), (10, 20)]
+    else:
+        result, _ = _play(
+            clock,
+            [_tool_round(), StatusError(408, body=body), _response("DONE")],
+            tools=True,
+            max_turns=5 if site == "tool_loop" else 1,
+        )
+        expected = [(10, 20), (7, 3), (10, 20)]
+
+    _assert_unbounded(result)
+    assert [
+        (s.input_tokens, s.output_tokens) for s in result.pricing_evidence.segments
+    ] == expected
+    assert _server_error_events(result) == []
+
+
+@pytest.mark.parametrize("over", ["input", "output"])
+def test_408_whose_served_retry_is_above_the_bound_is_unbounded(clock, caplog, over):
+    probe, sent = _play(clock, [StatusError(408), _response("answer")])
+    n, limit, _ = _bound_of(sent[0])
+    usage = (n + 1, 20) if over == "input" else (10, limit + 1)
+
+    with caplog.at_level(logging.WARNING, logger=openai_compat.__name__):
+        result, _ = _play(clock, [StatusError(408), _response("answer", usage=usage)])
+
+    assert probe.usage.cost_bounds is not None
+    _assert_unbounded(result)
+    assert any("does not fit the attempt's bound" in r.message for r in caplog.records)
+
+
+def test_unrecovered_408_replies_end_unbounded(clock):
+    result, _ = _play(clock, [StatusError(408)] * 3)
+
+    _assert_unbounded(result)
+    assert result.error is not None and result.error.http_status == 408
+
+
+def test_408_whose_served_retry_was_never_checked_is_not_bounded(clock, monkeypatch):
+    # The served retry reports complete usage and no other unknown is
+    # counted, so only the attempt's own recovered flag keeps it unbounded.
+    probe, _ = _play(clock, [StatusError(408), _response("answer")])
+    monkeypatch.setattr(
+        openai_compat._InvocationControl,
+        "check_served",
+        lambda self, request_key, response: None,
+    )
+    result, _ = _play(clock, [StatusError(408), _response("answer")])
+
+    assert probe.usage.cost_bounds is not None
+    _assert_unbounded(result)
+    assert result.error is None
+
+
+@pytest.mark.parametrize("status", [409, 429])
+def test_409_and_429_are_still_not_bounded(clock, status):
+    result, _ = _play(clock, [StatusError(status), _response("answer")])
+
+    assert status not in seb.SERVER_ERROR_BOUND_STATUSES
+    assert result.usage.cost_bounds is None
+    assert _server_error_events(result) == []
 
 
 # ----------------------------------------------------------------------
