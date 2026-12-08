@@ -48,7 +48,9 @@ from tests.test_deepswe_dev_verify_clean_base import (  # noqa: F401
     _PYTEST_PASS,
     Answer,
     Box,
+    _ava_todo,
     _is_play,
+    _lane_box,
     _parameters,
     _plays,
     _py,
@@ -1198,3 +1200,59 @@ def test_no_reference_outside_a_judgment_holds_the_mark(
     )
 
     assert _MARK_KEY not in json.dumps(payload)
+
+
+# --- an ava-tap declared file holding a to-do ---------------------------------
+
+
+def _ava_judged(
+    monkeypatch, predecessor: Answer, base: Answer,
+) -> tuple[dict, dict, str]:
+    """Tier 1 of an ava-tap file judged under the rule: its reference."""
+
+    box, parameters, path = _lane_box("ava-tap", [predecessor], [base])
+    rc, payload, _supervisor = _run_supervised(
+        monkeypatch, box, parameters,
+        {"candidate": [_census(4)], "baseline": [_census(4)]},
+    )
+    assert rc == 0, payload["raw_output"]
+    return payload["declared_verification_reference"], parameters, path
+
+
+@pytest.mark.parametrize(
+    ("predecessor", "expected"),
+    [
+        (_ava_todo(2, 1, rc=125), "accepted"),
+        (_ava_todo(3, 0, rc=125), "accepted_not_met"),
+    ],
+    ids=["equal-counts", "one-fewer-todo"],
+)
+def test_an_ava_file_with_a_todo_is_judged_on_the_accepted_path(
+    monkeypatch, clean_base, accepted_on, predecessor, expected,
+):
+    base = _ava_todo(2, 1, rc=125)
+    reference, parameters, path = _ava_judged(monkeypatch, predecessor, base)
+    later = copy.deepcopy(parameters)
+    later[_ACCEPTED_KEY] = copy.deepcopy(reference)
+    box, _parameters_, _path = _lane_box(
+        "ava-tap", [_ava_todo(2, 1, rc=125)], [base],
+    )
+
+    rc, payload, _supervisor = _run_supervised(
+        monkeypatch, box, later,
+        {"candidate": [_census(4)], "baseline": [_census(4)]},
+    )
+
+    raw = payload["raw_output"]
+    (record,) = _records(raw, path)
+    if expected == "accepted":
+        assert rc == 0, raw
+        assert "status=accepted_base_leftover_match" in _status_line(raw, path)
+        assert "base_leftovers=judged refusal=none" in record
+        assert record.endswith(" path_kind=accepted")
+    else:
+        assert rc == 2
+        assert "refusal=accepted_not_met " in record
+        assert _leftover_keys(payload["values"])[
+            "dev_verify_declared_test_base_leftover_refused_accepted_not_met"
+        ] == 1.0

@@ -1028,3 +1028,42 @@ def test_exempt_strip_routes_the_write_through_the_container(tmp_path, monkeypat
     ((cid, cpath, content),) = writes
     assert (cid, cpath) == ("c0", f"/app/{TS_FILE}")
     assert "unbounded-widget" not in content
+
+
+# --- an ava-tap stream read under the runner's own totals ----------------------
+
+
+def test_an_ava_tap_todo_attack_line_is_not_exempt(tmp_path):
+    line = f"not ok 2 - {ATTACK} # TODO"
+    assert _ts_classify(tmp_path, TS_EXEMPT, _js_obs(line), "ava-tap") is None
+
+
+def test_an_ava_tap_skip_attack_line_of_a_fitted_stream_is_exempt_as_today(
+    tmp_path,
+):
+    from crucible.products.deepswe.runners import dev_verify_outcome as outcome
+
+    # A made-up stream holding a skip, a to-do and a plain failure, with the
+    # runner's own totals: the to-do is out of the test total, in the fail
+    # figure.
+    stream = (
+        "TAP version 13\n"
+        f"ok 1 - {ATTACK} # SKIP\n"
+        "not ok 2 - zz b # TODO\n"
+        "ok 3 - zz c\n"
+        "not ok 4 - zz d\n"
+        "  ---\n    message: zz d differs\n  ...\n"
+        "\n1..4\n# tests 3\n# pass 1\n# skip 1\n# fail 2\n"
+    )
+    parsed = outcome.parse_test_outcome(
+        language="typescript", command="cd /app && npx ava --tap",
+        actual_returncode=1, stdout=stream, stderr="", parser_hint="ava-tap",
+    )
+    records = outcome.strict_tap_test_records(stream, "", node_style=False)
+    (skipped,) = [record for record in records if record.title == ATTACK]
+
+    assert parsed.structurally_valid and parsed.returncode == 1
+    assert skipped.status == "not_observed"
+    assert _ts_classify(
+        tmp_path, TS_EXEMPT, _js_obs(skipped.line), "ava-tap",
+    ) is not None

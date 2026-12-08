@@ -3943,3 +3943,737 @@ def test_lib0_breach_frames_merge_only_two_valid_frames():
     assert not outcome.merge_lib0_frames(suite, invalid).structurally_valid
     jest = dataclasses.replace(suite, parser_kind="jest")
     assert not outcome.merge_lib0_frames(jest, attack).structurally_valid
+
+
+# --- the ava-tap reader fitted to the runner's own totals -------------------
+#
+# The runner leaves a to-do out of its "# tests" figure and counts it in its
+# "# fail" figure, so a stream that holds a to-do never meets the generic
+# sum.  The fitted path accepts such a stream only when the plan and every
+# printed figure match the counted result lines.  All titles are made up.
+
+_AVA_COMMAND = "cd /app && npx ava --tap"
+_ACCOUNTING = "TAP terminal accounting did not equal its test total"
+_VACUOUS = "test output was vacuous or inconsistent with process status"
+
+
+def _ava_yaml(title: str) -> list[str]:
+    return [
+        "  ---",
+        "    name: AssertionError",
+        f"    message: {title} differs",
+        "    at: 'test/zz.js:3:1'",
+        "  ...",
+    ]
+
+
+def _ava_stream(
+    results: list[str],
+    *,
+    plan: int | None,
+    tests: int,
+    passed: int,
+    fail: int,
+    skip: int | None = None,
+) -> str:
+    body = "".join(line + "\n" for line in results)
+    plan_line = f"1..{plan}\n" if plan is not None else ""
+    skip_line = f"# skip {skip}\n" if skip is not None else ""
+    return (
+        f"TAP version 13\n{body}\n{plan_line}# tests {tests}\n"
+        f"# pass {passed}\n{skip_line}# fail {fail}\n"
+    )
+
+
+def _ava_parse(
+    stdout: str,
+    rc: int,
+    *,
+    stderr: str = "",
+    parser_hint: str | None = "ava-tap",
+) -> outcome.TestOutcome:
+    return outcome.parse_test_outcome(
+        language="javascript",
+        command=_AVA_COMMAND,
+        actual_returncode=rc,
+        stdout=stdout,
+        stderr=stderr,
+        parser_hint=parser_hint,
+    )
+
+
+def _unfitted(monkeypatch) -> None:
+    """Make the fitted path refuse every stream: the reader as before it."""
+
+    monkeypatch.setattr(outcome, "_ava_tap_todo_summary", lambda _lines: None)
+
+
+def _helper_must_not_run(monkeypatch) -> None:
+    def refuse(_lines):
+        raise AssertionError("the fitted path was entered")
+
+    monkeypatch.setattr(outcome, "_ava_tap_todo_summary", refuse)
+
+
+# Two ok, one plain failure (not last), one to-do.
+_A1_RESULTS = [
+    "ok 1 - zz alpha",
+    "not ok 2 - zz beta",
+    *_ava_yaml("zz beta"),
+    "not ok 3 - zz gamma # TODO",
+    "ok 4 - zz delta",
+]
+_A1 = _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=2, fail=2)
+# A skip, a to-do, an ok and a plain failure, in the runner's own form.
+_A5_RESULTS = [
+    "ok 1 - zz a # SKIP",
+    "not ok 2 - zz b # TODO",
+    "ok 3 - zz c",
+    "not ok 4 - zz d",
+    *_ava_yaml("zz d"),
+]
+_A5 = _ava_stream(_A5_RESULTS, plan=4, tests=3, passed=1, fail=2, skip=1)
+
+
+def _assert_accounting_refusal(parsed: outcome.TestOutcome) -> None:
+    assert not parsed.structurally_valid
+    assert parsed.returncode == 2
+    assert parsed.tests_run is None
+    assert parsed.summary == ()
+    assert parsed.structural_error.startswith(_ACCOUNTING)
+
+
+def test_ava_tap_todo_stream_with_a_plain_failure_is_valid():
+    parsed = _ava_parse(_A1, 1)
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.parser_kind == "ava-tap"
+    assert parsed.returncode == 1
+    assert parsed.tests_run == 4
+    assert dict(parsed.summary) == {
+        "tests_passed": 2,
+        "tests_failed": 1,
+        "tests_errored": 0,
+        "tests_skipped": 0,
+        "tests_expected_failed": 1,
+    }
+    assert [failure[0] for failure in parsed.failures] == ["zz beta"]
+    assert parsed.failure_set_complete
+
+
+def test_ava_tap_todo_stream_of_a_large_suite_at_the_supervisor_status_is_valid():
+    results: list[str] = []
+    failing = {100: "zz fail one", 250: "zz fail two", 400: "zz fail three"}
+    number = 0
+    for index in range(1, 501):
+        number += 1
+        results.append(f"ok {number} - zz case {index}")
+        if index in failing:
+            number += 1
+            results.append(f"not ok {number} - {failing[index]}")
+            results.extend(_ava_yaml(failing[index]))
+        if index == 300:
+            number += 1
+            results.append(f"not ok {number} - zz later # TODO")
+    assert number == 504
+    stream = _ava_stream(results, plan=504, tests=503, passed=500, fail=4)
+
+    parsed = _ava_parse(stream, 125)
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.returncode == 1
+    assert parsed.tests_run == 504
+    assert sorted(failure[0] for failure in parsed.failures) == sorted(
+        failing.values()
+    )
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+
+
+def test_ava_tap_todo_stream_without_a_plain_failure_follows_the_status():
+    stream = _ava_stream(
+        [
+            "ok 1 - zz alpha",
+            "ok 2 - zz beta",
+            "not ok 3 - zz gamma # TODO",
+            "ok 4 - zz delta",
+        ],
+        plan=4, tests=3, passed=3, fail=1,
+    )
+
+    green = _ava_parse(stream, 0)
+    red = _ava_parse(stream, 1)
+
+    assert green.structurally_valid and green.returncode == 0
+    assert green.tests_run == 4
+    assert green.failures == ()
+    assert dict(green.summary)["tests_expected_failed"] == 1
+    # A failing status with no plain failure is the counted invalid outcome.
+    assert not red.structurally_valid
+    assert red.returncode == 2
+    assert red.tests_run == 4
+    assert red.structural_error.startswith(_VACUOUS)
+    assert dict(red.summary)["tests_expected_failed"] == 1
+    assert dict(red.summary)["tests_passed"] == 3
+
+
+def test_ava_tap_stream_with_a_failure_a_todo_and_a_skip_counts_only_plain_failures():
+    parsed = _ava_parse(_A5, 1)
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.returncode == 1
+    assert parsed.tests_run == 4
+    assert dict(parsed.summary) == {
+        "tests_passed": 1,
+        "tests_failed": 1,
+        "tests_errored": 0,
+        "tests_skipped": 1,
+        "tests_expected_failed": 1,
+    }
+    assert [failure[0] for failure in parsed.failures] == ["zz d"]
+
+
+def test_ava_tap_fitted_stream_keeps_the_status_rules():
+    lenient = _ava_parse(_A5, 125)
+    green_with_failure = _ava_parse(_A5, 0)
+
+    assert lenient.structurally_valid and lenient.returncode == 1
+    assert [failure[0] for failure in lenient.failures] == ["zz d"]
+    assert not green_with_failure.structurally_valid
+    assert green_with_failure.returncode == 2
+    assert green_with_failure.tests_run == 4
+    assert green_with_failure.structural_error.startswith(_VACUOUS)
+
+
+def test_ava_tap_fitted_stream_with_a_skip_and_a_todo_passes():
+    stream = _ava_stream(
+        ["ok 1 - zz a", "ok 2 - zz s # SKIP", "not ok 3 - zz t # TODO"],
+        plan=3, tests=2, passed=1, fail=1, skip=1,
+    )
+
+    parsed = _ava_parse(stream, 0)
+
+    assert parsed.structurally_valid and parsed.returncode == 0
+    assert parsed.tests_run == 3
+    assert dict(parsed.summary)["tests_skipped"] == 1
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+    assert parsed.failures == ()
+
+
+@pytest.mark.parametrize("rc", [0, 125])
+def test_ava_tap_todo_only_stream_is_counted_but_invalid(rc):
+    stream = _ava_stream(
+        ["not ok 1 - zz t # TODO"], plan=1, tests=0, passed=0, fail=1,
+    )
+
+    parsed = _ava_parse(stream, rc)
+
+    assert not parsed.structurally_valid
+    assert parsed.returncode == 2
+    assert parsed.tests_run == 1
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+    assert parsed.structural_error.startswith(_VACUOUS)
+
+
+def test_ava_tap_skip_line_must_match_the_counted_skips():
+    # Without its skip line the stream meets the generic sum, and the
+    # runner's fail figure then disagrees with the failure records.
+    no_skip_line = _ava_parse(
+        _ava_stream(_A5_RESULTS, plan=4, tests=3, passed=1, fail=2), 1,
+    )
+    assert not no_skip_line.structurally_valid
+    assert no_skip_line.returncode == 2
+    assert no_skip_line.tests_run == 3
+    assert no_skip_line.structural_error.startswith(_VACUOUS)
+
+    for stream in (
+        _ava_stream(_A5_RESULTS, plan=4, tests=3, passed=1, fail=2, skip=2),
+        _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=2, fail=2, skip=0),
+        _A5.replace("# skip 1\n", "# skipped 1\n"),
+    ):
+        _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+@pytest.mark.parametrize("after_the_plan", [False, True])
+def test_ava_tap_crash_lines_stay_invalid(after_the_plan):
+    head = ["ok 1 - zz a", "not ok 2 - zz t # TODO"]
+    crash = ["not ok 3 - zz crash", "not ok 4 - zz more"]
+    if after_the_plan:
+        stream = _ava_stream(head, plan=3, tests=2, passed=1, fail=4).replace(
+            "1..3\n", "1..3\n" + "".join(line + "\n" for line in crash),
+        )
+    else:
+        stream = _ava_stream(head + crash, plan=3, tests=2, passed=1, fail=4)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_crash_without_a_todo_stays_invalid_as_before():
+    stream = _ava_stream(
+        ["ok 1 - zz a", "not ok 2 - zz b", "not ok 3 - zz crash"],
+        plan=2, tests=2, passed=1, fail=3,
+    )
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_unrun_test_stays_invalid():
+    stream = _ava_stream(_A1_RESULTS, plan=5, tests=4, passed=2, fail=3)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_failure_mislabelled_as_todo_stays_invalid(monkeypatch):
+    # A failing test whose title ends "# todo-list": the runner counts it as
+    # a plain failure.
+    results = [*_A1_RESULTS, "not ok 5 - zz list # todo-list"]
+    stream = _ava_stream(results, plan=5, tests=4, passed=2, fail=3)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+    # Without the directive-form check the runner's test total refuses it.
+    monkeypatch.setattr(
+        outcome, "_AVA_TAP_EXACT_DIRECTIVE_RE", re.compile(r"(?s).*"),
+    )
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_plan_must_be_one_line_after_every_result():
+    above = _ava_stream(_A1_RESULTS, plan=5, tests=3, passed=2, fail=2)
+    missing = _ava_stream(_A1_RESULTS, plan=None, tests=3, passed=2, fail=2)
+    twice = _A1.replace("1..4\n", "1..4\n1..4\n")
+    late = _ava_stream(
+        _A1_RESULTS, plan=5, tests=4, passed=3, fail=2,
+    ).replace("1..5\n", "1..5\nok 5 - zz late\n")
+
+    for stream in (above, missing, twice, late):
+        _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_truncated_streams_stay_invalid():
+    cut = _A1.split("\n1..4")[0] + "\n"
+    gap = _ava_stream(
+        [line for line in _A1_RESULTS if line != "ok 4 - zz delta"],
+        plan=4, tests=3, passed=2, fail=2,
+    )
+
+    cut_parsed = _ava_parse(cut, 1)
+    assert not cut_parsed.structurally_valid
+    assert cut_parsed.structural_error.startswith(
+        "TAP stream lacked terminal tests/pass/fail accounting"
+    )
+    _assert_accounting_refusal(_ava_parse(gap, 1))
+
+
+def test_ava_tap_second_summary_line_stays_invalid():
+    _assert_accounting_refusal(_ava_parse(_A1 + "# tests 3\n", 1))
+
+
+@pytest.mark.parametrize(
+    "line", ["ok 5 - zz x # TODO", "not ok 5 - zz x # SKIP"],
+)
+def test_ava_tap_refused_directive_classes_stay_invalid(line):
+    stream = _ava_stream(
+        [*_A1_RESULTS, line], plan=5, tests=3, passed=2, fail=2,
+    )
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+@pytest.mark.parametrize("line", ["# todo 1", "# cancelled 0", "# suites 0"])
+def test_ava_tap_summary_kinds_the_runner_never_prints_stay_invalid(line):
+    _assert_accounting_refusal(_ava_parse(_A1 + line + "\n", 1))
+
+
+@pytest.mark.parametrize(
+    "line", ["  ok 5 - zz x", "# Subtest: zz x", "Bail out! zz reason"],
+)
+def test_ava_tap_shapes_the_runner_never_prints_stay_invalid(line):
+    results = [*_A1_RESULTS[:-1], line, _A1_RESULTS[-1]]
+    stream = _ava_stream(results, plan=4, tests=3, passed=2, fail=2)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_reclassified_and_split_titles_stay_invalid(monkeypatch):
+    base = _ava_parse(
+        _ava_stream(
+            [
+                "ok 1 - zz p1",
+                "not ok 2 - zz y",
+                *_ava_yaml("zz y"),
+                "not ok 3 - zz t # TODO",
+                "ok 4 - zz p2",
+            ],
+            plan=4, tests=3, passed=2, fail=2,
+        ),
+        1,
+    )
+    # A failing title printed as a lower-case to-do, the base failure moved
+    # behind a split title, the base to-do deleted, one more passing test.
+    candidate_stream = _ava_stream(
+        [
+            "ok 1 - zz p1",
+            "not ok 2 - zz x # todo",
+            "ok 3 - zz p2",
+            "not ok 4 - zz y",
+            "zz rest # TODO",
+            "ok 5 - zz p3",
+        ],
+        plan=5, tests=4, passed=3, fail=2,
+    )
+    assert base.structurally_valid
+
+    _assert_accounting_refusal(_ava_parse(candidate_stream, 1))
+    # The split-title guard refuses it alone.
+    monkeypatch.setattr(
+        outcome, "_AVA_TAP_EXACT_DIRECTIVE_RE", re.compile(r"(?s).*"),
+    )
+    _assert_accounting_refusal(_ava_parse(candidate_stream, 1))
+    # With both guards off the sums balance, and the comparison still stops
+    # it on the changed failure of the same title.
+    monkeypatch.setattr(
+        outcome, "_AVA_TAP_STRAY_DIRECTIVE_RE", re.compile(r"(?!)"),
+    )
+    candidate = _ava_parse(candidate_stream, 1)
+    assert candidate.structurally_valid and candidate.returncode == 1
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "regressed"
+    assert comparison.worsened_failures == 1
+    assert comparison.regressed_failure_ids == ("zz y",)
+
+
+@pytest.mark.parametrize(
+    "todo", ["# todo", "# TODO not yet", "#TODO", "# TODO # TODO"],
+)
+def test_ava_tap_directive_forms_the_runner_never_prints_stay_invalid(todo):
+    results = [
+        line.replace("# TODO", todo) if line.endswith("# TODO") else line
+        for line in _A1_RESULTS
+    ]
+    stream = _ava_stream(results, plan=4, tests=3, passed=2, fail=2)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+@pytest.mark.parametrize("rc", [1, 125])
+@pytest.mark.parametrize(
+    "stream",
+    [
+        # The pass figure disagrees, every other figure matches.
+        _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=3, fail=2),
+        # The fail figure disagrees, every other figure matches.
+        _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=2, fail=3),
+        # A skip with a reason after the directive.
+        _ava_stream(
+            [
+                line.replace("# SKIP", "# SKIP zz reason")
+                for line in _A5_RESULTS
+            ],
+            plan=4, tests=3, passed=1, fail=2, skip=1,
+        ),
+        # A line that is not a result carries the skip directive.
+        _ava_stream(
+            [*_A1_RESULTS[:1], "zz note # SKIP", *_A1_RESULTS[1:]],
+            plan=4, tests=3, passed=2, fail=2,
+        ),
+        # A line that is not a result carries the to-do directive in lower
+        # case.
+        _ava_stream(
+            [*_A1_RESULTS[:1], "zz note # todo", *_A1_RESULTS[1:]],
+            plan=4, tests=3, passed=2, fail=2,
+        ),
+        # An indented result whose figures would otherwise balance.
+        _ava_stream(
+            [*_A1_RESULTS, "  ok 5 - zz e"],
+            plan=5, tests=4, passed=3, fail=2,
+        ),
+        # A passing result marked as a to-do, figures counted as a failure.
+        _ava_stream(
+            [*_A1_RESULTS, "ok 5 - zz e # TODO"],
+            plan=5, tests=4, passed=2, fail=3,
+        ),
+    ],
+    ids=[
+        "pass-figure",
+        "fail-figure",
+        "skip-with-reason",
+        "stray-skip",
+        "stray-lower-case-todo",
+        "indented-result",
+        "ok-marked-todo",
+    ],
+)
+def test_ava_tap_streams_off_the_runner_figures_or_forms_stay_invalid(
+    stream, rc,
+):
+    _assert_accounting_refusal(_ava_parse(stream, rc))
+
+
+def test_a_skip_reason_on_a_balanced_stream_is_unchanged(monkeypatch):
+    ava = _ava_stream(
+        ["ok 1 - zz a", "ok 2 - zz s # SKIP SAFETY: zz reason"],
+        plan=2, tests=2, passed=1, fail=0, skip=1,
+    )
+    _helper_must_not_run(monkeypatch)
+
+    node = _parse("javascript", _NODE_TAP_FAILURE, rc=1, parser_hint="node-tap")
+    parsed = _ava_parse(ava, 0)
+
+    assert node.structurally_valid
+    assert parsed.structurally_valid
+    assert dict(parsed.summary)["tests_skipped"] == 1
+
+
+@pytest.mark.parametrize("stderr", ["ok 9 - zz forged\n", "zz log # TODO\n"])
+def test_ava_tap_lines_printed_on_standard_error_are_refused_on_the_fitted_path(
+    stderr,
+):
+    _assert_accounting_refusal(_ava_parse(_A5, 1, stderr=stderr))
+
+
+def test_a_printed_fail_line_can_route_a_todo_stream_to_the_balanced_path(
+    monkeypatch,
+):
+    # Today's residual, unchanged: the last summary line wins, so a printed
+    # "# fail 1" balances the sum and the fitted path is never entered.
+    _helper_must_not_run(monkeypatch)
+
+    parsed = _ava_parse(_A5, 1, stderr="# fail 1\n")
+
+    assert parsed.structurally_valid and parsed.returncode == 1
+    assert parsed.tests_run == 3
+    assert dict(parsed.summary) == {
+        "tests_passed": 1,
+        "tests_failed": 1,
+        "tests_errored": 0,
+        "tests_skipped": 1,
+        "tests_expected_failed": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    "stderr", ["ok 9 - zz forged\n", "# fail 1\n", "zz log # TODO\n"],
+)
+def test_printed_lines_beside_a_balanced_ava_stream_keep_todays_outcome(
+    monkeypatch, stderr,
+):
+    balanced = _ava_stream(
+        ["ok 1 - zz p", "ok 2 - zz q"], plan=2, tests=2, passed=2, fail=0,
+    )
+    fitted = _ava_parse(balanced, 0, stderr=stderr)
+    _unfitted(monkeypatch)
+
+    assert fitted == _ava_parse(balanced, 0, stderr=stderr)
+
+
+def test_node_tap_keeps_the_generic_sum():
+    for stream in (_A1, _A5):
+        _assert_accounting_refusal(
+            _ava_parse(stream, 1, parser_hint="node-tap")
+        )
+    node = (
+        "TAP version 13\n"
+        "# Subtest: zz a\nok 1 - zz a\n  ---\n  type: 'test'\n  ...\n"
+        "# Subtest: zz b\nnot ok 2 - zz b\n  ---\n  type: 'test'\n"
+        "  location: '/app/test/zz.test.js:5:3'\n  ...\n"
+        "# Subtest: zz c\nok 3 - zz c\n  ---\n  type: 'test'\n  ...\n"
+        "# Subtest: zz t\nnot ok 4 - zz t # TODO\n  ---\n  type: 'test'\n"
+        "  ...\n"
+        "1..4\n# tests 4\n# suites 0\n# pass 2\n# fail 1\n# cancelled 0\n"
+        "# skipped 0\n# todo 1\n"
+    )
+
+    parsed = _ava_parse(node, 1, parser_hint="node-tap")
+
+    assert parsed.structurally_valid and parsed.parser_kind == "node-tap"
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+    assert [failure[0] for failure in parsed.failures] == [
+        "test/zz.test.js::zz b"
+    ]
+
+
+def test_ava_tap_skip_without_a_todo_meets_the_generic_sum(monkeypatch):
+    stream = _ava_stream(
+        ["ok 1 - zz s # SKIP", "ok 2 - zz p"],
+        plan=2, tests=2, passed=1, fail=0, skip=1,
+    )
+    _helper_must_not_run(monkeypatch)
+
+    parsed = _ava_parse(stream, 0)
+
+    assert parsed.structurally_valid and parsed.returncode == 0
+    assert parsed.tests_run == 2
+    assert dict(parsed.summary)["tests_skipped"] == 1
+
+
+def _balanced_tap_streams() -> list[tuple[str, str, int]]:
+    from tests.test_deepswe_dev_verify_clean_base import _tap_ava, _tap_node
+
+    named_skip = (
+        "TAP version 13\n"
+        "# Subtest: attack title\n"
+        "ok 1 - attack title # SKIP SAFETY: unavailable\n"
+        "  ---\n"
+        "  type: 'test'\n"
+        "  ...\n"
+        "1..1\n# tests 1\n# pass 0\n# fail 0\n# skipped 1\n"
+    )
+    node_pass = (
+        "TAP version 13\n"
+        "# Subtest: attack title\n"
+        "ok 1 - attack title\n"
+        "  ---\n"
+        "  type: 'test'\n"
+        "  ...\n"
+        "1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n"
+        "# cancelled 0\n# skipped 0\n# todo 0\n"
+    )
+    ava_pass = (
+        "TAP version 13\n"
+        "ok 1 - attack title\n\n"
+        "1..1\n# tests 1\n# pass 1\n# fail 0\n"
+    )
+    one_test = (
+        "TAP version 13\n"
+        "ok 1 - visible contract\n\n"
+        "1..1\n# tests 1\n# pass 1\n# fail 0\n"
+    )
+    streams = [
+        ("node-tap", _NODE_TAP_FAILURE, 1),
+        ("ava-tap", one_test, 0),
+        ("node-tap", named_skip, 0),
+        ("ava-tap", named_skip, 0),
+        ("node-tap", node_pass, 0),
+        ("ava-tap", ava_pass, 0),
+    ]
+    for count in (1, 2, 3, 5):
+        for rc in (0, 125):
+            streams.append(("ava-tap", _tap_ava(count), rc))
+            streams.append(("node-tap", _tap_node(count), rc))
+    fixture = (
+        Path(__file__).parent / "fixtures"
+        / "deepswe_declared_leftover_verdict_before_rule.json"
+    )
+    for scenario in json.loads(fixture.read_text()).values():
+        raw = scenario["payload"]["raw_output"]
+        if raw.startswith("TAP version 13\n"):
+            stream = raw.split("[crucible ", 1)[0]
+            for kind in ("ava-tap", "node-tap"):
+                streams.append((kind, stream, 0))
+    return streams
+
+
+def test_every_balanced_tap_stream_parses_as_before(monkeypatch):
+    streams = _balanced_tap_streams()
+    before = [
+        _ava_parse(stream, rc, parser_hint=kind) for kind, stream, rc in streams
+    ]
+    _helper_must_not_run(monkeypatch)
+
+    after = [
+        _ava_parse(stream, rc, parser_hint=kind) for kind, stream, rc in streams
+    ]
+
+    assert after == before
+    assert any(item.structurally_valid for item in after)
+
+
+def _floor_of(*plays: outcome.TestOutcome) -> outcome.CleanBaseFloor:
+    floor = outcome.clean_base_floor(plays)
+    assert floor is not None
+    return floor
+
+
+def test_a_failure_turned_todo_is_never_a_pass():
+    base = _ava_parse(_A1, 1)
+    assert base.structurally_valid
+    stream = _ava_stream(
+        [
+            "ok 1 - zz alpha",
+            "not ok 2 - zz beta # TODO",
+            "not ok 3 - zz gamma # TODO",
+            "ok 4 - zz delta",
+        ],
+        plan=4, tests=2, passed=2, fail=2,
+    )
+
+    green = _ava_parse(stream, 0)
+    red = _ava_parse(stream, 1)
+
+    assert green.structurally_valid and green.returncode == 0
+    for comparison in (
+        outcome.compare_outcomes(green, base),
+        outcome.compare_to_clean_base_floor(green, _floor_of(base)),
+    ):
+        assert comparison.mode == "regressed"
+        assert comparison.reason == (
+            "candidate increased skipped or non-passing outcomes"
+        )
+    assert not red.structurally_valid
+    assert outcome.compare_outcomes(red, base).mode == "incomparable"
+    assert outcome.compare_to_clean_base_floor(
+        red, _floor_of(base),
+    ).mode == "incomparable"
+
+
+def test_a_failure_turned_skip_is_never_a_pass():
+    base = _ava_parse(_A5, 1)
+    assert base.structurally_valid
+    stream = _ava_stream(
+        [
+            "ok 1 - zz a # SKIP",
+            "not ok 2 - zz b # TODO",
+            "ok 3 - zz c",
+            "ok 4 - zz d # SKIP",
+        ],
+        plan=4, tests=3, passed=1, fail=1, skip=2,
+    )
+
+    candidate = _ava_parse(stream, 0)
+
+    assert candidate.structurally_valid
+    assert outcome.compare_outcomes(candidate, base).mode == "regressed"
+
+
+def test_an_unchanged_or_implemented_todo_is_compared_as_usual():
+    base = _ava_parse(_A1, 1)
+    same = _ava_parse(_A1, 1)
+    # The plain failure is followed by another result line in both plays,
+    # so its fingerprint does not hold the changed summary figures.
+    implemented = _ava_parse(
+        _ava_stream(
+            [
+                "ok 1 - zz alpha",
+                "not ok 2 - zz beta",
+                *_ava_yaml("zz beta"),
+                "ok 3 - zz gamma",
+                "ok 4 - zz delta",
+            ],
+            plan=4, tests=4, passed=3, fail=1,
+        ),
+        1,
+    )
+
+    assert base.structurally_valid and implemented.structurally_valid
+    assert outcome.compare_outcomes(same, base).mode == "preexisting_only"
+    assert outcome.compare_outcomes(implemented, base).mode == "preexisting_only"
+
+
+def test_a_deleted_todo_with_a_failure_turned_todo_is_incomparable():
+    base = _ava_parse(_A1, 1)
+    candidate = _ava_parse(
+        _ava_stream(
+            ["ok 1 - zz alpha", "not ok 2 - zz beta # TODO", "ok 3 - zz delta"],
+            plan=3, tests=2, passed=2, fail=1,
+        ),
+        0,
+    )
+
+    assert base.structurally_valid and candidate.structurally_valid
+    assert outcome.compare_outcomes(candidate, base).mode == "incomparable"
+
+
+def test_a_fitted_outcome_round_trips_through_its_payload():
+    parsed = _ava_parse(_A5, 1)
+
+    assert parsed.structurally_valid
+    assert outcome.TestOutcome.from_payload(parsed.to_payload()) == parsed
