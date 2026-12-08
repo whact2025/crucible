@@ -1022,6 +1022,145 @@ def test_multi_package_no_progress_post_fix_gate_is_strict(
         ] == ["alpha-pkg"]
 
 
+def test_multi_package_still_failing_turn_keeps_every_file_denied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    corpus, diff = _setup_corpus(tmp_path)
+    targets = _targets(tmp_path)
+    _patch_rust_preflight(monkeypatch, targets)
+    _in_container(monkeypatch)
+    contexts = _record_tool_contexts(monkeypatch)
+    scripted = _RustAuthorBackend(
+        [
+            _breaker_with_attacks("race_a", "race_b"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_dismisses("race_a", "race_b", ledger_excerpt=True),
+        ],
+        author_writes=[{
+            "crates/alpha/tests/breach_round.rs": _ALPHA_FILE,
+            "crates/gamma/tests/breach_round.rs": _GAMMA_FILE,
+        }],
+        contexts=contexts,
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+    gates = _patch_gates(monkeypatch, [
+        _dev_verify(
+            _exact("test_race_a", "failed", "alpha"),
+            _exact("test_race_b", "failed", "gamma"),
+            returncode=1,
+            classification="dev_verify_failed",
+        ),
+        # A partial fix: one attack passes, the other still fails.
+        _dev_verify(
+            _exact("test_race_a", "passed", "alpha"),
+            _exact("test_race_b", "failed", "gamma"),
+            returncode=1,
+            classification="dev_verify_failed",
+        ),
+        _dev_verify(
+            _exact("test_race_a", "passed", "alpha"),
+            _exact("test_race_b", "passed", "gamma"),
+        ),
+        _dev_verify(),
+    ])
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(corpus, diff) == 0
+
+    rels = tuple(target.test_file_rel for target in targets)
+    defender_scopes = [
+        scope for scope in scripted.role_scopes if scope[0] == "defender"
+    ]
+    # Both Defender turns of the round are denied every generated file.
+    assert len(defender_scopes) == 2
+    for _role, write_scope, denied in defender_scopes:
+        assert denied == rels
+        assert not set(write_scope) & set(rels)
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert [
+        event.get("attack_ids") for event in events
+        if event.get("status") == "defender_still_failing_repair"
+    ] == [["race_b"]]
+    assert gates[2]["slice_id"].endswith("_post_fix_still_failing_1")
+    # The replay plays the same targets as the post-fix play, strictly.
+    assert gates[2]["extra"]["breach_rust_targets"] == (
+        gates[1]["extra"]["breach_rust_targets"]
+    )
+    assert "breach_rust_isolate_discovery" not in gates[2]["extra"]
+
+
+def test_single_package_still_failing_turn_keeps_its_file_denied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    corpus, diff = _setup_corpus(tmp_path)
+    targets = _targets(tmp_path, ("alpha",))
+    _patch_rust_preflight(monkeypatch, targets)
+    _in_container(monkeypatch)
+    contexts = _record_tool_contexts(monkeypatch)
+    scripted = _RustAuthorBackend(
+        [
+            _breaker_with_attacks("race_a", "race_b"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_dismisses("race_a", "race_b", ledger_excerpt=True),
+        ],
+        author_writes=[{
+            "crates/alpha/tests/breach_round.rs": _ALPHA_FILE + _GAMMA_FILE,
+        }],
+        contexts=contexts,
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+
+    def record(test_id: str, status: str) -> dict:
+        return {
+            "language": "rust",
+            "id": test_id,
+            "status": status,
+            "line": f"test {test_id} ... {status}",
+        }
+
+    gates = _patch_gates(monkeypatch, [
+        _dev_verify(
+            record("test_race_a", "failed"),
+            record("test_race_b", "failed"),
+            returncode=1,
+            classification="dev_verify_failed",
+        ),
+        _dev_verify(
+            record("test_race_a", "passed"),
+            record("test_race_b", "failed"),
+            returncode=1,
+            classification="dev_verify_failed",
+        ),
+        _dev_verify(
+            record("test_race_a", "passed"),
+            record("test_race_b", "passed"),
+        ),
+        _dev_verify(),
+    ])
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(corpus, diff) == 0
+
+    rel = "crates/alpha/tests/breach_round.rs"
+    defender_scopes = [
+        scope for scope in scripted.role_scopes if scope[0] == "defender"
+    ]
+    assert len(defender_scopes) == 2
+    for _role, write_scope, denied in defender_scopes:
+        assert denied == (rel,)
+        assert rel not in write_scope
+    assert gates[2]["slice_id"].endswith("_post_fix_still_failing_1")
+    assert gates[2]["extra"]["breach_test_file"] == rel
+
+
 def test_multi_package_duplicate_name_gets_one_repair_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

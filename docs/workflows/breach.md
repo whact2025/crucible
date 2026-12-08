@@ -20,10 +20,26 @@ production scope, then deterministic code reruns named observations. The Judge
 adjudicates evidence and target closure. Success additionally requires final
 shipping build/verification. Missing observations, schema failures, persistent
 blocking attacks, or non-pass adjudication cannot count as success.
-The Defender's pre-fix results, and its no-progress repair feedback, list the
-failing test ids the gate runner parsed (bounded as for Tier's build-feedback
-retries) under `failing_tests`, ahead of the runner records. The Judge's
-evidence does not change.
+The Defender's pre-fix results, and its no-progress and still-failing repair
+feedback, list the failing test ids the gate runner parsed (bounded as for
+Tier's build-feedback retries) under `failing_tests`, ahead of the runner
+records. The Judge's evidence does not change.
+
+In container mode a round has one Defender recovery turn, shared by its kinds
+and never given twice: an empty edit, then after the post-fix play a build
+break, no progress (every attack's status and failure signature unchanged),
+or, last, an admitted attack whose exact pre-fix and post-fix rows are both
+`failed` (a partial fix). That last turn's feedback lists only those attacks
+(event `defender_still_failing_repair` and round key
+`defender_still_failing_attack_ids`, both present only when it ran). Every
+admitted attack is played again after any recovery turn, under the same test
+deny scope, frozen-bytes check and gate; the ledger, observation gate and
+Judge then run once on that play. The still-failing turn can end the phase
+through the same exits as the existing recovery turn: an accounting or budget
+stop, a blocked or terminal Defender, a transport failure, a replay that
+cannot be observed, a gate error, or changed frozen test bytes. So a round
+that would otherwise go on to the Judge and a later round can now end the
+phase there, fail-closed. Nothing is carried into the next round.
 
 A Defender that ends with the terminal `BLOCKED` report, made no change (its
 own call observed an empty diff: no file it wrote, no scope escape, no
@@ -217,11 +233,11 @@ as for any failed row, its directive names the attack, file and names, and the
 same sha256 is checked before every post-fix play of the round. The post-fix
 play runs every admitted attack on those bytes under the unchanged gate and
 Judge rubric: a test that still does not compile is a build-break recovery
-then `incomplete`; one that compiles and fails is a no-progress recovery and a
-forced `revise`. A blocked Defender with nothing changed reaches the reason
-call and the deferral above through the same failed row. A sibling that needs
-the repair turn drops the proof; the next play probes again, before any
-Defender call.
+then `incomplete`; one that compiles and fails is a no-progress or
+still-failing recovery and a forced `revise`. A blocked Defender with nothing
+changed reaches the reason call and the deferral above through the same failed
+row. A sibling that needs the repair turn drops the proof; the next play
+probes again, before any Defender call.
 
 In the same lane a `SAFETY:` skip whose node mentions, only in its comments or
 literals, a compound identifier that no code token of the file uses, that the
@@ -258,7 +274,8 @@ generated test can cause it. One post-fix case is attributed to the Defender:
 when the pre-fix gate parsed a complete run and the post-fix gate's own
 command did not, a `channel` failure sends the Defender its single recovery
 turn with the gate's compiler output, if that turn (shared with the
-empty-edit and no-progress repairs) is still unspent and budget remains.
+empty-edit, no-progress and still-failing repairs) is still unspent and
+budget remains.
 Otherwise the round ends `incomplete` as before. After the turn, the round
 ends as an observation failure only if its gate still cannot be observed.
 A gate that changed source or Git state keeps its
