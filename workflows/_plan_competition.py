@@ -61,7 +61,11 @@ from crucible.backends.openai_compat import (
     planner_draft_finalization,
 )
 from crucible.rules import available as available_rules
-from crucible.backends.server_error_bound import server_error_bound_call_covered
+from crucible.backends.cost_bounds import SERVER_ERROR_BOUND_POLICY
+from crucible.backends.server_error_bound import (
+    server_error_bound_call_covered,
+    server_error_segments,
+)
 from crucible.common.cost import CostAccumulator
 from crucible.common.read_only_sources import SourceReferenceError, _read_file
 from crucible.tools._builder import ToolSetBuilder
@@ -3022,6 +3026,27 @@ def run_plan_competition(
     report.update(status=status, reason=reason)
     report["cost_usd"] = fields["cost_usd"]
     report["accounting_complete"] = complete(fields["execution_completeness"])
+    if winner is not None and server_error_publication:
+        # Name the one admitted cause of the incomplete accounting, counted
+        # over the admitted calls only; the benchmark binder recounts it from
+        # the stored call records.
+        admitted = [
+            call[0] for call, flag in zip(calls, calls_server_error, strict=True) if flag
+        ]
+        excess = math.fsum(
+            server_error_excess_usd(getattr(usage, "cost_bounds", None))
+            for usage in admitted
+        )
+        report["server_error_publication"] = {
+            "policy": SERVER_ERROR_BOUND_POLICY,
+            "admitted_calls": len(admitted),
+            "lost_attempts": sum(
+                len(server_error_segments(getattr(usage, "cost_bounds", None)))
+                for usage in admitted
+            ),
+            "excess_usd": excess,
+            "cost_upper_usd": fields["cost_usd"] + excess,
+        }
     save_progress(fields["cost_usd"])
     report_ref = corpus.put_artifact(
         json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8"),

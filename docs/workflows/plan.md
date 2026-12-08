@@ -579,7 +579,11 @@ success. Normal Corpus runs retain manifest, saga, summary, result, and outcome
 files; events, traces, and domain artifacts are conditional. A competition also
 retains `plan_competition.json`, content-addressed physical call receipts and
 prompts, every candidate and review, the comparison packet/decision, synthesis
-gates, source identity, policy, and implementation digests. A draft's `raw_ref`
+gates, source identity, policy, and implementation digests. A winner published
+while an admitted recovered server error leaves `accounting_complete` false also
+gets a `server_error_publication` block in `plan_competition.json` (`policy`,
+`admitted_calls`, `lost_attempts`, `excess_usd`, `cost_upper_usd`, counted over
+the admitted calls); no other report carries it. A draft's `raw_ref`
 (an unwrapped natural end: its body, see below) and the comparison response
 keep the model's text as written; candidate
 artifacts, digests, reviews, the comparison packet, and the published DAG hold
