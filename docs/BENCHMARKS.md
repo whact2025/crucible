@@ -160,6 +160,36 @@ tokens per second; 9 minutes for output limits up to 32,768 tokens, 13 for
 the wall, with the same result and no retry, and `result.stop_exception.limit`
 reads `request_bound` instead of `call_wall`.
 
+A route may set `extra.stream_single_shot: true` on a role to stream that
+role's tool-less single-shot requests. Such a request is not handed the bound
+above but two bounds of its own, each twice a measured figure, at least a
+minute and rounded up to a full minute: a first-byte bound from the longest
+time to response headers, and an idle bound, which limits every later wait
+for a server byte (keep-alive comment lines count), from the longest such
+wait; a figure whose double exceeds 240 seconds is refused, and so is every
+figure unless bytes were measured to arrive during hidden output, counted
+from the send with the wait for the headers included. The figures in the code
+were measured on one date with seven streamed requests with made-up prompts
+on one deployment, inputs up to about 47,700 tokens: headers after at most
+5.18 seconds, a silent wait of at most 5.09 seconds, bytes throughout hidden
+output, so each bound is a minute. They do not cover a model that sends
+nothing, not even its response headers, until its hidden output is over: a
+route to such a model must not take the option, and a route gets it only for
+a deployment measured this way. The wall closes the stream when it runs out.
+The reply counts as served only when the stream ends with exactly one finish
+chunk followed by exactly one usage chunk: a chunk that carries the usage
+object and either no choices or one choice that adds nothing (no content, tool
+call, refusal or other non-empty field but a role, and no finish reason or
+the finish chunk's own); nothing of that choice enters the reply. It is then
+booked from that usage chunk by the same code as a reply that is not
+streamed, which reads only its two token counters. Any other ending after the response headers ends the call exactly
+as at the wall: usage unknown, no retry, no partial text kept, and
+`result.stop_exception.limit` reads `first_byte_bound`, `idle_bound` or
+`stream_incomplete`. An error before the headers (an HTTP status, a refused
+connection) is handled as for a request that is not streamed, retries
+included. The record's `result.stream` keeps the stream's verdict, bounds,
+times and chunk counts, never its text.
+
 Both suites default to three independent complete plans per task. Drafts run
 concurrently, then each proposal receives deterministic checks and adversarial
 review. Comparison selects a plan or proposes a synthesis that must pass fresh

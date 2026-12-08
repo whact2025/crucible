@@ -124,7 +124,8 @@ _CONTROL_POLL_SECONDS = 0.05
 # to each write and to the wait for a connection separately. Only a
 # tool-less single-shot request gets a shorter bound of its own (below);
 # nothing shorter bounds a request of a tool loop, and a reply that keeps
-# arriving is not cut at the wall.
+# arriving is not cut at the wall. A streamed single-shot request (a route
+# option) is the exception: its stream is closed when the wall runs out.
 _DEFAULT_TIMEOUT_SECONDS = 2700.0
 
 # The time bound of one tool-less single-shot request (one completion sent
@@ -136,6 +137,30 @@ _DEFAULT_TIMEOUT_SECONDS = 2700.0
 # tokens per second. See ``_single_shot_request_bound``.
 _SINGLE_SHOT_LONGEST_SERVED_SECONDS = 243.1
 _SINGLE_SHOT_SLOWEST_LARGE_TOKENS_PER_SECOND = 86.3
+
+# The figures that size the bounds of a streamed single-shot request (a route
+# option, ``stream_single_shot``; see ``_stream_single_shot_bounds``), over
+# every request of every measured model, the measured models being only those
+# whose routes get the option: the longest time from sending a request to its
+# response headers; the longest wait for a server byte after the headers (the
+# larger of the longest gap between received bytes and the wait from the
+# headers to the first body byte; any byte counts, keep-alive comment lines
+# too); and whether bytes arrived during hidden output, counted from the send
+# with the wait for the headers included.
+# Measured on one date with seven streamed requests with made-up prompts on
+# one deployment, inputs up to about 47,700 tokens: headers after at most
+# 5.18 s (an upper bound, read on the faster of two clocks), a silent wait of
+# at most 5.09 s, bytes throughout hidden output. These bounds do NOT cover a
+# model that sends nothing, not even its response headers, until its hidden
+# output is over: a route to such a model must not take the option. A route
+# gets the option only for a deployment measured this way.
+_STREAM_LONGEST_HEADERS_SECONDS = 5.18
+_STREAM_LONGEST_SILENT_WAIT_SECONDS = 5.09
+_STREAM_BYTES_DURING_HIDDEN_OUTPUT = True
+# A measured figure whose double exceeds this is refused: the rule does not
+# size a bound that would let a stream stay silent as long as a reply that is
+# not streamed is known to take before it is delivered.
+_STREAM_BOUND_REFUSAL_SECONDS = 240
 
 _DEFAULT_POLICY = BackendPolicy(
     retry_budget=3,
@@ -534,6 +559,147 @@ def _single_shot_request_bound(max_tokens: int) -> float:
     return float(math.ceil(seconds / 60) * 60)
 
 
+def _stream_single_shot_bounds() -> tuple[float, float]:
+    """Return the (first-byte, idle) bounds, in seconds, of a streamed request.
+
+    Each is twice its measured figure, at least a minute, rounded up to a full
+    minute (exact fractions, as ``_single_shot_request_bound``). The first-byte
+    bound limits the wait from sending the request to its response headers;
+    the idle bound limits every later wait for a server byte, the wait for the
+    first body byte included. A figure that is not positive, or whose double
+    exceeds ``_STREAM_BOUND_REFUSAL_SECONDS``, is refused with ``ValueError``:
+    no bound is sized from it and no route can stream. So is every figure
+    unless bytes were measured to arrive during hidden output, counted from
+    the send (``_STREAM_BYTES_DURING_HIDDEN_OUTPUT``): a model silent until its
+    hidden output is over would sit out either bound.
+    """
+
+    if _STREAM_BYTES_DURING_HIDDEN_OUTPUT is not True:
+        raise ValueError(
+            "streamed single-shot bounds refuse figures of a model that sends "
+            "nothing from the send through its hidden output"
+        )
+    bounds: list[float] = []
+    for figure in (
+        _STREAM_LONGEST_HEADERS_SECONDS,
+        _STREAM_LONGEST_SILENT_WAIT_SECONDS,
+    ):
+        seconds = Fraction(str(figure))
+        if seconds <= 0 or 2 * seconds > _STREAM_BOUND_REFUSAL_SECONDS:
+            raise ValueError(
+                "streamed single-shot bounds refuse a measured figure of "
+                f"{figure} seconds"
+            )
+        bounds.append(
+            float(math.ceil(max(2 * seconds, Fraction(60)) / 60) * 60)
+        )
+    return bounds[0], bounds[1]
+
+
+class StreamedReplyNotServed(Exception):
+    """A streamed single-shot reply that did not end as served.
+
+    Raised once the request's response headers have arrived (or when the
+    first-byte bound ran out before them) and the stream did not end with
+    exactly one finish chunk followed by exactly one usage chunk. The call
+    then ends exactly as at its wall deadline. ``limit`` is
+    ``first_byte_bound``, ``idle_bound`` or ``stream_incomplete``; ``reason``
+    names the rule that failed. It never carries reply text; ``response`` is
+    the client's response once headers arrived (its body is never read here).
+    """
+
+    def __init__(self, limit: str, reason: str, response: Any = None) -> None:
+        super().__init__(f"streamed single-shot reply not served: {reason}")
+        self.limit = limit
+        self.reason = reason
+        self.response = response
+
+
+@dataclass(frozen=True)
+class _StreamedMessage:
+    content: str
+
+
+@dataclass(frozen=True)
+class _StreamedChoice:
+    message: _StreamedMessage
+    finish_reason: str
+    index: int = 0
+
+
+@dataclass(frozen=True)
+class _StreamedCompletion:
+    """A served streamed reply, with exactly what a response is read for."""
+
+    id: str | None
+    model: str | None
+    choices: tuple[_StreamedChoice, ...]
+    # The usage object of the usage chunk, as the SDK built it.
+    usage: Any
+
+
+def _close_response_quietly(response: Any) -> None:
+    """Close a streamed response; a failing close is ignored."""
+
+    try:
+        response.close()
+    except Exception:  # noqa: BLE001 - the reading side reports the end
+        pass
+
+
+def _stream_failure(exc: Exception) -> tuple[str, str]:
+    """The (limit, reason) of an exception raised while a stream is read."""
+
+    import httpx
+    from openai import APIConnectionError, APIError, APITimeoutError
+
+    if _is_client_timeout(exc):
+        return "idle_bound", "idle_bound"
+    if isinstance(exc, APIError) and not isinstance(
+        exc, (APIConnectionError, APITimeoutError)
+    ):
+        return "stream_incomplete", "stream_error_event"
+    if isinstance(exc, (httpx.HTTPError, APIConnectionError, OSError)):
+        return "stream_incomplete", "transport_error"
+    return "stream_incomplete", "invalid_chunk"
+
+
+def _choice_adds_nothing(choice: Any, finish: str) -> bool:
+    """Whether a choice after the finish chunk adds nothing to the reply.
+
+    It adds nothing when its delta is absent or has no non-empty field but
+    a role (no content string of length above zero, no tool call, no
+    refusal, nothing else), and its finish reason is absent or ``finish``.
+    A delta whose fields cannot be read adds something.
+    """
+
+    chunk_finish = getattr(choice, "finish_reason", None)
+    if chunk_finish is not None and chunk_finish != finish:
+        return False
+    delta = getattr(choice, "delta", None)
+    if delta is None:
+        return True
+    if isinstance(delta, Mapping):
+        fields: Any = dict(delta)
+    else:
+        dump = getattr(delta, "model_dump", None)
+        if not callable(dump):
+            return False
+        try:
+            fields = dump(warnings=False)
+        except Exception:  # noqa: BLE001 - unreadable: it adds something
+            return False
+    if not isinstance(fields, dict):
+        return False
+    for key, value in fields.items():
+        if key == "role" or value is None:
+            continue
+        if isinstance(value, (str, list, tuple, dict)) and not value:
+            continue
+        return False
+    return True
+
+
 def _is_client_timeout(exc: BaseException) -> bool:
     """Whether the exception is, or is caused by, a client request timeout."""
 
@@ -567,7 +733,9 @@ def _stop_exception_evidence(
     otherwise: a read timeout does not tell whether headers had arrived.
     ``limit`` names the time limit that ended the call: ``call_wall`` (the
     cumulative wall), ``request_bound`` (the bound of one single-shot
-    request) or ``None`` when a stop, not a time limit, ended it.
+    request), for a streamed single-shot request ``first_byte_bound``,
+    ``idle_bound`` or ``stream_incomplete`` (a stream that did not end as
+    served), or ``None`` when a stop, not a time limit, ended it.
     """
 
     cause = exc.__cause__
@@ -715,6 +883,10 @@ class _InvocationControl:
         # When the single-shot request in flight was handed its own bound
         # instead of the remaining wall: the time that bound runs out.
         self.request_bound_deadline: float | None = None
+        # What the streamed single-shot request of the attempt in flight
+        # showed (counts and times, never text); written to the SDK debug
+        # record and read by nothing. ``None`` when nothing was streamed.
+        self.stream_record: dict[str, Any] | None = None
 
     def new_request_key(self) -> str:
         """Name one logical request; its retries share the name."""
@@ -1115,10 +1287,20 @@ class OpenAIBackend:
         provider_schema_omit_keywords: list[str] | tuple[str, ...] | None = None,
         capability: str = "text",
         timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
+        stream_single_shot: bool = False,
     ) -> None:
         from .capabilities import normalize_capability
 
         self.capability = normalize_capability(capability)
+        # Opt-in per route and role: only a tool-less single-shot request is
+        # streamed; a role with a toolset attached ignores the option.
+        if type(stream_single_shot) is not bool:
+            raise ValueError("OpenAIBackend stream_single_shot must be a bool")
+        self._stream_single_shot = stream_single_shot
+        # Sized once; refused figures make a streaming route fail to build.
+        self._stream_bounds: tuple[float, float] | None = (
+            _stream_single_shot_bounds() if stream_single_shot else None
+        )
         if (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
@@ -1269,6 +1451,7 @@ class OpenAIBackend:
             # exception; written to the SDK debug record and read by nothing.
             stop_exception: dict[str, Any] | None = None
             control.request_bound_deadline = None
+            control.stream_record = None
             try:
                 result = self._invoke_once(invocation, policy, control)
             except asyncio.CancelledError as exc:
@@ -1291,6 +1474,11 @@ class OpenAIBackend:
                 if control.request_bound_expired(exc) and stopped is None:
                     stopped = "deadline"
                     limit = "request_bound"
+                # A streamed reply that was not served ends the call exactly
+                # as the wall would: usage unknown, no retry.
+                if stopped is None and isinstance(exc, StreamedReplyNotServed):
+                    stopped = "deadline"
+                    limit = exc.limit
                 if stopped is not None:
                     result = self._control_result(
                         stopped,
@@ -1306,6 +1494,7 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        stream=control.stream_record,
                         stop_exception=_stop_exception_evidence(
                             exc, limit=limit,
                         ),
@@ -1354,6 +1543,7 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        stream=control.stream_record,
                     )
                     delay = rate_limits.next_wait(exc)
                     if delay is None:
@@ -1377,6 +1567,7 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        stream=control.stream_record,
                     )
                     return result
                 self._sdk_sink.dump(
@@ -1385,6 +1576,7 @@ class OpenAIBackend:
                     duration_s=time.monotonic() - start_mono,
                     attempt=attempt,
                     finish_reasons=control.finish_reasons,
+                    stream=control.stream_record,
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
                 logger.info(
@@ -1427,6 +1619,7 @@ class OpenAIBackend:
                 duration_s=time.monotonic() - start_mono,
                 attempt=attempt,
                 finish_reasons=control.finish_reasons,
+                stream=control.stream_record,
                 stop_exception=stop_exception,
             )
             # Single-shot calls can return a structured retriable error (the
@@ -1767,20 +1960,39 @@ class OpenAIBackend:
             "model": self.model,
             "messages": messages,
             "max_tokens": self._max_tokens,
-            # The request's own bound when it is shorter than the wall.
-            "timeout": control.bounded_request_timeout(
-                _single_shot_request_bound(self._max_tokens)
+            # The request's own bound when it is shorter than the wall; a
+            # streamed request has bounds of its own instead.
+            "timeout": (
+                self._streamed_request_timeout(control)
+                if self._stream_single_shot
+                else control.bounded_request_timeout(
+                    _single_shot_request_bound(self._max_tokens)
+                )
             ),
             **self._reasoning_kwargs(),
             **structured_kwargs,
         }
+        if self._stream_single_shot:
+            create_kwargs.update(self._streamed_request_extras(control))
 
         self._record_schema_omissions(control, omitted_keywords)
         control.record("request", name="single_shot")
         control.arm_server_error_bound(
-            self.model, create_kwargs, create_kwargs["max_tokens"],
+            self.model,
+            {
+                # Headers are not part of the body the bound counts.
+                key: value
+                for key, value in create_kwargs.items()
+                if key != "extra_headers"
+            },
+            create_kwargs["max_tokens"],
         )
-        response = client.chat.completions.create(**create_kwargs)
+        if self._stream_single_shot:
+            response: Any = self._streamed_single_shot_response(
+                client, create_kwargs, control,
+            )
+        else:
+            response = client.chat.completions.create(**create_kwargs)
         control.request_bound_deadline = None
         # Only a normal return clears the bound here; a raised error leaves
         # it for the handler in ``invoke()`` to take.
@@ -1922,6 +2134,280 @@ class OpenAIBackend:
             response=response,
             pricing_segments=pricing_segments,
             events=control.events,
+        )
+
+    def _stream_bounds_in_use(self) -> tuple[float, float]:
+        bounds = self._stream_bounds
+        if bounds is None:  # pragma: no cover - set whenever streaming is on
+            raise RuntimeError("streamed single-shot bounds were not sized")
+        return bounds
+
+    def _streamed_request_timeout(self, control: _InvocationControl) -> Any:
+        """The client timeout of a streamed request: the first-byte bound.
+
+        It applies to the connect, the write, the wait for a connection and
+        the read that waits for the response headers, and is never more than
+        what is left of the call's wall.
+        """
+
+        import httpx
+
+        first_byte = self._stream_bounds_in_use()[0]
+        remaining = control.request_timeout()
+        return httpx.Timeout(
+            first_byte if remaining is None else min(first_byte, remaining)
+        )
+
+    def _streamed_request_extras(
+        self, control: _InvocationControl,
+    ) -> dict[str, Any]:
+        """The keys a streamed request adds after today's request keys."""
+
+        from openai import Omit
+
+        remaining = control.request_timeout()
+        return {
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            # The client would otherwise announce the first-byte bound as the
+            # request's read timeout. It announces what is left of the wall,
+            # as a request of a tool loop does, and nothing without a wall.
+            "extra_headers": {
+                "X-Stainless-Read-Timeout": (
+                    Omit() if remaining is None else str(remaining)
+                ),
+            },
+        }
+
+    def _streamed_single_shot_response(
+        self,
+        client: Any,
+        create_kwargs: dict[str, Any],
+        control: _InvocationControl,
+    ) -> _StreamedCompletion:
+        """Send one streamed single-shot request and assemble its reply.
+
+        The terminal rule: the reply is served only when the stream ends
+        without an error after exactly one chunk whose one choice (index 0)
+        carries a finish reason, followed by exactly one chunk that carries
+        usage and either no choices or one choice (index 0) that adds
+        nothing (``_choice_adds_nothing``), and nothing after that usage
+        chunk. Between the finish chunk and the usage chunk only chunks
+        without choices and without usage may come. Every other ending raises
+        ``StreamedReplyNotServed``, which ends the call exactly as its wall
+        deadline does: usage unknown, no retry, no partial text kept.
+
+        The rule applies once response headers have arrived. An error the
+        request raises before that (an HTTP status, a refused connection, a
+        timeout before the first-byte bound ran out) is re-raised unchanged
+        and takes the handling of a request that is not streamed, retries
+        included: no stream began. Reply text lives only in this method
+        until the reply is served; reasoning and other hidden output is
+        never read.
+        """
+
+        idle = self._stream_bounds_in_use()[1]
+        sent = time.monotonic()
+        first_byte = float(create_kwargs["timeout"].read)
+        record: dict[str, Any] = {
+            "served": False,
+            "reason": None,
+            "first_byte_bound_s": first_byte,
+            "idle_bound_s": None,
+            "headers_s": None,
+            "first_chunk_s": None,
+            "first_content_s": None,
+            "last_chunk_s": None,
+            "ended_s": None,
+            "max_chunk_gap_s": None,
+            "chunks": 0,
+            "content_chunks": 0,
+            "hidden_chunks": 0,
+            "finish_chunks": 0,
+            "usage_chunks": 0,
+            "progress_usage_chunks": 0,
+            "content_chars": 0,
+        }
+        control.stream_record = record
+
+        def _ended(reason: str) -> None:
+            record["reason"] = reason
+            record["ended_s"] = time.monotonic() - sent
+
+        try:
+            stream = client.chat.completions.create(**create_kwargs)
+        except Exception as exc:
+            if control.stopped() is not None:
+                _ended("stopped")
+                raise
+            if time.monotonic() >= sent + first_byte and _is_client_timeout(exc):
+                _ended("first_byte_bound")
+                raise StreamedReplyNotServed(
+                    "first_byte_bound", "first_byte_bound",
+                ) from exc
+            _ended("request_error")
+            raise
+        last_event = time.monotonic() - sent
+        record["headers_s"] = last_event
+        response = getattr(stream, "response", None)
+        timer: threading.Timer | None = None
+        parts: list[str] = []
+        first_id: str | None = None
+        first_model: str | None = None
+        finish: str | None = None
+        usage: Any = None
+        usage_seen = False
+
+        def _not_served(limit: str, reason: str) -> StreamedReplyNotServed:
+            _ended(reason)
+            return StreamedReplyNotServed(limit, reason, response)
+
+        try:
+            # After the headers every wait for a body byte is bounded by the
+            # idle bound: httpx hands the request's timeout mapping to the
+            # connection, which reads it again when the body is first read.
+            request = getattr(response, "request", None)
+            timeouts = getattr(request, "extensions", {}).get("timeout")
+            if not isinstance(timeouts, dict) or "read" not in timeouts:
+                raise _not_served("stream_incomplete", "timeout_unset")
+            remaining = control.request_timeout()
+            idle_eff = idle if remaining is None else min(idle, remaining)
+            timeouts["read"] = idle_eff
+            record["idle_bound_s"] = idle_eff
+            if remaining is not None:
+                # The wall ends the stream even when bytes keep arriving that
+                # never become a chunk (comment lines): closing the response
+                # makes its next read fail. A read already waiting ends at the
+                # next byte or at the idle bound, whichever comes first.
+                timer = threading.Timer(
+                    remaining, _close_response_quietly, args=(response,),
+                )
+                timer.daemon = True
+                timer.start()
+            iterator = iter(stream)
+            while True:
+                if control.stopped() is not None:
+                    raise _not_served("stream_incomplete", "stopped")
+                try:
+                    chunk = next(iterator)
+                except StopIteration:
+                    break
+                except Exception as exc:
+                    if control.stopped() is not None:
+                        raise _not_served("stream_incomplete", "stopped") from exc
+                    raise _not_served(*_stream_failure(exc)) from exc
+                now = time.monotonic() - sent
+                record["chunks"] += 1
+                if record["first_chunk_s"] is None:
+                    record["first_chunk_s"] = now
+                gap = now - last_event
+                if record["max_chunk_gap_s"] is None or gap > record["max_chunk_gap_s"]:
+                    record["max_chunk_gap_s"] = gap
+                last_event = now
+                record["last_chunk_s"] = now
+                choices = getattr(chunk, "choices", None)
+                if not isinstance(choices, list):
+                    raise _not_served("stream_incomplete", "invalid_chunk")
+                chunk_model = getattr(chunk, "model", None)
+                if isinstance(chunk_model, str) and chunk_model:
+                    if first_model is None:
+                        first_model = chunk_model
+                    elif chunk_model != first_model:
+                        raise _not_served("stream_incomplete", "model_changed")
+                chunk_id = getattr(chunk, "id", None)
+                if isinstance(chunk_id, str) and chunk_id:
+                    if first_id is None:
+                        first_id = chunk_id
+                    elif chunk_id != first_id:
+                        raise _not_served("stream_incomplete", "id_changed")
+                chunk_usage = getattr(chunk, "usage", None)
+                # After the finish chunk, a chunk with usage whose one choice
+                # (index 0) adds nothing is a usage chunk, as one without
+                # choices is; nothing of that choice is read into the reply.
+                usage_choice = (
+                    finish is not None
+                    and chunk_usage is not None
+                    and len(choices) == 1
+                    and getattr(choices[0], "index", None) == 0
+                    and _choice_adds_nothing(choices[0], finish)
+                )
+                if usage_seen:
+                    raise _not_served(
+                        "stream_incomplete",
+                        "usage_repeated"
+                        if (not choices and chunk_usage is not None)
+                        or usage_choice
+                        else "data_after_usage",
+                    )
+                if not choices:
+                    if chunk_usage is None:
+                        record["hidden_chunks"] += 1
+                        continue
+                    if finish is None:
+                        raise _not_served(
+                            "stream_incomplete", "usage_before_finish",
+                        )
+                    usage = chunk_usage
+                    usage_seen = True
+                    record["usage_chunks"] += 1
+                    continue
+                if len(choices) != 1 or getattr(choices[0], "index", None) != 0:
+                    raise _not_served("stream_incomplete", "invalid_chunk")
+                if usage_choice:
+                    usage = chunk_usage
+                    usage_seen = True
+                    record["usage_chunks"] += 1
+                    continue
+                if finish is not None:
+                    raise _not_served("stream_incomplete", "choice_after_finish")
+                choice = choices[0]
+                if chunk_usage is not None:
+                    # Usage beside a choice is progress, never billing
+                    # authority: counted, not read.
+                    record["progress_usage_chunks"] += 1
+                content = getattr(getattr(choice, "delta", None), "content", None)
+                if content is not None and not isinstance(content, str):
+                    raise _not_served("stream_incomplete", "invalid_chunk")
+                chunk_finish = getattr(choice, "finish_reason", None)
+                if chunk_finish is not None and (
+                    not isinstance(chunk_finish, str) or not chunk_finish
+                ):
+                    raise _not_served("stream_incomplete", "invalid_chunk")
+                if content:
+                    parts.append(content)
+                    record["content_chunks"] += 1
+                    record["content_chars"] += len(content)
+                    if record["first_content_s"] is None:
+                        record["first_content_s"] = now
+                if chunk_finish is not None:
+                    finish = chunk_finish
+                    record["finish_chunks"] += 1
+                elif not content:
+                    record["hidden_chunks"] += 1
+            if finish is None:
+                raise _not_served("stream_incomplete", "no_finish_reason")
+            if not usage_seen:
+                raise _not_served("stream_incomplete", "no_usage_chunk")
+        finally:
+            if timer is not None:
+                timer.cancel()
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001 - the stream has ended either way
+                pass
+        text = "".join(parts)
+        record["served"] = True
+        _ended("served")
+        return _StreamedCompletion(
+            id=first_id,
+            model=first_model,
+            choices=(
+                _StreamedChoice(
+                    message=_StreamedMessage(content=text),
+                    finish_reason=finish,
+                ),
+            ),
+            usage=usage,
         )
 
     def _settle_server_errors(

@@ -63,8 +63,17 @@ exception's class, its cause's class, the request phase (``connect``,
 ``write``, ``read``, ``pool`` or ``unknown``, from the HTTP client's typed
 timeout classes only), whether a response had arrived (``null`` when
 unknown) and which time limit ended the call (``limit``: ``call_wall``,
-``request_bound`` for the bound of one single-shot request, or ``null`` when
-a stop ended it). It is diagnostic only, like the rest of this payload.
+``request_bound`` for the bound of one single-shot request, for a streamed
+single-shot request ``first_byte_bound``, ``idle_bound`` or
+``stream_incomplete``, or ``null`` when a stop ended it). It is diagnostic
+only, like the rest of this payload.
+
+``result.stream`` is present only when the OpenAI-compatible backend streamed
+the single-shot request of the attempt (a route option): whether the stream
+ended as served and why not, the bounds it was handed, times in seconds from
+sending the request and counts of the chunks it received. It holds no reply
+text and no reasoning. It is diagnostic only and read by nothing; a record
+written without a result (a re-raised exception) does not carry it.
 
 Redaction always happens before truncation or hashing. ``text_captures`` gives
 exact redacted character counts and a SHA-256 for every bounded text field.
@@ -740,6 +749,7 @@ class SdkDebugSink:
         attempt: int = 0,
         finish_reasons: Sequence[str | None] | None = None,
         stop_exception: Mapping[str, Any] | None = None,
+        stream: Mapping[str, Any] | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
 
@@ -750,7 +760,9 @@ class SdkDebugSink:
         reply, in order) has them recorded as ``result.finish_reasons``.
         A backend that passes ``stop_exception`` (what it knows of the
         exception caught when a deadline or stop ended the call) has it
-        recorded as ``result.stop_exception``.
+        recorded as ``result.stop_exception``, and one that passes ``stream``
+        (what a streamed request showed, never text) has it recorded as
+        ``result.stream``; both are diagnostic only.
         """
         if self.log_dir is None:
             return None
@@ -771,6 +783,7 @@ class SdkDebugSink:
                             backend=self.backend_name,
                             finish_reasons=finish_reasons,
                             stop_exception=stop_exception,
+                            stream=stream,
                         )
                     )
                 )
@@ -838,6 +851,7 @@ def _build_payload(
     backend: str,
     finish_reasons: Sequence[str | None] | None = None,
     stop_exception: Mapping[str, Any] | None = None,
+    stream: Mapping[str, Any] | None = None,
 ) -> dict:
     inv_payload: dict | None = None
     if invocation is not None:
@@ -886,6 +900,8 @@ def _build_payload(
             result_payload["finish_reasons"] = list(finish_reasons)
         if stop_exception is not None:
             result_payload["stop_exception"] = dict(stop_exception)
+        if stream is not None:
+            result_payload["stream"] = dict(stream)
 
     return {
         "schema_version": _SCHEMA_VERSION,

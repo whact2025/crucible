@@ -181,6 +181,7 @@ _ALLOWED_EXTRA_FIELDS = {
             "expected_served_model",
             "provider_schema_omit_keywords",
             "timeout_seconds",
+            "stream_single_shot",
         }
     ),
     "openai_compat": frozenset(
@@ -190,6 +191,7 @@ _ALLOWED_EXTRA_FIELDS = {
             "expected_served_model",
             "provider_schema_omit_keywords",
             "timeout_seconds",
+            "stream_single_shot",
         }
     ),
 }
@@ -926,6 +928,11 @@ def _validate_routing(routing: BackendRouting) -> None:
             or config.extra["max_tokens"] <= 0
         ):
             raise ValueError(f"{name}.extra.max_tokens must be a positive integer")
+        if (
+            "stream_single_shot" in config.extra
+            and type(config.extra["stream_single_shot"]) is not bool
+        ):
+            raise ValueError(f"{name}.extra.stream_single_shot must be a bool")
         if "expected_served_model" in config.extra and (
             type(config.extra["expected_served_model"]) is not str
             or not config.extra["expected_served_model"]
