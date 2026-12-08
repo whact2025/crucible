@@ -5,15 +5,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 import copy
 from contextlib import contextmanager
 import errno
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import random
 import shutil
 import stat
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -3050,3 +3053,528 @@ def test_shared_parent_metadata_is_deferred_until_all_roots_are_installed(
         ("shared/first.txt", "shared/second.txt"),
     ]
     assert stat.S_IMODE(shared.lstat().st_mode) == 0o500
+
+
+# ------------------------------------------- install chains found by lookup
+
+
+def _old_installed_ancestor_chain(
+    root_chain: tuple[tuple[int, int], ...],
+    installed_directories: dict[str, tuple[int, int]],
+    relative: str,
+) -> tuple[tuple[int, int], ...]:
+    """The install loop's chain as it was built by sorting (test oracle)."""
+
+    expected_parent_chain = list(root_chain)
+    for directory_path, identity in sorted(
+        installed_directories.items(),
+        key=lambda pair: (pair[0].count("/"), pair[0]),
+    ):
+        if relative.startswith(directory_path.rstrip("/") + "/"):
+            expected_parent_chain.append(identity)
+    return tuple(expected_parent_chain)
+
+
+def _random_materialized_subtree(rng: random.Random) -> list[tuple[str, str]]:
+    """A snapshot root and its entries in the install loop's order."""
+
+    names = ("a", "ab", "a.b", "a-b", "b", "a b", "é", "x")
+    root = "/".join(
+        [rng.choice(names) for _ in range(rng.randint(0, 3))] + ["root"]
+    )
+    if rng.random() < 0.05:
+        return [(root, "file")]
+    entries = {root: "directory"}
+    directories = [root]
+    for _ in range(rng.randint(1, 60)):
+        parent = rng.choice(directories)
+        path = f"{parent}/{rng.choice(names)}"
+        if path in entries:
+            continue
+        kind = rng.choice(("directory", "directory", "file", "symlink"))
+        entries[path] = kind
+        if kind == "directory":
+            directories.append(path)
+    return sorted(
+        entries.items(),
+        key=lambda pair: (pair[0].count("/"), pair[0]),
+    )
+
+
+def test_installed_ancestor_chain_equals_the_sorted_scan_on_random_trees() -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    for seed in range(200):
+        rng = random.Random(seed)
+        root_chain = tuple(
+            (rng.randrange(1 << 20), rng.randrange(1 << 30))
+            for _ in range(rng.randint(1, 4))
+        )
+        installed: dict[str, tuple[int, int]] = {}
+        for path, kind in _random_materialized_subtree(rng):
+            assert journals._installed_ancestor_chain(
+                root_chain,
+                installed,
+                path,
+            ) == _old_installed_ancestor_chain(root_chain, installed, path), (
+                seed,
+                path,
+            )
+            if kind == "directory":
+                installed[path] = (rng.randrange(1 << 20), rng.randrange(1 << 30))
+
+
+def _populate_tree(top: Path, *, seed: int, count: int) -> None:
+    rng = random.Random(seed)
+    top.mkdir(parents=True)
+    directories = [top]
+    for index in range(count):
+        parent = rng.choice(directories)
+        path = parent / f"e{index}"
+        roll = rng.random()
+        if roll < 0.25 and len(path.relative_to(top).parts) < 7:
+            path.mkdir()
+            directories.append(path)
+        elif roll < 0.32:
+            path.symlink_to(f"e{rng.randrange(index + 1)}")
+        else:
+            path.write_bytes(f"entry {seed} {index}\n".encode() * rng.randint(1, 4))
+            path.chmod(rng.choice((0o600, 0o640, 0o644, 0o755, 0o400)))
+
+
+def _tree_state(top: Path) -> dict[str, tuple[object, ...]]:
+    state: dict[str, tuple[object, ...]] = {}
+    for current, dirs, files in os.walk(top):
+        for name in (*dirs, *files):
+            path = Path(current) / name
+            metadata = path.lstat()
+            relative = path.relative_to(top).as_posix()
+            if stat.S_ISLNK(metadata.st_mode):
+                state[relative] = ("symlink", os.readlink(path))
+            elif stat.S_ISDIR(metadata.st_mode):
+                state[relative] = ("directory", stat.S_IMODE(metadata.st_mode))
+            else:
+                state[relative] = (
+                    "file",
+                    stat.S_IMODE(metadata.st_mode),
+                    path.read_bytes(),
+                )
+    return state
+
+
+def test_restore_install_chains_equal_the_sorted_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    _populate_tree(repo / "pkg", seed=7, count=160)
+    baseline = _tree_state(repo / "pkg")
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=tmp_path / "corpus" / "runs" / "chains" / "mutations",
+        slice_id="install-chains",
+        scope=("pkg/",),
+        sequence=1,
+    )
+    (repo / "pkg" / "added.txt").write_bytes(b"added during the transaction\n")
+
+    installs: list[
+        tuple[str, str, tuple[tuple[int, int], ...], tuple[int, int]]
+    ] = []
+    lookups: list[str] = []
+    original_install = journals._install_bound_workspace_entry
+    original_chain = journals._installed_ancestor_chain
+
+    def recording_install(
+        root_fd: int,
+        relative: str,
+        **kwargs: object,
+    ) -> tuple[int, int]:
+        identity = original_install(root_fd, relative, **kwargs)  # type: ignore[arg-type]
+        installs.append((
+            relative,
+            str(kwargs["kind"]),
+            kwargs["expected_parent_chain"],  # type: ignore[arg-type]
+            identity,
+        ))
+        return identity
+
+    def recording_chain(
+        root_chain: tuple[tuple[int, int], ...],
+        installed_directories: dict[str, tuple[int, int]],
+        relative: str,
+    ) -> tuple[tuple[int, int], ...]:
+        lookups.append(relative)
+        return original_chain(root_chain, installed_directories, relative)
+
+    monkeypatch.setattr(journals, "_install_bound_workspace_entry", recording_install)
+    monkeypatch.setattr(journals, "_installed_ancestor_chain", recording_chain)
+
+    assert journal.restore()
+
+    subtree = [item for item in installs if item[0].split("/")[0] == "pkg"]
+    assert subtree[0][0] == "pkg"
+    assert len(subtree) == len(baseline) + 1
+    assert lookups == [item[0] for item in subtree]
+    root_chain = subtree[0][2]
+    installed: dict[str, tuple[int, int]] = {}
+    for relative, kind, chain, identity in subtree:
+        assert chain == _old_installed_ancestor_chain(root_chain, installed, relative)
+        if kind == "directory":
+            installed[relative] = identity
+    assert _tree_state(repo / "pkg") == baseline
+
+
+def test_install_parent_conflict_keeps_its_refusal_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    (repo / "pkg" / "inner").mkdir(parents=True)
+    (repo / "pkg" / "inner" / "leaf.txt").write_bytes(b"leaf baseline\n")
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=tmp_path / "corpus" / "runs" / "conflict" / "mutations",
+        slice_id="install-conflict",
+        scope=("pkg/",),
+        sequence=1,
+    )
+    (repo / "pkg" / "inner" / "leaf.txt").write_bytes(b"changed\n")
+    original_install = journals._install_bound_workspace_entry
+    misreported: list[str] = []
+
+    def misreporting_install(
+        root_fd: int,
+        relative: str,
+        **kwargs: object,
+    ) -> tuple[int, int]:
+        device, inode = original_install(root_fd, relative, **kwargs)  # type: ignore[arg-type]
+        if relative == "pkg/inner":
+            misreported.append(relative)
+            return device, inode + 1
+        return device, inode
+
+    monkeypatch.setattr(
+        journals,
+        "_install_bound_workspace_entry",
+        misreporting_install,
+    )
+
+    assert not journal.restore()
+    assert misreported == ["pkg/inner"]
+    assert (
+        "workspace restore parent conflicts with captured authority: "
+        "'pkg/inner/leaf.txt'"
+    ) in caplog.text
+    assert journal.journal_dir.is_dir()
+    assert not (repo / "pkg" / "inner" / "leaf.txt").exists()
+
+
+# -------------------------------- scope paths resolved once per directory
+
+
+def _old_normalize_relative(cwd: Path, rendered: str) -> str:
+    """``_normalize_relative`` as it was before its checks were split."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    normalized = rendered.replace("\\", "/") if os.name == "nt" else rendered
+    candidate = PurePosixPath(normalized)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise journals.MutationJournalError(
+            f"mutation scope escapes checkout: {rendered!r}"
+        )
+    text = candidate.as_posix()
+    if (
+        text in {"", "."}
+        or any(
+            part.casefold() in journals._VCS_METADATA_COMPONENTS
+            for part in candidate.parts
+        )
+    ):
+        raise journals.MutationJournalError(
+            f"mutation scope may not target Git metadata: {rendered!r}"
+        )
+    target = cwd / text
+    try:
+        logical_root = cwd.resolve(strict=True)
+        target.parent.resolve(strict=False).relative_to(logical_root)
+    except ValueError as exc:
+        raise journals.MutationJournalError(
+            f"mutation scope escapes checkout: {rendered!r}"
+        ) from exc
+    return text
+
+
+def _outcome(normalize: Callable[[str], str], rendered: str) -> tuple[str, str]:
+    try:
+        return "ok", normalize(rendered)
+    except Exception as exc:  # noqa: BLE001 - the outcome is what is compared
+        return type(exc).__name__, str(exc)
+
+
+def test_scope_pass_refuses_a_static_link_escape_with_the_same_text(
+    tmp_path: Path,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=tmp_path / "corpus" / "runs" / "escape" / "mutations",
+        slice_id="static-escape",
+        scope=("dir/", "nest/"),
+        sequence=1,
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim.txt").write_bytes(b"outside\n")
+    (repo / "dir").rename(tmp_path / "parked")
+    (repo / "dir").symlink_to(outside, target_is_directory=True)
+
+    paths = ("nest/keep.txt", "dir/victim.txt", "dir/other.txt")
+    normalize = journals._ScopePathNormalizer(repo)
+    assert [_outcome(normalize, path) for path in paths] == [
+        _outcome(lambda rendered: _old_normalize_relative(repo, rendered), path)
+        for path in paths
+    ]
+    with pytest.raises(journals.MutationJournalError) as caught:
+        journal._assert_no_filtered_scope_paths(repo)
+    assert str(caught.value) == "mutation scope escapes checkout: 'dir/victim.txt'"
+    assert (outside / "victim.txt").read_bytes() == b"outside\n"
+
+
+def test_scope_pass_refuses_a_parent_swapped_after_its_first_use(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    (repo / "a").mkdir(parents=True)
+    (repo / "b").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original = journals._normalize_relative_text
+    swapped: list[str] = []
+
+    def swapping(rendered: str) -> str:
+        if rendered == "a/y" and not swapped:
+            (repo / "a").rename(tmp_path / "parked")
+            (repo / "a").symlink_to(outside, target_is_directory=True)
+            swapped.append(rendered)
+        return original(rendered)
+
+    monkeypatch.setattr(journals, "_normalize_relative_text", swapping)
+    normalize = journals._ScopePathNormalizer(repo)
+    assert [normalize(path) for path in ("a/x", "a/y", "b/z")] == [
+        "a/x",
+        "a/y",
+        "b/z",
+    ]
+    assert swapped == ["a/y"]
+    with pytest.raises(journals.MutationJournalError) as caught:
+        normalize.close()
+    assert str(caught.value) == "mutation scope escapes checkout: 'a/x'"
+    # The per-path check refuses the later path itself, at its own moment.
+    with pytest.raises(journals.MutationJournalError) as per_path:
+        _old_normalize_relative(repo, "a/y")
+    assert str(per_path.value) == "mutation scope escapes checkout: 'a/y'"
+
+
+def test_filtered_scope_pass_refuses_a_parent_swapped_during_the_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    for name in ("x.txt", "y.txt"):
+        path = repo / "pkg" / "a" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"baseline\n")
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=tmp_path / "corpus" / "runs" / "swap" / "mutations",
+        slice_id="swap-during-pass",
+        scope=("pkg/",),
+        sequence=1,
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "y.txt").write_bytes(b"outside\n")
+    original_text = journals._normalize_relative_text
+    swapped: list[str] = []
+
+    def swapping(rendered: str) -> str:
+        if rendered == "pkg/a/y.txt" and not swapped:
+            (repo / "pkg" / "a").rename(tmp_path / "parked")
+            (repo / "pkg" / "a").symlink_to(outside, target_is_directory=True)
+            swapped.append(rendered)
+        return original_text(rendered)
+
+    original_git = journals._run_bound_git_process
+    children: list[list[str]] = []
+
+    def recording(cwd: Path, argv: Iterable[str], **kwargs: Any) -> Any:
+        argv = list(argv)
+        children.append(argv)
+        return original_git(cwd, argv, **kwargs)
+
+    monkeypatch.setattr(journals, "_normalize_relative_text", swapping)
+    monkeypatch.setattr(journals, "_run_bound_git_process", recording)
+    with pytest.raises(journals.MutationJournalError) as caught:
+        journal._assert_no_filtered_scope_paths(repo)
+
+    # The parent was resolved inside the checkout at its first path; the
+    # check at the end of the pass sees the link and names that first path.
+    assert swapped == ["pkg/a/y.txt"]
+    assert str(caught.value) == "mutation scope escapes checkout: 'pkg/a/x.txt'"
+    assert any("ls-files" in argv for argv in children)
+    assert not any("check-attr" in argv for argv in children)
+    assert (outside / "y.txt").read_bytes() == b"outside\n"
+
+
+def test_scope_pass_gives_the_per_path_errors_for_hostile_names(
+    tmp_path: Path,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    names = (
+        "line\nbreak",
+        "back\\slash",
+        "sub\\..\\up",
+        "/absolute",
+        "../up",
+        "sub/../../up",
+        "sub/./plain",
+        "",
+        ".",
+        ".git",
+        ".GIT/config",
+        "sub/.Git/head",
+        "n" * 4000,
+        "n" * 4000 + "/leaf",
+        os.fsdecode(b"\xff\xfe/name"),
+        "sub/é",
+        "sub/plain",
+    )
+    for name in names:
+        expected = _outcome(
+            lambda rendered: _old_normalize_relative(repo, rendered),
+            name,
+        )
+        assert _outcome(
+            lambda rendered: journals._normalize_relative(repo, rendered),
+            name,
+        ) == expected, name
+        assert _outcome(journals._ScopePathNormalizer(repo), name) == expected, name
+
+
+def test_scope_pass_outputs_equal_the_per_path_outputs_in_order(
+    tmp_path: Path,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    _populate_tree(repo / "pkg", seed=11, count=300)
+    (repo / "pkg" / "alias").symlink_to("e0", target_is_directory=True)
+    paths = [
+        Path(current, name).relative_to(repo).as_posix()
+        for current, dirs, files in os.walk(repo)
+        for name in (*dirs, *files)
+    ]
+    paths.append("pkg/alias/through")
+    descriptor = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for cwd in (repo, Path(f"/proc/self/fd/{descriptor}")):
+            normalize = journals._ScopePathNormalizer(cwd)
+            assert [normalize(path) for path in paths] == [
+                _old_normalize_relative(cwd, path) for path in paths
+            ]
+            normalize.close()
+    finally:
+        os.close(descriptor)
+
+
+def test_scope_pass_refuses_a_root_that_resolves_elsewhere_at_its_end(
+    tmp_path: Path,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    for checkout in (first, second):
+        (checkout / "a").mkdir(parents=True)
+    current = tmp_path / "current"
+    current.symlink_to(first, target_is_directory=True)
+
+    normalize = journals._ScopePathNormalizer(current)
+    assert normalize("a/x") == "a/x"
+    current.unlink()
+    current.symlink_to(second, target_is_directory=True)
+    assert normalize("a/y") == "a/y"
+    with pytest.raises(journals.MutationJournalError) as caught:
+        normalize.close()
+    assert str(caught.value) == "mutation scope escapes checkout: 'a/x'"
+    # Stricter than the per-path check, which accepts the same path after
+    # the root moved.
+    assert _old_normalize_relative(current, "a/x") == "a/x"
+
+
+def test_scope_pass_without_paths_resolves_nothing(tmp_path: Path) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    normalize = journals._ScopePathNormalizer(gone)
+    gone.rmdir()
+    normalize.close()
+
+
+def test_filtered_scope_pass_resolves_each_parent_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    for directory in range(5):
+        for index in range(40):
+            path = repo / "pkg" / f"d{directory}" / f"f{index}.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"baseline\n")
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=tmp_path / "corpus" / "runs" / "resolve" / "mutations",
+        slice_id="resolve-once",
+        scope=("pkg/",),
+        sequence=1,
+    )
+    resolved: list[str] = []
+    original = Path.resolve
+
+    def counting(self: Path, strict: bool = False) -> Path:
+        resolved.append(str(self))
+        return original(self, strict=strict)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "resolve", counting)
+        journal._assert_no_filtered_scope_paths(repo)
+
+    # 200 paths in five directories: the root and each parent are resolved
+    # at their first use and once more at the end of the pass, not per path.
+    assert len(resolved) <= 2 * (5 + 1) + 4, len(resolved)
+    assert journal.restore()

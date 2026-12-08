@@ -9190,6 +9190,78 @@ def _hidden_index_paths(verbose_view: bytes) -> tuple[str, ...]:
 def _normalize_relative(cwd: Path, rendered: str) -> str:
     """Canonically validate an already-worktree-relative machine path."""
 
+    text = _normalize_relative_text(rendered)
+    target = cwd / text
+    try:
+        # Resolve parent components to reject ``dir -> /outside`` traversal,
+        # but do not resolve the final component: a tracked symlink is itself
+        # a legitimate path to snapshot/replace even when its target is
+        # outside the checkout.
+        logical_root = cwd.resolve(strict=True)
+        target.parent.resolve(strict=False).relative_to(logical_root)
+    except ValueError as exc:
+        raise MutationJournalError(
+            f"mutation scope escapes checkout: {rendered!r}"
+        ) from exc
+    return text
+
+
+class _ScopePathNormalizer:
+    """``_normalize_relative`` for one pass over many paths of one checkout.
+
+    The parent containment check of ``_normalize_relative`` resolves the
+    checkout root and the parent of every path from scratch.  Within one pass
+    this resolves the root once, at the first path, and each distinct parent
+    once, at the first path under it.  ``close`` repeats the check after the
+    pass: the root must still resolve to the same place and every parent the
+    pass resolved must still lie inside it, or the pass is refused with the
+    first path that used the parent.  The resolved texts are only keys; an
+    instance belongs to one pass of one call and is never kept.
+    """
+
+    def __init__(self, cwd: Path) -> None:
+        self._cwd = cwd
+        self._root: Path | None = None
+        self._first: str | None = None
+        self._parents: dict[str, tuple[Path, str]] = {}
+
+    def __call__(self, rendered: str) -> str:
+        text = _normalize_relative_text(rendered)
+        if self._root is None:
+            self._root = self._cwd.resolve(strict=True)
+            self._first = rendered
+        parent = PurePosixPath(text).parent.as_posix()
+        cached = self._parents.get(parent)
+        if cached is None:
+            cached = ((self._cwd / text).parent.resolve(strict=False), rendered)
+            self._parents[parent] = cached
+        try:
+            cached[0].relative_to(self._root)
+        except ValueError as exc:
+            raise MutationJournalError(
+                f"mutation scope escapes checkout: {rendered!r}"
+            ) from exc
+        return text
+
+    def close(self) -> None:
+        if self._root is None:
+            return
+        if self._cwd.resolve(strict=True) != self._root:
+            raise MutationJournalError(
+                f"mutation scope escapes checkout: {self._first!r}"
+            )
+        for parent, (_resolved, first) in self._parents.items():
+            try:
+                (self._cwd / parent).resolve(strict=False).relative_to(self._root)
+            except ValueError as exc:
+                raise MutationJournalError(
+                    f"mutation scope escapes checkout: {first!r}"
+                ) from exc
+
+
+def _normalize_relative_text(rendered: str) -> str:
+    """The syntactic checks of ``_normalize_relative``; no filesystem access."""
+
     normalized = rendered.replace("\\", "/") if os.name == "nt" else rendered
     candidate = PurePosixPath(normalized)
     if candidate.is_absolute() or ".." in candidate.parts:
@@ -9207,18 +9279,6 @@ def _normalize_relative(cwd: Path, rendered: str) -> str:
         raise MutationJournalError(
             f"mutation scope may not target Git metadata: {rendered!r}"
         )
-    target = cwd / text
-    try:
-        # Resolve parent components to reject ``dir -> /outside`` traversal,
-        # but do not resolve the final component: a tracked symlink is itself
-        # a legitimate path to snapshot/replace even when its target is
-        # outside the checkout.
-        logical_root = cwd.resolve(strict=True)
-        target.parent.resolve(strict=False).relative_to(logical_root)
-    except ValueError as exc:
-        raise MutationJournalError(
-            f"mutation scope escapes checkout: {rendered!r}"
-        ) from exc
     return text
 
 
@@ -11531,6 +11591,31 @@ def _matches_snapshot(
             relative,
             _SettlementCaptureBudget(),
         )
+    return _snapshot_matches_observed(journal, relative, expected, observed)
+
+
+def _matches_snapshot_at(
+    journal: "WorkspaceMutationJournal",
+    root_fd: int,
+    relative: str,
+    expected: Mapping[str, Any],
+) -> bool:
+    """``_matches_snapshot`` through a root the caller holds and asserts."""
+
+    observed = _current_postimage_state(
+        root_fd,
+        relative,
+        _SettlementCaptureBudget(),
+    )
+    return _snapshot_matches_observed(journal, relative, expected, observed)
+
+
+def _snapshot_matches_observed(
+    journal: "WorkspaceMutationJournal",
+    relative: str,
+    expected: Mapping[str, Any],
+    observed: Mapping[str, Any],
+) -> bool:
     if observed.get("kind") == "missing":
         return expected["kind"] == "missing"
 
@@ -14292,6 +14377,26 @@ def _unchanged_bound_workspace_file_identity(
     ):
         return None
     return current.st_dev, current.st_ino
+
+
+def _installed_ancestor_chain(
+    root_chain: tuple[tuple[int, int], ...],
+    installed_directories: Mapping[str, tuple[int, int]],
+    relative: str,
+) -> tuple[tuple[int, int], ...]:
+    """Return ``root_chain`` and the installed proper ancestors of ``relative``.
+
+    The keys are canonical root-relative paths, so each proper ancestor is
+    found by its own text, shallowest first.
+    """
+
+    chain = list(root_chain)
+    parts = PurePosixPath(relative).parts
+    for end in range(1, len(parts)):
+        identity = installed_directories.get("/".join(parts[:end]))
+        if identity is not None:
+            chain.append(identity)
+    return tuple(chain)
 
 
 def _install_bound_workspace_entry(
@@ -26745,13 +26850,15 @@ class WorkspaceMutationJournal:
                 "cannot enumerate mutation scope for Git filter safety: "
                 + names.stderr.decode("utf-8", errors="replace").strip()
             )
+        normalize = _ScopePathNormalizer(cwd)
         relevant = tuple(dict.fromkeys(
             record
             for encoded in names.stdout.split(b"\0")
             if encoded
-            for record in (_normalize_relative(cwd, os.fsdecode(encoded)),)
+            for record in (normalize(os.fsdecode(encoded)),)
             if _in_scope(record)
         ))
+        normalize.close()
         if not relevant:
             return
         attributes = _run_bound_git_process(
@@ -28314,17 +28421,14 @@ class WorkspaceMutationJournal:
 
             installed_directories: dict[str, tuple[int, int]] = {}
             for path, item in materialized:
-                expected_parent_chain = list(expected_root_parent_chain)
-                for directory_path, identity in sorted(
-                    installed_directories.items(),
-                    key=lambda pair: (pair[0].count("/"), pair[0]),
-                ):
-                    if path.startswith(directory_path.rstrip("/") + "/"):
-                        expected_parent_chain.append(identity)
                 installed_identity = _install_bound_workspace_entry(
                     root_fd,
                     path,
-                    expected_parent_chain=tuple(expected_parent_chain),
+                    expected_parent_chain=_installed_ancestor_chain(
+                        expected_root_parent_chain,
+                        installed_directories,
+                        path,
+                    ),
                     kind=str(item["kind"]),
                     mode=cast(int, item["mode"]),
                     xattrs=cast(Mapping[str, str], item.get("xattrs", {})),
@@ -28800,15 +28904,25 @@ class WorkspaceMutationJournal:
                 for root in roots
             )
         }
-        for relative, expected in entries.items():
-            if expected["kind"] == "opaque_directory" or not _matches_snapshot(
-                self,
-                relative,
-                expected,
-            ):
-                raise MutationJournalError(
-                    f"workspace path differs from snapshot after restore: {relative}"
-                )
+        if entries:
+            # This loop only reads, each entry through the held root.  One
+            # root brackets it: the authority is asserted when the root is
+            # handed out and again when it is released, before any later
+            # write or state record.
+            with _bound_workspace_restore_root(self) as root_fd:
+                for relative, expected in entries.items():
+                    if expected[
+                        "kind"
+                    ] == "opaque_directory" or not _matches_snapshot_at(
+                        self,
+                        root_fd,
+                        relative,
+                        expected,
+                    ):
+                        raise MutationJournalError(
+                            "workspace path differs from snapshot after "
+                            f"restore: {relative}"
+                        )
         raw_bindings = {
             relative: binding
             for relative, binding in self._manifest.get(

@@ -4491,3 +4491,221 @@ def test_recovery_writes_no_source_on_a_store_git_saw_only_once(
     assert getattr(_apply(recovery), "status") == "recovered"
     if flicker.moved:
         pytest.skip("the file system stamped a store through the mapping")
+
+
+# ----------------------------- one held root for the baseline comparison
+
+def _comparison_checkout(tmp: Path, files: int) -> journals.WorkspaceMutationJournal:
+    """A checkout whose full restore compares ``files`` files and 8 folders."""
+
+    root = tmp / "repo"
+    _init_repository(root)
+    for index in range(files):
+        path = root / "pkg" / f"d{index % 7}" / f"f{index}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"baseline {index}\n".encode())
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=root,
+        journal_root=tmp / "corpus" / "runs" / "comparison" / "mutations",
+        slice_id="comparison",
+        scope=("pkg/",),
+        sequence=1,
+    )
+    (root / "pkg" / "d0" / "f0.txt").write_bytes(b"changed\n")
+    return journal
+
+
+@contextmanager
+def _inside_the_comparison(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[list[bool]]:
+    """Yield a flag list that is non-empty while the baseline is compared."""
+
+    comparing: list[bool] = []
+    baseline = journals.WorkspaceMutationJournal._assert_workspace_baseline
+
+    def compared(
+        journal: journals.WorkspaceMutationJournal,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        comparing.append(True)
+        try:
+            baseline(journal, *args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            comparing.pop()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            journals.WorkspaceMutationJournal,
+            "_assert_workspace_baseline",
+            compared,
+        )
+        yield comparing
+
+
+def _assertions_of_a_full_restore(
+    tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: int,
+) -> tuple[int, int]:
+    journal = _comparison_checkout(tmp, files)
+    counts = {"restore": 0, "comparison": 0}
+    proved = journals._assert_workspace_mutation_authority
+    with _inside_the_comparison(monkeypatch) as comparing:
+
+        def _assert_workspace_mutation_authority(
+            cwd: str | Path,
+            *,
+            reuse_discovery: bool = False,
+        ) -> object:
+            counts["restore"] += 1
+            if comparing:
+                counts["comparison"] += 1
+            return proved(cwd, reuse_discovery=reuse_discovery)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                journals,
+                "_assert_workspace_mutation_authority",
+                _assert_workspace_mutation_authority,
+            )
+            assert journal.restore()
+    root = Path(journal._manifest["cwd"])
+    assert (root / "pkg" / "d0" / "f0.txt").read_bytes() == b"baseline 0\n"
+    return counts["restore"], counts["comparison"]
+
+
+def test_full_restore_asserts_authority_a_bounded_number_of_times(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    small = _assertions_of_a_full_restore(tmp_path / "small", monkeypatch, 20)
+    large = _assertions_of_a_full_restore(tmp_path / "large", monkeypatch, 200)
+    # The comparison hands out one held root, asserted at its hand-out and
+    # its release, however many entries it compares.
+    assert small[1] == large[1] == 2, (small, large)
+    # The whole restore asserts about as often for 200 files as for 20; a
+    # bracket per compared entry would add two for every further entry.
+    assert large[0] - small[0] <= 8, (small, large)
+
+
+def test_authority_lost_during_the_comparison_fails_the_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    journal = _comparison_checkout(tmp_path, 12)
+    observed: list[str] = []
+    lost: list[bool] = []
+    refused_while_comparing: list[bool] = []
+    proved = journals._assert_workspace_mutation_authority
+    state = journals._current_postimage_state
+    with _inside_the_comparison(monkeypatch) as comparing:
+
+        def _assert_workspace_mutation_authority(
+            cwd: str | Path,
+            *,
+            reuse_discovery: bool = False,
+        ) -> object:
+            if lost:
+                refused_while_comparing.append(bool(comparing))
+                raise journals.MutationJournalError(
+                    "mutation authority lost in the comparison"
+                )
+            return proved(cwd, reuse_discovery=reuse_discovery)
+
+        def observing(
+            root_fd: int,
+            relative: str,
+            budget: object,
+            **kwargs: object,
+        ) -> dict[str, object]:
+            if comparing:
+                observed.append(relative)
+                if len(observed) == 3:
+                    lost.append(True)
+            return state(root_fd, relative, budget, **kwargs)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                journals,
+                "_assert_workspace_mutation_authority",
+                _assert_workspace_mutation_authority,
+            )
+            patched.setattr(journals, "_current_postimage_state", observing)
+            assert not journal.restore()
+
+    assert lost and len(observed) >= 3
+    # The first refusal comes from the comparison's own bracket.
+    assert refused_while_comparing[:1] == [True]
+    assert "mutation authority lost in the comparison" in caplog.text
+    assert journal.journal_dir.is_dir()
+    assert _durable_state(journal) != "rolled_back"
+
+
+def test_checkout_replaced_during_the_comparison_is_refused_at_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    journal = _comparison_checkout(tmp_path, 12)
+    root = Path(journal._manifest["cwd"])
+    moved = tmp_path / "moved"
+    observed: list[str] = []
+    replacement: dict[str, bytes] = {}
+    refused_while_comparing: list[bool] = []
+    proved = journals._assert_workspace_mutation_authority
+    state = journals._current_postimage_state
+
+    def _snapshot(top: Path) -> dict[str, bytes]:
+        return {
+            path.relative_to(top).as_posix(): (
+                b"<dir>" if path.is_dir() else path.read_bytes()
+            )
+            for path in sorted(top.rglob("*"))
+            if not path.is_symlink()
+        }
+
+    with _inside_the_comparison(monkeypatch) as comparing:
+
+        def observing(
+            root_fd: int,
+            relative: str,
+            budget: object,
+            **kwargs: object,
+        ) -> dict[str, object]:
+            if comparing:
+                observed.append(relative)
+                if len(observed) == 3:
+                    root.rename(moved)
+                    shutil.copytree(moved, root, symlinks=True)
+                    replacement.update(_snapshot(root))
+            return state(root_fd, relative, budget, **kwargs)  # type: ignore[arg-type]
+
+        def _assert_workspace_mutation_authority(
+            cwd: str | Path,
+            *,
+            reuse_discovery: bool = False,
+        ) -> object:
+            try:
+                return proved(cwd, reuse_discovery=reuse_discovery)
+            except Exception:
+                refused_while_comparing.append(bool(comparing))
+                raise
+
+        with monkeypatch.context() as patched:
+            patched.setattr(journals, "_current_postimage_state", observing)
+            patched.setattr(
+                journals,
+                "_assert_workspace_mutation_authority",
+                _assert_workspace_mutation_authority,
+            )
+            assert not journal.restore()
+
+    assert replacement
+    # The first refusal comes from the comparison's own bracket.
+    assert refused_while_comparing[:1] == [True]
+    # Nothing at the replaced path was touched by the refused restore.
+    assert _snapshot(root) == replacement
+    assert journal.journal_dir.is_dir()
+    assert _durable_state(journal) != "rolled_back"

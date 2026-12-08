@@ -12183,3 +12183,404 @@ def test_foreign_run_lifecycle_cannot_settle_prepared_mutation(tmp_path: Path):
     assert report.mutation_journals_preserved == ()
     assert report.mutation_journals_recovered == ("foreign_run",)
     assert (repo / "a.py").read_text() == "# baseline a.py\n"
+
+
+# ------------- capture and restore of a large tree equal the old functions'
+
+
+def _old_installed_ancestor_chain(
+    root_chain: tuple[tuple[int, int], ...],
+    installed_directories: dict[str, tuple[int, int]],
+    relative: str,
+) -> tuple[tuple[int, int], ...]:
+    """The install loop's chain as it was built by sorting (test oracle)."""
+
+    expected_parent_chain = list(root_chain)
+    for directory_path, identity in sorted(
+        installed_directories.items(),
+        key=lambda pair: (pair[0].count("/"), pair[0]),
+    ):
+        if relative.startswith(directory_path.rstrip("/") + "/"):
+            expected_parent_chain.append(identity)
+    return tuple(expected_parent_chain)
+
+
+def _old_assert_workspace_baseline(
+    self,
+    cwd: Path,
+    *,
+    roots: set[str],
+    full: bool,
+) -> None:
+    """The baseline comparison with a held root per entry (test oracle)."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    metadata_relatives = self._metadata_relative_roots(cwd)
+    if full:
+        external_filter_paths = set(
+            self._manifest.get("external_filter_paths", ())
+        )
+        unbound_external_filter_paths = (
+            external_filter_paths
+            - set(self._manifest.get("entries", {}))
+        )
+        if unbound_external_filter_paths:
+            raise journals.MutationJournalError(
+                "external filter paths lack physical snapshot entries: "
+                f"{sorted(unbound_external_filter_paths)!r}"
+            )
+        current_status = {
+            path
+            for path in journals._git_status_paths(cwd)
+            if not any(
+                path == metadata or path.startswith(metadata + "/")
+                for metadata in metadata_relatives
+            )
+            and path not in external_filter_paths
+        }
+        expected_status = (
+            set(self._manifest["baseline_dirty"])
+            - external_filter_paths
+        )
+        if current_status != expected_status:
+            raise journals.MutationJournalError(
+                "workspace status differs from transaction baseline after "
+                f"restore: expected={sorted(expected_status)!r}, "
+                f"actual={sorted(current_status)!r}"
+            )
+    entries = {
+        relative: expected
+        for relative, expected in self._manifest["entries"].items()
+        if full or any(
+            relative == root or relative.startswith(root + "/")
+            for root in roots
+        )
+    }
+    for relative, expected in entries.items():
+        if expected["kind"] == "opaque_directory" or not journals._matches_snapshot(
+            self,
+            relative,
+            expected,
+        ):
+            raise journals.MutationJournalError(
+                f"workspace path differs from snapshot after restore: {relative}"
+            )
+    raw_bindings = {
+        relative: binding
+        for relative, binding in self._manifest.get(
+            "raw_object_restore", {}
+        ).items()
+        if full or any(
+            relative == root or relative.startswith(root + "/")
+            for root in roots
+        )
+    }
+    for relative, binding in raw_bindings.items():
+        if not journals._matches_raw_object_binding(self, relative, binding):
+            raise journals.MutationJournalError(
+                "workspace path differs from raw Git-object baseline "
+                f"after restore: {relative}"
+            )
+
+
+class _OldScopePathNormalizer:
+    """The per-path check for every path of a pass (test oracle)."""
+
+    def __init__(self, cwd: Path) -> None:
+        self._cwd = cwd
+
+    def __call__(self, rendered: str) -> str:
+        from crucible.workflows import _mutation_journal as journals
+
+        return journals._normalize_relative(self._cwd, rendered)
+
+    def close(self) -> None:
+        return None
+
+
+def _with_old_functions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the old form of each step in place, step by step.
+
+    A step whose new name the module lacks already runs its old form, so
+    each name is replaced only where it exists: any one step can be taken
+    out of the module without breaking these comparisons.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    if hasattr(journals, "_installed_ancestor_chain"):
+        monkeypatch.setattr(
+            journals,
+            "_installed_ancestor_chain",
+            _old_installed_ancestor_chain,
+        )
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "_assert_workspace_baseline",
+        _old_assert_workspace_baseline,
+    )
+    if hasattr(journals, "_ScopePathNormalizer"):
+        monkeypatch.setattr(
+            journals,
+            "_ScopePathNormalizer",
+            _OldScopePathNormalizer,
+        )
+
+
+def _user_xattrs_supported(path: Path) -> bool:
+    probe = path / ".xattr-probe"
+    probe.write_bytes(b"")
+    try:
+        os.setxattr(probe, "user.probe", b"1")
+    except (AttributeError, OSError):
+        return False
+    finally:
+        probe.unlink()
+    return True
+
+
+def _generated_tree(top: Path, *, seed: int, count: int) -> list[Path]:
+    """Files, folders up to depth 7, links, modes and xattrs; folders first."""
+
+    import random
+
+    rng = random.Random(seed)
+    top.mkdir()
+    xattrs = _user_xattrs_supported(top)
+    directories = [top]
+    for index in range(count):
+        parent = rng.choice(directories)
+        path = parent / f"n{index}"
+        roll = rng.random()
+        if roll < 0.2 and len(path.relative_to(top).parts) < 7:
+            path.mkdir()
+            directories.append(path)
+        elif roll < 0.25:
+            os.symlink(f"n{rng.randrange(index + 1)}", path)
+        else:
+            path.write_bytes(
+                f"generated {seed} {index}\n".encode() * rng.randint(1, 6)
+            )
+            if xattrs and rng.random() < 0.1:
+                os.setxattr(path, "user.mark", f"mark {index}".encode())
+            path.chmod(0o400 | rng.randrange(0o1000))
+    for directory in directories[1:]:
+        directory.chmod(0o700 | rng.randrange(0o100))
+    return directories
+
+
+def _restored_state(top: Path) -> dict[str, tuple[object, ...]]:
+    state: dict[str, tuple[object, ...]] = {}
+    for current, dirs, files in os.walk(top):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        for name in (*dirs, *files):
+            path = Path(current) / name
+            metadata = path.lstat()
+            relative = path.relative_to(top).as_posix()
+            if stat.S_ISLNK(metadata.st_mode):
+                state[relative] = ("symlink", os.readlink(path))
+                continue
+            names = sorted(
+                item for item in os.listxattr(path, follow_symlinks=False)
+                if item.startswith("user.")
+            ) if hasattr(os, "listxattr") else []
+            xattrs = tuple(
+                (item, os.getxattr(path, item, follow_symlinks=False))
+                for item in names
+            )
+            if stat.S_ISDIR(metadata.st_mode):
+                state[relative] = (
+                    "directory",
+                    stat.S_IMODE(metadata.st_mode),
+                    xattrs,
+                )
+            else:
+                state[relative] = (
+                    "file",
+                    stat.S_IMODE(metadata.st_mode),
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                    xattrs,
+                )
+    return state
+
+
+#: Manifest fields compared between two runs; every other field carries a
+#: per-run value (an id, a time, a path, a device or inode) and is masked.
+#: Blobs of Git's own files (the index, refs) hold per-run bytes as well, so
+#: the blob set compared is the set the workspace entries name.
+_ENTRY_FIELDS = ("kind", "mode", "sha256", "size", "nlink", "xattrs", "target")
+_SCOPE_FIELDS = ("scope", "recursive_scope", "baseline_dirty")
+
+
+def _journal_projection(journal) -> dict[str, object]:
+    manifest = journal._manifest
+    stored = {path.name for path in (journal.journal_dir / "blobs").iterdir()}
+    named = {
+        entry["sha256"]
+        for entry in manifest["entries"].values()
+        if entry.get("kind") == "file"
+    }
+    assert named <= stored
+    return {
+        "entries": {
+            relative: {
+                field: entry.get(field)
+                for field in _ENTRY_FIELDS
+            }
+            for relative, entry in manifest["entries"].items()
+        },
+        "blobs": sorted(named),
+        **{field: manifest.get(field) for field in _SCOPE_FIELDS},
+    }
+
+
+def _mutate_generated_tree(
+    top: Path,
+    directories: list[Path],
+    seed: int,
+    *,
+    add_directory: bool,
+) -> None:
+    import random
+
+    rng = random.Random(seed + 1)
+    files = sorted(
+        path for path in top.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    )
+    for path in rng.sample(files, max(1, len(files) // 20)):
+        path.chmod(0o600)
+        path.write_bytes(b"changed in the transaction\n")
+    for path in rng.sample(files, max(1, len(files) // 50)):
+        if path.exists():
+            path.chmod(0o640)
+    removed = rng.choice(directories[1:])
+    shutil.rmtree(removed)
+    if add_directory:
+        # A selective restore refuses a non-empty folder added outside the
+        # roots it restores, so only the full cycle adds one.
+        survivor = next(path for path in directories[1:] if path.exists())
+        (survivor / "added").mkdir()
+        (survivor / "added" / "new.txt").write_bytes(b"added\n")
+    replaced = next(path for path in files if path.exists())
+    replaced.unlink()
+    replaced.symlink_to("elsewhere")
+
+
+def _cycle(
+    tmp: Path,
+    *,
+    count: int,
+    seed: int,
+    scoped: bool,
+) -> dict[str, object]:
+    """Capture, change, Git-capture check and restore one generated tree."""
+
+    from crucible.workflows._mutation_journal import WorkspaceMutationJournal
+
+    tmp.mkdir()
+    repo, corpus = _setup(tmp)
+    directories = _generated_tree(repo / "pkg", seed=seed, count=count)
+    tracked = [
+        path.relative_to(repo).as_posix()
+        for path in sorted((repo / "pkg").iterdir())[::2]
+    ]
+    _git(repo, "add", "--", *tracked)
+    _git(repo, "commit", "-qm", "generated tree")
+    before = _restored_state(repo)
+    journal = WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=corpus.spec_dir / "runs" / "large_tree" / "mutations",
+        slice_id="large_tree",
+        scope=("pkg/",),
+        sequence=1,
+        spec=corpus.latest_spec(),
+    )
+    projection = _journal_projection(journal)
+    _mutate_generated_tree(
+        repo / "pkg",
+        directories,
+        seed,
+        add_directory=not scoped,
+    )
+    journal.prepare_git_capture()
+    if scoped:
+        roots = tuple(
+            path.relative_to(repo).as_posix()
+            for path in sorted((repo / "pkg").iterdir())[:3]
+        )
+        outcome: object = journal.restore_paths_from_snapshot(roots)
+        restored = {
+            relative: state
+            for relative, state in _restored_state(repo).items()
+            if any(
+                relative == root or relative.startswith(root + "/")
+                for root in roots
+            )
+        }
+        expected = {
+            relative: state
+            for relative, state in before.items()
+            if any(
+                relative == root or relative.startswith(root + "/")
+                for root in roots
+            )
+        }
+        assert restored == expected
+        authority = sorted(journal._restored_workspace_entry_authority)
+        assert journal.restore()
+    else:
+        outcome = journal.restore()
+        restored = _restored_state(repo)
+        assert restored == before
+        authority = sorted(journal._restored_workspace_entry_authority)
+    return {
+        "journal": projection,
+        "outcome": outcome,
+        "restored": restored,
+        "authority": authority,
+    }
+
+
+def _differences(current: object, old: object, where: str = "") -> list[str]:
+    """The first few places where two cycle results differ."""
+
+    if isinstance(current, dict) and isinstance(old, dict):
+        found: list[str] = []
+        for key in sorted(set(current) | set(old), key=str):
+            if key not in current or key not in old:
+                found.append(f"{where}/{key}: only one side")
+            else:
+                found.extend(_differences(current[key], old[key], f"{where}/{key}"))
+            if len(found) >= 5:
+                break
+        return found
+    return [] if current == old else [f"{where}: {current!r} != {old!r}"[:300]]
+
+
+@pytest.mark.timeout(540)
+def test_large_tree_cycle_equals_the_old_functions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = _cycle(tmp_path / "current", count=2000, seed=5, scoped=False)
+    with monkeypatch.context() as patched:
+        _with_old_functions(patched)
+        old = _cycle(tmp_path / "old", count=2000, seed=5, scoped=False)
+    assert current["outcome"] is True
+    assert len(current["journal"]["entries"]) > 1500  # type: ignore[arg-type]
+    assert current == old, _differences(current, old)
+
+
+@pytest.mark.timeout(300)
+def test_scoped_restore_of_three_roots_equals_the_old_functions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = _cycle(tmp_path / "current", count=400, seed=9, scoped=True)
+    with monkeypatch.context() as patched:
+        _with_old_functions(patched)
+        old = _cycle(tmp_path / "old", count=400, seed=9, scoped=True)
+    assert current["outcome"] is None
+    assert current == old, _differences(current, old)
