@@ -12806,6 +12806,29 @@ def _bracketed(events: list[str]) -> list[str]:
     return kept
 
 
+def _without_inner_removal_syncs(events: list[str], checkout: str) -> list[str]:
+    """The old restore events less the syncs of folders a removal takes away.
+
+    A root's removal comes before its first install.  Of its folder syncs
+    only the one of the root's parent stays: each folder at or below the
+    root is itself removed in the same call.
+    """
+
+    expected: list[str] = []
+    removing: str | None = None
+    for event in events:
+        if event.startswith("root "):
+            removing = f"{checkout}/{event[len('root '):]}"
+        elif event.startswith("install ") or event == "rooted":
+            removing = None
+        elif removing is not None and event.startswith("fsync "):
+            folder = event[len("fsync "):]
+            if folder == removing or folder.startswith(removing + "/"):
+                continue
+        expected.append(event)
+    return expected
+
+
 def test_without_a_barrier_the_sync_sequence_is_exactly_the_old_one(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -12817,7 +12840,9 @@ def test_without_a_barrier_the_sync_sequence_is_exactly_the_old_one(
         event for event in captured + restored if event.startswith("syncfs ")
     ]
     assert _bracketed(captured) == _bracketed(expected["captured"])
-    assert _bracketed(restored) == _bracketed(expected["restored"])
+    assert _bracketed(restored) == _bracketed(
+        _without_inner_removal_syncs(expected["restored"], "repo")
+    )
 
 
 def _capture_with_one_barrier(old: list[str], blobs: str) -> list[str]:
@@ -12991,7 +13016,9 @@ def test_barrier_only_on_a_local_disk_filesystem(
         event for event in captured + restored if event.startswith("syncfs ")
     ]
     assert _bracketed(captured) == _bracketed(expected["captured"])
-    assert _bracketed(restored) == _bracketed(expected["restored"])
+    assert _bracketed(restored) == _bracketed(
+        _without_inner_removal_syncs(expected["restored"], "repo")
+    )
 
 
 def test_filesystem_type_is_read_from_the_descriptor() -> None:
@@ -13264,3 +13291,291 @@ def test_restore_barrier_ignores_writeback_errors_from_before_the_restore(
         assert journal.restore() is True
     assert model.reported == []
     assert _restored_state(repo) == before
+
+
+# ------------- one directory sync per removal call
+
+
+#: Entries the restore of ``pkg`` removes after ``_removal_change``: the
+#: folder itself, three folders below it, seven files and a link.
+_REMOVAL_ENTRIES = 12
+
+
+def _removal_change(repo: Path) -> None:
+    """Change the small tree so that its removal goes three folders deep."""
+
+    package = repo / "pkg"
+    (package / "one.txt").write_bytes(b"changed\n")
+    (package / "sub" / "inner").mkdir()
+    (package / "sub" / "inner" / "four.txt").write_bytes(b"four\n")
+    (package / "new" / "deep").mkdir(parents=True)
+    (package / "new" / "deep" / "five.txt").write_bytes(b"five\n")
+    (package / "new" / "six.txt").write_bytes(b"six\n")
+
+
+class _RemovalRecorder:
+    """Each removal and each folder sync inside the removal of one top entry.
+
+    Names are relative to ``base``; ``""`` is ``base`` itself.  A removal is
+    recorded once it is done; ``on_removal`` then sees the events so far.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        base: Path,
+        *,
+        top: str,
+        on_removal=None,
+    ) -> None:
+        from crucible.workflows import _mutation_journal as journals
+
+        self.events: list[tuple[str, str]] = []
+        self._base = str(base)
+        self._inside = False
+        original_remove = journals._remove_bound_workspace_entry
+        original_sync = journals._fsync_bound_directory
+        original_rmdir = os.rmdir
+        original_unlink = os.unlink
+
+        def remove(root_fd, relative, *args, **kwargs) -> None:
+            outer = self._inside
+            self._inside = outer or relative == top
+            try:
+                original_remove(root_fd, relative, *args, **kwargs)
+            finally:
+                self._inside = outer
+
+        def sync(descriptor: int) -> None:
+            if self._inside:
+                self.events.append(("sync", self._name(descriptor)))
+            original_sync(descriptor)
+
+        def removed(path, dir_fd) -> None:
+            if not self._inside or dir_fd is None:
+                return
+            folder = self._name(dir_fd)
+            name = os.fsdecode(path)
+            self.events.append(("remove", f"{folder}/{name}" if folder else name))
+            if on_removal is not None:
+                on_removal(self.events)
+
+        def rmdir(path, *, dir_fd=None) -> None:
+            original_rmdir(path, dir_fd=dir_fd)
+            removed(path, dir_fd)
+
+        def unlink(path, *, dir_fd=None) -> None:
+            original_unlink(path, dir_fd=dir_fd)
+            removed(path, dir_fd)
+
+        monkeypatch.setattr(journals, "_remove_bound_workspace_entry", remove)
+        monkeypatch.setattr(journals, "_fsync_bound_directory", sync)
+        monkeypatch.setattr(os, "rmdir", rmdir)
+        monkeypatch.setattr(os, "unlink", unlink)
+
+    def _name(self, descriptor: int) -> str:
+        relative = os.path.relpath(
+            os.readlink(f"/proc/self/fd/{descriptor}"),
+            self._base,
+        )
+        return "" if relative == "." else Path(relative).as_posix()
+
+
+def _remove_one_top(root: Path, relative: str) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with journals._open_settlement_parent_if_present(
+            root_fd,
+            relative,
+        ) as (parent_fd, name, chain, missing):
+            assert missing is None
+            journals._remove_bound_workspace_entry(
+                root_fd,
+                relative,
+                parent_fd,
+                name,
+                chain,
+            )
+    finally:
+        os.close(root_fd)
+
+
+def test_removal_of_a_tree_syncs_only_the_parent_of_its_top(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "root"
+    top = root / "outer" / "top"
+    (top / "a" / "b" / "c").mkdir(parents=True)
+    (top / "d").mkdir()
+    for index, folder in enumerate(
+        (top, top / "a", top / "a" / "b", top / "a" / "b" / "c", top / "d")
+    ):
+        (folder / f"f{index}.txt").write_bytes(b"entry %d\n" % index)
+    (top / "a" / "b" / "c" / "g.txt").write_bytes(b"deep\n")
+    os.symlink("f0.txt", top / "link")
+    (root / "outer" / "beside.txt").write_bytes(b"kept\n")
+    entries = {
+        "outer/top",
+        *(
+            "outer/top/" + path.relative_to(top).as_posix()
+            for path in top.rglob("*")
+        ),
+    }
+    assert len(entries) == 12
+
+    recorder = _RemovalRecorder(monkeypatch, root, top="outer/top")
+    _remove_one_top(root, "outer/top")
+
+    removals = [path for kind, path in recorder.events if kind == "remove"]
+    syncs = [path for kind, path in recorder.events if kind == "sync"]
+    assert sorted(removals) == sorted(entries)
+    assert not os.path.lexists(top)
+    assert (root / "outer" / "beside.txt").read_bytes() == b"kept\n"
+    # One sync for the whole call, of the top's parent, after the top is
+    # gone from it: on return the top's absence is as durable as before.
+    assert syncs == ["outer"]
+    assert recorder.events[-2:] == [("remove", "outer/top"), ("sync", "outer")]
+
+
+def test_removal_of_a_single_file_still_syncs_its_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "root"
+    (root / "outer").mkdir(parents=True)
+    (root / "outer" / "file.txt").write_bytes(b"removed\n")
+    recorder = _RemovalRecorder(monkeypatch, root, top="outer/file.txt")
+    _remove_one_top(root, "outer/file.txt")
+    assert recorder.events == [
+        ("remove", "outer/file.txt"),
+        ("sync", "outer"),
+    ]
+
+
+def _visible(entries: frozenset[str], removed: list[str]) -> frozenset[str]:
+    """The entries still reachable once ``removed`` are gone."""
+
+    return frozenset(
+        path for path in entries
+        if not any(path == gone or path.startswith(gone + "/") for gone in removed)
+    )
+
+
+def _crash_states(
+    entries: frozenset[str],
+    events: list[tuple[str, str]],
+) -> set[frozenset[str]]:
+    """Every tree a crash right after ``events`` may leave.
+
+    A removal is durable once its folder is synced after it; any subset of
+    the removals not yet behind such a sync may be lost.
+    """
+
+    durable: list[str] = []
+    pending: list[str] = []
+    for index, (kind, path) in enumerate(events):
+        if kind != "remove":
+            continue
+        folder = path.rpartition("/")[0]
+        if ("sync", folder) in events[index + 1:]:
+            durable.append(path)
+        else:
+            pending.append(path)
+    return {
+        _visible(
+            entries,
+            durable + [
+                path for bit, path in enumerate(pending) if mask >> bit & 1
+            ],
+        )
+        for mask in range(1 << len(pending))
+    }
+
+
+def _put_in_state(repo: Path, entries: frozenset[str], state: frozenset[str]) -> None:
+    for relative in sorted(entries - state, key=lambda path: -path.count("/")):
+        path = repo / relative
+        if stat.S_ISDIR(path.lstat().st_mode):
+            path.rmdir()
+        else:
+            path.unlink()
+
+
+@pytest.mark.timeout(300)
+def test_every_crash_state_of_a_root_removal_is_one_recovery_removes_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A durability model of the removal of one restored root.
+
+    Every state that unsynced removals allow, after every prefix of the
+    removal, lies inside the root that recovery's rollback removes again
+    whatever it holds; recovery from some of them is shown to be exact.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    folder = tmp_path / "recorded"
+    folder.mkdir()
+    repo, corpus = _barrier_repo(folder)
+    before = _restored_state(repo)
+    journal = _barrier_begin(repo, corpus)
+    _removal_change(repo)
+    entries = frozenset({
+        "pkg",
+        *(
+            "pkg/" + path.relative_to(repo / "pkg").as_posix()
+            for path in (repo / "pkg").rglob("*")
+        ),
+    })
+    with monkeypatch.context() as recording:
+        recorder = _RemovalRecorder(recording, repo, top="pkg")
+        assert journal.restore() is True
+    assert _restored_state(repo) == before
+
+    events = recorder.events
+    removals = [path for kind, path in events if kind == "remove"]
+    assert len(removals) == len(entries) == _REMOVAL_ENTRIES
+    assert sorted(removals) == sorted(entries)
+    # Nothing outside the root is touched, and once the call returns the
+    # only state left is the root's absence.
+    assert all(
+        path == "" or path == "pkg" or path.startswith("pkg/")
+        for _kind, path in events
+    )
+    assert _crash_states(entries, events) == {frozenset()}
+
+    states: set[frozenset[str]] = set()
+    for end in range(len(events) + 1):
+        states |= _crash_states(entries, events[:end])
+    # Each state is a subset of the root's entries by construction; what keeps
+    # them inside the root is the check of every event's place above.
+    in_order = {
+        _visible(entries, removals[:count]) for count in range(len(removals) + 1)
+    }
+    # Removals in folders that are removed afterwards are no longer synced
+    # one by one, so a crash may keep any of them, not only a prefix.
+    out_of_order = sorted(
+        states - in_order,
+        key=lambda state: (len(state), sorted(state)),
+    )
+    assert out_of_order
+
+    for index, state in enumerate(
+        (out_of_order[0], out_of_order[len(out_of_order) // 2], out_of_order[-1])
+    ):
+        folder = tmp_path / f"state-{index}"
+        folder.mkdir()
+        repo, corpus = _barrier_repo(folder)
+        before = _restored_state(repo)
+        journal = _barrier_begin(repo, corpus)
+        _removal_change(repo)
+        _put_in_state(repo, entries, state)
+        _simulate_process_death(journal)
+        report = journals.recover_mutation_journals(corpus, repo)
+        assert report.failures == ()
+        assert report.recovered == ("barrier",)
+        assert _restored_state(repo) == before
