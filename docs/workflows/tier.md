@@ -78,6 +78,22 @@ slice or a write outside its exact path (also by an earlier completion), or a
 declared create still missing (`hard_fail_missing_create_paths`), fails the
 slice as before, and a turn-limit ending of the main call is unchanged.
 
+Policy change: a build-feedback retry that changed nothing in its scope
+(`soft_fail_no_changes` or `hard_fail_empty_diff` from its own checkpoint) no
+longer ends the retries while one is left. When the workspace is still the
+candidate the gate last played on, and the checks that follow a gate play
+(accounting debt, a zero remaining budget, a failure the model can act on)
+still pass, the next retry runs at once, told that no change was made and the
+gate still fails. No gate play runs between the two, the stored failure
+signature does not move, and the progress extension is never granted on the
+reused result. This happens once per slice: a second empty retry, a changed
+workspace, a refused check or any other ending ends the retries as before.
+The retry limit, turn limit, effort and write scope are unchanged, so the
+implementer calls never exceed the limit. The summary's
+`build_feedback_empty_retries` and the `build_feedback_empty_retry` event
+name the empty retry and the extra call's attempt number; the extra call is
+booked like every implementer call.
+
 A review-feedback retry does not always re-implement every slice. It
 re-implements, in declaration order, the writable slices whose
 `files_in_scope` or `creates_paths` hold a path the gating findings name in
