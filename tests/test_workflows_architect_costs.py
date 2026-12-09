@@ -3262,18 +3262,18 @@ def test_architect_forwards_build_retries_to_every_tier(
     assert [call["build_retries"] for call in calls] == [0, 0, 0]
 
 
-def test_architect_leaves_the_flaky_evidence_record_to_each_tier_while_off(
+def test_architect_leaves_the_flaky_evidence_record_to_each_tier(
     tmp_path: Path,
     monkeypatch,
 ):
-    """While the shipping gate's flaky replay ships off, the Architect does
-    not share an evidence record between tiers: that line moves the planning
-    recipe identity, so it lands with the change that turns the replay on.
-    Each tier call keeps its own record (``run_tier``'s default)."""
+    """With the shipping gate's flaky replay shipped on, the Architect still
+    does not share an evidence record between tiers (that line would move the
+    planning recipe identity and is a separate change): it passes none, so
+    each tier call keeps its own record (``run_tier``'s default)."""
 
     from crucible.workflows import _flaky_gate_replay
 
-    assert _flaky_gate_replay.FLAKY_GATE_REPLAY_ENABLED is False
+    assert _flaky_gate_replay.FLAKY_GATE_REPLAY_ENABLED is True
     corpus = _make_corpus(tmp_path)
     calls = _install_architect_stubs(
         monkeypatch,

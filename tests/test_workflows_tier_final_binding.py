@@ -5098,13 +5098,15 @@ def _flaky_test_files() -> dict[str, bytes]:
 
 
 def _flaky_tier(tmp_path, monkeypatch, *, plays, evidence_for=None,
-                enabled=True, test_files=True):
+                enabled=None, test_files=True):
     """A container tier whose final, shipping and replay plays are scripted.
 
     ``plays`` lists, per ``build_and_verify`` call in order, a kind for
     ``_shaped_play`` or a callable taking the gate keywords and returning one.
     With ``test_files`` the base holds the test files that declare the
     made-up failing ids (the replay's content verification reads them).
+    ``enabled=None`` leaves the replay switch as it ships; a test of the off
+    path passes ``False``.
     """
 
     from crucible.workflows import _build_verify, _flaky_gate_replay
@@ -5130,9 +5132,10 @@ def _flaky_tier(tmp_path, monkeypatch, *, plays, evidence_for=None,
         lambda *args, **kwargs: _UnusedBackend(),
     )
     _install_accepted_breach(monkeypatch, repo, corpus, status="no_attacks")
-    monkeypatch.setattr(
-        _flaky_gate_replay, "FLAKY_GATE_REPLAY_ENABLED", enabled,
-    )
+    if enabled is not None:
+        monkeypatch.setattr(
+            _flaky_gate_replay, "FLAKY_GATE_REPLAY_ENABLED", enabled,
+        )
 
     def _shape(index, kwargs, outcome):
         kind = plays[index] if index < len(plays) else "green"
