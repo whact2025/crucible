@@ -193,6 +193,7 @@ from crucible.rubrics import load as load_rubric
 from . import (
     _attack_deferral,
     _build_verify,
+    _flaky_gate_replay,
     _gate_evidence,
     _mutation_journal,
     _outcome,
@@ -3381,6 +3382,405 @@ def _single_tier_execution_binding(
         tuple(item.directive for item in tier.slices), spec,
     )
     return binding or (fallback_slice_id, None)
+
+
+_RUN_CHANGED_PATHS_TIMEOUT_S = 120.0
+
+
+def _run_changed_paths(cwd: str, base_commit: object) -> tuple[str, ...] | None:
+    """Paths the workspace differs in from the project base, or ``None``.
+
+    Tracked paths changed from ``base_commit`` (whatever tier changed them)
+    and untracked, not ignored paths. Read-only: Git takes no optional lock.
+    Any failure gives ``None``.
+    """
+
+    if not isinstance(base_commit, str) or not base_commit.strip():
+        return None
+    env = _mutation_journal._sanitized_git_env()
+    names: list[str] = []
+    for argv in (
+        _mutation_journal._git_argv(
+            "diff", "--name-only", "--no-renames", "-z", base_commit, "--",
+        ),
+        _mutation_journal._git_argv(
+            "ls-files", "--others", "--exclude-standard", "-z",
+        ),
+    ):
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                check=False,
+                timeout=_RUN_CHANGED_PATHS_TIMEOUT_S,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode != 0:
+            return None
+        names.extend(
+            item.decode("utf-8", "surrogateescape")
+            for item in completed.stdout.split(b"\0")
+            if item
+        )
+    return tuple(dict.fromkeys(names))
+
+
+def _flaky_checkout_reader(root: str) -> Callable[[str, int], bytes]:
+    """The one narrow reader the flaky replay's content verification gets.
+
+    ``read(path, limit)`` gives the bytes of the regular file at the
+    relative, "/"-separated ``path`` under ``root``, or raises
+    ``_flaky_gate_replay.CheckoutReadError``: ``missing`` (no such path),
+    ``link`` (a symbolic link on the way), ``outside_checkout`` (an absolute
+    path, an empty, ``.`` or ``..`` segment, a backslash or NUL, or a path
+    that resolves outside ``root``), ``not_regular`` (a directory, device or
+    other non-file, or a path that cannot be inspected), ``too_large`` (over
+    ``limit`` bytes), ``not_checkout_root`` (``root`` holds no ``.git``
+    entry: the run's changed paths are named from a repository's top level,
+    so under any other root a changed file could look deleted). It never
+    lists a directory and never runs anything. Built only by
+    ``_replay_flaky_gate_failure``, after the switch is checked.
+    """
+
+    failure = _flaky_gate_replay.CheckoutReadError
+    base = os.path.realpath(root)
+
+    def read(path: str, limit: int) -> bytes:
+        if not os.path.lexists(os.path.join(base, ".git")):
+            raise failure("not_checkout_root")
+        if (
+            not isinstance(path, str)
+            or not path
+            or "\0" in path
+            or "\\" in path
+            or path.startswith("/")
+            or os.path.isabs(path)
+        ):
+            raise failure("outside_checkout")
+        segments = path.split("/")
+        if any(segment in {"", ".", ".."} for segment in segments):
+            raise failure("outside_checkout")
+        current = base
+        status = None
+        for segment in segments:
+            current = os.path.join(current, segment)
+            try:
+                status = os.lstat(current)
+            except FileNotFoundError:
+                raise failure("missing") from None
+            except OSError:
+                raise failure("not_regular") from None
+            if stat.S_ISLNK(status.st_mode):
+                raise failure("link")
+        if status is None or not stat.S_ISREG(status.st_mode):
+            raise failure("not_regular")
+        if os.path.commonpath((base, os.path.realpath(current))) != base:
+            raise failure("outside_checkout")
+        if status.st_size > limit:
+            raise failure("too_large")
+        try:
+            descriptor = os.open(
+                current, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except OSError:
+            raise failure("not_regular") from None
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (status.st_dev, status.st_ino)
+            ):
+                raise failure("not_regular")
+            chunks: list[bytes] = []
+            size = 0
+            while size <= limit:
+                chunk = os.read(descriptor, min(1 << 20, limit + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+        finally:
+            os.close(descriptor)
+        if size > limit:
+            raise failure("too_large")
+        return b"".join(chunks)
+
+    return read
+
+
+def _replay_flaky_gate_failure(
+    *,
+    gate: str,
+    bv_gate: str,
+    failing_outcome,
+    earlier_candidate: tuple[bytes, tuple[str, ...], str] | None,
+    earlier_outcome,
+    earlier_label: str,
+    earlier_parameters: dict | None,
+    earlier_slice_id: str | None,
+    earlier_directive,
+    cur_spec,
+    extra_parameters_for_gate: dict | None,
+    slice_id: str,
+    slice_directive,
+    cwd: str,
+    tier,
+    run_dir: Path,
+    journal,
+    parent_journals: tuple,
+    writer_epoch_members: Callable[[], tuple],
+    capture_delta: Callable[[], object],
+    delta_before: object,
+    expected_candidate: tuple[bytes, tuple[str, ...], str],
+    breach_paths_present: bool,
+    bv_kwargs: dict,
+    verification_directives: tuple,
+    accepted_reference: dict | None,
+    evidence: _flaky_gate_replay.FlakyEvidenceRecord | None,
+    tier_id: str,
+    summary: dict,
+):
+    """Replay a red gate whose new failures may be a flaky repository test.
+
+    Returns the green replay outcome when the red play is tolerated, else
+    ``None`` (the gate then fails exactly as it does without this step). A
+    gate record is written only once an evidence request was planned.
+    """
+
+    replay_module = _flaky_gate_replay
+    if not replay_module.FLAKY_GATE_REPLAY_ENABLED or evidence is None:
+        return None
+    if earlier_candidate is None or earlier_outcome is None:
+        return None
+    earlier = replay_module.GatePlay(
+        earlier_label,
+        earlier_candidate,
+        replay_module.play_key(
+            cur_spec,
+            earlier_parameters,
+            slice_id=earlier_slice_id,
+            slice_directive=earlier_directive,
+            gate=bv_gate,
+        ),
+        earlier_outcome,
+    )
+    current_key = replay_module.play_key(
+        cur_spec,
+        extra_parameters_for_gate,
+        slice_id=slice_id,
+        slice_directive=slice_directive,
+        gate=bv_gate,
+    )
+    ids, _reason = replay_module.select_replay_ids(
+        failing=failing_outcome,
+        earlier=earlier,
+        current_key=current_key,
+        runner=(cur_spec.project_context.runners or {}).get("dev_verify"),
+        breach_paths_present=breach_paths_present,
+    )
+    if not ids:
+        return None
+    base_commit = str(cur_spec.project_context.base_commit)
+    try:
+        failing_candidate = _capture_current_tier_candidate(
+            cwd, tier, empty_base_commit=base_commit,
+        )
+    except Exception:  # noqa: BLE001 - no capture, no replay
+        return None
+    if (
+        failing_candidate != earlier.candidate
+        or failing_candidate != expected_candidate
+    ):
+        return None
+    changed = _run_changed_paths(cwd, cur_spec.project_context.base_commit)
+    if changed is None:
+        return None
+    if replay_module.changed_path_reason(
+        ids, (*changed, *failing_candidate[1]),
+        reader=_flaky_checkout_reader(cwd),
+    ) is not None:
+        return None
+
+    budgets, assumed_key, plan_reason = replay_module.plan_request(
+        evidence, ids,
+    )
+
+    def _record(
+        status: str,
+        reason: str,
+        *,
+        evidence_result=None,
+        evidence_entries=None,
+        replay=None,
+        workspace=None,
+    ) -> None:
+        summary.setdefault(
+            replay_module.GATE_RECORD_SUMMARY_KEY, [],
+        ).append(replay_module.replay_record(
+            gate=gate,
+            status=status,
+            reason=reason,
+            ids=ids,
+            earlier=earlier,
+            failing=failing_outcome,
+            budgets=budgets or None,
+            evidence_result=evidence_result,
+            evidence_entries=(
+                evidence_entries
+                if evidence_entries is not None
+                else [
+                    {
+                        "id": test_id,
+                        "source": None,
+                        "plays_used_in_run": evidence.plays_used(test_id),
+                        "original": None,
+                    }
+                    for test_id in ids
+                ]
+            ),
+            replay=replay,
+            workspace=workspace,
+        ))
+
+    if not budgets:
+        _record("no_base_evidence", plan_reason)
+        return None
+    verify_timeout = (
+        bv_kwargs.get("verify_timeout", _build_verify.DEFAULT_VERIFY_TIMEOUT_S)
+        or _build_verify.DEFAULT_VERIFY_TIMEOUT_S
+    )
+    try:
+        evidence_result = _build_verify.dev_verify_flaky_base_evidence(
+            cur_spec,
+            slice_id=slice_id,
+            cwd=cwd,
+            log_dir=run_dir,
+            timeout=verify_timeout,
+            extra_parameters=extra_parameters_for_gate,
+            slice_directive=slice_directive,
+            ids=ids,
+            budgets=budgets,
+            writer_epoch_members=writer_epoch_members(),
+        )
+    except Exception as exc:  # noqa: BLE001 - no evidence, fail as today
+        logger.warning("flaky gate replay evidence call failed: %s", exc)
+        evidence.note_base_evidence(
+            ids=ids, budgets=budgets, runner_record=None, result=None,
+            gate=gate, tier_id=tier_id,
+        )
+        _record("replay_unavailable", "evidence_call_raised")
+        return None
+    try:
+        runner_record = replay_module.parse_evidence_result(evidence_result)
+    except (TypeError, ValueError):
+        runner_record = None
+    evidence.note_base_evidence(
+        ids=ids, budgets=budgets, runner_record=runner_record,
+        result=evidence_result, gate=gate, tier_id=tier_id,
+    )
+    tolerated, entries, why = replay_module.judge(
+        ids=ids,
+        budgets=budgets,
+        assumed_key=assumed_key,
+        evidence_result=evidence_result,
+        evidence=evidence,
+        replay=None,
+        failing=failing_outcome,
+        earlier=earlier,
+    )
+    if why != "replay_red":
+        # The evidence did not hold: no candidate play.
+        status = (
+            "replay_timeout"
+            if evidence_result.returncode == 124 or why == "replay_timeout"
+            else "base_unavailable"
+            if evidence_result.returncode == 2 or why == "base_unavailable"
+            else "no_base_evidence"
+        )
+        _record(
+            status, why,
+            evidence_result=evidence_result, evidence_entries=entries,
+        )
+        return None
+    try:
+        replay = _build_verify.build_and_verify(
+            cur_spec,
+            slice_id=slice_id,
+            cwd=cwd,
+            log_dir=run_dir,
+            slice_directive=slice_directive,
+            verification_directives=verification_directives,
+            accepted_verification_reference=accepted_reference,
+            extra_parameters=extra_parameters_for_gate,
+            gate=bv_gate,
+            writer_epoch_members=writer_epoch_members(),
+            **bv_kwargs,
+        )
+    except Exception as exc:  # noqa: BLE001 - no replay, fail as today
+        logger.warning("flaky gate replay play failed: %s", exc)
+        _record(
+            "replay_unavailable", "replay_raised",
+            evidence_result=evidence_result, evidence_entries=entries,
+        )
+        return None
+    workspace: dict = {
+        "delta_unchanged": False,
+        "candidate_unchanged": False,
+        "scope_escapes": [],
+        "integrity_error": None,
+    }
+    try:
+        journal.prepare_git_capture()
+        delta_after = capture_delta()
+        escapes = tuple(journal.detected_scope_escapes())
+        for proven in (journal, *parent_journals):
+            proven.assert_head_unchanged()
+            proven.assert_repository_metadata_unchanged()
+            proven.assert_index_unchanged()
+        candidate_after = _capture_current_tier_candidate(
+            cwd, tier, empty_base_commit=base_commit,
+        )
+        workspace.update({
+            "delta_unchanged": delta_after == delta_before,
+            "candidate_unchanged": candidate_after == expected_candidate,
+            "scope_escapes": list(escapes),
+        })
+    except Exception as exc:  # noqa: BLE001 - unproven is changed
+        workspace["integrity_error"] = f"{type(exc).__name__}: {exc}"
+    unchanged = (
+        workspace["delta_unchanged"]
+        and workspace["candidate_unchanged"]
+        and not workspace["scope_escapes"]
+        and workspace["integrity_error"] is None
+    )
+    tolerated, entries, why = replay_module.judge(
+        ids=ids,
+        budgets=budgets,
+        assumed_key=assumed_key,
+        evidence_result=evidence_result,
+        evidence=evidence,
+        replay=replay,
+        failing=failing_outcome,
+        earlier=earlier,
+    )
+    if not unchanged:
+        status, reason = "workspace_changed", "workspace_changed"
+    elif tolerated:
+        status, reason = "tolerated", why
+    else:
+        status, reason = "not_tolerated", why
+    _record(
+        status, reason,
+        evidence_result=evidence_result,
+        evidence_entries=entries,
+        replay=replay,
+        workspace=workspace,
+    )
+    return replay if status == "tolerated" else None
 
 
 def _spec_cas_guard(expected_spec, expected_digest: str):
@@ -6902,6 +7302,7 @@ def run_tier(
     development_budget_ledger: DevelopmentBudgetLedger | None = None,
     attack_deferral_ledger: Path | None = None,
     owed_attacks: tuple[Mapping[str, object], ...] = (),
+    flaky_evidence: _flaky_gate_replay.FlakyEvidenceRecord | None = None,
 ) -> int:
     """Programmatic entry to crucible's tier workflow.
 
@@ -7073,6 +7474,14 @@ def run_tier(
         development_budget_ledger=development_budget_ledger,
         attack_deferral_ledger=attack_deferral_ledger,
         owed_attacks=tuple(owed_attacks),
+        # The run's base evidence of the shipping gate's flaky replay, in
+        # memory only. A caller that runs several tiers of one run passes one
+        # record to each; otherwise this tier call keeps its own.
+        flaky_evidence=(
+            flaky_evidence
+            if flaky_evidence is not None
+            else _flaky_gate_replay.FlakyEvidenceRecord()
+        ),
     )
     corpus = Corpus(args.spec)
     # Validate the rubric set early — typos must surface here, not
@@ -17491,6 +17900,9 @@ def _run_tier_locked_body(
                     )
 
             phase1_rollback_stack.callback(_restore_final_gate)
+            # The final gate's own play, for a later flaky replay decision at
+            # the shipping gate (none under the explicit skip policy).
+            final_gate_replay_inputs = None
             if _verification_skipped_by_policy(args):
                 # Preserve the explicit skip policy for a review-only retry,
                 # while still using the final-gate journal to prove that the
@@ -17531,6 +17943,12 @@ def _run_tier_locked_body(
                         final_gate_journal
                     ),
                     **bv_kwargs_final,
+                )
+                final_gate_replay_inputs = (
+                    final_runner_parameters,
+                    final_gate_slice_id,
+                    final_gate_directive,
+                    final_outcome,
                 )
             obligation_records: list[dict] = []
             obligations_reproved = True
@@ -17917,6 +18335,18 @@ def _run_tier_locked_body(
                         spec=cur_spec if args.breach_policy.enabled and not in_container else None,
                     )
                 )
+                shipping_runner_parameters = _final_binding_runner_parameters(
+                    cur_spec,
+                    extra_parameters,
+                    cwd=cwd,
+                    breach_language=breach_language,
+                    breach_executed=bool(breach_test_relatives),
+                    tier=tier,
+                    proven_rust_crate=proven_rust_crate,
+                    proven_rust_packages=_proven_rust_packages(
+                        breach_rust_targets
+                    ),
+                )
                 shipping_outcome = _build_verify.build_and_verify(
                     cur_spec,
                     slice_id=shipping_gate_slice_id,
@@ -17929,18 +18359,7 @@ def _run_tier_locked_body(
                     accepted_verification_reference=(
                         accepted_predecessor_reference
                     ),
-                    extra_parameters=_final_binding_runner_parameters(
-                        cur_spec,
-                        extra_parameters,
-                        cwd=cwd,
-                        breach_language=breach_language,
-                        breach_executed=bool(breach_test_relatives),
-                        tier=tier,
-                        proven_rust_crate=proven_rust_crate,
-                        proven_rust_packages=_proven_rust_packages(
-                            breach_rust_targets
-                        ),
-                    ),
+                    extra_parameters=shipping_runner_parameters,
                     gate=bv_gate,
                     writer_epoch_members=_writer_epoch_family(
                         shipping_gate_journal
@@ -17966,8 +18385,88 @@ def _run_tier_locked_body(
                 except _mutation_journal.MutationJournalError as exc:
                     shipping_escapes = ()
                     shipping_integrity_error = str(exc)
+                shipping_failed = not shipping_outcome.classification.startswith(
+                    "success"
+                )
+                shipping_replay = None
                 if (
-                    not shipping_outcome.classification.startswith("success")
+                    shipping_failed
+                    and _flaky_gate_replay.FLAKY_GATE_REPLAY_ENABLED
+                    and shipping_after == shipping_before
+                    and not shipping_escapes
+                    and shipping_integrity_error is None
+                ):
+                    # A red play whose new failures passed at the final gate
+                    # on these very bytes may be a flaky repository test:
+                    # replayed only with base-side evidence about each id.
+                    # Any unexpected fault in that decision ends the gate
+                    # as a red play does today.
+                    try:
+                        shipping_replay = _replay_flaky_gate_failure(
+                            gate="shipping",
+                            bv_gate=bv_gate,
+                            failing_outcome=shipping_outcome,
+                            earlier_candidate=accepted_final_candidate,
+                            earlier_outcome=(
+                                final_gate_replay_inputs[3]
+                                if final_gate_replay_inputs is not None
+                                else None
+                            ),
+                            earlier_label="final",
+                            earlier_parameters=(
+                                final_gate_replay_inputs[0]
+                                if final_gate_replay_inputs is not None
+                                else None
+                            ),
+                            earlier_slice_id=(
+                                final_gate_replay_inputs[1]
+                                if final_gate_replay_inputs is not None
+                                else None
+                            ),
+                            earlier_directive=(
+                                final_gate_replay_inputs[2]
+                                if final_gate_replay_inputs is not None
+                                else None
+                            ),
+                            cur_spec=cur_spec,
+                            extra_parameters_for_gate=shipping_runner_parameters,
+                            slice_id=shipping_gate_slice_id,
+                            slice_directive=shipping_gate_directive,
+                            cwd=cwd,
+                            tier=tier,
+                            run_dir=run_dir,
+                            journal=shipping_gate_journal,
+                            parent_journals=(post_breach_journal,),
+                            writer_epoch_members=lambda: _writer_epoch_family(
+                                shipping_gate_journal
+                            ),
+                            capture_delta=lambda: capture_workspace_delta(
+                                cwd=cwd,
+                                path_scope=post_breach_scope,
+                            ),
+                            delta_before=shipping_before,
+                            expected_candidate=accepted_final_candidate,
+                            # A non-plan generated test path that still exists
+                            # after its restore was a user file restored to its
+                            # pre-adversarial bytes: the final gate ran other
+                            # bytes there.
+                            breach_paths_present=any(
+                                os.path.lexists(Path(cwd) / relative)
+                                for relative in unowned_breach_tests
+                            ),
+                            bv_kwargs=bv_kwargs_final,
+                            verification_directives=(
+                                cumulative_verification_directives
+                            ),
+                            accepted_reference=accepted_predecessor_reference,
+                            evidence=getattr(args, "flaky_evidence", None),
+                            tier_id=tier.tier_id,
+                            summary=summary,
+                        )
+                    except Exception:  # noqa: BLE001 - fail as today
+                        shipping_replay = None
+                if (
+                    (shipping_failed and shipping_replay is None)
                     or shipping_after != shipping_before
                     or shipping_escapes
                     or shipping_integrity_error is not None
@@ -17989,7 +18488,11 @@ def _run_tier_locked_body(
                         ),
                     )
                 _after_provider_quiescence(shipping_gate_journal.commit)
-                final_outcome = shipping_outcome
+                final_outcome = (
+                    shipping_replay
+                    if shipping_replay is not None
+                    else shipping_outcome
+                )
 
             if (
                 declared_verification_capable

@@ -3262,6 +3262,39 @@ def test_architect_forwards_build_retries_to_every_tier(
     assert [call["build_retries"] for call in calls] == [0, 0, 0]
 
 
+def test_architect_leaves_the_flaky_evidence_record_to_each_tier_while_off(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """While the shipping gate's flaky replay ships off, the Architect does
+    not share an evidence record between tiers: that line moves the planning
+    recipe identity, so it lands with the change that turns the replay on.
+    Each tier call keeps its own record (``run_tier``'s default)."""
+
+    from crucible.workflows import _flaky_gate_replay
+
+    assert _flaky_gate_replay.FLAKY_GATE_REPLAY_ENABLED is False
+    corpus = _make_corpus(tmp_path)
+    calls = _install_architect_stubs(
+        monkeypatch,
+        dag=_three_tier_dag(),
+        plan_cost=0.0,
+        tier_costs=[0.0, 0.0, 0.0],
+    )
+
+    rc = arch.run_architect(
+        planner_count=1,
+        spec=Path(corpus.spec_dir),
+        cwd=str(tmp_path),
+        skip_validate=True,
+    )
+
+    assert rc == 0
+    assert len(calls) == 3
+    assert all("flaky_evidence" not in call for call in calls)
+    assert not hasattr(arch, "FlakyEvidenceRecord")
+
+
 @pytest.mark.parametrize("planner_count", [1, 3])
 def test_architect_summary_counts_runner_reference_repairs(
     tmp_path: Path,

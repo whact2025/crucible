@@ -459,8 +459,9 @@ changed `--budget-usd-per-instance` halts the resume with
 `lifecycle_identity_conflict`. Only `--rerun` or `--rerun-status` authorizes a
 new invocation; `--task-id <task> --rerun` limits it to the halted task.
 
-The development runner has a second mode, base evidence, that no workflow step
-uses yet. It runs only when the workflow itself adds the
+The development runner has a second mode, base evidence, that only the tier's
+shipping-gate flaky replay uses, and only with that replay's switch on (see
+`docs/workflows/tier.md`). It runs only when the workflow itself adds the
 `dev_verify_flaky_base_evidence_request` parameter (one to three test ids, each
 with a budget of zero to ten plays); that key is a workflow-owned control,
 refused in the canonical Spec at every level, in every slice and language

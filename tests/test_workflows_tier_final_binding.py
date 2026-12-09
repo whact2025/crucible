@@ -671,7 +671,7 @@ def _install_accepted_breach(
     )
 
 
-def _install_successful_final_gate(monkeypatch, *, on_gate=None):
+def _install_successful_final_gate(monkeypatch, *, on_gate=None, shape=None):
     from crucible.workflows import tier as tier_workflow
     from crucible.common.runners.declared_verification import (
         accepted_verification_reference_payload,
@@ -690,7 +690,14 @@ def _install_successful_final_gate(monkeypatch, *, on_gate=None):
 
     calls = []
 
-    def _successful_final_gate(*args, **kwargs):  # noqa: ARG001
+    def _successful_final_gate(*args, **kwargs):
+        outcome = _successful_final_gate_outcome(*args, **kwargs)
+        if shape is not None:
+            # Lets a test turn the n-th play (0-based) into another outcome.
+            return shape(len(calls) - 1, kwargs, outcome)
+        return outcome
+
+    def _successful_final_gate_outcome(*args, **kwargs):  # noqa: ARG001
         calls.append(kwargs)
         if on_gate is not None:
             on_gate(kwargs)
@@ -5019,3 +5026,699 @@ def test_review_retry_gate_keywords_follow_the_final_gate_capability(
     assert keywords(bv_gate="verify") == {}
     capable["value"] = False
     assert keywords() == {}
+
+
+# ----------------------------------------------------------------------
+# The shipping gate's narrow flaky replay
+# ----------------------------------------------------------------------
+
+_FLAKY_METADATA = {
+    "container_id": "c" * 64,
+    "language": "javascript",
+    "dev_verify_command": "cd /app && npm test",
+}
+
+
+def _shaped_play(kind, outcome):
+    """Turn a green gate outcome of the stub into the play a test asks for.
+
+    ``kind`` is ``"green"``, ``"green_fewer"`` (green, fewer tests run),
+    ``"red"`` (one new failure of the flaky id) or a tuple of failing ids.
+    """
+
+    import dataclasses
+
+    from tests._flaky_replay_fixtures import FLAKY_ID, GREEN_VALUES, red_values
+    from crucible.workflows._build_verify import BuildVerifyOutcome
+
+    result = outcome.dev_verify
+    assert result is not None
+    if kind in {"green", "green_fewer"}:
+        payload = json.loads(result.raw_output.decode())
+        values = {**result.values, **GREEN_VALUES}
+        if kind == "green_fewer":
+            values["dev_verify_tests_run"] = 12.0
+        payload["values"] = values
+        return dataclasses.replace(
+            outcome,
+            dev_verify=dataclasses.replace(
+                result,
+                values=values,
+                raw_output=json.dumps(payload).encode(),
+            ),
+        )
+    ids = (FLAKY_ID,) if kind == "red" else tuple(kind)
+    values = red_values(len(ids))
+    return BuildVerifyOutcome(
+        "dev_verify_failed",
+        build=None,
+        verify=None,
+        dev_verify=dataclasses.replace(
+            result,
+            returncode=1,
+            values=values,
+            raw_output=json.dumps({
+                "values": values,
+                "failing_test_ids": list(ids),
+            }).encode(),
+        ),
+    )
+
+
+def _flaky_test_files() -> dict[str, bytes]:
+    """The base's test files that declare the made-up failing ids."""
+
+    from tests._flaky_replay_fixtures import FLAKY_ID, OTHER_ID
+
+    files: dict[str, bytes] = {}
+    for test_id in (FLAKY_ID, OTHER_ID):
+        path, _sep, title = test_id.partition("::")
+        files[path] = f"it('{title}', () => {{}});\n".encode()
+    return files
+
+
+def _flaky_tier(tmp_path, monkeypatch, *, plays, evidence_for=None,
+                enabled=True, test_files=True):
+    """A container tier whose final, shipping and replay plays are scripted.
+
+    ``plays`` lists, per ``build_and_verify`` call in order, a kind for
+    ``_shaped_play`` or a callable taking the gate keywords and returning one.
+    With ``test_files`` the base holds the test files that declare the
+    made-up failing ids (the replay's content verification reads them).
+    """
+
+    from crucible.workflows import _build_verify, _flaky_gate_replay
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_mod
+
+    repo, corpus, tier, slice_ = _setup(
+        tmp_path,
+        verify_mode="tests",
+        runners={"dev_verify": _DEEPSWE_DEV_VERIFY_RUNNER},
+        base_files=_flaky_test_files() if test_files else None,
+    )
+    monkeypatch.setattr(
+        breach_workflow,
+        "_resolve_test_file",
+        lambda *args, **kwargs: repo / "tests" / "test_breach.py",
+    )
+    monkeypatch.setattr(
+        tier_mod, "_tier_breach_admission", lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_accepted_breach(monkeypatch, repo, corpus, status="no_attacks")
+    monkeypatch.setattr(
+        _flaky_gate_replay, "FLAKY_GATE_REPLAY_ENABLED", enabled,
+    )
+
+    def _shape(index, kwargs, outcome):
+        kind = plays[index] if index < len(plays) else "green"
+        if callable(kind):
+            kind = kind(kwargs)
+        return _shaped_play(kind, outcome)
+
+    gate_calls = _install_successful_final_gate(monkeypatch, shape=_shape)
+    evidence_calls: list[dict] = []
+
+    def _evidence(spec, **kwargs):  # noqa: ARG001
+        evidence_calls.append(kwargs)
+        _build_verify._settle_no_process_writer_epoch(
+            kwargs["writer_epoch_members"],
+            phase="test_flaky_base_evidence",
+            succeeded=True,
+        )
+        if evidence_for is None:
+            pytest.fail("no base evidence call was expected")
+        return evidence_for(kwargs)
+
+    monkeypatch.setattr(
+        tier_mod._build_verify, "dev_verify_flaky_base_evidence", _evidence,
+    )
+    return repo, corpus, tier, slice_, gate_calls, evidence_calls
+
+
+def _run_flaky_tier(repo, corpus, tier, **kwargs) -> int:
+    from crucible.products.deepswe.spec_synthesis import (
+        DEEPSWE_BREACH_POLICY,
+    )
+    from crucible.workflows.tier import run_tier
+
+    return run_tier(
+        spec=corpus.spec_dir,
+        tier_id=tier.tier_id,
+        cwd=str(repo),
+        skip_build_verify=True,
+        skip_smoke_check=True,
+        skip_mutation_scope=True,
+        skip_smoke_bench=True,
+        skip_review=True,
+        breach_policy=DEEPSWE_BREACH_POLICY,
+        review_policy=ReviewPolicy(rubrics=()),
+        extra_parameters={"deepswe_metadata": dict(_FLAKY_METADATA)},
+        **kwargs,
+    )
+
+
+def _latest_tier_summary(corpus) -> dict:
+    tier_run = sorted(corpus.spec_dir.joinpath("runs").glob("*tier*"))[-1]
+    return json.loads((tier_run / "summary.json").read_text())
+
+
+def _found(kwargs):
+    from tests._flaky_replay_fixtures import evidence_record, evidence_result
+
+    return evidence_result(evidence_record(
+        kwargs["ids"], kwargs["budgets"], found=kwargs["ids"],
+    ))
+
+
+def _not_found(kwargs):
+    from tests._flaky_replay_fixtures import evidence_record, evidence_result
+
+    return evidence_result(evidence_record(kwargs["ids"], kwargs["budgets"]))
+
+
+_TODAYS_SHIPPING_FAILURE = (
+    "classification=dev_verify_failed; scope_escapes=[]; integrity_error=None"
+)
+
+
+def test_flaky_shipping_failure_with_base_evidence_is_tolerated_on_a_green_replay(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from tests._flaky_replay_fixtures import FLAKY_ID
+
+    repo, corpus, tier, slice_, gate_calls, evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch,
+        plays=("green", "red", "green"),
+        evidence_for=_found,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 0
+    assert [call["slice_id"] for call in gate_calls] == [slice_.id] * 3
+    # The replay is the gate's own call, with its exact arguments.
+    shipping, replay = gate_calls[1], gate_calls[2]
+    assert set(replay) == set(shipping)
+    for name in shipping:
+        if name != "writer_epoch_members":
+            assert replay[name] == shipping[name], name
+    (evidence_call,) = evidence_calls
+    assert evidence_call["ids"] == (FLAKY_ID,)
+    assert evidence_call["budgets"] == (10,)
+    assert evidence_call["extra_parameters"] == shipping["extra_parameters"]
+    assert evidence_call["slice_id"] == shipping["slice_id"]
+    assert evidence_call["timeout"] == 3600.0
+    summary = _latest_tier_summary(corpus)
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert record["status"] == "tolerated"
+    assert record["gate"] == "shipping"
+    assert record["ids"] == [FLAKY_ID]
+    assert record["evidence"][0]["source"] == "fresh_base_plays"
+    assert record["evidence"][0]["original"]["play"] == 1
+    assert record["baseline_clean_after"] is True
+    assert record["workspace_after_replay"] == {
+        "delta_unchanged": True,
+        "candidate_unchanged": True,
+        "scope_escapes": [],
+        "integrity_error": None,
+    }
+    # The final and shipping keys came from the real call sites and agree
+    # (a differing key would have made the red play ineligible).
+    assert record["identity"]["play_key"].startswith("sha256:")
+    assert record["failing_play"]["classification"] == "dev_verify_failed"
+    assert record["replay_play"]["classification"] == "success"
+    assert "error_kind" not in summary
+    assert (repo / "a.py").read_text() == "value = 'defender final'\n"
+
+
+def test_flaky_shipping_tolerance_reuses_the_runs_evidence_in_a_later_tier_call(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Two tier calls of one run share one evidence record (as a caller that
+    runs several tiers passes it): the second asks the base nothing more
+    about the id and tolerates on the first call's original evidence play."""
+
+    from crucible.workflows._flaky_gate_replay import FlakyEvidenceRecord
+    from tests._flaky_replay_fixtures import (
+        FLAKY_ID,
+        evidence_record,
+        evidence_result,
+    )
+
+    def _evidence(kwargs):
+        if kwargs["budgets"] == (0,):
+            return evidence_result(evidence_record(kwargs["ids"], (0,)))
+        return _found(kwargs)
+
+    evidence = FlakyEvidenceRecord()
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    # First tier call: the replay is red (a deterministic break); it fails.
+    repo, corpus, tier, _slice, gate_calls, first_calls = _flaky_tier(
+        tmp_path / "first", monkeypatch,
+        plays=("green", "red", "red"),
+        evidence_for=_evidence,
+    )
+    assert _run_flaky_tier(repo, corpus, tier, flaky_evidence=evidence) == 1
+    first = _latest_tier_summary(corpus)
+    assert first["error_kind"] == "shipping_build_verify_failed"
+    assert first["error_message"] == _TODAYS_SHIPPING_FAILURE
+    first_record = first["phase_5_flaky_gate_replay"][0]
+    assert first_record["status"] == "not_tolerated"
+    assert first_record["reason"] == "replay_red"
+    assert [call["budgets"] for call in first_calls] == [(10,)]
+
+    # Second tier call of the same run: the same id, the replay is green.
+    repo, corpus, tier, _slice, gate_calls, second_calls = _flaky_tier(
+        tmp_path / "second", monkeypatch,
+        plays=("green", "red", "green"),
+        evidence_for=_evidence,
+    )
+    assert _run_flaky_tier(repo, corpus, tier, flaky_evidence=evidence) == 0
+    assert len(gate_calls) == 3
+    assert [call["budgets"] for call in second_calls] == [(0,)]
+    (record,) = _latest_tier_summary(corpus)["phase_5_flaky_gate_replay"]
+    assert record["status"] == "tolerated"
+    entry = record["evidence"][0]
+    assert entry["id"] == FLAKY_ID
+    assert entry["source"] == "run_record"
+    first_evidence = first_record["evidence_call"]["record"]["ids"][0]
+    assert entry["original"]["play"] == first_evidence["evidence"]["play"]
+    assert entry["original"]["fingerprint"] == (
+        first_evidence["evidence"]["fingerprint"]
+    )
+    assert entry["original"]["output_sha256"] == (
+        first_evidence["evidence"]["output_sha256"]
+    )
+    assert entry["original"]["runner_stdout_sha256"] == (
+        first_record["evidence_call"]["stdout_sha256"]
+    )
+
+
+def test_flaky_tier_calls_without_a_shared_record_each_play_afresh(
+    tmp_path: Path,
+    monkeypatch,
+):
+    budgets = []
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        repo, corpus, tier, _slice, _gate_calls, evidence_calls = _flaky_tier(
+            tmp_path / name, monkeypatch,
+            plays=("green", "red"),
+            evidence_for=_not_found,
+        )
+        assert _run_flaky_tier(repo, corpus, tier) == 1
+        budgets.extend(call["budgets"] for call in evidence_calls)
+    assert budgets == [(10,), (10,)]
+
+
+def test_flaky_shipping_failure_without_base_evidence_fails_as_today(
+    tmp_path: Path,
+    monkeypatch,
+):
+    repo, corpus, tier, _slice, gate_calls, evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch,
+        plays=("green", "red"),
+        evidence_for=_not_found,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    assert len(gate_calls) == 2
+    assert len(evidence_calls) == 1
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert record["status"] == "no_base_evidence"
+    assert record["replay_play"]["classification"] is None
+    assert (repo / "a.py").read_text() == "value = 'initial implementation'\n"
+
+
+def test_flaky_shipping_failure_on_a_base_not_left_clean_fails_as_today(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from tests._flaky_replay_fixtures import evidence_record, evidence_result
+
+    def _dirty(kwargs):
+        return evidence_result(
+            evidence_record(
+                kwargs["ids"], kwargs["budgets"],
+                status="base_unavailable", clean_after=False,
+            ),
+            returncode=2,
+        )
+
+    repo, corpus, tier, _slice, gate_calls, _evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch, plays=("green", "red"), evidence_for=_dirty,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    assert len(gate_calls) == 2
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert record["status"] == "base_unavailable"
+    assert record["evidence"][0]["source"] is None
+
+
+@pytest.mark.parametrize(
+    ("replay", "reason"),
+    [("red", "replay_red"), ("green_fewer", "replay_test_set_differs")],
+)
+def test_flaky_shipping_replay_that_is_not_fully_green_fails_as_today(
+    tmp_path: Path,
+    monkeypatch,
+    replay,
+    reason,
+):
+    repo, corpus, tier, _slice, gate_calls, _evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch,
+        plays=("green", "red", replay),
+        evidence_for=_found,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    assert len(gate_calls) == 3
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert record["status"] == "not_tolerated"
+    assert record["reason"] == reason
+    assert (repo / "a.py").read_text() == "value = 'initial implementation'\n"
+
+
+def test_flaky_shipping_replay_unavailable_fails_as_today(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows._build_verify import BuildVerifyOutcome
+
+    repo, corpus, tier, _slice, _gate_calls, _evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch,
+        plays=("green", "red", "green"),
+        evidence_for=_found,
+    )
+    from crucible.workflows import _build_verify as build_verify_module
+
+    scripted = build_verify_module.build_and_verify
+    plays = {"count": 0}
+
+    def _unavailable_replay(*args, **kwargs):
+        plays["count"] += 1
+        outcome = scripted(*args, **kwargs)
+        if plays["count"] == 3:
+            return BuildVerifyOutcome(
+                "dev_verify_unavailable", build=None, verify=None,
+                dev_verify=outcome.dev_verify,
+            )
+        return outcome
+
+    monkeypatch.setattr(
+        build_verify_module, "build_and_verify", _unavailable_replay,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert (record["status"], record["reason"]) == (
+        "not_tolerated", "replay_red",
+    )
+
+
+def test_flaky_shipping_replay_that_writes_the_workspace_fails_and_restores(
+    tmp_path: Path,
+    monkeypatch,
+):
+    holder: dict = {}
+
+    def _writing_replay(kwargs):  # noqa: ARG001
+        (holder["repo"] / "a.py").write_text("value = 'written by a replay'\n")
+        return "green"
+
+    repo, corpus, tier, _slice, _gate_calls, _evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch,
+        plays=("green", "red", _writing_replay),
+        evidence_for=_found,
+    )
+    holder["repo"] = repo
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert record["status"] == "workspace_changed"
+    assert record["workspace_after_replay"]["delta_unchanged"] is False
+    assert "written by a replay" not in (repo / "a.py").read_text()
+
+
+@pytest.mark.parametrize("raising", ("evidence", "replay"))
+def test_flaky_shipping_call_that_raises_fails_as_today(
+    tmp_path: Path,
+    monkeypatch,
+    raising,
+):
+    def _raise_evidence(kwargs):  # noqa: ARG001
+        raise OSError("evidence runner could not start")
+
+    def _raise_replay(kwargs):  # noqa: ARG001
+        raise OSError("replay runner could not start")
+
+    repo, corpus, tier, _slice, _gate_calls, evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch,
+        plays=(
+            ("green", "red", _raise_replay)
+            if raising == "replay" else ("green", "red")
+        ),
+        evidence_for=_raise_evidence if raising == "evidence" else _found,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert record["status"] == "replay_unavailable"
+    assert record["reason"] == (
+        "evidence_call_raised" if raising == "evidence" else "replay_raised"
+    )
+    assert len(evidence_calls) == 1
+
+
+def test_flaky_shipping_decision_that_raises_fails_as_today(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """An unexpected exception anywhere in the replay decision ends the
+    tier exactly as a red shipping gate does today."""
+
+    from crucible.workflows import tier as tier_mod
+
+    repo, corpus, tier, _slice, gate_calls, _evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch, plays=("green", "red"), evidence_for=None,
+    )
+    decisions: list[str] = []
+
+    def _raising_decision(**kwargs):
+        decisions.append(kwargs["gate"])
+        raise RuntimeError("unexpected fault in the replay decision")
+
+    monkeypatch.setattr(
+        tier_mod, "_replay_flaky_gate_failure", _raising_decision,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    assert decisions == ["shipping"]
+    assert len(gate_calls) == 2
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    assert (repo / "a.py").read_text() == "value = 'initial implementation'\n"
+
+
+def test_flaky_shipping_budget_used_up_in_the_run_asks_nothing(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows._flaky_gate_replay import FlakyEvidenceRecord
+    from tests._flaky_replay_fixtures import FLAKY_ID
+
+    evidence = FlakyEvidenceRecord()
+    evidence.note_base_evidence(
+        ids=(FLAKY_ID,), budgets=(10,), runner_record=None, result=None,
+        gate="shipping", tier_id="t0",
+    )
+    repo, corpus, tier, _slice, gate_calls, _evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch, plays=("green", "red"), evidence_for=None,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier, flaky_evidence=evidence) == 1
+    assert len(gate_calls) == 2
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    (record,) = summary["phase_5_flaky_gate_replay"]
+    assert (record["status"], record["reason"]) == (
+        "no_base_evidence", "evidence_budget_used",
+    )
+    assert record["evidence_call"]["returncode"] is None
+
+
+def _shipping_summary_without_replay(tmp_path, monkeypatch, *, plays, enabled):
+    repo, corpus, tier, _slice, gate_calls, _evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch, plays=plays, evidence_for=None,
+        enabled=enabled,
+    )
+    rc = _run_flaky_tier(repo, corpus, tier)
+    return rc, gate_calls, _latest_tier_summary(corpus)
+
+
+@pytest.mark.parametrize(
+    "red",
+    [
+        # Each is a red shipping play the replay never takes.
+        ("test/widget.test.js::one", "test/widget.test.js::two",
+         "test/widget.test.js::three", "test/widget.test.js::four"),
+        # A failing id that names a test file the run changed.
+        ("a.py::test_value",),
+    ],
+)
+@pytest.mark.parametrize("enabled", (False, True))
+def test_flaky_shipping_failure_not_taken_is_todays_failure(
+    tmp_path: Path,
+    monkeypatch,
+    red,
+    enabled,
+):
+    rc, gate_calls, summary = _shipping_summary_without_replay(
+        tmp_path, monkeypatch, plays=("green", red), enabled=enabled,
+    )
+
+    assert rc == 1
+    assert len(gate_calls) == 2
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    assert "phase_5_flaky_gate_replay" not in summary
+
+
+def test_flaky_switch_off_leaves_an_eligible_failure_as_today(
+    tmp_path: Path,
+    monkeypatch,
+):
+    rc, gate_calls, summary = _shipping_summary_without_replay(
+        tmp_path, monkeypatch, plays=("green", "red"), enabled=False,
+    )
+
+    assert rc == 1
+    assert len(gate_calls) == 2
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    assert "phase_5_flaky_gate_replay" not in summary
+
+
+def test_flaky_switch_off_never_reads_the_checkout(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Off means off: an eligible red shipping play fails as today, the tier
+    never calls the replay decision at all, and the replay's checkout reader
+    is never built nor called."""
+
+    from crucible.workflows import tier as tier_mod
+
+    def _no_reader(*args, **kwargs):  # noqa: ARG001
+        pytest.fail("the checkout reader was reached with the switch off")
+
+    decisions: list[str] = []
+
+    def _no_decision(**kwargs):
+        decisions.append(kwargs["gate"])
+        raise RuntimeError("the replay decision was called with the switch off")
+
+    monkeypatch.setattr(tier_mod, "_flaky_checkout_reader", _no_reader)
+    monkeypatch.setattr(tier_mod, "_replay_flaky_gate_failure", _no_decision)
+    rc, gate_calls, summary = _shipping_summary_without_replay(
+        tmp_path, monkeypatch, plays=("green", "red"), enabled=False,
+    )
+
+    # The tier swallows a raising decision into today's failure, so the
+    # call itself is what is checked.
+    assert decisions == []
+    assert rc == 1
+    assert len(gate_calls) == 2
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    assert "phase_5_flaky_gate_replay" not in summary
+
+
+def test_flaky_shipping_failure_whose_test_content_is_unverified_fails_as_today(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Switch on, the named test file absent from the checkout: the content
+    verification refuses, so no evidence is asked and the gate fails as
+    today; the reader was handed the tier's checkout."""
+
+    from crucible.workflows import tier as tier_mod
+
+    roots: list[str] = []
+    real = tier_mod._flaky_checkout_reader
+
+    def _reader(root):
+        roots.append(root)
+        return real(root)
+
+    monkeypatch.setattr(tier_mod, "_flaky_checkout_reader", _reader)
+    repo, corpus, tier, _slice, gate_calls, evidence_calls = _flaky_tier(
+        tmp_path, monkeypatch, plays=("green", "red"), evidence_for=None,
+        test_files=False,
+    )
+
+    assert _run_flaky_tier(repo, corpus, tier) == 1
+    assert roots == [str(repo)]
+    assert len(gate_calls) == 2
+    assert evidence_calls == []
+    summary = _latest_tier_summary(corpus)
+    assert summary["error_kind"] == "shipping_build_verify_failed"
+    assert summary["error_message"] == _TODAYS_SHIPPING_FAILURE
+    assert "phase_5_flaky_gate_replay" not in summary
+
+
+def test_flaky_switch_does_not_change_a_red_tiers_summary_keys(
+    tmp_path: Path,
+    monkeypatch,
+):
+    four = tuple(f"test/widget.test.js::case {n}" for n in range(4))
+    (tmp_path / "off").mkdir()
+    (tmp_path / "on").mkdir()
+    _rc, _calls, off = _shipping_summary_without_replay(
+        tmp_path / "off", monkeypatch, plays=("green", four), enabled=False,
+    )
+    _rc, _calls, on = _shipping_summary_without_replay(
+        tmp_path / "on", monkeypatch, plays=("green", four), enabled=True,
+    )
+    assert set(off) == set(on)
+    for key in ("status", "error_kind", "error_message"):
+        assert off[key] == on[key]
+
+
+@pytest.mark.parametrize("enabled", (False, True))
+def test_flaky_green_shipping_gate_is_unchanged(
+    tmp_path: Path,
+    monkeypatch,
+    enabled,
+):
+    rc, gate_calls, summary = _shipping_summary_without_replay(
+        tmp_path, monkeypatch, plays=("green", "green"), enabled=enabled,
+    )
+
+    assert rc == 0
+    assert len(gate_calls) == 2
+    assert "phase_5_flaky_gate_replay" not in summary
+    assert "error_kind" not in summary
