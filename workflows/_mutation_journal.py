@@ -13474,6 +13474,13 @@ def _remove_bound_workspace_entry(
     can exercise the exact race boundary.  Every destructive step first proves
     that the held chain and the top entry still occupy the root-relative path.
     Binding loss raises before that step and leaves the journal armed.
+
+    Only the top's removal from its parent is synced (best effort, as every
+    directory sync here).  Every entry below the top lies in a directory that
+    this call removes as well, so its own removal is not synced: on return
+    the top's absence is as durable as a sync per entry would make it.  A
+    crash inside the call leaves the journal armed, and its rollback meets
+    what is left of the top as it meets a removal that stopped part way.
     """
 
     relative = _settlement_relative_path(
@@ -13632,7 +13639,8 @@ def _remove_bound_workspace_entry(
                 _ask_git_before_held_write()
                 assert_child()
                 os.rmdir(entry_name, dir_fd=current_parent_fd)
-                _fsync_bound_directory(current_parent_fd)
+                if depth == 0:
+                    _fsync_bound_directory(current_parent_fd)
             finally:
                 os.close(child_fd)
             return
@@ -13657,7 +13665,8 @@ def _remove_bound_workspace_entry(
                 f"workspace restore entry changed before unlink: {entry_label!r}"
             )
         os.unlink(entry_name, dir_fd=current_parent_fd)
-        _fsync_bound_directory(current_parent_fd)
+        if depth == 0:
+            _fsync_bound_directory(current_parent_fd)
 
     remove_at(parent_fd, name, relative, 0, assert_top)
     assert_parent()

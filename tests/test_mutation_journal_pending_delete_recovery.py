@@ -815,3 +815,77 @@ def test_process_death_inside_a_restore_is_recovered_or_refused_with_its_journal
     outcome, exact = _restore_dies(tmp_path / "cycle", moment=moment, barrier=barrier)
     assert outcome == "recovered" or outcome == "refused"
     assert exact or outcome == "refused"
+
+
+# ------------- process death inside the removal of a restored root
+
+
+def _removal_dies(tmp: Path, *, at: int) -> int:
+    """A forked writer dies right after the ``at``-th removal of its root.
+
+    The child ends with ``os._exit``, so no ``finally`` block runs.  Its
+    status tells where it died: 40 in the root's own folder or its parent,
+    41 in a folder below the root, 43 when a folder had been synced inside
+    the removal before it died, 99 when the removal never got that far.
+    Recovery then runs in this process.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    from .test_workflows_tier_mutation_transaction import (
+        _RemovalRecorder,
+        _barrier_begin,
+        _barrier_repo,
+        _removal_change,
+        _restored_state,
+    )
+
+    tmp.mkdir()
+    repo, corpus = _barrier_repo(tmp)
+    before = _restored_state(repo)
+    process_id = os.fork()
+    if process_id == 0:
+        try:
+            journal = _barrier_begin(repo, corpus)
+            _removal_change(repo)
+
+            def die_at(events: list[tuple[str, str]]) -> None:
+                removals = [path for kind, path in events if kind == "remove"]
+                if len(removals) != at:
+                    return
+                if any(kind == "sync" for kind, _path in events):
+                    os._exit(43)
+                os._exit(41 if removals[-1].count("/") >= 2 else 40)
+
+            with pytest.MonkeyPatch.context() as patched:
+                _RemovalRecorder(patched, repo, top="pkg", on_removal=die_at)
+                journal.restore()
+        finally:
+            os._exit(99)
+
+    status = _child_status(process_id)
+    report = journals.recover_mutation_journals(corpus, repo)
+    assert report.failures == ()
+    assert report.recovered == ("barrier",)
+    assert _restored_state(repo) == before
+    return status
+
+
+@pytest.mark.timeout(540)
+def test_process_death_at_each_removal_of_a_restored_root_recovers_exactly(
+    tmp_path: Path,
+) -> None:
+    """Death after any removal, before any folder below the root is synced.
+
+    Each removal inside the root is no longer synced on its own, so a death
+    at the k-th removal leaves a journal whose rollback removes the root
+    again, whatever is left of it, and restores it exactly.
+    """
+
+    from .test_workflows_tier_mutation_transaction import _REMOVAL_ENTRIES
+
+    statuses = [
+        _removal_dies(tmp_path / f"at-{at}", at=at)
+        for at in range(1, _REMOVAL_ENTRIES + 1)
+    ]
+    assert set(statuses) == {40, 41}, statuses
