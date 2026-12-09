@@ -5879,7 +5879,8 @@ def test_validate_runner_path_accepts_good_inputs(good_path: str):
 
 
 # ----------------------------------------------------------------------
-# Base evidence mode of the dev_verify runner (inert: nothing calls it)
+# Base evidence mode of the dev_verify runner (called only by the tier's
+# flaky gate replay helper, behind its switch)
 # ----------------------------------------------------------------------
 
 _EVIDENCE_IDS = ("tests/test_widget.py::test_one",)
@@ -6159,13 +6160,21 @@ def _flaky_references(tree: ast.AST) -> list[str]:
 
 
 def test_no_workflow_tool_or_product_module_reaches_the_base_evidence_mode():
-    """Inert: only the protocol, the gate layer and the runner know the mode."""
+    """Only the protocol, the gate layer, the runner and the flaky replay
+    decision know the mode; the tier reaches it only from its replay helper."""
 
     allowed = {
         _REPO_ROOT / "workflows" / "_build_verify.py",
+        _REPO_ROOT / "workflows" / "_flaky_gate_replay.py",
         _REPO_ROOT / "products" / "deepswe" / "runners"
         / "deepswe_dev_verify.py",
     }
+    tier_path = _REPO_ROOT / "workflows" / "tier.py"
+    replay_helper = "_replay_flaky_gate_failure"
+    # The DeepSWE checkpoint recipe digests the protocol's source file; it
+    # names the file, it never reaches the mode.
+    recipe_path = _REPO_ROOT / "workflows" / "deepswe.py"
+    recipe_function = "_deepswe_checkpoint_fingerprint"
     scanned = 0
     offenders: dict[str, list[str]] = {}
     for root in ("workflows", "tools", "products"):
@@ -6173,9 +6182,28 @@ def test_no_workflow_tool_or_product_module_reaches_the_base_evidence_mode():
             if path in allowed or ".venv" in path.parts:
                 continue
             scanned += 1
-            references = _flaky_references(
-                ast.parse(path.read_text(encoding="utf-8"))
-            )
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            if path == tier_path:
+                (helper,) = (
+                    node for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == replay_helper
+                )
+                assert _flaky_references(helper) == [
+                    "dev_verify_flaky_base_evidence"
+                ]
+                tree.body.remove(helper)
+            if path == recipe_path:
+                (recipe,) = (
+                    node for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == recipe_function
+                )
+                assert sorted(_flaky_references(recipe)) == [
+                    "flaky_replay.py", "flaky_replay_protocol",
+                ]
+                tree.body.remove(recipe)
+            references = _flaky_references(tree)
             if references:
                 offenders[str(path.relative_to(_REPO_ROOT))] = references
     assert scanned > 100

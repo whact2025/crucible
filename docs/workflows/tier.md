@@ -281,6 +281,110 @@ An accepted breach whose final recapture, adversarial-state gate,
 shipping-state gate, or plan binding cannot be proven against the original
 plan terminates as `final_binding_failed`.
 
+The shipping-state gate has a narrow replay for a repository test that fails
+now and then, behind a workflow switch that ships off
+(`FLAKY_GATE_REPLAY_ENABLED` in `workflows/_flaky_gate_replay.py`). With the
+switch on, a red shipping play is replayed only when it is a comparable
+development-gate regression with one to three new failures, no worsened
+failure and no other failed check; the final gate passed on the byte-identical
+tier candidate with the same runner, merged parameters and test counts; the
+workspace is unchanged; no restored non-plan adversarial test path exists; and
+it can be excluded that the run changed, from the project base, the file that
+holds a failing id's test. That changed-path rule answers this one question and
+refuses the replay whenever the answer is "cannot be excluded": refusing costs
+only a replay (the gate fails as before), passing wrongly would let a run's own
+breakage through. It recognises a fixed table of id shapes
+(`RECOGNISED_ID_SHAPES` in the module: a path with a source extension before
+`::`, the Cargo integration-target, unit-test, doc-test and source-less
+labels, a head without a source extension before `::` such as a Go import path
+or a suite title, and an id without `::`); an id of any other shape (empty
+parts, control characters, a path with `..`, punctuation only) is refused
+beside any changed path. Every id is refused when a changed path is its file
+or lies in the directory it names (a test tool's project name before the path
+is ignored) and whenever any `_test.go` file changed. An id names a file only
+when the file before `::` looks like a test file (a segment holding `test` or
+`spec`); a head that names a product file, such as a suite title beginning with
+`lib/config.js`, is treated as an id that names no file. An id that names a
+file is also refused when a changed test-looking path has a file name occurring
+in the id; a Cargo unit-test, doc-test or integration-target id also when a
+Rust file under the first directory of its source path changed, and a Cargo id
+that names no source path when any Rust file changed; an id of Cargo's
+doc-test harness also when any changed path has no source extension, because a
+doc-test can be included from a text document such as a README; an id that
+names no file also when any changed path looks like a test file or a changed
+file's name occurs in the id. This rule has named limits. A failing id that
+names no file is not refused for a changed spec file whose path holds neither
+`test` nor `spec` and whose name does not occur in the id. A title that itself
+names another test-looking path is read as naming that file, so a changed test
+file elsewhere whose name is not in the id does not refuse it. A changed
+support file of a test is not refused unless one of the rules above catches it:
+a Jest snapshot, a `conftest.py`, a suite's shared fixtures and helpers, a base
+module from which a test inherits its body, a file that generates tests (a
+build script, a fixture that generates cases), and a Rust module loaded through
+a path attribute from outside the directory the Cargo rule covers. The file-name
+rule matches parts of words, so it can refuse more than needed (a changed
+`render.test.js` refuses an id holding `renders`; a one-letter name refuses
+almost any id); that is over-strict, not unsafe. An untracked file under an
+ignored path is not in the run's changed paths. A runner can name a file that
+does not hold the test: Jest names the entry file it ran while the test is
+declared in a module that file loads, node test can report a location in a
+built bundle while the test's source is another file, pytest names the module
+that collected a test defined in another one, and a Cargo harness names the
+crate root or target file whose modules hold the tests. So every id that the
+rules above let through and that names a file must also be verified from
+content, whatever the file's extension: a test-looking file before `::`, a
+Cargo integration target, a crate's unit tests and a doc-test. The tier hands
+the rule one reader of its
+checkout. The reader gives only the bytes of a named regular file under the
+checkout's top level. It refuses a symbolic link anywhere on the path, a path
+outside the checkout, a non-file and a file over the size bound. It never lists
+a directory and never runs anything. The replay stays possible only when all of
+the following hold. The named file exists, is not among the run's changed paths,
+is at most 4 MiB and is UTF-8 text. The id has a leaf title, taken from how
+the runner's parser builds the id: for a JavaScript or TypeScript file the last
+part of the title path after Jest's ` › ` or else after ` > ` (node test, AVA,
+Mocha); for a Python file the pytest function's name without its parameter
+brackets (or the last element of a doctest's dotted name); for a Rust file, a
+Cargo integration target or a crate's unit tests the last `::` segment of the
+test path; for a doc-test the last `::` segment of its item. An id whose leaf
+cannot be defined with certainty (a file of any other extension, a Rust test
+printed with ` - should panic`, a doc-test without an item or of a generic
+item, a pytest id cut inside its parameters) is refused
+(`test_title_undefined`), never guessed. The leaf has at least four characters
+and occurs literally in the named file. The leaf title
+occurs literally in no file the run changed or added. A changed or added file
+that cannot be read, is too large or is not text refuses the replay; a deleted
+path holds nothing. At most 512 files and 32 MiB are read for one decision.
+Anything else refuses the replay with a reason of its own (for example
+`test_title_not_in_named_file` or `test_title_in_changed_file`), and the gate
+fails as before. An id that names no file (a Go package, a suite or module
+title, a Cargo harness without a source path) is not read. The content check
+has named limits. A test whose title is in the unchanged named file can still
+depend on a changed helper or on changed product code; the replay's base
+evidence and green replay cover that case. A title that occurs as text in an
+unrelated changed file refuses the replay, and so does a title written with
+escapes, concatenation or a template, a test generated by a macro or inherited
+from a base class, and a Cargo test declared in another module of its crate or
+target (its name is not in the named file); all are over-strict, not unsafe.
+For each id the runner's base
+evidence mode must find a failure on the unchanged code, at most ten clean-base plays per id and run; an
+id already found earlier in the same run on the same clean base is not played
+again and its original evidence play is recorded. Then the whole gate is played
+once more; the red play is tolerated only when that play is `success` with zero
+new and worsened failures and the same test counts, and the workspace, scope,
+Git metadata and candidate are proven unchanged afterwards. Anything else ends
+the tier exactly as before (`shipping_build_verify_failed`). Every decision that
+asked for evidence is recorded in `summary.json` under
+`phase_5_flaky_gate_replay` (schema `crucible.tier.flaky-gate-replay.v2`: the
+ids, the earlier, red and replay plays with their log names and digests, the
+evidence call's record, the evidence source per id, whether the clean base was
+left clean, and the workspace proof). A tolerated gate's checkpoint and bindings
+come from the green replay. `run_tier(flaky_evidence=...)` lets a caller that
+runs several tiers of one run share one in-memory evidence record; without it
+each tier call keeps its own. The Architect does not pass one while the switch
+is off: sharing it across the tiers of a run lands with the change that turns
+the switch on.
+
 A DeepSWE Go development gate also requires that every top-level
 `func TestXxx` a declared `_test.go` file adds over the clean base ran: a
 `pass` or `fail` record of it in its package, from a build the gate ran that

@@ -5616,6 +5616,14 @@ def _deepswe_checkpoint_fingerprint(
             "absent_code_protocol": file_digest(
                 common_runner_root / "absent_code.py"
             ),
+            # The shipping gate's flaky replay: the base evidence protocol
+            # and the decision module that holds the replay's switch.
+            "flaky_replay_protocol": file_digest(
+                common_runner_root / "flaky_replay.py"
+            ),
+            "flaky_gate_replay": file_digest(
+                workflow_root / "_flaky_gate_replay.py"
+            ),
             # The project-suite command and its shared failure budget affect
             # both repair feedback and clean-base comparison.  They are
             # intentionally separate from the exact one-node observation

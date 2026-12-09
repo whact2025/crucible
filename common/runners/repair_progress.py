@@ -15,8 +15,12 @@ from typing import Mapping
 REPAIR_FAILURE_SET_OUTPUT_KEY = "repair_failure_set"
 REPAIR_FAILURE_SET_SCHEMA = "crucible.runner-repair-failure-set.v1"
 # Ids of the parsed failures a gate did not forgive as unchanged clean-base
-# failures, for the head of a repair diagnostic. Informational only: no gate,
-# signature, or progress decision reads them.
+# failures, for the head of a repair diagnostic. No signature or progress
+# decision reads them. One gate decision does: a tier's flaky gate replay
+# (``workflows/_flaky_gate_replay.py``) takes from them the ids it asks the
+# clean base about, and only when their count equals the play's new failures
+# and none was shortened; an id altered here is not found on the base, and the
+# gate then fails as it would without the replay.
 FAILING_TEST_IDS_OUTPUT_KEY = "failing_test_ids"
 FAILING_TEST_IDS_MAX_COUNT = 20
 FAILING_TEST_ID_MAX_CHARS = 300
