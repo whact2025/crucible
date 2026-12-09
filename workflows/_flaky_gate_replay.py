@@ -33,7 +33,8 @@ for it:
 
 Everything else fails as the gate fails today.  The tier owns the runner calls,
 the workspace re-proof and the gate record; ``replay_record`` builds that
-record.  The switch ``FLAKY_GATE_REPLAY_ENABLED`` ships off.
+record.  The switch ``FLAKY_GATE_REPLAY_ENABLED`` ships on; the tier consults
+it only at its shipping gate.
 """
 
 from __future__ import annotations
@@ -70,9 +71,10 @@ from crucible.common.runners.repair_progress import (
 from . import _build_verify
 from ._build_verify import BuildVerifyOutcome, RunnerResult
 
-# The workflow switch.  Off: the shipping gate behaves exactly as it did before
-# this module existed (no record, no runner call, no git read).
-FLAKY_GATE_REPLAY_ENABLED = False
+# The workflow switch, on: the tier's shipping gate may replay an eligible red
+# play.  Off (still supported): the shipping gate behaves exactly as it did
+# before this module existed (no record, no runner call, no git read).
+FLAKY_GATE_REPLAY_ENABLED = True
 
 GATE_RECORD_SCHEMA = "crucible.tier.flaky-gate-replay.v2"
 GATE_RECORD_SUMMARY_KEY = "phase_5_flaky_gate_replay"

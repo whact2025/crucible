@@ -83,8 +83,8 @@ def _select(failing=None, *, earlier=None, key=_KEY, runner=DEV_RUNNER,
 # ----------------------------------------------------------------------
 
 
-def test_the_switch_ships_off():
-    assert fgr.FLAKY_GATE_REPLAY_ENABLED is False
+def test_the_switch_ships_on():
+    assert fgr.FLAKY_GATE_REPLAY_ENABLED is True
 
 
 def test_the_module_performs_no_io():

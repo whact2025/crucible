@@ -9278,22 +9278,31 @@ def test_checkpoint_fingerprint_binds_tier_and_assay_build_identity(
 
 
 @pytest.mark.parametrize(
-    ("relative", "entry", "before", "after"),
+    ("relative", "entry", "before", "after", "edited_is_baseline"),
     [
         (
             "workflows/_flaky_gate_replay.py",
             "flaky_gate_replay",
-            b"\nFLAKY_GATE_REPLAY_ENABLED = False\n",
             b"\nFLAKY_GATE_REPLAY_ENABLED = True\n",
+            b"\nFLAKY_GATE_REPLAY_ENABLED = False\n",
+            False,
+        ),
+        (
+            "workflows/_flaky_gate_replay.py",
+            "flaky_gate_replay",
+            b"\nFLAKY_GATE_REPLAY_ENABLED = True\n",
+            b"\nFLAKY_GATE_REPLAY_ENABLED = False\n",
+            True,
         ),
         (
             "common/runners/flaky_replay.py",
             "flaky_replay_protocol",
             None,
             b"\n# edited\n",
+            False,
         ),
     ],
-    ids=["gate_replay_switch", "base_evidence_protocol"],
+    ids=["gate_replay_switch_off", "gate_replay_switch_on", "base_evidence_protocol"],
 )
 def test_checkpoint_fingerprint_binds_the_flaky_gate_replay_modules(
     tmp_path: Path,
@@ -9302,9 +9311,13 @@ def test_checkpoint_fingerprint_binds_the_flaky_gate_replay_modules(
     entry: str,
     before: bytes | None,
     after: bytes,
+    edited_is_baseline: bool,
 ):
-    """Turning the shipping gate's replay on (or editing its base evidence
-    protocol) moves the checkpoint, and only through its own recipe entry."""
+    """Turning the shipping gate's replay off, or on from off (or editing its
+    base evidence protocol), moves the checkpoint, and only through its own
+    recipe entry. The module ships with the switch on; with
+    ``edited_is_baseline`` the edited (off) copy is the state before and the
+    shipped module the state after."""
 
     manifest = _build_corpus(tmp_path)
     ns = wf._parse_args(
@@ -9325,14 +9338,14 @@ def test_checkpoint_fingerprint_binds_the_flaky_gate_replay_modules(
         return original_fingerprint(value)
 
     monkeypatch.setattr(wf, "canonical_fingerprint", _capture)
-    baseline = wf._deepswe_checkpoint_fingerprint(
+    shipped = wf._deepswe_checkpoint_fingerprint(
         inst, args=ns, child_budget_usd=3.0,
     )
-    baseline_payload = payloads[-1]
-    assert baseline_payload["schema"] == "crucible.deepswe.checkpoint.v5"
+    shipped_payload = payloads[-1]
+    assert shipped_payload["schema"] == "crucible.deepswe.checkpoint.v5"
     module = Path(wf.__file__).resolve().parents[1] / relative
     original_file_digest = wf.file_digest
-    assert baseline_payload["recipe"][entry] == original_file_digest(module)
+    assert shipped_payload["recipe"][entry] == original_file_digest(module)
 
     source = module.read_bytes()
     if before is None:
@@ -9350,10 +9363,17 @@ def test_checkpoint_fingerprint_binds_the_flaky_gate_replay_modules(
         return original_file_digest(path)
 
     monkeypatch.setattr(wf, "file_digest", _edited_digest)
-    changed = wf._deepswe_checkpoint_fingerprint(
+    edited_fingerprint = wf._deepswe_checkpoint_fingerprint(
         inst, args=ns, child_budget_usd=3.0,
     )
-    changed_payload = payloads[-1]
+    edited_payload = payloads[-1]
+    assert edited_payload["recipe"][entry] == original_file_digest(edited_copy)
+    if edited_is_baseline:
+        baseline, baseline_payload = edited_fingerprint, edited_payload
+        changed, changed_payload = shipped, shipped_payload
+    else:
+        baseline, baseline_payload = shipped, shipped_payload
+        changed, changed_payload = edited_fingerprint, edited_payload
 
     assert changed != baseline
     assert module.read_bytes() == source
