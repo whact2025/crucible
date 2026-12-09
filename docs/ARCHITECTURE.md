@@ -163,6 +163,16 @@ finds it; any difference or doubt replaces it as before. Directories,
 symlinks and other entries are always replaced, and a scoped rollback
 replaces each of its roots.
 
+On Linux 5.17 or later, on an ext4 or XFS filesystem, the snapshot's content
+blobs and a rollback's restored file data are made durable by one filesystem
+sync each, not a sync per file: the blobs before the manifest that names them
+is published, the restored data before each restored root counts as done. The
+sync goes through a descriptor opened just before the first such write, and
+any writeback error it reports fails the capture or the rollback. A restored
+file on another filesystem than its checkout root (a mount inside the
+checkout) keeps its own sync. Elsewhere every file is synced as it is
+written, exactly as before.
+
 Supervised runners prove READY before the controller arms an exact epoch and
 sends START. Cancellation and terminal receipts bind the same launch/epoch.
 Unknown or incomplete settlement stays blocking. Storage bounds apply to

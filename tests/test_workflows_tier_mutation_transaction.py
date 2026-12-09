@@ -12584,3 +12584,683 @@ def test_scoped_restore_of_three_roots_equals_the_old_functions(
         old = _cycle(tmp_path / "old", count=400, seed=9, scoped=True)
     assert current["outcome"] is None
     assert current == old, _differences(current, old)
+
+
+# ------------- one filesystem barrier for snapshot blobs and installed data
+
+
+def _barrier_repo(tmp: Path) -> tuple[Path, Corpus]:
+    """A small untracked tree: two equal files, a folder and a link."""
+
+    repo, corpus = _setup(tmp)
+    package = repo / "pkg"
+    (package / "sub").mkdir(parents=True)
+    (package / "one.txt").write_bytes(b"one\n")
+    (package / "sub" / "two.txt").write_bytes(b"two\n")
+    (package / "sub" / "three.txt").write_bytes(b"one\n")
+    os.symlink("one.txt", package / "link")
+    return repo, corpus
+
+
+def _barrier_begin(repo: Path, corpus: Corpus, name: str = "barrier"):
+    from crucible.workflows._mutation_journal import WorkspaceMutationJournal
+
+    return WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=corpus.spec_dir / "runs" / name / "mutations",
+        slice_id=name,
+        scope=("pkg/",),
+        sequence=1,
+        spec=corpus.latest_spec(),
+    )
+
+
+def _barrier_change(repo: Path) -> None:
+    (repo / "pkg" / "one.txt").write_bytes(b"changed\n")
+    shutil.rmtree(repo / "pkg" / "sub")
+    (repo / "pkg" / "new.txt").write_bytes(b"new\n")
+
+
+def _barrier_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Take the platform's barrier away (a module without one needs nothing)."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    monkeypatch.setattr(
+        journals,
+        "_filesystem_durability_barrier_available",
+        lambda: False,
+        raising=False,
+    )
+
+
+def _barrier_required(folder: Path) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    if not journals._filesystem_durability_barrier_available():
+        pytest.skip("this platform has no filesystem durability barrier")
+    # A module from before the filesystem allow-list takes any filesystem.
+    allows = getattr(journals, "_filesystem_type_allows_barrier", lambda _: True)
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        allowed = allows(descriptor)
+    finally:
+        os.close(descriptor)
+    if not allowed:
+        pytest.skip("the test folder's filesystem keeps a sync per file")
+
+
+class _DurabilityRecorder:
+    """Every sync, barrier and rename of the test's thread, by stable name.
+
+    Names are relative to the test folder; content digests, random suffixes
+    and process ids are masked, so two runs of one scenario give one list.
+    Each captured entry, each restored root and each installed entry is
+    bracketed by markers.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, base: Path) -> None:
+        import threading
+
+        from crucible.workflows import _mutation_journal as journals
+
+        self.events: list[str] = []
+        self._base = str(base)
+        self._thread = threading.get_ident()
+        original_fsync = os.fsync
+        original_replace = os.replace
+        original_capture_one = journals._capture_one
+        original_install = journals._install_bound_workspace_entry
+        original_root = journals.WorkspaceMutationJournal._restore_snapshot_root_bound
+
+        def fsync(descriptor) -> None:
+            number = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+            self._record("fsync " + self._descriptor_label(number))
+            original_fsync(number)
+
+        def replace(source, destination, *, src_dir_fd=None, dst_dir_fd=None):
+            original_replace(
+                source,
+                destination,
+                src_dir_fd=src_dir_fd,
+                dst_dir_fd=dst_dir_fd,
+            )
+            target = os.fsdecode(destination)
+            if dst_dir_fd is not None:
+                target = self._descriptor_label(dst_dir_fd) + "/" + target
+            self._record("replace " + self._label(target))
+
+        def capture_one(journal_dir, cwd, relative, **kwargs):
+            self._record("capture " + relative)
+            try:
+                return original_capture_one(journal_dir, cwd, relative, **kwargs)
+            finally:
+                self._record("captured")
+
+        def install(root_fd, relative, **kwargs):
+            self._record(f"install {kwargs.get('kind')} {relative}")
+            try:
+                return original_install(root_fd, relative, **kwargs)
+            finally:
+                self._record("installed")
+
+        def restore_root(journal, cwd, relative, **kwargs):
+            self._record("root " + relative)
+            try:
+                return original_root(journal, cwd, relative, **kwargs)
+            finally:
+                self._record("rooted")
+
+        monkeypatch.setattr(os, "fsync", fsync)
+        monkeypatch.setattr(os, "replace", replace)
+        monkeypatch.setattr(journals, "_capture_one", capture_one)
+        monkeypatch.setattr(journals, "_install_bound_workspace_entry", install)
+        monkeypatch.setattr(
+            journals.WorkspaceMutationJournal,
+            "_restore_snapshot_root_bound",
+            restore_root,
+        )
+        original_libc_syncfs = getattr(journals, "_libc_syncfs", None)
+        if original_libc_syncfs is not None:
+
+            def libc_syncfs():
+                real = original_libc_syncfs()
+                if real is None:
+                    return None
+
+                def syncfs(descriptor: int) -> int:
+                    self._record("syncfs " + self._descriptor_label(descriptor))
+                    return real(descriptor)
+
+                return syncfs
+
+            monkeypatch.setattr(journals, "_libc_syncfs", libc_syncfs)
+
+    def _record(self, event: str) -> None:
+        import threading
+
+        if threading.get_ident() == self._thread:
+            self.events.append(event)
+
+    def _label(self, text: str) -> str:
+        import re
+
+        if text.startswith(self._base):
+            text = text[len(self._base):].lstrip("/")
+        text = re.sub(r"[0-9a-f]{8,}", "*", text)
+        text = re.sub(r"#[0-9]+", "#*", text)
+        return re.sub(r"_[0-9]+_\*", "_*", text)
+
+    def _descriptor_label(self, descriptor: int) -> str:
+        try:
+            return self._label(os.readlink(f"/proc/self/fd/{descriptor}"))
+        except OSError:
+            return "?"
+
+
+def _recorded_cycle(
+    tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], list[str]]:
+    """Begin, change and restore the small tree; the events of each half."""
+
+    tmp.mkdir()
+    repo, corpus = _barrier_repo(tmp)
+    before = _restored_state(repo)
+    with monkeypatch.context() as recording:
+        recorder = _DurabilityRecorder(recording, tmp)
+        journal = _barrier_begin(repo, corpus)
+        captured = list(recorder.events)
+        _barrier_change(repo)
+        recorder.events.clear()
+        assert journal.restore() is True
+        restored = list(recorder.events)
+    assert _restored_state(repo) == before
+    return captured, restored
+
+
+#: The sync sequence of the small cycle, recorded with the code from before
+#: the barrier existed.  Without a barrier it must stay exactly this.
+_SYNC_SEQUENCE_WITHOUT_BARRIER = (
+    Path(__file__).parent / "fixtures" / "mutation_journal_sync_sequence_base.json"
+)
+
+
+def _bracketed(events: list[str]) -> list[str]:
+    """The events inside the snapshot loop and inside each restored root.
+
+    Outside those brackets the sequence also holds the journal's own Git
+    administration files, whose number follows the Git version's templates;
+    inside them it holds only the test tree's own entries.
+    """
+
+    kept: list[str] = []
+    depth = 0
+    for event in events:
+        if event.startswith(("capture ", "root ")):
+            depth += 1
+        if depth:
+            kept.append(event)
+        if event in {"captured", "rooted"}:
+            depth -= 1
+    return kept
+
+
+def test_without_a_barrier_the_sync_sequence_is_exactly_the_old_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _barrier_unavailable(monkeypatch)
+    captured, restored = _recorded_cycle(tmp_path / "cycle", monkeypatch)
+    expected = json.loads(_SYNC_SEQUENCE_WITHOUT_BARRIER.read_text(encoding="utf-8"))
+    assert not [
+        event for event in captured + restored if event.startswith("syncfs ")
+    ]
+    assert _bracketed(captured) == _bracketed(expected["captured"])
+    assert _bracketed(restored) == _bracketed(expected["restored"])
+
+
+def _capture_with_one_barrier(old: list[str], blobs: str) -> list[str]:
+    """The old capture events with each blob's own syncs replaced by one barrier."""
+
+    expected: list[str] = []
+    inside = False
+    for event in old:
+        if event.startswith("capture "):
+            inside = True
+        elif event == "captured":
+            inside = False
+        elif inside and event.startswith("fsync "):
+            continue
+        expected.append(event)
+    last = max(index for index, event in enumerate(expected) if event == "captured")
+    expected[last + 1:last + 1] = ["syncfs " + blobs, "fsync " + blobs]
+    return expected
+
+
+def _restore_with_one_barrier(
+    old: list[str],
+    checkout: str,
+    *,
+    own_sync_kept: tuple[str, ...] = (),
+) -> list[str]:
+    """The old restore events with each file's own sync replaced by a barrier per root.
+
+    Files under a folder of ``own_sync_kept`` keep their own sync.
+    """
+
+    expected: list[str] = []
+    installing: str | None = None
+    root_has_file = False
+    for event in old:
+        if event.startswith("root "):
+            root_has_file = False
+        elif event.startswith("install file "):
+            installing = event[len("install file "):]
+            root_has_file = True
+        elif event.startswith("install ") or event == "installed":
+            installing = None
+        elif event == "rooted" and root_has_file:
+            expected.append("syncfs " + checkout)
+        elif (
+            installing is not None
+            and event == f"fsync {checkout}/{installing}"
+            and not installing.startswith(own_sync_kept)
+        ):
+            continue
+        expected.append(event)
+    return expected
+
+
+def test_barrier_replaces_the_blob_and_installed_file_syncs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _barrier_required(tmp_path)
+    with monkeypatch.context() as patched:
+        _barrier_unavailable(patched)
+        old_capture, old_restore = _recorded_cycle(tmp_path / "synced", patched)
+    captured, restored = _recorded_cycle(tmp_path / "barrier", monkeypatch)
+
+    # Capture: the two distinct contents were each synced on their own
+    # before; one barrier through a fresh descriptor of the blob folder and
+    # that folder's sync stand in for them, after the last blob and before
+    # the manifest that names the blobs is published.
+    barriers = [event for event in captured if event.startswith("syncfs ")]
+    assert len(barriers) == 1 and barriers[0].endswith("/blobs")
+    blobs = barriers[0][len("syncfs "):]
+    own_blob_syncs = [
+        event for event in old_capture if event.startswith(f"fsync {blobs}/.tmp_")
+    ]
+    assert len(own_blob_syncs) - len([
+        event for event in captured if event.startswith(f"fsync {blobs}/.tmp_")
+    ]) == 2
+    assert captured == _capture_with_one_barrier(old_capture, blobs)
+    assert captured.index(barriers[0]) < captured.index(
+        next(
+            event for event in captured
+            if event.startswith("replace ") and event.endswith("/manifest.json")
+        )
+    )
+
+    # Restore: the three installed files were each synced on their own
+    # before; one barrier through a fresh descriptor of the checkout ends the
+    # root's restore, before the journal records anything.
+    assert [event for event in restored if event.startswith("syncfs ")] == [
+        "syncfs repo"
+    ]
+    assert restored == _restore_with_one_barrier(old_restore, "repo")
+    assert len(old_restore) - len(restored) == 3 - 1
+
+
+def test_installed_file_on_another_filesystem_keeps_its_own_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    _barrier_required(tmp_path)
+    with monkeypatch.context() as patched:
+        _barrier_unavailable(patched)
+        _old_capture, old_restore = _recorded_cycle(tmp_path / "synced", patched)
+    real_same_filesystem = getattr(journals, "_same_filesystem", None)
+
+    def same_filesystem(descriptor: int, other: int) -> bool:
+        # The folder ``sub`` stands for a mount inside the checkout.
+        if os.readlink(f"/proc/self/fd/{other}").endswith("/pkg/sub"):
+            return False
+        assert real_same_filesystem is not None
+        return real_same_filesystem(descriptor, other)
+
+    monkeypatch.setattr(journals, "_same_filesystem", same_filesystem, raising=False)
+    _captured, restored = _recorded_cycle(tmp_path / "barrier", monkeypatch)
+
+    # The two files under the other filesystem are synced on their own, as
+    # without a barrier; the barrier still stands in for the third.
+    assert [event for event in restored if event.startswith("syncfs ")] == [
+        "syncfs repo"
+    ]
+    assert "fsync repo/pkg/sub/two.txt" in restored
+    assert "fsync repo/pkg/sub/three.txt" in restored
+    assert "fsync repo/pkg/one.txt" not in restored
+    assert restored == _restore_with_one_barrier(
+        old_restore,
+        "repo",
+        own_sync_kept=("pkg/sub/",),
+    )
+
+
+def test_deferral_needs_the_barrier_filesystem(tmp_path: Path) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    _barrier_required(tmp_path)
+    other = Path("/dev/shm")
+    if not other.is_dir() or other.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("no second filesystem to write under")
+    folder = tmp_path / "root"
+    folder.mkdir()
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    with journals._DeferredDataDurability(lambda: os.open(folder, flags)) as durability:
+        elsewhere = os.open(other, flags)
+        try:
+            assert durability.defer_for(elsewhere) is False
+        finally:
+            os.close(elsewhere)
+    # Nothing was deferred, so nothing is owed at the end of the block.
+    with journals._DeferredDataDurability(lambda: os.open(folder, flags)) as durability:
+        here = os.open(folder, flags)
+        try:
+            assert durability.defer_for(here) is True
+        finally:
+            os.close(here)
+        durability.settle()
+
+
+def test_barrier_only_on_a_local_disk_filesystem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    _barrier_required(tmp_path)
+    fuse = 0x65735546
+    monkeypatch.setattr(journals, "_filesystem_type", lambda _descriptor: fuse, raising=False)
+    captured, restored = _recorded_cycle(tmp_path / "cycle", monkeypatch)
+    expected = json.loads(_SYNC_SEQUENCE_WITHOUT_BARRIER.read_text(encoding="utf-8"))
+    assert not [
+        event for event in captured + restored if event.startswith("syncfs ")
+    ]
+    assert _bracketed(captured) == _bracketed(expected["captured"])
+    assert _bracketed(restored) == _bracketed(expected["restored"])
+
+
+def test_filesystem_type_is_read_from_the_descriptor() -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux filesystem types only")
+    mounts = Path("/proc/mounts").read_text(encoding="utf-8").splitlines()
+    if not any(line.split()[1:3] == ["/dev/shm", "tmpfs"] for line in mounts):
+        pytest.skip("no memory filesystem at the usual place")
+    descriptor = os.open("/dev/shm", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert journals._filesystem_type(descriptor) == 0x01021994
+        assert journals._filesystem_type_allows_barrier(descriptor) is False
+    finally:
+        os.close(descriptor)
+    assert journals._FILESYSTEM_BARRIER_TYPES == {0xEF53, 0x58465342}
+
+
+def test_cycle_with_the_barrier_equals_the_cycle_without_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _barrier_required(tmp_path)
+    current = _cycle(tmp_path / "barrier", count=300, seed=11, scoped=False)
+    with monkeypatch.context() as patched:
+        _barrier_unavailable(patched)
+        old = _cycle(tmp_path / "synced", count=300, seed=11, scoped=False)
+    assert current["outcome"] is True
+    assert current == old, _differences(current, old)
+
+
+def test_barrier_is_a_platform_fact(monkeypatch: pytest.MonkeyPatch) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    calls: list[int] = []
+
+    def libc_syncfs():
+        def syncfs(descriptor: int) -> int:
+            calls.append(descriptor)
+            return 0
+
+        return syncfs
+
+    def uname(release: str):
+        return os.uname_result(("Linux", "host", release, "#1", "x86_64"))
+
+    monkeypatch.setattr(journals, "_libc_syncfs", libc_syncfs)
+    monkeypatch.setattr(journals.sys, "platform", "linux")
+    for release, available in (
+        ("5.16.20", False),
+        ("5.17.0", True),
+        ("6.8.0-generic", True),
+        ("4.19.0", False),
+        ("10.0", True),
+        ("unknown", False),
+    ):
+        monkeypatch.setattr(journals.os, "uname", lambda value=release: uname(value))
+        assert journals._filesystem_durability_barrier_available() is available
+        assert journals._filesystem_durability_barrier(7) is available
+    assert calls == [7, 7, 7]
+    monkeypatch.setattr(journals.os, "uname", lambda: uname("6.8.0"))
+    for platform in ("darwin", "win32", "freebsd14"):
+        monkeypatch.setattr(journals.sys, "platform", platform)
+        assert journals._filesystem_durability_barrier_available() is False
+        assert journals._filesystem_durability_barrier(7) is False
+    monkeypatch.setattr(journals.sys, "platform", "linux")
+    monkeypatch.setattr(journals, "_libc_syncfs", lambda: None)
+    assert journals._filesystem_durability_barrier_available() is False
+    assert journals._filesystem_durability_barrier(7) is False
+    assert calls == [7, 7, 7]
+    assert journals._deferred_blob_durability(Path("unused")) is None
+    assert journals._deferred_workspace_file_durability(7) is None
+
+
+def test_deferred_data_left_without_its_barrier_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    monkeypatch.setattr(
+        journals,
+        "_filesystem_type_allows_barrier",
+        lambda _descriptor: True,
+        raising=False,
+    )
+
+    folder = tmp_path / "blobs"
+    folder.mkdir()
+    opened: list[int] = []
+
+    def open_folder() -> int:
+        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        opened.append(descriptor)
+        return descriptor
+
+    with pytest.raises(journals.MutationJournalError, match="without a durability barrier"):
+        with journals._DeferredDataDurability(open_folder) as durability:
+            durability.write_blob(folder / "entry", b"payload\n")
+    assert (folder / "entry").read_bytes() == b"payload\n"
+    assert [path.name for path in folder.iterdir()] == ["entry"]
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+    with journals._DeferredDataDurability(open_folder):
+        pass  # nothing deferred, nothing owed, no descriptor opened
+    assert len(opened) == 1
+
+
+class _WritebackModel:
+    """Writeback errors as a kernel from the barrier's minimum reports them.
+
+    Every opened file description samples the filesystem's error count; a
+    barrier through it reports any error recorded after that sample, and a
+    sync of one file reports that file's own error.  A descriptor this model
+    did not see opened counts as opened before every error.
+
+    The model is more lenient than a kernel in one way: a kernel's fresh
+    descriptor also reports an older error that no one has seen yet, which
+    this model never does.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import ctypes
+
+        from crucible.workflows import _mutation_journal as journals
+
+        self.count = 0
+        self.sampled: dict[int, int] = {}
+        self.failed_files: set[tuple[int, int]] = set()
+        self.reported: list[str] = []
+        original_open = os.open
+        original_dup = os.dup
+        original_close = os.close
+        original_fsync = os.fsync
+
+        def tracked_open(*args, **kwargs) -> int:
+            descriptor = original_open(*args, **kwargs)
+            self.sampled[descriptor] = self.count
+            return descriptor
+
+        def tracked_dup(descriptor: int, *args) -> int:
+            duplicate = original_dup(descriptor, *args)
+            self.sampled.pop(duplicate, None)
+            if descriptor in self.sampled:
+                self.sampled[duplicate] = self.sampled[descriptor]
+            return duplicate
+
+        def tracked_close(descriptor: int) -> None:
+            self.sampled.pop(descriptor, None)
+            original_close(descriptor)
+
+        def fsync(descriptor) -> None:
+            number = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+            metadata = os.fstat(number)
+            key = (metadata.st_dev, metadata.st_ino)
+            if key in self.failed_files:
+                self.failed_files.discard(key)
+                self.reported.append("fsync")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            original_fsync(number)
+
+        def libc_syncfs():
+            def syncfs(descriptor: int) -> int:
+                if self.count > self.sampled.get(descriptor, 0):
+                    self.sampled[descriptor] = self.count
+                    self.reported.append("syncfs")
+                    ctypes.set_errno(errno.EIO)
+                    return -1
+                return 0
+
+            return syncfs
+
+        monkeypatch.setattr(os, "open", tracked_open)
+        monkeypatch.setattr(os, "dup", tracked_dup)
+        monkeypatch.setattr(os, "close", tracked_close)
+        monkeypatch.setattr(os, "fsync", fsync)
+        monkeypatch.setattr(journals, "_libc_syncfs", libc_syncfs, raising=False)
+
+    def fail_writeback_of(self, descriptor: int) -> None:
+        metadata = os.fstat(descriptor)
+        self.failed_files.add((metadata.st_dev, metadata.st_ino))
+        self.count += 1
+
+    def fail_unrelated_writeback(self) -> None:
+        self.count += 1
+
+
+@pytest.mark.parametrize("barrier", (True, False))
+def test_writeback_error_on_installed_data_fails_the_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    barrier: bool,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    if barrier:
+        _barrier_required(tmp_path)
+    repo, corpus = _barrier_repo(tmp_path)
+    journal = _barrier_begin(repo, corpus)
+    _barrier_change(repo)
+    if not barrier:
+        _barrier_unavailable(monkeypatch)
+    model = _WritebackModel(monkeypatch)
+    original_write = journals._write_all_bound
+    writes: list[int] = []
+
+    def write_then_fail(descriptor: int, payload: bytes) -> None:
+        original_write(descriptor, payload)
+        writes.append(descriptor)
+        if len(writes) == 2:
+            model.fail_writeback_of(descriptor)
+
+    monkeypatch.setattr(journals, "_write_all_bound", write_then_fail)
+    assert journal.restore() is False
+    assert model.reported == (["syncfs"] if barrier else ["fsync"])
+    assert len(writes) >= 2
+    assert (journal.journal_dir / "manifest.json").is_file()
+    assert journal.state != "rolled_back"
+
+
+def test_writeback_error_on_a_blob_fails_the_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    _barrier_required(tmp_path)
+    repo, corpus = _barrier_repo(tmp_path)
+    before = _restored_state(repo)
+    journal_root = corpus.spec_dir / "runs" / "barrier" / "mutations"
+    model = _WritebackModel(monkeypatch)
+    original_write = journals._write_blob_unsynced
+
+    def write_then_fail(blob: Path, data: bytes) -> None:
+        original_write(blob, data)
+        descriptor = os.open(blob, os.O_RDONLY)
+        try:
+            model.fail_writeback_of(descriptor)
+        finally:
+            os.close(descriptor)
+
+    monkeypatch.setattr(journals, "_write_blob_unsynced", write_then_fail)
+    with pytest.raises(
+        journals.MutationJournalError,
+        match="filesystem durability barrier failed",
+    ):
+        _barrier_begin(repo, corpus)
+    assert model.reported == ["syncfs"]
+    assert not journal_root.exists() or not any(journal_root.iterdir())
+    assert _restored_state(repo) == before
+
+
+def test_restore_barrier_ignores_writeback_errors_from_before_the_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    _barrier_required(tmp_path)
+    repo, corpus = _barrier_repo(tmp_path)
+    before = _restored_state(repo)
+    model = _WritebackModel(monkeypatch)
+    with journals.workspace_mutation_lock(repo):
+        journal = _barrier_begin(repo, corpus)
+        _barrier_change(repo)
+        # Writes made while the lock is held, before the restore (for
+        # example by the transaction's own processes), fail on writeback.
+        model.fail_unrelated_writeback()
+        assert journal.restore() is True
+    assert model.reported == []
+    assert _restored_state(repo) == before

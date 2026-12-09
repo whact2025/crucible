@@ -49,6 +49,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -9549,7 +9550,13 @@ def _raw_object_restore_bindings(
     return bindings, snapshot_paths
 
 
-def _capture_one(journal_dir: Path, cwd: Path, relative: str) -> dict:
+def _capture_one(
+    journal_dir: Path,
+    cwd: Path,
+    relative: str,
+    *,
+    blob_writer: Callable[[Path, bytes], None] | None = None,
+) -> dict:
     target = cwd / relative
     try:
         metadata = target.lstat()
@@ -9588,7 +9595,10 @@ def _capture_one(journal_dir: Path, cwd: Path, relative: str) -> dict:
     digest = hashlib.sha256(data).hexdigest()
     blob = _blob_path(journal_dir, digest)
     if not blob.exists():
-        write_atomic_bytes(blob, data)
+        if blob_writer is None:
+            write_atomic_bytes(blob, data)
+        else:
+            blob_writer(blob, data)
     return {
         "kind": "file",
         "mode": mode,
@@ -11792,6 +11802,239 @@ def _fsync_bound_directory(descriptor: int) -> None:
     except OSError:
         # Some supported filesystems do not permit fsync on directory handles.
         pass
+
+
+#: From this kernel on, ``syncfs`` reports every writeback error recorded on
+#: the filesystem since the descriptor was opened, and also returns the
+#: filesystem's own commit error.  Earlier kernels keep a sync per file.
+_FILESYSTEM_BARRIER_MIN_KERNEL = (5, 17)
+
+#: Local disk filesystems whose ``syncfs`` writes their own data back and
+#: reports its writeback errors: the ext family (one magic) and XFS.  On any
+#: other filesystem (network, FUSE, overlay, memory) every file keeps its
+#: own sync.
+_FILESYSTEM_BARRIER_TYPES = frozenset({0xEF53, 0x58465342})
+
+
+def _filesystem_type(descriptor: int) -> int | None:
+    """The ``f_type`` of ``descriptor``'s filesystem, or None if unknown.
+
+    ``f_type`` is the first field of ``struct statfs``; an architecture
+    where it is narrower than a C ``long`` reads a value outside the
+    allow-list and so keeps the sync per file.
+    """
+
+    try:
+        fstatfs = ctypes.CDLL(None, use_errno=True).fstatfs
+    except (AttributeError, OSError):
+        return None
+    buffer = ctypes.create_string_buffer(512)
+    if fstatfs(ctypes.c_int(descriptor), buffer) != 0:
+        return None
+    return ctypes.c_ulong.from_buffer(buffer).value
+
+
+def _filesystem_type_allows_barrier(descriptor: int) -> bool:
+    return _filesystem_type(descriptor) in _FILESYSTEM_BARRIER_TYPES
+
+
+def _same_filesystem(descriptor: int, other: int) -> bool:
+    return os.fstat(descriptor).st_dev == os.fstat(other).st_dev
+
+
+def _libc_syncfs() -> Callable[[int], int] | None:
+    try:
+        syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+    except (AttributeError, OSError):
+        return None
+    syncfs.argtypes = (ctypes.c_int,)
+    syncfs.restype = ctypes.c_int
+    return cast(Callable[[int], int], syncfs)
+
+
+def _filesystem_durability_barrier_available() -> bool:
+    """Whether one ``syncfs`` may stand in for a sync per written file.
+
+    This is a platform fact, never a setting: Linux, a kernel release of
+    at least ``_FILESYSTEM_BARRIER_MIN_KERNEL`` and a C library with the call.
+    Anywhere else the callers keep their sync per file.  The barrier's own
+    filesystem must also be one of ``_FILESYSTEM_BARRIER_TYPES``, which
+    ``_DeferredDataDurability`` checks on the descriptor it opens.
+    """
+
+    if not sys.platform.startswith("linux"):
+        return False
+    release = re.match(r"(\d+)\.(\d+)", os.uname().release)
+    if release is None:
+        return False
+    if (
+        int(release.group(1)),
+        int(release.group(2)),
+    ) < _FILESYSTEM_BARRIER_MIN_KERNEL:
+        return False
+    return _libc_syncfs() is not None
+
+
+def _filesystem_durability_barrier(descriptor: int) -> bool:
+    """Sync the whole filesystem of ``descriptor``; raise on any error.
+
+    Returns ``False`` without side effects where the barrier is unavailable.
+    A failed barrier is never success: the writeback error it reports may
+    belong to any data written since ``descriptor`` was opened.
+    """
+
+    if not _filesystem_durability_barrier_available():
+        return False
+    syncfs = _libc_syncfs()
+    if syncfs is None:
+        return False
+    if syncfs(descriptor) != 0:
+        raise MutationJournalError(
+            "filesystem durability barrier failed: "
+            f"{os.strerror(ctypes.get_errno())}"
+        )
+    return True
+
+
+def _write_blob_unsynced(blob: Path, data: bytes) -> None:
+    """``write_atomic_bytes`` without its two syncs, which a barrier owes."""
+
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    temporary = blob.parent / (
+        f".tmp_{blob.name}_{os.getpid()}_{secrets.token_hex(4)}"
+    )
+    try:
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, blob)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class _DeferredDataDurability:
+    """Data written without its own sync, owed to one filesystem barrier.
+
+    The barrier's descriptor is opened fresh, immediately before the first
+    deferred write, so its writeback-error cursor starts there: every error
+    on the deferred data is reported, and none from before it.  Leaving the
+    ``with`` block normally while a deferred write is not yet settled raises.
+
+    Only data on the barrier's own filesystem is deferred, and only where
+    that filesystem is one of ``_FILESYSTEM_BARRIER_TYPES``; any other write
+    keeps its own sync, exactly as without a barrier.
+    """
+
+    def __init__(self, open_descriptor: Callable[[], int]) -> None:
+        self._open_descriptor = open_descriptor
+        self._descriptor: int | None = None
+        self._refused = False
+        self._owed = False
+
+    def _barrier_descriptor(self) -> int | None:
+        if self._refused:
+            return None
+        if self._descriptor is None:
+            descriptor = self._open_descriptor()
+            if not _filesystem_type_allows_barrier(descriptor):
+                os.close(descriptor)
+                self._refused = True
+                return None
+            self._descriptor = descriptor
+        return self._descriptor
+
+    def defer_for(self, parent_fd: int) -> bool:
+        """Whether a file about to be written under ``parent_fd`` may skip its sync.
+
+        True records the debt; False means the caller syncs the file itself.
+        """
+
+        descriptor = self._barrier_descriptor()
+        if descriptor is None or not _same_filesystem(descriptor, parent_fd):
+            return False
+        self._owed = True
+        return True
+
+    def write_blob(self, blob: Path, data: bytes) -> None:
+        if self._barrier_descriptor() is None:
+            write_atomic_bytes(blob, data)
+            return
+        self._owed = True
+        _write_blob_unsynced(blob, data)
+
+    def settle(self, *, sync_directory: bool = False) -> None:
+        """Make every deferred write durable, or raise."""
+
+        if not self._owed or self._descriptor is None:
+            return
+        if not _filesystem_durability_barrier(self._descriptor):
+            raise MutationJournalError(
+                "filesystem durability barrier became unavailable"
+            )
+        self._owed = False
+        if sync_directory:
+            _fsync_bound_directory(self._descriptor)
+
+    def __enter__(self) -> "_DeferredDataDurability":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        descriptor, self._descriptor = self._descriptor, None
+        if descriptor is not None:
+            os.close(descriptor)
+        if exc_type is None and self._owed:
+            raise MutationJournalError(
+                "deferred data was left without a durability barrier"
+            )
+
+
+def _deferred_blob_durability(
+    journal_dir: Path,
+) -> _DeferredDataDurability | None:
+    """Barrier-owned blob writes for one capture, where a barrier exists."""
+
+    if not _filesystem_durability_barrier_available():
+        return None
+    directory = journal_dir / "blobs"
+
+    def open_blob_directory() -> int:
+        directory.mkdir(parents=True, exist_ok=True)
+        return os.open(
+            directory,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+
+    return _DeferredDataDurability(open_blob_directory)
+
+
+def _deferred_workspace_file_durability(
+    root_fd: int,
+) -> _DeferredDataDurability | None:
+    """Barrier-owned installed file data under one held root, where possible.
+
+    The barrier syncs through a fresh descriptor of the root, never through
+    ``root_fd``: that one may share an error cursor sampled long before the
+    restore, and would report writeback errors of writes that are not ours.
+    """
+
+    if not _filesystem_durability_barrier_available():
+        return None
+    return _DeferredDataDurability(
+        lambda: os.open(
+            ".",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=root_fd,
+        )
+    )
 
 
 def _restore_bound_descriptor_xattrs(
@@ -14410,8 +14653,14 @@ def _install_bound_workspace_entry(
     payload: bytes | None = None,
     target: str | None = None,
     allow_terminal_vcs_metadata: bool = False,
+    file_durability: _DeferredDataDurability | None = None,
 ) -> tuple[int, int]:
-    """Install one absent baseline entry through its held no-follow parent."""
+    """Install one absent baseline entry through its held no-follow parent.
+
+    With ``file_durability`` a file on the barrier's own filesystem is not
+    synced here; the caller's filesystem barrier owes it before the caller
+    returns.  A file on any other filesystem is synced here as before.
+    """
 
     relative = _settlement_relative_path(
         relative,
@@ -14472,6 +14721,10 @@ def _install_bound_workspace_entry(
                     f"workspace restore file payload is absent: {relative!r}"
                 )
             descriptor: int | None = None
+            deferred = (
+                file_durability is not None
+                and file_durability.defer_for(parent_fd)
+            )
             try:
                 descriptor = _claim_bound_workspace_file(
                     parent_fd,
@@ -14489,7 +14742,8 @@ def _install_bound_workspace_entry(
                     label=relative,
                 )
                 os.fchmod(descriptor, mode)
-                os.fsync(descriptor)
+                if not deferred:
+                    os.fsync(descriptor)
                 _assert_settlement_parent_binding(
                     root_fd,
                     relative,
@@ -18499,20 +18753,38 @@ class WorkspaceMutationJournal:
         )
         snapshot_paths.update(transforming_snapshot_paths)
         entries = {}
-        for path in sorted(snapshot_paths):
-            item = _capture_one(journal_dir, root, path)
-            if (
-                item["kind"] == "directory"
-                and not any(
-                    path == scope_root or path.startswith(scope_root + "/")
-                    for scope_root in recursive_scope
-                )
-            ):
-                raise MutationJournalError(
-                    "pre-dirty nested repositories/submodules are unsupported; "
-                    f"cannot snapshot opaque directory exactly: {path}"
-                )
-            entries[path] = item
+        # Where a filesystem barrier exists, the snapshot's blobs are written
+        # without a sync each and made durable together by one barrier before
+        # the manifest that names them is published; elsewhere every blob is
+        # synced as it is written.
+        blob_durability = _deferred_blob_durability(journal_dir)
+        with ExitStack() as blob_durability_scope:
+            if blob_durability is not None:
+                blob_durability_scope.enter_context(blob_durability)
+            for path in sorted(snapshot_paths):
+                if blob_durability is None:
+                    item = _capture_one(journal_dir, root, path)
+                else:
+                    item = _capture_one(
+                        journal_dir,
+                        root,
+                        path,
+                        blob_writer=blob_durability.write_blob,
+                    )
+                if (
+                    item["kind"] == "directory"
+                    and not any(
+                        path == scope_root or path.startswith(scope_root + "/")
+                        for scope_root in recursive_scope
+                    )
+                ):
+                    raise MutationJournalError(
+                        "pre-dirty nested repositories/submodules are unsupported; "
+                        f"cannot snapshot opaque directory exactly: {path}"
+                    )
+                entries[path] = item
+            if blob_durability is not None:
+                blob_durability.settle(sync_directory=True)
 
         git_entry = _capture_git_entry(journal_dir, root)
         git_admin_dir = _git_dir(root)
@@ -28420,26 +28692,40 @@ class WorkspaceMutationJournal:
                     self._restored_workspace_entry_authority[relative] = None
 
             installed_directories: dict[str, tuple[int, int]] = {}
-            for path, item in materialized:
-                installed_identity = _install_bound_workspace_entry(
-                    root_fd,
-                    path,
-                    expected_parent_chain=_installed_ancestor_chain(
-                        expected_root_parent_chain,
-                        installed_directories,
+            # Where a filesystem barrier exists, installed file data is made
+            # durable by one barrier before this root's restore returns;
+            # elsewhere every file is synced as it is installed.
+            file_durability = (
+                _deferred_workspace_file_durability(root_fd)
+                if any(item["kind"] == "file" for _path, item in materialized)
+                else None
+            )
+            with ExitStack() as file_durability_scope:
+                if file_durability is not None:
+                    file_durability_scope.enter_context(file_durability)
+                for path, item in materialized:
+                    installed_identity = _install_bound_workspace_entry(
+                        root_fd,
                         path,
-                    ),
-                    kind=str(item["kind"]),
-                    mode=cast(int, item["mode"]),
-                    xattrs=cast(Mapping[str, str], item.get("xattrs", {})),
-                    payload=cast(bytes | None, item.get("payload")),
-                    target=cast(str | None, item.get("target")),
-                )
-                self._restored_workspace_entry_authority[path] = (
-                    installed_identity
-                )
-                if item["kind"] == "directory":
-                    installed_directories[path] = installed_identity
+                        expected_parent_chain=_installed_ancestor_chain(
+                            expected_root_parent_chain,
+                            installed_directories,
+                            path,
+                        ),
+                        kind=str(item["kind"]),
+                        mode=cast(int, item["mode"]),
+                        xattrs=cast(Mapping[str, str], item.get("xattrs", {})),
+                        payload=cast(bytes | None, item.get("payload")),
+                        target=cast(str | None, item.get("target")),
+                        file_durability=file_durability,
+                    )
+                    self._restored_workspace_entry_authority[path] = (
+                        installed_identity
+                    )
+                    if item["kind"] == "directory":
+                        installed_directories[path] = installed_identity
+                if file_durability is not None:
+                    file_durability.settle()
             return parent_bindings
 
     def _restore_captured_parent_metadata(

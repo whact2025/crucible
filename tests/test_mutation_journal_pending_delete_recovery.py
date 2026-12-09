@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -606,3 +607,211 @@ def test_armed_writer_epoch_blocks_pending_delete_recovery_before_mutation(
         if child.poll() is None:
             child.kill()
             child.wait(timeout=10)
+
+
+# ------------- process death while data waits for its filesystem barrier
+
+
+def _child_status(process_id: int) -> int:
+    waited, status = os.waitpid(process_id, 0)
+    assert waited == process_id
+    assert os.WIFEXITED(status)
+    return os.WEXITSTATUS(status)
+
+
+def _capture_dies(
+    tmp: Path,
+    *,
+    moment: str,
+    barrier: bool,
+) -> tuple[object, ...]:
+    """A forked writer dies inside its capture; then recover in this process.
+
+    ``first`` and ``last`` die right after the first or the last snapshot
+    blob is written; ``after_blobs`` dies at the first journal write after
+    the snapshot loop, when the barrier (if any) has run and the manifest has
+    not been published.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    from .test_workflows_tier_mutation_transaction import (
+        _barrier_begin,
+        _barrier_repo,
+        _restored_state,
+    )
+
+    tmp.mkdir()
+    repo, corpus = _barrier_repo(tmp)
+    before = _restored_state(repo)
+    journal_root = corpus.spec_dir / "runs" / "barrier" / "mutations"
+    process_id = os.fork()
+    if process_id == 0:
+        try:
+            if not barrier:
+                journals._filesystem_durability_barrier_available = lambda: False
+            original_capture_one = journals._capture_one
+            original_synced = journals.write_atomic_bytes
+            original_unsynced = journals._write_blob_unsynced
+            state = {"capturing": False, "captured": 0, "blobs": 0}
+
+            def capture_one(journal_dir, cwd, relative, **kwargs):
+                state["capturing"] = True
+                try:
+                    return original_capture_one(journal_dir, cwd, relative, **kwargs)
+                finally:
+                    state["capturing"] = False
+                    state["captured"] += 1
+
+            def blob_written() -> None:
+                state["blobs"] += 1
+                if (moment, state["blobs"]) in {("first", 1), ("last", 2)}:
+                    os._exit(42)
+
+            def synced(path, data) -> None:
+                if moment == "after_blobs" and state["captured"] == 6:
+                    os._exit(42)
+                original_synced(path, data)
+                if state["capturing"]:
+                    blob_written()
+
+            def unsynced(blob, data) -> None:
+                original_unsynced(blob, data)
+                blob_written()
+
+            journals._capture_one = capture_one
+            journals.write_atomic_bytes = synced
+            journals._write_blob_unsynced = unsynced
+            _barrier_begin(repo, corpus)
+        finally:
+            os._exit(99)
+
+    assert _child_status(process_id) == 42
+    left = tuple(journal_root.iterdir())
+    report = journals.recover_mutation_journals(corpus, repo)
+    return (
+        len(left),
+        tuple((folder / "manifest.json").exists() for folder in left),
+        tuple((folder / "registry_marker").exists() for folder in left),
+        report.recovered,
+        tuple(
+            failure.split(": ", 1)[0] + (
+                ": manifest unreadable" if "manifest is unreadable" in failure else ""
+            )
+            for failure in report.failures
+        ),
+        _restored_state(repo) == before,
+    )
+
+
+@pytest.mark.parametrize("moment", ("first", "last", "after_blobs"))
+def test_process_death_inside_a_capture_recovers_as_without_the_barrier(
+    tmp_path: Path,
+    moment: str,
+) -> None:
+    from .test_workflows_tier_mutation_transaction import _barrier_required
+
+    _barrier_required(tmp_path)
+    deferred = _capture_dies(tmp_path / "barrier", moment=moment, barrier=True)
+    synced = _capture_dies(tmp_path / "synced", moment=moment, barrier=False)
+    # Without a manifest nothing is published or recovered, and the
+    # workspace was never touched, with the barrier as without it.
+    assert deferred[1] == (False,) and deferred[3] == () and deferred[5] is True
+    assert deferred == synced
+
+
+def _restore_dies(
+    tmp: Path,
+    *,
+    moment: str,
+    barrier: bool,
+) -> tuple[str, bool]:
+    """A forked writer dies inside its restore; then recover in this process."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    from .test_workflows_tier_mutation_transaction import (
+        _barrier_begin,
+        _barrier_change,
+        _barrier_repo,
+        _restored_state,
+    )
+
+    tmp.mkdir()
+    repo, corpus = _barrier_repo(tmp)
+    before = _restored_state(repo)
+    journal_root = corpus.spec_dir / "runs" / "barrier" / "mutations"
+    process_id = os.fork()
+    if process_id == 0:
+        try:
+            if not barrier:
+                journals._filesystem_durability_barrier_available = lambda: False
+            journal = _barrier_begin(repo, corpus)
+            _barrier_change(repo)
+            original_install = journals._install_bound_workspace_entry
+            stop_after = {"first": 1, "middle": 2, "last": 3}.get(moment)
+            files: list[str] = []
+
+            def install_then_die(root_fd, relative, **kwargs):
+                identity = original_install(root_fd, relative, **kwargs)
+                if kwargs.get("kind") == "file":
+                    files.append(relative)
+                    if len(files) == stop_after:
+                        os._exit(41)
+                return identity
+
+            def die_at_the_barrier(self, **kwargs) -> None:
+                os._exit(41)
+
+            journals._install_bound_workspace_entry = install_then_die
+            if moment == "barrier":
+                journals._DeferredDataDurability.settle = die_at_the_barrier
+            journal.restore()
+        finally:
+            os._exit(99)
+
+    assert _child_status(process_id) == 41
+    report = journals.recover_mutation_journals(corpus, repo)
+    if report.recovered:
+        assert report.failures == ()
+        assert _restored_state(repo) == before
+        return "recovered", True
+    assert report.failures
+    retained = tuple(journal_root.iterdir())
+    assert len(retained) == 1
+    manifest = json.loads((retained[0] / "manifest.json").read_text())
+    assert manifest["state"] != "rolled_back"
+    return "refused", _restored_state(repo) == before
+
+
+@pytest.mark.parametrize(
+    ("moment", "barrier"),
+    (
+        ("first", True),
+        ("middle", True),
+        ("last", True),
+        ("barrier", True),
+        ("first", False),
+        ("middle", False),
+        ("last", False),
+    ),
+)
+def test_process_death_inside_a_restore_is_recovered_or_refused_with_its_journal(
+    tmp_path: Path,
+    moment: str,
+    barrier: bool,
+) -> None:
+    """A writer killed with installed data not yet behind its barrier.
+
+    Recovery either restores the exact baseline or refuses and keeps the
+    journal, never rolled back; which of the two can depend on whether the
+    filesystem reuses a removed entry's inode, with the barrier as without.
+    """
+
+    from .test_workflows_tier_mutation_transaction import _barrier_required
+
+    if barrier:
+        _barrier_required(tmp_path)
+    outcome, exact = _restore_dies(tmp_path / "cycle", moment=moment, barrier=barrier)
+    assert outcome == "recovered" or outcome == "refused"
+    assert exact or outcome == "refused"
