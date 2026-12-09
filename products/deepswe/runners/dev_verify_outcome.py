@@ -25,7 +25,7 @@ import unicodedata
 from typing import Callable, Iterable
 
 
-PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v5"
+PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v6"
 BASELINE_CACHE_SCHEMA = "crucible.deepswe.dev-verify-baseline.v1"
 _CACHE_ENV = "CRUCIBLE_DEEPSWE_BASELINE_CACHE"
 _MAX_FAILURES = 2_048
@@ -35,6 +35,26 @@ _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # "thread 'quote' (8368) panicked at vm/tests/surround.rs:22:44:".
 _VOLATILE_RE = re.compile(
     r"(?:0x[0-9a-fA-F]+|\b\d+(?:\.\d+)?(?:ms|s)\b|\(\d+\)(?= panicked at\b))"
+)
+# Source positions move with every edit above a failing line, so a failure
+# that is otherwise unchanged is compared without them. Only three forms are
+# masked, and only their numbers; the path, the function and the message stay.
+# A file reference "path.ext:L" or "path.ext:L:C", for these extensions only:
+_SOURCE_EXTENSIONS = (
+    "c", "cc", "cjs", "coffee", "cpp", "cs", "cts", "cxx", "go", "h", "hpp",
+    "java", "js", "jsx", "kt", "mjs", "mts", "php", "py", "pyi", "rb", "rs",
+    "scala", "svelte", "swift", "ts", "tsx", "vue",
+)
+_FILE_POSITION_RE = re.compile(
+    r"(?<=\w)(?P<ext>\.(?:" + "|".join(_SOURCE_EXTENSIONS) + r"))"
+    r":\d+(?P<column>:\d+)?"
+)
+# A Python frame: 'File "tests/test_api.py", line 12, in test_contract'.
+_PYTHON_FRAME_LINE_RE = re.compile(r'(?P<frame>\bFile "[^"\n]*", line )\d+')
+# The Rust test harness: "panicked at src/parse.rs:22:44:". A quoted message
+# after the words is the older form and stays in whole.
+_RUST_PANIC_POSITION_RE = re.compile(
+    r"(?P<site>\bpanicked at (?![\"'])\S+?):\d+:\d+"
 )
 _COUNT_RE = re.compile(
     r"(?P<count>\d{1,9})\s+"
@@ -309,8 +329,19 @@ def _tuple_failures(raw: object) -> tuple[tuple[str, str, str], ...]:
     return tuple(failures)
 
 
+def _mask_source_positions(text: str) -> str:
+    text = _RUST_PANIC_POSITION_RE.sub(r"\g<site>:<line>:<column>", text)
+    text = _PYTHON_FRAME_LINE_RE.sub(r"\g<frame><line>", text)
+    return _FILE_POSITION_RE.sub(
+        lambda match: match.group("ext")
+        + (":<line>:<column>" if match.group("column") else ":<line>"),
+        text,
+    )
+
+
 def _normalize(text: str) -> str:
-    return " ".join(_VOLATILE_RE.sub("<volatile>", text).split())
+    masked = _mask_source_positions(text)
+    return " ".join(_VOLATILE_RE.sub("<volatile>", masked).split())
 
 
 def _fingerprint(text: str) -> str:
