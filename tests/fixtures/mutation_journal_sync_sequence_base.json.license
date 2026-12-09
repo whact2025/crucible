@@ -1,0 +1,5 @@
+The sync, barrier and rename sequence of the small capture-and-restore cycle in
+tests/test_workflows_tier_mutation_transaction.py, recorded with the code from
+before snapshot blobs and installed file data could share one filesystem barrier.
+SPDX-FileCopyrightText: 2026 Whact Inc.
+SPDX-License-Identifier: MIT
