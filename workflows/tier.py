@@ -4112,7 +4112,13 @@ _EMPTY_IMPLEMENTATION_RETRY_CLASSES = frozenset({
 # workspace dirt, and max-turn termination may retain an incomplete mutation
 # for rollback evidence. Neither is a shippable Breach seed. Keep this set
 # separate from the edit-now retry policy: a scoped ``verify_mode=skip`` no-op
-# remains soft and non-retried, but it also remains seedless.
+# remains soft and non-retried, but it also remains seedless.  One amendment
+# applies outside these sets, which stay as they are: an exact-bound
+# declared-create completion that ends on its turn limit after every declared
+# create exists, with a clear disposition, no scope escape and complete
+# accounting, does not give the slice this class.  The slice keeps the class
+# it had before the completion and goes on to its gate (see the
+# declared-create loop); every other turn-limit ending is non-authorizing.
 _NO_LOCAL_MUTATION_BREACH_SEED_CLASSES = frozenset({
     *_EMPTY_IMPLEMENTATION_RETRY_CLASSES,
     "soft_fail_no_changes",
@@ -4152,6 +4158,14 @@ _EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS = _INCOMPLETE_TERMINAL_RECOVERY_MAX_TURNS
 # attempt when deterministic post-invocation probing still finds an exact
 # output absent.  Each attempt is confined to only the paths outstanding at
 # that moment, so an unrelated write cannot consume the recovery as success.
+# The completion is judged by its obligation, not by how its call ended: a
+# completion that ends on this short turn limit after every declared create
+# exists, with a clear disposition, no scope escape and complete accounting,
+# lets the slice go on to its gate with the class it had before the
+# completion; the ending is recorded beside that class.  This amends, for this
+# call kind only, the rule that a turn-limit ending is not authority for its
+# bytes.  Any other ending or scope escape of any completion of the slice, or
+# a declared create still missing, fails the slice as before.
 _DECLARED_CREATE_ATTEMPTS_PER_PATH = 2
 _DECLARED_CREATE_RETRY_MAX_TURNS = 8
 _MISSING_CREATE_PATHS_CLASSIFICATION = "hard_fail_missing_create_paths"
@@ -12297,6 +12311,18 @@ def _run_tier_locked_body(
                 if impl.classification.startswith("success")
                 else ()
             )
+            # The class the slice had before any declared-create completion,
+            # and the real turn-limit endings of those completions.  The
+            # endings are recorded beside the class, never in it.
+            pre_declared_create_classification = impl.classification
+            impl_from_declared_create_completion = False
+            # Set when any completion of this slice ended with a class that
+            # is neither ``success*`` nor the turn-limit class, or wrote
+            # outside its exact path (a restored turn-limit ending keeps its
+            # class): such a completion fails the slice as before, even when
+            # a later completion ends on its turn limit.
+            declared_create_completion_excluded_ending = False
+            declared_create_turn_limit_endings: list[dict[str, object]] = []
             for target_index, target_path in enumerate(
                 initially_missing_create_paths,
                 start=1,
@@ -12359,6 +12385,26 @@ def _run_tier_locked_body(
                         toolset_override=exact_create_profile,
                     )
                     impl = _fail_closed_incomplete_accounting(retry_impl)
+                    impl_from_declared_create_completion = True
+                    if retry_impl.scope_escapes or not (
+                        retry_impl.classification.startswith("success")
+                        or retry_impl.classification == "hard_fail_max_turns"
+                    ):
+                        declared_create_completion_excluded_ending = True
+                    if retry_impl.classification == "hard_fail_max_turns":
+                        declared_create_turn_limit_endings.append({
+                            "path": target_path,
+                            "attempt": target_attempt,
+                            "classification": retry_impl.classification,
+                            "stop_reason": retry_impl.stop_reason,
+                            "path_present_after_call": (
+                                target_path
+                                not in _missing_declared_create_paths(
+                                    cwd=cwd,
+                                    directive=s.directive,
+                                )
+                            ),
+                        })
                 if s.id in terminal_implementer_dispositions:
                     break
 
@@ -12366,6 +12412,46 @@ def _run_tier_locked_body(
                 cwd=cwd,
                 directive=s.directive,
             )
+
+            # Amendment of the rule that a turn-limit ending is not authority
+            # for its bytes, for this one call kind only: the exact-bound
+            # declared-create completion is judged by its obligation.  When
+            # the last completion ended on its turn limit after every declared
+            # create exists, no completion of the slice ended any other way
+            # than success or its turn limit or wrote outside its exact path,
+            # with a clear disposition and complete accounting (checked here:
+            # the accounting fail-close above leaves a turn-limit class
+            # untouched), the slice keeps the class it had before the
+            # completion and goes on to its gate.  Its bound writer is create-only and publishes the whole
+            # file atomically, so the bytes that reach the gate are the ones
+            # an ordinary ending right after that write would have left.  The
+            # completion's real ending stays in
+            # ``declared_create_turn_limit_endings``.  Every other ending, a
+            # still-missing path and the main call are judged as before.
+            if (
+                impl_from_declared_create_completion
+                and not declared_create_completion_excluded_ending
+                and pre_declared_create_classification.startswith("success")
+                and impl.classification == "hard_fail_max_turns"
+                and s.id not in terminal_implementer_dispositions
+                and not impl.scope_escapes
+                and not accounting_blocks_paid_work(costs)
+                and not accounting_debt_blocks_paid_recovery
+                and not impl.accounting_debt
+                and not missing_create_paths
+            ):
+                logger.warning(
+                    "tier %s: slice %s declared-create completion ended on its "
+                    "turn limit with every declared create present — keeping "
+                    "classification=%s and going on to the slice gate",
+                    args.tier_id,
+                    s.id,
+                    pre_declared_create_classification,
+                )
+                impl = _replace(
+                    impl,
+                    classification=pre_declared_create_classification,
+                )
 
             if (
                 missing_create_paths
@@ -13339,6 +13425,9 @@ def _run_tier_locked_body(
                     "implementer_terminal_disposition": (
                         terminal_implementer_dispositions.get(s.id)
                     ),
+                    "declared_create_turn_limit_endings": (
+                        list(declared_create_turn_limit_endings)
+                    ),
                     "declared_test_evidence_pending": (
                         str(declared_test_diagnostic_evidence_ref)
                         if declared_test_diagnostic_evidence_ref is not None
@@ -13370,6 +13459,9 @@ def _run_tier_locked_body(
                     "incomplete_terminal_recovery": (incomplete_terminal_recovery),
                     "implementer_terminal_disposition": (
                         terminal_implementer_dispositions.get(s.id)
+                    ),
+                    "declared_create_turn_limit_endings": (
+                        list(declared_create_turn_limit_endings)
                     ),
                     "declared_test_evidence_pending": (
                         str(declared_test_diagnostic_evidence_ref)

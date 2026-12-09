@@ -2997,6 +2997,622 @@ def test_missing_declared_creates_exhaustion_rolls_back_before_breach(
     )
 
 
+class _DeclaredCreateCompletionEndingBackend:
+    """A main call that omits its declared creates, then scripted completions.
+
+    Each completion call writes the declared file named for it (or nothing),
+    optionally a file outside its exact path, and ends with a scripted ending.
+    """
+
+    name = "stub-declared-create-completion-ending"
+    model = "stub-model"
+
+    def __init__(
+        self,
+        *,
+        completions: tuple[tuple[str | None, str], ...],
+        main_stop_reason: str = "end_turn",
+        main_writes: tuple[str, ...] = (),
+        escape_path: str | None = None,
+        escape_calls: tuple[int, ...] | None = None,
+        accounting_complete: bool = True,
+        completion_report: str | None = None,
+    ):
+        self.completions = completions
+        self.completion_report = completion_report
+        self.main_stop_reason = main_stop_reason
+        self.main_writes = main_writes
+        self.escape_path = escape_path
+        # None: every completion writes ``escape_path``; otherwise only the
+        # calls named here (the main call is call 1).
+        self.escape_calls = escape_calls
+        self.accounting_complete = accounting_complete
+        self.repo = None
+        self.invocations = []
+
+    def attach_toolset(self, toolset, *, context_budget=None) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def invoke(self, invocation):
+        from assay.types.invocation import TransportError
+
+        self.invocations.append(invocation)
+        assert self.repo is not None
+        call = len(self.invocations)
+        if call == 1 or self.main_stop_reason != "end_turn":
+            # The main call (and, when it ends on its limit, its recovery).
+            self.repo.joinpath("target.py").write_text(
+                "value = partial\n",
+                encoding="utf-8",
+            )
+            for path in self.main_writes:
+                self.repo.joinpath(path).write_text(
+                    "MAIN = True\n",
+                    encoding="utf-8",
+                )
+            return InvocationResult(
+                final_message="still working",
+                transcript=(),
+                usage=Usage(input_tokens=9, output_tokens=2, cost_usd=0.0),
+                stop_reason=self.main_stop_reason,
+                completeness=_COMPLETE_EXECUTION,
+                execution_trace=_COMPLETE_TRACE,
+            )
+        written, ending = self.completions[min(
+            call - 2,
+            len(self.completions) - 1,
+        )]
+        if written is not None:
+            self.repo.joinpath(written).write_text(
+                f"CREATED_{call} = True\n",
+                encoding="utf-8",
+            )
+        if self.escape_path is not None and (
+            self.escape_calls is None or call in self.escape_calls
+        ):
+            self.repo.joinpath(self.escape_path).write_text(
+                "value = outside_exact_path\n",
+                encoding="utf-8",
+            )
+        error = None
+        stop_reason = ending
+        if ending in {"transport", "tool_mutation_indeterminate"}:
+            error = TransportError(message="worker stopped")
+            stop_reason = (
+                ending if ending == "tool_mutation_indeterminate" else "error"
+            )
+        elif ending not in {"end_turn", "max_turns"}:
+            error = SimpleNamespace(
+                kind=ending,
+                message=f"{ending} terminal",
+                retriable=False,
+            )
+            stop_reason = "error"
+        return InvocationResult(
+            final_message=self.completion_report or "still working",
+            transcript=(
+                (Message(role="assistant", content=self.completion_report),)
+                if self.completion_report is not None
+                else ()
+            ),
+            usage=Usage(input_tokens=5, output_tokens=2, cost_usd=0.0),
+            stop_reason=stop_reason,
+            error=error,
+            completeness=(
+                _COMPLETE_EXECUTION
+                if self.accounting_complete
+                else _ACCOUNTING_DEBT_EXECUTION
+            ),
+            execution_trace=_COMPLETE_TRACE,
+        )
+
+
+def _record_gate_plays(monkeypatch, outcome=None) -> list[str]:
+    from crucible.workflows import tier as tier_workflow
+
+    gate_calls: list[str] = []
+
+    def gate(*args, **kwargs):
+        gate_calls.append(kwargs["slice_id"])
+        return outcome if outcome is not None else _successful_gate_outcome()
+
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(gate),
+    )
+    return gate_calls
+
+
+def _latest_slice_implementation(tmp_path: Path) -> Implementation:
+    corpus = Corpus(tmp_path / "corpus")
+    spec = corpus.latest_spec()
+    assert spec is not None
+    return corpus.get_record(
+        spec.implementation_refs[-1],
+        as_type=Implementation,
+    )
+
+
+def _limit_ending(path: str, attempt: int, *, present: bool = True):
+    return {
+        "path": path,
+        "attempt": attempt,
+        "classification": "hard_fail_max_turns",
+        "stop_reason": "max_turns",
+        "path_present_after_call": present,
+    }
+
+
+def test_declared_create_met_on_turn_limit_goes_on_to_its_gate_once(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 0
+    assert len(backend.invocations) == 2
+    assert "EXACT DECLARED-CREATE RECOVERY" in backend.invocations[1].user
+    assert backend.invocations[1].max_turns == 8
+    assert tier_workflow._DECLARED_CREATE_RETRY_MAX_TURNS == 8
+    assert gate_calls == ["s0"]
+    phase = summary["phase_1_slices"][0]
+    # The gate's own classification replaced the kept success class: the
+    # gate overwrite skips only non-authorizing classes.
+    assert phase["classification"] == "success"
+    assert phase["build_verify"] == "success"
+    assert phase["missing_create_paths"] == []
+    assert phase["implementer_terminal_disposition"] is None
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1),
+    ]
+    assert summary["status"] == "complete"
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = partial\n"
+    )
+    assert repo.joinpath("generated_one.py").read_text(encoding="utf-8") == (
+        "CREATED_2 = True\n"
+    )
+    implementation = _latest_slice_implementation(tmp_path)
+    assert implementation.classification == "success"
+    # The completion's real ending stays on the record, beside the class.
+    assert implementation.stop_reason == "max_turns"
+    assert "hard_fail_max_turns" in (
+        tier_workflow._NONAUTHORIZING_TERMINAL_MUTATION_CLASSES
+    )
+
+
+def test_declared_create_met_on_turn_limit_is_a_breach_seed_after_its_gate(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows import _mutation_journal
+    from crucible.workflows import tier as tier_workflow
+
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+    )
+    gate_calls = _record_gate_plays(
+        monkeypatch,
+        _failed_gate_outcome("verify_failed"),
+    )
+    seeds: list[tuple[str, str]] = []
+
+    def breach_main(argv, *, fresh_lineage, development_budget_ledger):
+        repo = tmp_path / "repo"
+        seeds.append((
+            repo.joinpath("target.py").read_text(encoding="utf-8"),
+            repo.joinpath("generated_one.py").read_text(encoding="utf-8"),
+        ))
+        parent = _mutation_journal._require_live_parent_transaction(  # noqa: SLF001
+            argv[argv.index("--parent-mutation-transaction-id") + 1]
+        )
+        tier_workflow._build_verify._settle_no_process_writer_epoch(
+            _mutation_journal.live_writer_epoch_family(parent),
+            phase="test_declared_create_breach_seed_observation",
+            succeeded=False,
+        )
+        raise RuntimeError("stop after observing the Breach seed")
+
+    monkeypatch.setattr(
+        tier_workflow.breach_workflow,
+        "validate_breach_observation_runner",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(tier_workflow.breach_workflow, "main", breach_main)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+        build_retries=0,
+        extra_parameters={"swebench_metadata": {}},
+        breach_policy=BreachPolicy(enabled=True),
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert gate_calls == ["s0"]
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "verify_failed"
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1),
+    ]
+    # The attack-seed test refuses non-authorizing classes; this slice is
+    # handed over with the completion's file in place.
+    assert seeds == [("value = partial\n", "CREATED_2 = True\n")]
+    assert summary["status"] == "breach_exception"
+
+
+def test_declared_create_missing_on_turn_limit_fails_as_missing_create(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=((None, "max_turns"),),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_missing_create_paths"
+    assert phase["missing_create_paths"] == ["generated_one.py"]
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1, present=False),
+        _limit_ending("generated_one.py", 2, present=False),
+    ]
+    assert summary["status"] == "slice_failed"
+    assert summary["rollback_applied"] is True
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ending", "expected_classification", "expected_status"),
+    [
+        # A transport ending skips the slice as it does today.
+        ("transport", "hard_fail_transport", "all_slices_transport_failed"),
+        ("timeout", "hard_fail_timeout", "slice_failed"),
+        ("budget_exhausted", "hard_fail_budget_exhausted", "slice_failed"),
+        ("cancellation", "hard_fail_cancellation", "cancelled"),
+        ("content_rejected", "hard_fail_content_rejected", "slice_failed"),
+        ("stale_conversation", "hard_fail_stale_conversation", "slice_failed"),
+        (
+            "tool_mutation_indeterminate",
+            "hard_fail_tool_mutation_indeterminate",
+            "hard_fail_tool_mutation_indeterminate",
+        ),
+    ],
+)
+def test_declared_create_met_with_another_ending_fails_as_before(
+    tmp_path,
+    monkeypatch,
+    ending,
+    expected_classification,
+    expected_status,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", ending),),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == expected_classification
+    # An indeterminate tool mutation is recorded by its own early halt path,
+    # which this change does not touch.
+    assert phase.get("declared_create_turn_limit_endings", []) == []
+    assert summary["status"] == expected_status
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_declared_create_met_on_turn_limit_with_scope_escape_fails(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+        escape_path="target.py",
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    # Each escaping completion is restored with its write, so the obligation
+    # is not met and the slice fails as today.
+    assert phase["classification"] == "hard_fail_missing_create_paths"
+    assert phase["missing_create_paths"] == ["generated_one.py"]
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_earlier_completion_scope_escape_on_its_limit_fails_a_later_limit(
+    tmp_path,
+    monkeypatch,
+):
+    # The first completion writes its path and a file outside its exact path
+    # and ends on its turn limit: it is restored with its write.  The second
+    # writes the path alone and ends on its limit.  A scope escape of any
+    # completion of the slice still fails it, as an excluded ending does.
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(
+            ("generated_one.py", "max_turns"),
+            ("generated_one.py", "max_turns"),
+        ),
+        escape_path="target.py",
+        escape_calls=(2,),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1, present=False),
+        _limit_ending("generated_one.py", 2),
+    ]
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_declared_create_met_on_turn_limit_with_accounting_debt_fails(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+        accounting_complete=False,
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1),
+    ]
+    assert summary["costs"]["accounting_debt"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+@pytest.mark.parametrize("second_ending", ["end_turn", "max_turns"])
+def test_two_declared_creates_completed_in_order_after_a_turn_limit(
+    tmp_path,
+    monkeypatch,
+    second_ending,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(
+            ("generated_one.py", "max_turns"),
+            ("generated_two.py", second_ending),
+        ),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py", "generated_two.py"),
+        skip_build_verify=False,
+    )
+
+    assert rc == 0
+    assert len(backend.invocations) == 3
+    assert "- generated_one.py" in backend.invocations[1].user
+    assert "- generated_two.py" in backend.invocations[2].user
+    assert gate_calls == ["s0"]
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "success"
+    assert phase["missing_create_paths"] == []
+    expected_endings = [_limit_ending("generated_one.py", 1)]
+    if second_ending == "max_turns":
+        expected_endings.append(_limit_ending("generated_two.py", 1))
+    assert phase["declared_create_turn_limit_endings"] == expected_endings
+    assert repo.joinpath("generated_one.py").read_text(encoding="utf-8") == (
+        "CREATED_2 = True\n"
+    )
+    assert repo.joinpath("generated_two.py").read_text(encoding="utf-8") == (
+        "CREATED_3 = True\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "first_ending",
+    ["timeout", "content_rejected", "stale_conversation"],
+)
+def test_earlier_excluded_completion_ending_fails_despite_a_later_limit(
+    tmp_path,
+    monkeypatch,
+    first_ending,
+):
+    # The first completion writes its path and ends with an excluded ending;
+    # the second writes the other path and ends on its turn limit.  The
+    # excluded ending still fails the slice.
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(
+            ("generated_one.py", first_ending),
+            ("generated_two.py", "max_turns"),
+        ),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py", "generated_two.py"),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_two.py", 1),
+    ]
+    assert summary["status"] == "slice_failed"
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert not repo.joinpath("generated_two.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_declared_create_met_on_turn_limit_with_blocked_disposition_fails(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+        completion_report="BLOCKED: no safe edit is available",
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert not phase["classification"].startswith("success")
+    assert phase["implementer_terminal_disposition"] is not None
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_main_call_ending_on_its_turn_limit_still_fails_the_slice(
+    tmp_path,
+    monkeypatch,
+):
+    # The main call writes the declared file itself and ends on its limit;
+    # its recovery ends there too. No declared-create completion runs, and
+    # the slice fails as before even though nothing declared is missing.
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(),
+        main_stop_reason="max_turns",
+        main_writes=("generated_one.py",),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert "INCOMPLETE-TERMINAL RECOVERY" in backend.invocations[1].user
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == []
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
 def test_declared_test_mutation_gets_one_focused_alternative_recovery(
     tmp_path,
     monkeypatch,
