@@ -3578,3 +3578,146 @@ def test_filtered_scope_pass_resolves_each_parent_once(
     # at their first use and once more at the end of the pass, not per path.
     assert len(resolved) <= 2 * (5 + 1) + 4, len(resolved)
     assert journal.restore()
+
+
+# ------------------------ the parent sync of a restored root's installs
+
+
+@pytest.mark.parametrize("kind", ("file", "symlink"))
+def test_direct_install_syncs_its_parent_inside_its_own_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Every installer but a restored root's syncs the parent per entry."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    root = tmp_path / "root"
+    (root / "outer").mkdir(parents=True)
+    events: list[str] = []
+    original_fsync = os.fsync
+
+    def fsync(descriptor: int) -> None:
+        events.append(
+            "fsync " + os.path.relpath(os.readlink(f"/proc/self/fd/{descriptor}"), root)
+        )
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        chain = (
+            (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino),
+            ((root / "outer").stat().st_dev, (root / "outer").stat().st_ino),
+        )
+        events.append("install")
+        identity = journals._install_bound_workspace_entry(
+            root_fd,
+            "outer/entry",
+            expected_parent_chain=chain,
+            kind=kind,
+            mode=0o644,
+            xattrs={},
+            payload=b"entry\n" if kind == "file" else None,
+            target="elsewhere" if kind == "symlink" else None,
+        )
+        events.append("installed")
+    finally:
+        os.close(root_fd)
+
+    entry = (root / "outer" / "entry").lstat()
+    assert identity == (entry.st_dev, entry.st_ino)
+    assert events == [
+        "install",
+        *(["fsync outer/entry"] if kind == "file" else []),
+        "fsync outer",
+        "installed",
+    ]
+
+
+def test_held_parent_swapped_between_two_links_is_refused_and_synced_by_inode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The folder a link was made in is renamed away and replaced by a
+    same-named one before the next sibling's install.  The next install
+    refuses as before, and the sync it still owed goes to the folder the
+    first link was made in, wherever that folder now is."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    (repo / "scope").mkdir()
+    (repo / "scope" / "a.txt").write_bytes(b"first sibling\n")
+    (repo / "scope" / "b.txt").write_bytes(b"second sibling\n")
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=tmp_path / "corpus" / "runs" / "held" / "mutations",
+        slice_id="restore-held-parent-swap",
+        scope=("scope/",),
+        sequence=1,
+    )
+    shutil.rmtree(repo / "scope")
+
+    external = tmp_path / "external-same-name"
+    external.mkdir()
+    (external / "outside.txt").write_bytes(b"outside authority\n")
+    external_before = external.lstat()
+    parked = tmp_path / "parked-installed-scope"
+    original_open = journals._open_settlement_parent_if_present
+    original_release = journals._DeferredParentDurability._release
+    owed_at_swap: list[bool] = []
+    released: list[tuple[int, int, bool]] = []
+
+    def release(owner) -> None:
+        if owner._descriptor is not None:
+            held = os.fstat(owner._descriptor)
+            released.append((held.st_dev, held.st_ino, owner._owed))
+        original_release(owner)
+
+    owners: list[object] = []
+    original_defer = journals._DeferredParentDurability.defer
+
+    def defer(owner, parent_fd: int, identity: tuple[int, int]) -> None:
+        owners.append(owner)
+        original_defer(owner, parent_fd, identity)
+
+    @contextmanager
+    def swap_before_second_sibling(
+        root_fd: int,
+        relative: str,
+        *,
+        allow_terminal_vcs_metadata: bool = False,
+    ):
+        if relative == "scope/b.txt" and not owed_at_swap:
+            owed_at_swap.append(bool(owners) and getattr(owners[-1], "_owed"))
+            (repo / "scope").rename(parked)
+            external.rename(repo / "scope")
+        with original_open(
+            root_fd,
+            relative,
+            allow_terminal_vcs_metadata=allow_terminal_vcs_metadata,
+        ) as binding:
+            yield binding
+
+    monkeypatch.setattr(
+        journals,
+        "_open_settlement_parent_if_present",
+        swap_before_second_sibling,
+    )
+    monkeypatch.setattr(journals._DeferredParentDurability, "_release", release)
+    monkeypatch.setattr(journals._DeferredParentDurability, "defer", defer)
+
+    assert not journal.restore(full=False, _defer_terminal_cleanup=True)
+    assert owed_at_swap == [True]
+    assert journal.active
+    parked_after = parked.lstat()
+    assert released == [(parked_after.st_dev, parked_after.st_ino, True)]
+    assert (parked / "a.txt").read_bytes() == b"first sibling\n"
+    assert not (parked / "b.txt").exists()
+    moved = (repo / "scope").lstat()
+    assert (moved.st_dev, moved.st_ino) == (external_before.st_dev, external_before.st_ino)
+    assert sorted(path.name for path in (repo / "scope").iterdir()) == ["outside.txt"]
+    assert (repo / "scope" / "outside.txt").read_bytes() == b"outside authority\n"
