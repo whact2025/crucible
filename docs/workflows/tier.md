@@ -68,6 +68,16 @@ normally and passes the slice gates. Other implementer calls (scope, empty,
 declared-create, declared-test and review-feedback retries) and every review
 call still end at the first cut.
 
+Policy change: the exact-bound declared-create completion is judged by its
+obligation. When it ends on its turn limit after every declared create exists,
+with a clear disposition, no write outside its exact path and complete
+accounting, the slice keeps the class it had before the completion and goes on
+to its gate; the slice record keeps the completion's real ending in
+`declared_create_turn_limit_endings`. Any other ending of a completion of the
+slice or a write outside its exact path (also by an earlier completion), or a
+declared create still missing (`hard_fail_missing_create_paths`), fails the
+slice as before, and a turn-limit ending of the main call is unchanged.
+
 A review-feedback retry does not always re-implement every slice. It
 re-implements, in declaration order, the writable slices whose
 `files_in_scope` or `creates_paths` hold a path the gating findings name in
