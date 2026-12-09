@@ -889,3 +889,661 @@ def test_process_death_at_each_removal_of_a_restored_root_recovers_exactly(
         for at in range(1, _REMOVAL_ENTRIES + 1)
     ]
     assert set(statuses) == {40, 41}, statuses
+
+
+# ------------- durability model of the restore's directory syncs
+
+
+#: Namespace operations of an install; each is durable once its folder is
+#: synced after it, and any subset of the others may be lost in a crash.
+_NAMESPACE_OPERATIONS = frozenset({"mkdir", "link", "rename"})
+
+#: At most this many namespace operations are unsynced at any moment of the
+#: modelled restores, which bounds the subsets enumerated.
+_MOST_UNSYNCED = 12
+
+_PRIVATE_PREFIX = ".crucible-restore-dir-"
+
+
+class _NamespaceRecorder:
+    """Each namespace operation and each sync inside one root's restore.
+
+    Folders are named by identity; a filesystem barrier (``syncfs``) is
+    recorded apart and, in the model, covers file data only.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, root: str = "pkg") -> None:
+        import stat
+
+        from crucible.workflows import _mutation_journal as journals
+
+        self.events: list[tuple[object, ...]] = []
+        self._inside = False
+        original_root = journals.WorkspaceMutationJournal._restore_snapshot_root_bound
+        original_open, original_symlink = os.open, os.symlink
+        original_mkdir, original_fsync = os.mkdir, os.fsync
+        original_unlink, original_rmdir = os.unlink, os.rmdir
+        original_rename = journals._rename_bound_noreplace
+        original_libc_syncfs = journals._libc_syncfs
+
+        def identity(descriptor: int) -> tuple[int, int]:
+            metadata = os.fstat(descriptor)
+            return metadata.st_dev, metadata.st_ino
+
+        def named(folder: int, name: str) -> tuple[int, int]:
+            metadata = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            return metadata.st_dev, metadata.st_ino
+
+        def restore_root(journal, cwd, relative, **kwargs):
+            self._inside = relative == root
+            try:
+                return original_root(journal, cwd, relative, **kwargs)
+            finally:
+                self._inside = False
+
+        def open_(path, flags, mode=0o777, *, dir_fd=None):
+            descriptor = original_open(path, flags, mode, dir_fd=dir_fd)
+            if self._inside and dir_fd is not None and flags & os.O_CREAT:
+                self.events.append(("link", identity(dir_fd), os.fsdecode(path)))
+            return descriptor
+
+        def symlink(source, destination, target_is_directory=False, *, dir_fd=None):
+            original_symlink(source, destination, target_is_directory, dir_fd=dir_fd)
+            if self._inside and dir_fd is not None:
+                self.events.append(
+                    ("link", identity(dir_fd), os.fsdecode(destination))
+                )
+
+        def mkdir(path, mode=0o777, *, dir_fd=None):
+            original_mkdir(path, mode, dir_fd=dir_fd)
+            if self._inside and dir_fd is not None:
+                name = os.fsdecode(path)
+                self.events.append(
+                    ("mkdir", identity(dir_fd), name, named(dir_fd, name))
+                )
+
+        def removed(kind: str, path, dir_fd) -> None:
+            if self._inside and dir_fd is not None:
+                self.events.append((kind, identity(dir_fd), os.fsdecode(path)))
+
+        def unlink(path, *, dir_fd=None):
+            original_unlink(path, dir_fd=dir_fd)
+            removed("remove", path, dir_fd)
+
+        def rmdir(path, *, dir_fd=None):
+            original_rmdir(path, dir_fd=dir_fd)
+            removed("remove", path, dir_fd)
+
+        def rename(directory_fd, source_name, destination_name, *, label):
+            original_rename(directory_fd, source_name, destination_name, label=label)
+            if self._inside:
+                self.events.append(
+                    ("rename", identity(directory_fd), source_name, destination_name)
+                )
+
+        def fsync(descriptor) -> None:
+            number = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+            if self._inside:
+                folder = stat.S_ISDIR(os.fstat(number).st_mode)
+                self.events.append(("sync" if folder else "data", identity(number)))
+            original_fsync(number)
+
+        def libc_syncfs():
+            real = original_libc_syncfs()
+            if real is None:
+                return None
+
+            def syncfs(descriptor: int) -> int:
+                if self._inside:
+                    self.events.append(("syncfs",))
+                return real(descriptor)
+
+            return syncfs
+
+        monkeypatch.setattr(
+            journals.WorkspaceMutationJournal,
+            "_restore_snapshot_root_bound",
+            restore_root,
+        )
+        monkeypatch.setattr(os, "open", open_)
+        monkeypatch.setattr(os, "symlink", symlink)
+        monkeypatch.setattr(os, "mkdir", mkdir)
+        monkeypatch.setattr(os, "unlink", unlink)
+        monkeypatch.setattr(os, "rmdir", rmdir)
+        monkeypatch.setattr(os, "fsync", fsync)
+        monkeypatch.setattr(journals, "_rename_bound_noreplace", rename)
+        monkeypatch.setattr(journals, "_libc_syncfs", libc_syncfs)
+
+
+def _crash_states_of_installs(
+    events: list[tuple[object, ...]],
+    top: tuple[int, int],
+) -> tuple[set[frozenset[str]], int]:
+    """Every tree of names a crash inside the root's installs may leave.
+
+    The model: a namespace operation in a folder is durable once that
+    folder is synced after it; any subset of the others may be lost.  A
+    barrier covers file data only, never a name.  A rename needs its
+    ``mkdir``, and an operation inside a folder needs that folder to exist
+    under the name it had; subsets that break this are impossible states
+    and are left out.  Names are relative to the checkout, whose identity
+    is ``top``.  Returns the states and the most operations unsynced at
+    any moment.
+    """
+
+    first = next(
+        index for index, event in enumerate(events)
+        if event[0] in _NAMESPACE_OPERATIONS
+    )
+    # The root is gone and that is durable before its first install: the
+    # top's removal from the checkout is synced before it.
+    removal = max(
+        index for index, event in enumerate(events[:first])
+        if event[0] == "remove" and event[1] == top
+    )
+    assert ("sync", top) in events[removal + 1:first]
+    operations = events[first:]
+    assert not [event for event in operations if event[0] == "remove"]
+
+    states: set[frozenset[str]] = set()
+    most = 0
+    for end in range(len(operations) + 1):
+        prefix = operations[:end]
+        durable: set[int] = set()
+        pending: list[int] = []
+        for index, event in enumerate(prefix):
+            if event[0] not in _NAMESPACE_OPERATIONS:
+                continue
+            if ("sync", event[1]) in prefix[index + 1:]:
+                durable.add(index)
+            else:
+                pending.append(index)
+        most = max(most, len(pending))
+        assert len(pending) <= _MOST_UNSYNCED
+        for mask in range(1 << len(pending)):
+            kept = durable | {
+                index for bit, index in enumerate(pending) if mask >> bit & 1
+            }
+            state = _replay(prefix, kept, top)
+            if state is not None:
+                states.add(state)
+    return states, most
+
+
+def _replay(
+    prefix: list[tuple[object, ...]],
+    kept: set[int],
+    top: tuple[int, int],
+) -> frozenset[str] | None:
+    present: set[str] = set()
+    where: dict[tuple[int, int], str] = {top: ""}
+
+    def inside(folder: object, name: object) -> str | None:
+        parent = where.get(folder)  # type: ignore[arg-type]
+        if parent is None or (parent and parent not in present):
+            return None
+        return f"{parent}/{name}" if parent else str(name)
+
+    for index, event in enumerate(prefix):
+        if index not in kept:
+            continue
+        kind = event[0]
+        path = inside(event[1], event[2])
+        if path is None:
+            return None
+        if kind == "mkdir":
+            present.add(path)
+            where[event[3]] = path  # type: ignore[index]
+        elif kind == "link":
+            present.add(path)
+        else:
+            if path not in present:
+                return None
+            present.discard(path)
+            target = inside(event[1], event[3])
+            assert target is not None
+            present.add(target)
+            for identity, folder in list(where.items()):
+                if folder == path:
+                    where[identity] = target
+    return frozenset(present)
+
+
+def _masked(state: frozenset[str]) -> frozenset[str]:
+    """A state with the random part of each private folder's name masked."""
+
+    import re
+
+    return frozenset(re.sub(r"[0-9a-f]{64}$", "*", path) for path in state)
+
+
+def _private_part(state: frozenset[str]) -> frozenset[str]:
+    """The private restore folders of a state, without their random part."""
+
+    return frozenset(
+        path for path in _masked(state)
+        if path.rpartition("/")[2].startswith(_PRIVATE_PREFIX)
+    )
+
+
+def _model_tree(tmp: Path, tree: str) -> tuple[Path, object]:
+    from .test_workflows_tier_mutation_transaction import (
+        _barrier_repo,
+        _layered_repo,
+    )
+
+    return (_barrier_repo if tree == "small" else _layered_repo)(tmp)
+
+
+def _model_change(repo: Path, tree: str) -> None:
+    """A change of file bytes only, so every folder keeps its inode."""
+
+    (repo / "pkg" / ("one.txt" if tree == "small" else "a.txt")).write_bytes(
+        b"changed\n"
+    )
+
+
+def _recorded_installs(
+    tmp: Path,
+    tree: str,
+    *,
+    at_once: bool,
+) -> tuple[set[frozenset[str]], int, frozenset[str]]:
+    from .test_workflows_tier_mutation_transaction import (
+        _barrier_begin,
+        _barrier_unavailable,
+        _parent_syncs_at_once,
+        _restored_state,
+    )
+
+    tmp.mkdir()
+    repo, corpus = _model_tree(tmp, tree)
+    before = _restored_state(repo)
+    journal = _barrier_begin(repo, corpus)
+    _model_change(repo, tree)
+    with pytest.MonkeyPatch.context() as patched:
+        _barrier_unavailable(patched)
+        if at_once:
+            _parent_syncs_at_once(patched)
+        recorder = _NamespaceRecorder(patched)
+        assert journal.restore() is True
+    assert _restored_state(repo) == before
+    top = (repo.stat().st_dev, repo.stat().st_ino)
+    states, most = _crash_states_of_installs(recorder.events, top)
+    entries = frozenset({"pkg", *(
+        path.relative_to(repo).as_posix() for path in (repo / "pkg").rglob("*")
+    )})
+    return states, most, entries
+
+
+def _recover_from_state(
+    tmp: Path,
+    tree: str,
+    state: frozenset[str],
+    *,
+    empty: bool,
+) -> None:
+    """Put a fresh checkout into ``state``, then recover it exactly.
+
+    Every folder the state keeps is the captured folder itself, as the
+    deferral changes only which names exist, never a folder's inode.
+    """
+
+    import shutil
+    import stat
+
+    from crucible.workflows import _mutation_journal as journals
+
+    from .test_workflows_tier_mutation_transaction import (
+        _barrier_begin,
+        _restored_state,
+    )
+
+    tmp.mkdir()
+    repo, corpus = _model_tree(tmp, tree)
+    before = _restored_state(repo)
+    journal = _barrier_begin(repo, corpus)
+    _model_change(repo, tree)
+    live = {"pkg", *(
+        path.relative_to(repo).as_posix() for path in (repo / "pkg").rglob("*")
+    )}
+    for relative in sorted(live - state, key=lambda path: -path.count("/")):
+        path = repo / relative
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    for relative in sorted(state, key=lambda path: path.count("/")):
+        path = repo / relative
+        if relative.rpartition("/")[2].startswith(_PRIVATE_PREFIX):
+            path.mkdir(mode=0o700)
+        elif stat.S_ISREG(path.lstat().st_mode):
+            path.write_bytes(b"" if empty else _model_bytes(tree, relative))
+    _simulate_process_death(journal)
+    report = journals.recover_mutation_journals(corpus, repo)
+    assert report.failures == (), sorted(state)
+    assert report.recovered == ("barrier",)
+    assert _restored_state(repo) == before, sorted(state)
+
+
+def _model_bytes(tree: str, relative: str) -> bytes:
+    """The captured bytes of a model tree's file."""
+
+    small = {
+        "pkg/one.txt": b"one\n",
+        "pkg/sub/two.txt": b"two\n",
+        "pkg/sub/three.txt": b"one\n",
+    }
+    if tree == "small":
+        return small[relative]
+    return relative.rpartition("/")[2].partition(".")[0].encode() + b"\n"
+
+
+@pytest.mark.timeout(540)
+@pytest.mark.parametrize("tree", ("small", "layered"))
+def test_every_crash_state_of_a_roots_installs_is_recovered_exactly(
+    tmp_path: Path,
+    tree: str,
+) -> None:
+    """A durability model of the installs of one restored root.
+
+    After every prefix of the installs, every subset of the namespace
+    operations whose folder was not yet synced after them gives a state.
+    Each lies in the root's own subtree or is an empty private folder
+    beside it, the private states are the same as with a sync per link,
+    and recovery restores each of them exactly, with file data empty or
+    whole.
+    """
+
+    states, most, entries = _recorded_installs(
+        tmp_path / "recorded", tree, at_once=False
+    )
+    twin, _twin_most, _entries = _recorded_installs(
+        tmp_path / "recorded-at-once", tree, at_once=True
+    )
+    assert 0 < most <= _MOST_UNSYNCED
+    # The deferral adds states, never removes one (private names masked).
+    assert {_masked(state) for state in twin} < {_masked(state) for state in states}
+    for state in states:
+        private = {
+            path for path in state
+            if path.rpartition("/")[2].startswith(_PRIVATE_PREFIX)
+        }
+        assert all(
+            path in entries or path in private for path in state
+        ), sorted(state)
+        assert all(
+            path.rpartition("/")[0] in {"", "pkg", *entries} for path in private
+        )
+        # A private folder is never filled: its publication is synced
+        # before anything is linked into it.
+        assert not [
+            path for path in state
+            for folder in private
+            if path.startswith(folder + "/")
+        ], sorted(state)
+    assert {_private_part(state) for state in states} == {
+        _private_part(state) for state in twin
+    }
+
+    for index, state in enumerate(
+        sorted(states, key=lambda item: (len(item), sorted(item)))
+    ):
+        for empty in (False, True):
+            _recover_from_state(
+                tmp_path / f"state-{index}-{'empty' if empty else 'whole'}",
+                tree,
+                state,
+                empty=empty,
+            )
+
+
+# ------------- process death inside the installs of a restored root
+
+
+#: The only refusal a recovery gives after a death inside a restore: the
+#: access preparation finds a folder the dead restore had already replaced
+#: under a new inode, where the journal recorded the captured one.  It is
+#: the same with a sync per link, and it belongs to the moment of death.
+_REFUSAL_AFTER_DEATH = (
+    "restore-access directory ",
+    " directory changed identity during access preparation: ",
+)
+
+
+def _deferred_link_dies(
+    tmp: Path,
+    *,
+    at: int,
+    barrier: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> str:
+    """A forked writer dies right after its ``at``-th deferred link."""
+
+    import logging
+
+    from crucible.workflows import _mutation_journal as journals
+
+    from .test_workflows_tier_mutation_transaction import (
+        _barrier_begin,
+        _barrier_change,
+        _barrier_repo,
+        _restored_state,
+    )
+
+    tmp.mkdir()
+    repo, corpus = _barrier_repo(tmp)
+    before = _restored_state(repo)
+    journal_root = corpus.spec_dir / "runs" / "barrier" / "mutations"
+    process_id = os.fork()
+    if process_id == 0:
+        try:
+            if not barrier:
+                journals._filesystem_durability_barrier_available = lambda: False
+            journal = _barrier_begin(repo, corpus)
+            _barrier_change(repo)
+            original_defer = journals._DeferredParentDurability.defer
+            deferred: list[int] = []
+
+            def defer_then_die(self, parent_fd, identity):
+                original_defer(self, parent_fd, identity)
+                deferred.append(parent_fd)
+                if len(deferred) == at:
+                    os._exit(41 if self._owed else 42)
+
+            journals._DeferredParentDurability.defer = defer_then_die
+            journal.restore()
+        finally:
+            os._exit(99)
+
+    assert _child_status(process_id) == 41
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        report = journals.recover_mutation_journals(corpus, repo)
+    if report.recovered:
+        assert report.failures == ()
+        assert _restored_state(repo) == before
+        return "recovered"
+    assert report.failures == ("barrier: rollback failed; journal retained",)
+    retained = tuple(journal_root.iterdir())
+    assert len(retained) == 1
+    manifest = json.loads((retained[0] / "manifest.json").read_text())
+    assert manifest["state"] != "rolled_back"
+    causes = [
+        str(record.exc_info[1]) for record in caplog.records
+        if record.exc_info and record.exc_info[1] is not None
+    ]
+    assert causes and all(
+        cause.startswith(_REFUSAL_AFTER_DEATH[0])
+        and _REFUSAL_AFTER_DEATH[1] in cause
+        for cause in causes
+    ), causes
+    return "refused"
+
+
+@pytest.mark.parametrize("barrier", (True, False))
+@pytest.mark.parametrize("at", (1, 2, 4))
+def test_process_death_after_a_deferred_link_is_recovered_or_refused_by_name(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    at: int,
+    barrier: bool,
+) -> None:
+    """Death with a folder's sync still owed: the first, a middle, the last.
+
+    Recovery restores the exact baseline, or refuses with its journal kept
+    and only for the one named reason; which depends on inode reuse.
+    """
+
+    from .test_workflows_tier_mutation_transaction import _barrier_required
+
+    if barrier:
+        _barrier_required(tmp_path)
+    outcome = _deferred_link_dies(
+        tmp_path / "cycle", at=at, barrier=barrier, caplog=caplog
+    )
+    assert outcome in {"recovered", "refused"}
+
+
+def _tracked_links_repo(tmp: Path):
+    from .test_workflows_tier_mutation_transaction import _git, _setup
+
+    repo, corpus = _setup(tmp)
+    package = repo / "pkg"
+    (package / "sub").mkdir(parents=True)
+    (package / "one.txt").write_bytes(b"one\n")
+    (package / "sub" / "two.txt").write_bytes(b"two\n")
+    os.symlink("one.txt", package / "link")
+    _git(repo, "add", "pkg")
+    _git(repo, "commit", "-qm", "tracked links")
+    return repo, corpus
+
+
+_TRACKED_ROOTS = ("pkg/link", "pkg/one.txt", "pkg/sub/two.txt")
+
+
+@pytest.mark.parametrize("at", (1, 2, 3))
+def test_a_link_lost_before_its_folders_sync_is_recovered_exactly(
+    tmp_path: Path,
+    at: int,
+) -> None:
+    """Death after a root's link with its folder's sync owed, then the loss
+    of that link as an unsynced folder may lose it.
+
+    Each root here is a file or a link in a tracked folder that no restore
+    replaces, so no folder has a new inode and the refusal after a death
+    cannot fire: recovery must be exact.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    from .test_workflows_tier_mutation_transaction import _restored_state
+
+    repo, corpus = _tracked_links_repo(tmp_path)
+    before = _restored_state(repo)
+    lost = tmp_path / "lost-name"
+    process_id = os.fork()
+    if process_id == 0:
+        try:
+            journal = journals.WorkspaceMutationJournal.begin(
+                cwd=repo,
+                journal_root=corpus.spec_dir / "runs" / "tracked" / "mutations",
+                slice_id="tracked",
+                scope=_TRACKED_ROOTS,
+                sequence=1,
+                spec=corpus.latest_spec(),
+            )
+            (repo / "pkg" / "one.txt").write_bytes(b"changed\n")
+            (repo / "pkg" / "link").unlink()
+            os.symlink("sub/two.txt", repo / "pkg" / "link")
+            (repo / "pkg" / "sub" / "two.txt").write_bytes(b"changed\n")
+            original_install = journals._install_bound_workspace_entry
+            original_defer = journals._DeferredParentDurability.defer
+            installing: list[str] = []
+            deferred: list[str] = []
+
+            def install(root_fd, relative, **kwargs):
+                installing.append(relative)
+                return original_install(root_fd, relative, **kwargs)
+
+            def defer_then_die(self, parent_fd, identity):
+                original_defer(self, parent_fd, identity)
+                deferred.append(installing[-1])
+                if len(deferred) == at:
+                    lost.write_text(installing[-1], encoding="utf-8")
+                    os._exit(41 if self._owed else 42)
+
+            journals._install_bound_workspace_entry = install
+            journals._DeferredParentDurability.defer = defer_then_die
+            journal.restore()
+        finally:
+            os._exit(99)
+
+    assert _child_status(process_id) == 41
+    name = lost.read_text(encoding="utf-8")
+    assert name in _TRACKED_ROOTS
+    os.unlink(repo / name)
+    report = journals.recover_mutation_journals(corpus, repo)
+    assert report.failures == ()
+    assert report.recovered == ("tracked",)
+    assert _restored_state(repo) == before
+
+
+@pytest.mark.parametrize("barrier", (True, False))
+def test_death_before_a_top_folders_publication_leaves_one_empty_private_folder(
+    tmp_path: Path,
+    barrier: bool,
+) -> None:
+    """The private folder of a top-level root, made and not yet published.
+
+    Its publication is synced before anything is put in it, so it is
+    empty; recovery removes it and restores the root exactly.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    from .test_workflows_tier_mutation_transaction import (
+        _barrier_begin,
+        _barrier_change,
+        _barrier_repo,
+        _barrier_required,
+        _restored_state,
+    )
+
+    if barrier:
+        _barrier_required(tmp_path)
+    repo, corpus = _barrier_repo(tmp_path)
+    before = _restored_state(repo)
+    process_id = os.fork()
+    if process_id == 0:
+        try:
+            if not barrier:
+                journals._filesystem_durability_barrier_available = lambda: False
+            journal = _barrier_begin(repo, corpus)
+            _barrier_change(repo)
+            original_create = journals._create_private_bound_workspace_directory
+
+            def create_then_die(parent_fd, *, label):
+                created = original_create(parent_fd, label=label)
+                if label == "workspace restore directory 'pkg'":
+                    os._exit(41)
+                return created
+
+            journals._create_private_bound_workspace_directory = create_then_die
+            journal.restore()
+        finally:
+            os._exit(99)
+
+    assert _child_status(process_id) == 41
+    assert not os.path.lexists(repo / "pkg")
+    private = [
+        path for path in repo.iterdir() if path.name.startswith(_PRIVATE_PREFIX)
+    ]
+    assert len(private) == 1 and list(private[0].iterdir()) == []
+    report = journals.recover_mutation_journals(corpus, repo)
+    assert report.failures == ()
+    assert report.recovered == ("barrier",)
+    assert _restored_state(repo) == before
+    assert not [
+        path for path in repo.rglob(f"{_PRIVATE_PREFIX}*")
+    ]

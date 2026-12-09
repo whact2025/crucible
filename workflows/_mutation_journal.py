@@ -12037,6 +12037,105 @@ def _deferred_workspace_file_durability(
     )
 
 
+class _DeferredParentDurability:
+    """The parent sync after a file or symlink install, owed once per folder.
+
+    It holds one duplicate of the descriptor the last such entry was linked
+    through, keyed by that folder's identity as the entry's own walk proved
+    it.  A link through a folder with another identity first syncs and
+    closes the held one; ``settle`` syncs the last one.  No path is walked
+    again, and at most one descriptor is held.  Where no duplicate can be
+    made, that folder is synced at once, as without this owner.  Leaving the
+    ``with`` block normally while a sync is still owed raises.
+    """
+
+    def __init__(self) -> None:
+        self._descriptor: int | None = None
+        self._identity: tuple[int, int] | None = None
+        self._owed = False
+
+    def defer(self, parent_fd: int, identity: tuple[int, int]) -> None:
+        """Owe the sync of ``parent_fd``, whose proven identity is ``identity``."""
+
+        if self._descriptor is not None and self._identity == identity:
+            self._owed = True
+            return
+        self._release()
+        try:
+            duplicate = os.dup(parent_fd)
+        except OSError:
+            _fsync_bound_directory(parent_fd)
+            return
+        try:
+            held: os.stat_result | None = os.fstat(duplicate)
+        except OSError:
+            held = None
+        except BaseException:
+            os.close(duplicate)
+            raise
+        if held is None:
+            os.close(duplicate)
+            _fsync_bound_directory(parent_fd)
+            return
+        if (held.st_dev, held.st_ino) != identity:
+            os.close(duplicate)
+            raise MutationJournalError(
+                "workspace restore parent changed identity before its "
+                "deferred sync"
+            )
+        self._descriptor, self._identity, self._owed = duplicate, identity, True
+
+    def note_synced(self, identity: tuple[int, int]) -> None:
+        """A sync of the folder ``identity`` after its last deferred link."""
+
+        if self._identity == identity:
+            self._owed = False
+
+    def _release(self) -> None:
+        descriptor, self._descriptor, self._identity = (
+            self._descriptor,
+            None,
+            None,
+        )
+        if descriptor is None:
+            return
+        try:
+            if self._owed:
+                _fsync_bound_directory(descriptor)
+        finally:
+            self._owed = False
+            os.close(descriptor)
+
+    def settle(self) -> None:
+        """Sync the held folder if it is owed, and let it go."""
+
+        self._release()
+
+    def __enter__(self) -> "_DeferredParentDurability":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if exc_type is not None:
+            # Best effort, as the sync per entry had been; nothing here may
+            # replace the exception in flight.
+            try:
+                self._release()
+            except Exception:
+                logger.exception("deferred workspace parent sync failed to close")
+            return
+        owed = self._owed
+        self._release()
+        if owed:
+            raise MutationJournalError(
+                "deferred directory entries were left without their parent sync"
+            )
+
+
 def _restore_bound_descriptor_xattrs(
     descriptor: int,
     expected: Mapping[str, str],
@@ -14663,12 +14762,17 @@ def _install_bound_workspace_entry(
     target: str | None = None,
     allow_terminal_vcs_metadata: bool = False,
     file_durability: _DeferredDataDurability | None = None,
+    parent_durability: _DeferredParentDurability | None = None,
 ) -> tuple[int, int]:
     """Install one absent baseline entry through its held no-follow parent.
 
     With ``file_durability`` a file on the barrier's own filesystem is not
     synced here; the caller's filesystem barrier owes it before the caller
     returns.  A file on any other filesystem is synced here as before.
+
+    With ``parent_durability`` the parent sync after a file's or a
+    symlink's link is owed to that owner, which the caller settles before
+    it returns; a directory's publication is still synced here at once.
     """
 
     relative = _settlement_relative_path(
@@ -14774,7 +14878,10 @@ def _install_bound_workspace_entry(
                     raise MutationJournalError(
                         f"workspace restore file changed on install: {relative!r}"
                     )
-                _fsync_bound_directory(parent_fd)
+                if parent_durability is None:
+                    _fsync_bound_directory(parent_fd)
+                else:
+                    parent_durability.defer(parent_fd, parent_chain[-1])
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
@@ -14810,6 +14917,8 @@ def _install_bound_workspace_entry(
                 )
                 installed_identity = (opened.st_dev, opened.st_ino)
                 _fsync_bound_directory(parent_fd)
+                if parent_durability is not None:
+                    parent_durability.note_synced(parent_chain[-1])
             finally:
                 os.close(directory_fd)
         elif kind == "symlink":
@@ -14829,7 +14938,10 @@ def _install_bound_workspace_entry(
                 raise MutationJournalError(
                     f"workspace restore symlink changed: {relative!r}"
                 )
-            _fsync_bound_directory(parent_fd)
+            if parent_durability is None:
+                _fsync_bound_directory(parent_fd)
+            else:
+                parent_durability.defer(parent_fd, parent_chain[-1])
         else:
             raise MutationJournalError(
                 f"unsupported workspace restore kind {kind!r}: {relative!r}"
@@ -28709,7 +28821,20 @@ class WorkspaceMutationJournal:
                 if any(item["kind"] == "file" for _path, item in materialized)
                 else None
             )
+            # The parent sync after a file's or a symlink's link is made once
+            # per folder, before the barrier and before this root's restore
+            # returns; a directory's publication is still synced at once.
+            parent_durability = (
+                _DeferredParentDurability()
+                if any(
+                    item["kind"] in {"file", "symlink"}
+                    for _path, item in materialized
+                )
+                else None
+            )
             with ExitStack() as file_durability_scope:
+                if parent_durability is not None:
+                    file_durability_scope.enter_context(parent_durability)
                 if file_durability is not None:
                     file_durability_scope.enter_context(file_durability)
                 for path, item in materialized:
@@ -28727,12 +28852,15 @@ class WorkspaceMutationJournal:
                         payload=cast(bytes | None, item.get("payload")),
                         target=cast(str | None, item.get("target")),
                         file_durability=file_durability,
+                        parent_durability=parent_durability,
                     )
                     self._restored_workspace_entry_authority[path] = (
                         installed_identity
                     )
                     if item["kind"] == "directory":
                         installed_directories[path] = installed_identity
+                if parent_durability is not None:
+                    parent_durability.settle()
                 if file_durability is not None:
                     file_durability.settle()
             return parent_bindings

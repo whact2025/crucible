@@ -173,6 +173,13 @@ file on another filesystem than its checkout root (a mount inside the
 checkout) keeps its own sync. Elsewhere every file is synced as it is
 written, exactly as before.
 
+A rollback that installs a restored root's files and symlinks syncs each
+folder they are linked into once, after its last such link, through the very
+descriptor they were linked through, instead of once per entry; every folder
+is synced before the root counts as done. A restored folder is still synced
+into its parent as soon as it is published, before anything is put in it.
+Every other install keeps a sync per entry.
+
 Supervised runners prove READY before the controller arms an exact epoch and
 sends START. Cancellation and terminal receipts bind the same launch/epoch.
 Unknown or incomplete settlement stays blocking. Storage bounds apply to

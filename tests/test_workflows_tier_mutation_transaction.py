@@ -12780,7 +12780,10 @@ def _recorded_cycle(
 
 
 #: The sync sequence of the small cycle, recorded with the code from before
-#: the barrier existed.  Without a barrier it must stay exactly this.
+#: the barrier existed.  Without a barrier the sequence must stay this one
+#: as transformed by the stated rules: the syncs of folders a removal takes
+#: away are dropped, and a folder's parent sync after its file and symlink
+#: links is made once per folder.  The recording itself is never edited.
 _SYNC_SEQUENCE_WITHOUT_BARRIER = (
     Path(__file__).parent / "fixtures" / "mutation_journal_sync_sequence_base.json"
 )
@@ -12829,7 +12832,73 @@ def _without_inner_removal_syncs(events: list[str], checkout: str) -> list[str]:
     return expected
 
 
-def test_without_a_barrier_the_sync_sequence_is_exactly_the_old_one(
+def _restore_with_parent_syncs_once(events: list[str], checkout: str) -> list[str]:
+    """The old restore events with one parent sync per folder of links.
+
+    Inside each restored root the parent sync of every ``install file`` and
+    ``install symlink`` bracket is dropped.  The folder last linked into is
+    held: when a later file or symlink is linked into another folder and the
+    held one still owes its sync, that sync is placed where the later
+    entry's own parent sync was, after its data sync and before its
+    ``installed``; the sync still owed at the end comes right before
+    ``rooted``.  A directory's publication keeps its parent sync, and when
+    that parent is the held folder nothing is owed any more.
+    """
+
+    def folder(relative: str) -> str:
+        parent = relative.rpartition("/")[0]
+        return f"{checkout}/{parent}" if parent else checkout
+
+    expected: list[str] = []
+    bracket: list[str] | None = None
+    inside_root = False
+    held: str | None = None
+    owed = False
+    for event in events:
+        if event.startswith("root "):
+            inside_root, held, owed = True, None, False
+        elif event == "rooted":
+            if owed:
+                expected.append(f"fsync {held}")
+            inside_root, held, owed = False, None, False
+        elif inside_root and event.startswith("install "):
+            bracket = [event]
+            continue
+        elif bracket is not None:
+            bracket.append(event)
+            if event != "installed":
+                continue
+            _install, kind, relative = bracket[0].split(" ", 2)
+            parent = folder(relative)
+            body = bracket[1:-1]
+            if kind == "directory":
+                if held == parent:
+                    owed = False
+            else:
+                where = len(body) - 1 - body[::-1].index(f"fsync {parent}")
+                del body[where]
+                if held != parent:
+                    if owed:
+                        body.insert(where, f"fsync {held}")
+                    held = parent
+                owed = True
+            expected.extend([bracket[0], *body, "installed"])
+            bracket = None
+            continue
+        expected.append(event)
+    return expected
+
+
+def _restore_without_a_barrier(old: list[str], checkout: str) -> list[str]:
+    """Both stated transforms of the recorded restore, the removal's first."""
+
+    return _restore_with_parent_syncs_once(
+        _without_inner_removal_syncs(old, checkout),
+        checkout,
+    )
+
+
+def test_without_a_barrier_the_sync_sequence_is_the_transformed_old_one(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -12841,8 +12910,74 @@ def test_without_a_barrier_the_sync_sequence_is_exactly_the_old_one(
     ]
     assert _bracketed(captured) == _bracketed(expected["captured"])
     assert _bracketed(restored) == _bracketed(
-        _without_inner_removal_syncs(expected["restored"], "repo")
+        _restore_without_a_barrier(expected["restored"], "repo")
     )
+    # The root's bracket, literally: the links into ``pkg`` owe its sync,
+    # which the publication of ``pkg/sub`` makes; the two files in
+    # ``pkg/sub`` owe one sync, made before the root counts as done.
+    start = restored.index("root pkg")
+    assert restored[start:restored.index("rooted", start) + 1] == [
+        "root pkg",
+        "fsync repo",
+        "install directory pkg",
+        "fsync repo/.crucible-restore-dir-*",
+        "fsync repo",
+        "installed",
+        "install symlink pkg/link",
+        "installed",
+        "install file pkg/one.txt",
+        "fsync repo/pkg/one.txt",
+        "installed",
+        "install directory pkg/sub",
+        "fsync repo/pkg/.crucible-restore-dir-*",
+        "fsync repo/pkg",
+        "installed",
+        "install file pkg/sub/three.txt",
+        "fsync repo/pkg/sub/three.txt",
+        "installed",
+        "install file pkg/sub/two.txt",
+        "fsync repo/pkg/sub/two.txt",
+        "installed",
+        "fsync repo/pkg/sub",
+        "rooted",
+    ]
+    # Four parent syncs fewer and one more than the removal's transform.
+    old = _bracketed(_without_inner_removal_syncs(expected["restored"], "repo"))
+    assert len(old) - len(_bracketed(restored)) == 4 - 1
+
+
+def test_the_install_brackets_outside_a_root_keep_their_recorded_syncs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Installs that no root's restore makes, such as Git's own files."""
+
+    _barrier_unavailable(monkeypatch)
+    _captured, restored = _recorded_cycle(tmp_path / "cycle", monkeypatch)
+    expected = json.loads(_SYNC_SEQUENCE_WITHOUT_BARRIER.read_text(encoding="utf-8"))
+
+    def outside_roots(events: list[str]) -> list[list[str]]:
+        brackets: list[list[str]] = []
+        depth = 0
+        for event in events:
+            if event.startswith("root "):
+                depth += 1
+            elif event == "rooted":
+                depth -= 1
+            elif not depth and event.startswith("install "):
+                brackets.append([event])
+            elif not depth and brackets and brackets[-1][-1] != "installed":
+                brackets[-1].append(event)
+        return brackets
+
+    recorded = outside_roots(restored)
+    assert recorded == outside_roots(expected["restored"])
+    assert recorded == [[
+        "install file logs/HEAD",
+        "fsync repo/.git/logs/HEAD",
+        "fsync repo/.git/logs",
+        "installed",
+    ]]
 
 
 def _capture_with_one_barrier(old: list[str], blobs: str) -> list[str]:
@@ -13017,7 +13152,7 @@ def test_barrier_only_on_a_local_disk_filesystem(
     ]
     assert _bracketed(captured) == _bracketed(expected["captured"])
     assert _bracketed(restored) == _bracketed(
-        _without_inner_removal_syncs(expected["restored"], "repo")
+        _restore_without_a_barrier(expected["restored"], "repo")
     )
 
 
@@ -13579,3 +13714,732 @@ def test_every_crash_state_of_a_root_removal_is_one_recovery_removes_again(
         assert report.failures == ()
         assert report.recovered == ("barrier",)
         assert _restored_state(repo) == before
+
+
+# ------------- one parent sync per folder in a restored root's installs
+
+
+def _parent_syncs_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The twin: every file and symlink link syncs its parent at once."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    def defer(self, parent_fd: int, identity: tuple[int, int]) -> None:
+        journals._fsync_bound_directory(parent_fd)
+
+    monkeypatch.setattr(journals._DeferredParentDurability, "defer", defer)
+
+
+def _layered_repo(tmp: Path) -> tuple[Path, Corpus]:
+    """Three levels with files, links and folders interleaved by name.
+
+    In ``pkg`` and in ``pkg/b`` a file or link follows the last folder, so
+    the folder's sync is still owed when the next level starts.
+    """
+
+    repo, corpus = _setup(tmp)
+    package = repo / "pkg"
+    (package / "b" / "f").mkdir(parents=True)
+    (package / "a.txt").write_bytes(b"a\n")
+    os.symlink("a.txt", package / "c.lnk")
+    (package / "d.txt").write_bytes(b"d\n")
+    (package / "b" / "e.txt").write_bytes(b"e\n")
+    (package / "b" / "g.txt").write_bytes(b"g\n")
+    (package / "b" / "f" / "h.txt").write_bytes(b"h\n")
+    os.symlink("h.txt", package / "b" / "f" / "i.lnk")
+    return repo, corpus
+
+
+def _layered_change(repo: Path) -> None:
+    (repo / "pkg" / "a.txt").write_bytes(b"changed\n")
+
+
+def _recorded_restore(
+    tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    build=_barrier_repo,
+    change=_barrier_change,
+) -> list[str]:
+    """The events of one restore of ``build``'s tree after ``change``."""
+
+    tmp.mkdir()
+    repo, corpus = build(tmp)
+    before = _restored_state(repo)
+    journal = _barrier_begin(repo, corpus)
+    change(repo)
+    with monkeypatch.context() as recording:
+        recorder = _DurabilityRecorder(recording, tmp)
+        assert journal.restore() is True
+        restored = list(recorder.events)
+    assert _restored_state(repo) == before
+    return restored
+
+
+def _root_bracket(events: list[str], root: str = "pkg") -> list[str]:
+    start = events.index(f"root {root}")
+    return events[start:events.index("rooted", start) + 1]
+
+
+def test_a_handoff_sync_lies_inside_the_next_folders_first_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _barrier_unavailable(monkeypatch)
+    restored = _recorded_restore(
+        tmp_path / "deferred",
+        monkeypatch,
+        build=_layered_repo,
+        change=_layered_change,
+    )
+    with monkeypatch.context() as patched:
+        _parent_syncs_at_once(patched)
+        twin = _recorded_restore(
+            tmp_path / "at-once",
+            patched,
+            build=_layered_repo,
+            change=_layered_change,
+        )
+    assert _root_bracket(restored) == [
+        "root pkg",
+        "fsync repo",
+        "install directory pkg",
+        "fsync repo/.crucible-restore-dir-*",
+        "fsync repo",
+        "installed",
+        "install file pkg/a.txt",
+        "fsync repo/pkg/a.txt",
+        "installed",
+        "install directory pkg/b",
+        "fsync repo/pkg/.crucible-restore-dir-*",
+        "fsync repo/pkg",
+        "installed",
+        "install symlink pkg/c.lnk",
+        "installed",
+        "install file pkg/d.txt",
+        "fsync repo/pkg/d.txt",
+        "installed",
+        # ``pkg`` still owes its sync for ``c.lnk`` and ``d.txt``: it is
+        # made inside the first link into another folder.
+        "install file pkg/b/e.txt",
+        "fsync repo/pkg/b/e.txt",
+        "fsync repo/pkg",
+        "installed",
+        "install directory pkg/b/f",
+        "fsync repo/pkg/b/.crucible-restore-dir-*",
+        "fsync repo/pkg/b",
+        "installed",
+        "install file pkg/b/g.txt",
+        "fsync repo/pkg/b/g.txt",
+        "installed",
+        "install file pkg/b/f/h.txt",
+        "fsync repo/pkg/b/f/h.txt",
+        "fsync repo/pkg/b",
+        "installed",
+        "install symlink pkg/b/f/i.lnk",
+        "installed",
+        "fsync repo/pkg/b/f",
+        "rooted",
+    ]
+    # The stated rule turns the sequence with a sync per link into this one.
+    assert _root_bracket(restored) == _restore_with_parent_syncs_once(
+        _root_bracket(twin),
+        "repo",
+    )
+    # Seven links each synced their folder; three folder syncs stand in.
+    assert len(_root_bracket(twin)) - len(_root_bracket(restored)) == 7 - 3
+
+
+def _install_order(repo: Path) -> list[tuple[str, str]]:
+    """The restore's install order of ``pkg``: by depth, then by path."""
+
+    entries = [("pkg", "directory")]
+    for path in (repo / "pkg").rglob("*"):
+        kind = (
+            "symlink" if path.is_symlink()
+            else "directory" if path.is_dir()
+            else "file"
+        )
+        entries.append((path.relative_to(repo).as_posix(), kind))
+    return sorted(entries, key=lambda item: (item[0].count("/"), item[0]))
+
+
+def _owed_folder_syncs(order: list[tuple[str, str]]) -> int:
+    """P: the folders whose last file or link comes after their last folder."""
+
+    last_link: dict[str, int] = {}
+    last_folder: dict[str, int] = {}
+    for position, (relative, kind) in enumerate(order):
+        parent = relative.rpartition("/")[0]
+        if kind == "directory":
+            last_folder[parent] = position
+        else:
+            last_link[parent] = position
+    return sum(
+        1 for parent, position in last_link.items()
+        if position > last_folder.get(parent, -1)
+    )
+
+
+def _synthetic_tree(top: Path, *, seed: int) -> None:
+    import random
+
+    rng = random.Random(seed)
+    top.mkdir()
+    folders = [top]
+    for index in range(160):
+        parent = rng.choice(folders)
+        path = parent / f"{rng.choice('abcxyz')}{index}"
+        roll = rng.random()
+        if roll < 0.25 and len(path.relative_to(top).parts) < 5:
+            path.mkdir()
+            folders.append(path)
+        elif roll < 0.35:
+            os.symlink("elsewhere", path)
+        else:
+            path.write_bytes(b"entry %d\n" % index)
+
+
+def test_a_restored_root_makes_two_syncs_per_folder_and_one_per_owed_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2D + P parent syncs for D folders; F data syncs as before."""
+
+    _barrier_unavailable(monkeypatch)
+
+    def build(tmp: Path) -> tuple[Path, Corpus]:
+        repo, corpus = _setup(tmp)
+        _synthetic_tree(repo / "pkg", seed=17)
+        return repo, corpus
+
+    def change(repo: Path) -> None:
+        (repo / "pkg" / "added.txt").write_bytes(b"added\n")
+
+    folder = tmp_path / "deferred"
+    restored = _root_bracket(
+        _recorded_restore(folder, monkeypatch, build=build, change=change)
+    )
+    with monkeypatch.context() as patched:
+        _parent_syncs_at_once(patched)
+        twin = _root_bracket(
+            _recorded_restore(tmp_path / "at-once", patched, build=build, change=change)
+        )
+    order = _install_order(folder / "repo")
+    files = {relative for relative, kind in order if kind == "file"}
+    links = [relative for relative, kind in order if kind == "symlink"]
+    folders = [relative for relative, kind in order if kind == "directory"]
+    owed = _owed_folder_syncs(order)
+    assert len(files) > 50 and len(links) > 5 and len(folders) > 10
+    assert 0 < owed < len(files) + len(links)
+
+    def counts(events: list[str]) -> tuple[int, int]:
+        installing = events[events.index("install directory pkg"):]
+        syncs = [
+            event[len("fsync "):] for event in installing
+            if event.startswith("fsync ")
+        ]
+        data = [path for path in syncs if path[len("repo/"):] in files]
+        return len(data), len(syncs) - len(data)
+
+    assert counts(restored) == (len(files), 2 * len(folders) + owed)
+    assert counts(twin) == (len(files), 2 * len(folders) + len(files) + len(links))
+
+
+def test_the_owner_refuses_to_end_with_a_sync_owed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    synced: list[tuple[int, int]] = []
+    original_sync = journals._fsync_bound_directory
+
+    def sync(descriptor: int) -> None:
+        metadata = os.fstat(descriptor)
+        synced.append((metadata.st_dev, metadata.st_ino))
+        original_sync(descriptor)
+
+    monkeypatch.setattr(journals, "_fsync_bound_directory", sync)
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    one_fd, two_fd = os.open(one, flags), os.open(two, flags)
+    try:
+        first = (os.fstat(one_fd).st_dev, os.fstat(one_fd).st_ino)
+        second = (os.fstat(two_fd).st_dev, os.fstat(two_fd).st_ino)
+
+        # Left normally with a sync owed: the sync is made, the held
+        # descriptor is closed, and the block is refused.
+        owner = journals._DeferredParentDurability()
+        with pytest.raises(
+            journals.MutationJournalError,
+            match="left without their parent sync",
+        ):
+            with owner:
+                owner.defer(one_fd, first)
+                held = _held_number(owner)
+                assert held != one_fd
+        assert synced == [first]
+        with pytest.raises(OSError):
+            os.fstat(held)
+
+        # Two links into one folder owe one sync; a link into another
+        # folder makes it and holds the other one.
+        synced.clear()
+        with journals._DeferredParentDurability() as owner:
+            owner.defer(one_fd, first)
+            owner.defer(one_fd, first)
+            assert synced == []
+            owner.defer(two_fd, second)
+            assert synced == [first]
+            owner.note_synced(first)  # another folder: still owed
+            owner.settle()
+            assert synced == [first, second]
+            owner.settle()
+        assert synced == [first, second]
+
+        # A sync of the held folder after its links clears what it owes.
+        synced.clear()
+        with journals._DeferredParentDurability() as owner:
+            owner.defer(one_fd, first)
+            owner.note_synced(first)
+            owner.defer(two_fd, second)
+            owner.settle()
+        assert synced == [second]
+
+        # Empty, settled, or left by an exception: no refusal, nothing held.
+        with journals._DeferredParentDurability():
+            pass
+        synced.clear()
+        owner = journals._DeferredParentDurability()
+        with pytest.raises(ValueError, match="in flight"):
+            with owner:
+                owner.defer(one_fd, first)
+                held = _held_number(owner)
+                raise ValueError("in flight")
+        assert synced == [first] and owner._descriptor is None
+        with pytest.raises(OSError):
+            os.fstat(held)
+    finally:
+        os.close(one_fd)
+        os.close(two_fd)
+
+
+def _held_number(owner: object) -> int:
+    descriptor = getattr(owner, "_descriptor")
+    assert isinstance(descriptor, int)
+    return descriptor
+
+
+def test_the_owners_descriptor_is_closed_on_every_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    synced: list[int] = []
+    monkeypatch.setattr(journals, "_fsync_bound_directory", synced.append)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    identity = (os.fstat(descriptor).st_dev, os.fstat(descriptor).st_ino)
+    original_dup, original_fstat, original_close = os.dup, os.fstat, os.close
+    duplicates: list[int] = []
+
+    def dup(number: int) -> int:
+        duplicates.append(original_dup(number))
+        return duplicates[-1]
+
+    def open_now(number: int) -> bool:
+        try:
+            original_fstat(number)
+        except OSError:
+            return False
+        return True
+
+    try:
+        # Another identity than the walk proved: refused, nothing held.
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "dup", dup)
+            owner = journals._DeferredParentDurability()
+            with pytest.raises(journals.MutationJournalError, match="changed identity"):
+                owner.defer(descriptor, (identity[0], identity[1] + 1))
+        assert owner._descriptor is None and not open_now(duplicates[-1])
+        assert synced == []
+
+        # The duplicate cannot be inspected: closed, and the folder is
+        # synced at once through the entry's own descriptor.
+        def failing_fstat(number: int):
+            if number == duplicates[-1]:
+                raise OSError(errno.EIO, "unreadable")
+            return original_fstat(number)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "dup", dup)
+            patched.setattr(os, "fstat", failing_fstat)
+            owner = journals._DeferredParentDurability()
+            owner.defer(descriptor, identity)
+        assert owner._descriptor is None and not open_now(duplicates[-1])
+        assert synced == [descriptor]
+
+        # No descriptor left to duplicate: synced at once, nothing held.
+        synced.clear()
+
+        def exhausted(number: int) -> int:
+            raise OSError(errno.EMFILE, "too many open files")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "dup", exhausted)
+            owner = journals._DeferredParentDurability()
+            owner.defer(descriptor, identity)
+        assert owner._descriptor is None and synced == [descriptor]
+
+        # A close that fails never replaces the exception in flight.
+        synced.clear()
+        owner = journals._DeferredParentDurability()
+        held: list[int] = []
+
+        def failing_close(number: int) -> None:
+            original_close(number)
+            if held and number == held[0]:
+                raise OSError(errno.EIO, "close failed")
+
+        with monkeypatch.context() as patched:
+            with pytest.raises(KeyError, match="in flight"):
+                with owner:
+                    owner.defer(descriptor, identity)
+                    held.append(_held_number(owner))
+                    patched.setattr(os, "close", failing_close)
+                    raise KeyError("in flight")
+        assert synced == [held[0]] and not open_now(held[0])
+    finally:
+        os.close(descriptor)
+
+
+def _owner_begin(
+    repo: Path,
+    corpus: Corpus,
+    *,
+    scope: tuple[str, ...],
+    name: str = "owner",
+):
+    from crucible.workflows._mutation_journal import WorkspaceMutationJournal
+
+    return WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=corpus.spec_dir / "runs" / name / "mutations",
+        slice_id=name,
+        scope=scope,
+        sequence=1,
+        spec=corpus.latest_spec(),
+    )
+
+
+def test_the_owner_exists_only_for_roots_that_link_a_file_or_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from crucible.workflows import _mutation_journal as journals
+
+    _barrier_unavailable(monkeypatch)
+    created: list[str] = []
+    original = journals._DeferredParentDurability
+
+    class Counted(original):  # type: ignore[misc, valid-type]
+        def __init__(self) -> None:
+            created.append("owner")
+            super().__init__()
+
+    monkeypatch.setattr(journals, "_DeferredParentDurability", Counted)
+    roots: list[str] = []
+    original_root = journals.WorkspaceMutationJournal._restore_snapshot_root_bound
+
+    def restore_root(self, cwd, relative, **kwargs):
+        count = len(created)
+        try:
+            return original_root(self, cwd, relative, **kwargs)
+        finally:
+            roots.append(f"{relative}: {len(created) - count}")
+
+    monkeypatch.setattr(
+        journals.WorkspaceMutationJournal,
+        "_restore_snapshot_root_bound",
+        restore_root,
+    )
+    repo, corpus = _setup(tmp_path)
+    (repo / "pkg" / "x" / "y").mkdir(parents=True)
+    (repo / "pkg" / "z").mkdir()
+    before = _restored_state(repo)
+    journal = _owner_begin(repo, corpus, scope=("pkg/", "absent.txt"))
+    (repo / "pkg" / "x" / "y").rmdir()
+    (repo / "absent.txt").write_bytes(b"added\n")
+    assert journal.restore() is True
+    assert _restored_state(repo) == before
+    # A folder-only root and a root restored as absent install no file or
+    # link, so neither has an owner.
+    assert "pkg: 0" in roots and "absent.txt: 0" in roots
+    assert all(entry.endswith(": 0") for entry in roots)
+    assert created == []
+
+    # A root that installs a file has one.
+    (repo / "more").mkdir()
+    (repo / "more" / "file.txt").write_bytes(b"file\n")
+    before = _restored_state(repo)
+    journal = _owner_begin(repo, corpus, scope=("more/",), name="more")
+    (repo / "more" / "file.txt").write_bytes(b"changed\n")
+    roots.clear()
+    assert journal.restore() is True
+    assert _restored_state(repo) == before
+    assert "more: 1" in roots and created == ["owner"]
+
+
+def test_every_install_keeps_its_proofs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The walks and binding proofs per entry, with and without the owner."""
+
+    from collections import Counter
+
+    from crucible.workflows import _mutation_journal as journals
+
+    _barrier_unavailable(monkeypatch)
+
+    def counted(folder: Path, patched: pytest.MonkeyPatch) -> Counter[str]:
+        counts: Counter[str] = Counter()
+        original_open = journals._open_settlement_parent_if_present
+        original_binding = journals._assert_settlement_parent_binding
+
+        # Git's own object folders carry per-run names; the tree's entries
+        # are the same in both runs.
+        def opener(root_fd, relative, **kwargs):
+            if relative.split("/")[0] == "pkg":
+                counts[f"walk {relative}"] += 1
+            return original_open(root_fd, relative, **kwargs)
+
+        def binding(root_fd, relative, *args, **kwargs):
+            if relative.split("/")[0] == "pkg":
+                counts[f"binding {relative}"] += 1
+            return original_binding(root_fd, relative, *args, **kwargs)
+
+        folder.mkdir()
+        repo, corpus = _layered_repo(folder)
+        journal = _barrier_begin(repo, corpus)
+        _layered_change(repo)
+        patched.setattr(journals, "_open_settlement_parent_if_present", opener)
+        patched.setattr(journals, "_assert_settlement_parent_binding", binding)
+        assert journal.restore() is True
+        return counts
+
+    with monkeypatch.context() as patched:
+        deferred = counted(tmp_path / "deferred", patched)
+    with monkeypatch.context() as patched:
+        _parent_syncs_at_once(patched)
+        twin = counted(tmp_path / "at-once", patched)
+    assert deferred == twin
+    for relative in ("pkg/a.txt", "pkg/c.lnk", "pkg/b/f/i.lnk", "pkg/b/f"):
+        assert deferred[f"binding {relative}"] >= 3
+
+
+@pytest.mark.timeout(540)
+@pytest.mark.parametrize("scoped", (False, True))
+def test_cycle_with_one_parent_sync_per_folder_equals_the_cycle_with_one_per_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scoped: bool,
+) -> None:
+    """The full restore, and the selective restore of three roots."""
+
+    current = _cycle(tmp_path / "deferred", count=300, seed=11, scoped=scoped)
+    with monkeypatch.context() as patched:
+        _parent_syncs_at_once(patched)
+        old = _cycle(tmp_path / "at-once", count=300, seed=11, scoped=scoped)
+    assert current["outcome"] is (None if scoped else True)
+    assert current == old, _differences(current, old)
+
+
+def _attribute_root_restore(
+    tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], list[str]]:
+    """A deleted tracked folder with attribute files, restored before Git reads.
+
+    Returns the events of the attribute-policy roots' restore and the
+    authority recorded for the restored entries.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    tmp.mkdir()
+    repo, corpus = _setup(tmp)
+    donor = repo / "donor"
+    (donor / "nested").mkdir(parents=True)
+    (donor / ".gitattributes").write_text("* text=auto eol=lf\n")
+    (donor / "a.txt").write_text("a\n")
+    (donor / "nested" / ".gitattributes").write_text("* text=auto eol=lf\n")
+    (donor / "nested" / "b.txt").write_text("b\n")
+    (donor / "nested" / "c.txt").write_text("c\n")
+    os.symlink("b.txt", donor / "nested" / "d.lnk")
+    _git(repo, "add", "donor")
+    _git(repo, "commit", "-qm", "attribute tree")
+    before = _restored_state(repo)
+    journal = journals.WorkspaceMutationJournal.begin(
+        cwd=repo,
+        journal_root=corpus.spec_dir / "runs" / "attribute_roots" / "mutations",
+        slice_id="attribute_roots",
+        scope=("donor/",),
+        sequence=1,
+        spec=corpus.latest_spec(),
+    )
+    shutil.rmtree(donor)
+    original = (
+        journals.WorkspaceMutationJournal
+        ._restore_recursive_roots_for_attribute_policy
+    )
+    with monkeypatch.context() as recording:
+        recorder = _DurabilityRecorder(recording, tmp)
+
+        def early(journal, cwd):
+            recorder.events.append("attribute roots")
+            try:
+                return original(journal, cwd)
+            finally:
+                recorder.events.append("attribute roots done")
+
+        recording.setattr(
+            journals.WorkspaceMutationJournal,
+            "_restore_recursive_roots_for_attribute_policy",
+            early,
+        )
+        assert journal.restore() is True
+        events = list(recorder.events)
+    assert _restored_state(repo) == before
+    start = events.index("attribute roots")
+    phase = events[start:events.index("attribute roots done", start) + 1]
+    return phase, sorted(journal._restored_workspace_entry_authority)
+
+
+def test_attribute_policy_roots_owe_one_parent_sync_per_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The roots restored for the attribute policy take the owner as well."""
+
+    _barrier_unavailable(monkeypatch)
+    phase, authority = _attribute_root_restore(tmp_path / "deferred", monkeypatch)
+    assert "root donor" in phase and "install file donor/nested/b.txt" in phase
+    # Two links into ``donor`` are synced by the publication of
+    # ``donor/nested``; four links into ``donor/nested`` owe one sync.
+    assert phase.count("fsync repo/donor") == 1
+    assert phase.count("fsync repo/donor/nested") == 1
+    with monkeypatch.context() as patched:
+        _parent_syncs_at_once(patched)
+        twin, twin_authority = _attribute_root_restore(
+            tmp_path / "at-once",
+            patched,
+        )
+    assert twin.count("fsync repo/donor/nested") == 4
+    assert phase == _restore_with_parent_syncs_once(twin, "repo")
+    assert authority == twin_authority
+
+
+class _HeldDescriptors:
+    """The descriptors the owner holds, counted as it duplicates and closes."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        exhausted: bool = False,
+    ) -> None:
+        from crucible.workflows import _mutation_journal as journals
+
+        self.live: set[int] = set()
+        self.most = 0
+        self.defers = 0
+        inside = [False]
+        original_defer = journals._DeferredParentDurability.defer
+        original_dup, original_close = os.dup, os.close
+
+        def defer(owner, parent_fd: int, identity: tuple[int, int]) -> None:
+            inside[0] = True
+            try:
+                original_defer(owner, parent_fd, identity)
+            finally:
+                inside[0] = False
+            self.defers += 1
+            self.most = max(self.most, len(self.live))
+
+        def dup(number: int) -> int:
+            if inside[0] and exhausted:
+                raise OSError(errno.EMFILE, "too many open files")
+            duplicate = original_dup(number)
+            if inside[0]:
+                # Counted inside the call too: a copy made before the held
+                # one is let go would be gone again when ``defer`` returns.
+                self.live.add(duplicate)
+                self.most = max(self.most, len(self.live))
+            return duplicate
+
+        def close(number: int) -> None:
+            self.live.discard(number)
+            original_close(number)
+
+        monkeypatch.setattr(journals._DeferredParentDurability, "defer", defer)
+        monkeypatch.setattr(os, "dup", dup)
+        monkeypatch.setattr(os, "close", close)
+
+
+@pytest.mark.timeout(540)
+@pytest.mark.parametrize("shape", ("deep", "wide"))
+def test_the_owner_holds_at_most_one_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+) -> None:
+    _barrier_unavailable(monkeypatch)
+    repo, corpus = _setup(tmp_path)
+    package = repo / "pkg"
+    package.mkdir()
+    if shape == "deep":
+        folder = package
+        for level in range(200):
+            folder = folder / "d"
+            folder.mkdir()
+            (folder / "f.txt").write_bytes(b"level %d\n" % level)
+    else:
+        for index in range(40):
+            folder = package / f"dir{index:02d}"
+            folder.mkdir()
+            for number in range(50):
+                (folder / f"f{number:02d}.txt").write_bytes(b"%d\n" % number)
+        for number in range(2000):
+            (package / f"s{number:04d}.txt").write_bytes(b"%d\n" % number)
+    before = _restored_state(repo)
+    journal = _barrier_begin(repo, corpus)
+    (package / "added.txt").write_bytes(b"added\n")
+    opened = len(os.listdir("/proc/self/fd"))
+    with monkeypatch.context() as patched:
+        held = _HeldDescriptors(patched)
+        assert journal.restore() is True
+    assert len(os.listdir("/proc/self/fd")) == opened
+    assert _restored_state(repo) == before
+    assert held.defers == (200 if shape == "deep" else 4000)
+    assert held.most == 1 and held.live == set()
+
+
+def test_without_a_descriptor_to_spare_each_link_syncs_its_parent_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _barrier_unavailable(monkeypatch)
+    with monkeypatch.context() as patched:
+        held = _HeldDescriptors(patched, exhausted=True)
+        restored = _recorded_restore(tmp_path / "exhausted", patched)
+    with monkeypatch.context() as patched:
+        _parent_syncs_at_once(patched)
+        twin = _recorded_restore(tmp_path / "at-once", patched)
+    assert held.defers == 4 and held.most == 0
+    assert _root_bracket(restored) == _root_bracket(twin)

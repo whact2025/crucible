@@ -3850,6 +3850,46 @@ def test_every_restoring_primitive_asks_git_before_it_writes() -> None:
     assert sorted(naming) == ["_bound_git_admin_path", "_bound_workspace_restore_root"]
 
 
+def test_only_a_restored_roots_installs_owe_their_parent_sync() -> None:
+    """One caller hands its installs a parent-sync owner; every other keeps
+    the sync per entry, and only the installer owes a sync to the owner."""
+
+    tree = ast.parse(Path(journals.__file__).read_text(encoding="utf-8"))
+    passing: list[str] = []
+    constructing: list[str] = []
+    deferring: list[str] = []
+    installs = 0
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _called_name(node)
+            if name == "_install_bound_workspace_entry":
+                installs += 1
+                if any(
+                    keyword.arg == "parent_durability" for keyword in node.keywords
+                ):
+                    passing.append(function.name)
+            elif name == "_DeferredParentDurability":
+                constructing.append(function.name)
+            elif name in {"defer", "note_synced"} and isinstance(
+                node.func, ast.Attribute
+            ) and isinstance(node.func.value, ast.Name) and (
+                node.func.value.id == "parent_durability"
+            ):
+                deferring.append(f"{function.name}.{name}")
+    assert installs == 7
+    assert passing == ["_restore_snapshot_root_bound"]
+    assert constructing == ["_restore_snapshot_root_bound"]
+    assert sorted(deferring) == [
+        "_install_bound_workspace_entry.defer",
+        "_install_bound_workspace_entry.defer",
+        "_install_bound_workspace_entry.note_synced",
+    ]
+
+
 def test_selective_restore_ends_its_writes_and_itself_with_the_git_proof() -> None:
     tree = ast.parse(Path(journals.__file__).read_text(encoding="utf-8"))
     restore, = (
