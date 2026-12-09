@@ -222,7 +222,18 @@ focused runs ran at least one test, take the place of the tier's own (one the
 folder walk did not reach is still placed beside if it passes the walk's
 folder filter), and the tier summary's `phase_3_attack_file_placement`
 records how many seeds each source gave and why the file sits where it does;
-a first tier has no such files and keeps the order above.
+a first tier has no such files and keeps the order above. When that choice
+is neither near the source nor beside a file the gate ran or an accepted
+earlier tier's file (for example because the repository's test files carry
+no test-name suffix), the file goes beside the shallowest such file, named
+like it (`breach` in place of its name before the first dot, keeping a `test_`,
+`test-` or `test.` prefix and a test token that ends that part, such as
+`-test`, `_spec` or `Test`), or under the alternative stem `breach_attack`
+when a file of that name already exists; with no such file at all, including
+on a resumed tier whose gate ran nothing in that process, the order above
+holds. For mocha, node-tap and ava, which run an explicitly named file
+whatever their configured patterns, a file the gate ran shows only that the
+exact probe observes a file beside it.
 
 A Go gate entry is a runner-owned form, not a command string: the runner
 renders the gate from it, and the exact observation of an attack runs `go

@@ -4037,6 +4037,56 @@ _SCAN_SKIP_DIRS = frozenset({
     "node_modules", ".git", "dist", "build", "out", "coverage",
     ".next", "vendor", "target", ".cache", "lib",
 })
+_JS_TS_SOURCE_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+_JS_TS_DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+_STEM_TEST_TOKEN_RE = re.compile(r"[-_.](?:tests?|specs?)$", re.IGNORECASE)
+_STEM_CAPITAL_TEST_TOKEN_RE = re.compile(r"(?<=[a-z])(?:Tests?|Specs?)$")
+
+
+def _sibling_breach_names(name: str) -> tuple[str, str] | None:
+    """Attack-file names copied from a JS/TS test file's name.
+
+    Returns ``(name, alternative)``: the first for the folder of ``name``,
+    the second for when a file of the first name already exists there.
+    A name the test-file pattern matches keeps today's form
+    (``breach.test.ts``). Any other name keeps everything from its first dot
+    (``flow.e2e.ts`` gives ``breach.e2e.ts``), a leading ``test_``,
+    ``test-`` or ``test.`` prefix, and a test token at the end of the part
+    before that dot (``widget-test.js`` gives ``breach-test.js``,
+    ``WidgetTest.js`` gives ``BreachTest.js``), so a runner selecting by
+    folder, extension, prefix or such a token collects the copy as it
+    collects the original. ``None`` for a hidden file, a declaration file
+    or a name without a JS/TS extension.
+    """
+    folded = name.casefold()
+    if (
+        name.startswith(".")
+        or not folded.endswith(_JS_TS_SOURCE_SUFFIXES)
+        or folded.endswith(_JS_TS_DECLARATION_SUFFIXES)
+    ):
+        return None
+    match = _JS_TS_TEST_RE.search(name)
+    if match:
+        tail = f"{match.group('sep')}.{match.group('ext')}"
+        return f"breach{tail}", f"breach_attack{tail}"
+    prefix = ""
+    if folded.startswith(("test_", "test-", "test.")) and "." in name[5:]:
+        prefix = name[:5]
+    rest = name[len(prefix):]
+    stem, tail = rest[:rest.index(".")], rest[rest.index("."):]
+    token = _STEM_TEST_TOKEN_RE.search(stem)
+    if token:
+        return (
+            f"{prefix}breach{token.group(0)}{tail}",
+            f"{prefix}breach_attack{token.group(0)}{tail}",
+        )
+    token = _STEM_CAPITAL_TEST_TOKEN_RE.search(stem)
+    if token:
+        return (
+            f"{prefix}Breach{token.group(0)}{tail}",
+            f"{prefix}BreachAttack{token.group(0)}{tail}",
+        )
+    return f"{prefix}breach{tail}", f"{prefix}breach_attack{tail}"
 
 
 def executed_declared_test_paths(outcome: object) -> tuple[str, ...]:
@@ -4282,6 +4332,80 @@ def _mirror_js_ts_test_file_observed(
     return chosen
 
 
+def _beside_evidenced_test_file(
+    cwd: str,
+    evidence: Sequence[str],
+) -> "Path | None":
+    """Place the attack file beside a test file the runner is known to run.
+
+    ``evidence`` names test files the tier's gate ran, or (on the seeded
+    path) files observed as run or collected outside it. Whatever their
+    names, the shallowest one (then the lexically first) that is a regular
+    file inside ``cwd``, outside the folders the walk skips and reached
+    through no symbolic link, gives the folder; the name is copied from it
+    (``_sibling_breach_names``). An existing file is never placed over: the
+    alternative name is tried, then the next evidence file. ``None`` when no
+    evidence file qualifies.
+    """
+    import posixpath  # noqa: PLC0415
+
+    root = Path(cwd)
+    paths = sorted(
+        {posixpath.normpath(str(path).replace("\\", "/")) for path in evidence},
+        key=lambda path: (path.count("/"), path),
+    )
+    for path in paths:
+        parts = PurePosixPath(path).parts
+        if not parts or PurePosixPath(path).is_absolute() or ".." in parts:
+            continue
+        if any(
+            part in _SCAN_SKIP_DIRS or part.startswith(".")
+            for part in parts[:-1]
+        ):
+            continue
+        names = _sibling_breach_names(parts[-1])
+        if names is None:
+            continue
+        candidate = root.joinpath(*parts)
+        if any(
+            root.joinpath(*parts[:depth]).is_symlink()
+            for depth in range(1, len(parts) + 1)
+        ) or not candidate.is_file():
+            continue
+        for name in names:
+            target = candidate.parent / name
+            if not (target.exists() or target.is_symlink()):
+                return target
+    return None
+
+
+def _placed_on_evidence(
+    cwd: str,
+    src_dir: "str | None",
+    chosen: "Path | None",
+    evidence: Sequence[str],
+) -> bool:
+    """True when the walk's choice is near the source or beside evidence.
+
+    The walk's own predicate: in or below the diff's source folder, or in
+    the folder of one of ``evidence``.
+    """
+    import os  # noqa: PLC0415
+    import posixpath  # noqa: PLC0415
+
+    if chosen is None:
+        return False
+    rel = os.path.relpath(chosen.parent, cwd)
+    near = src_dir is not None and (
+        rel == src_dir or rel.startswith(src_dir + os.sep)
+    )
+    folder = "" if rel == "." else rel.replace(os.sep, "/")
+    return near or folder in {
+        posixpath.dirname(posixpath.normpath(str(path).replace("\\", "/")))
+        for path in evidence
+    }
+
+
 def attack_placement_basis(
     predicted_relative: str,
     *,
@@ -4385,8 +4509,16 @@ def _resolve_test_file(
     the source directory holds no test file, the mirrored directory is one
     of theirs before any other (see ``_mirror_js_ts_test_file``). Without
     them, ``observed_test_paths`` (test files observed outside this tier's
-    own gate) take that place (``_mirror_js_ts_test_file_observed``). Other
-    languages ignore both.
+    own gate) take that place (``_mirror_js_ts_test_file_observed``). When
+    that choice is neither near the source nor beside one of those files
+    (for example because the project's test files carry no test-name
+    suffix), the file goes beside the shallowest of them under a name
+    copied from it (``_beside_evidenced_test_file``). With neither, the
+    choice is today's, including on a resumed tier whose gate ran nothing
+    in this process. For runners that run an explicitly named file whatever
+    their configured patterns (mocha, node-tap, ava), a ran file shows only
+    that the exact probe observes a file beside it, not that the whole-suite
+    run collects it. Other languages ignore both.
     """
     if language == "dotnet":
         raise ValueError("breach has no exact per-test observation adapter for 'dotnet'")
@@ -4458,11 +4590,23 @@ def _resolve_test_file(
         # own runner (jest/vitest *.test.*, mocha *_tests.*, …) discovers
         # the breach test. Falls through to the jest/vitest default only
         # when the project has no recognizable test file to copy.
+        evidence = (
+            observed_test_paths
+            if observed_test_paths and not executed_test_paths
+            else executed_test_paths
+        )
         mirrored = (
             _mirror_js_ts_test_file_observed(cwd, d, observed_test_paths)
             if observed_test_paths and not executed_test_paths
             else _mirror_js_ts_test_file(cwd, d, executed_test_paths)
         )
+        # Today's choice stands when it is near the source or beside a file
+        # the runner ran; otherwise a file it ran decides the folder,
+        # whatever its name.
+        if evidence and not _placed_on_evidence(cwd, d, mirrored, evidence):
+            beside = _beside_evidenced_test_file(cwd, evidence)
+            if beside is not None:
+                mirrored = beside
         if mirrored is not None:
             return mirrored
         name = f"breach.test.{ext}"
