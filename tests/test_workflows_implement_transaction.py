@@ -3201,3 +3201,75 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
         'getattr(args, "output_limit_continuation", False) is True'
         in inspect.getsource(implement_workflow.run_implement)
     )
+
+
+# ---------- the cascade's existing-test rule stays out of the single call ----
+
+
+class _SentPromptBackend(_DirectoryScopeBackend):
+    """Record the system and user text of every backend call."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.sent: list[tuple[str, str]] = []
+
+    def invoke(self, invocation):
+        self.sent.append((invocation.system or "", invocation.user or ""))
+        return super().invoke(invocation)
+
+
+def test_single_call_sends_neither_the_cascade_test_rule_nor_a_new_prompt(
+    tmp_path: Path,
+    monkeypatch,
+):
+    import hashlib
+
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.workflows import _outcome, deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    # The shared system prompt is byte-identical to the one the single call
+    # and the cascade have always shared.
+    assert hashlib.sha256(DEEPSWE_SYSTEM_PROMPT.encode()).hexdigest() == (
+        "d357148bf5a35fa5d4792f5e8383e51cda35619d9b71862d2802c23445774089"
+    )
+    rule = _EXISTING_TEST_IDENTITY_BLOCK.strip()
+    heading = rule.splitlines()[0]
+    assert rule not in DEEPSWE_SYSTEM_PROMPT
+    assert heading not in DEEPSWE_SYSTEM_PROMPT
+
+    repo, corpus = _plan_less_setup(tmp_path)
+    backend = _SentPromptBackend(repo, raise_after_write=False, cost_usd=0.25)
+    _patch_backend(monkeypatch, backend)
+    monkeypatch.chdir(tmp_path)
+    parent = tmp_path / "parent-run"
+    parent.mkdir()
+    _outcome.begin_run(parent, workflow="deepswe")
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    operation_id = deepswe._single_call_operation_id("task")
+    with _outcome.child_operation(
+        parent,
+        operation_id=operation_id,
+        workflow="implement",
+    ):
+        rc = implement_workflow.run_implement(
+            _entry_args(corpus, slice_id="single-call"),
+            cwd=repo,
+            directive=_plan_less_directive(),
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+
+    assert rc == 0
+    assert len(backend.sent) == 1
+    for system, user in backend.sent:
+        assert DEEPSWE_SYSTEM_PROMPT in system
+        for text in (system, user):
+            assert heading not in text
+            assert rule not in text

@@ -17587,3 +17587,51 @@ def test_entailment_first_attempt_records_no_citation_repair(
     assert "review_bound_location_citation" not in entailment.artifacts
     assert "review_evidence_errors" not in entailment.artifacts
     assert len(scripted.calls) == 3
+
+
+def test_test_author_and_defender_keep_their_existing_test_rules():
+    from crucible.workflows.breach import (
+        _build_defender_intent_general,
+        _build_fix_intent,
+    )
+
+    author = " ".join(_build_defender_intent_general(
+        breaker_findings=(_prompt_safety_finding(),),
+        test_file_rel="tests/test_breach.py",
+        diff_files=("src/engine.py",),
+        prior_feedback_section="",
+        language="python",
+    ).split())
+    assert (
+        "If the file already exists, ADD the new functions; do not "
+        "overwrite existing tests."
+    ) in author
+
+    defender = " ".join(_build_fix_intent(
+        breaker_findings=(_prompt_safety_finding(),),
+        test_file_rel="tests/test_breach.py",
+        diff_files=("src/engine.py",),
+        pre_fix_results='{"status":"failed"}',
+        prior_feedback_section="",
+        active_implementation_boundary="",
+        global_implementation_invariants="",
+    ).split())
+    assert (
+        "Do not create, edit, skip, xfail, weaken, or delete tests."
+    ) in defender
+
+    several_packages = " ".join(_build_defender_intent_general(
+        breaker_findings=(_prompt_safety_finding(),),
+        test_file_rel="alpha/tests/breach.rs",
+        diff_files=("alpha/src/lib.rs", "beta/src/lib.rs"),
+        prior_feedback_section="",
+        language="rust",
+        rust_test_files=(
+            ("alpha", "alpha/tests/breach.rs"),
+            ("beta", "beta/tests/breach.rs"),
+        ),
+    ).split())
+    assert (
+        "If a file already exists, ADD the new functions; do not overwrite "
+        "existing tests."
+    ) in several_packages

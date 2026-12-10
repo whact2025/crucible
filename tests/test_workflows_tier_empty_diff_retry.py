@@ -7744,3 +7744,83 @@ def test_empty_build_retry_leaves_the_declared_create_completion_record(
     assert set(row) == set(today_row)
     for field in sorted(set(row) - _EXTRA_CALL_SLICE_FIELDS):
         assert row[field] == today_row[field], field
+
+
+def test_every_implementer_call_carries_the_existing_test_identity_rule_once(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    _rc, _summary, _repo, backend, _timeline, _plays = (
+        _run_empty_then_writing_retry(
+            tmp_path,
+            monkeypatch,
+            (
+                _failed_gate_outcome("verify_failed"),
+                _successful_gate_outcome(),
+            ),
+        )
+    )
+
+    rule = _EXISTING_TEST_IDENTITY_BLOCK.strip()
+    first, *retries = (call.user for call in backend.invocations)
+    assert len(retries) == 2
+    assert all("BUILD-FEEDBACK RETRY" in prompt for prompt in retries)
+    for prompt in (first, *retries):
+        assert prompt.count(rule) == 1
+
+
+def test_existing_test_identity_rule_is_general_and_complete():
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    rule = " ".join(_EXISTING_TEST_IDENTITY_BLOCK.split())
+    for clause in (
+        "Existing tests keep their name or title, their file, and the "
+        "generated ids and order of their cases.",
+        "Add new tests, and new entries in any list, table or mapping that "
+        "existing tests iterate, after the existing ones.",
+        "When an expectation changes, keep the test's name.",
+        "Rename, move, delete or convert an existing test into a "
+        "parametrized form only where the task itself requires it, and then "
+        "say so in your final report",
+    ):
+        assert clause in rule
+    assert len(rule.split()) <= 120
+
+
+def test_declared_test_mutation_recovery_extends_by_appending(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    backend = _DeclaredTestMutationBackend(
+        recovery_test_path="tests/test_alternative.py",
+    )
+
+    rc, _summary, _repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        files_in_scope=(
+            "target.py",
+            "tests/test_primary.py",
+            "tests/test_alternative.py",
+        ),
+        committed_files={
+            "tests/test_primary.py": "def test_primary():\n    assert True\n",
+            "tests/test_alternative.py": (
+                "def test_alternative():\n    assert True\n"
+            ),
+        },
+    )
+
+    assert rc == 0
+    recovery = " ".join(backend.invocations[1].user.split())
+    assert "DECLARED TEST-MUTATION RECOVERY" in recovery
+    assert (
+        "To extend a file, append the new tests after its existing ones "
+        "without changing any existing test"
+    ) in recovery
+    assert recovery.count(" ".join(_EXISTING_TEST_IDENTITY_BLOCK.split())) == 1
