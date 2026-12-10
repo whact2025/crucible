@@ -9,14 +9,17 @@ that fails now and then can make the candidate play red while the clean base
 is green; the comparison reads that as a regression although nothing was
 changed.  The entry check then re-plays the candidate side, within named
 bounds, inside the candidate's journal and with the checkout proved between
-plays, and passes only when every differing id has been seen passing there.
-These tests pin when that happens, when it does not, what is recorded, that
-the clean-base cache is never written and that nothing reaches a later gate.
+plays, and passes only when every differing id has been seen passing there
+and at least one re-play was entirely green.  These tests pin when that
+happens, when it does not, what is recorded, that the clean-base cache is
+never written and that nothing reaches a later gate.
 """
 
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 import io
 import json
 import re
@@ -174,6 +177,17 @@ def _replay(failing=(), **kwargs) -> BuildVerifyOutcome:
     return _play(_side(failing, **kwargs))
 
 
+def _assert_added_values(
+    first: BuildVerifyOutcome, outcome: BuildVerifyOutcome,
+) -> None:
+    """The rule adds exactly its two documented KPI values, nothing more."""
+
+    assert set(outcome.dev_verify.values) - set(first.dev_verify.values) == {
+        baseline_preflight.ENTRY_REPLAY_PLAYS_VALUE,
+        baseline_preflight.ENTRY_REPLAY_TOLERATED_VALUE,
+    }
+
+
 class _EntryCheck:
     """One entry check over two real journaled checkouts, gate calls scripted."""
 
@@ -317,10 +331,11 @@ def test_base_red_candidate_green_passes_as_today_without_replay(
 def test_now_and_then_id_is_replayed_tolerated_and_recorded(
     tmp_path, monkeypatch,
 ):
+    first = _red_entry([_A])
     check = _EntryCheck(
         tmp_path,
         monkeypatch,
-        [_red_entry([_A]), _replay([_A]), _replay()],
+        [first, _replay([_A]), _replay()],
     )
 
     outcome = check.run()
@@ -330,6 +345,7 @@ def test_now_and_then_id_is_replayed_tolerated_and_recorded(
     values = outcome.dev_verify.values
     assert values[baseline_preflight.ENTRY_REPLAY_PLAYS_VALUE] == 2.0
     assert values[baseline_preflight.ENTRY_REPLAY_TOLERATED_VALUE] == 1.0
+    _assert_added_values(first, outcome)
     record = check.record
     assert record["schema"] == baseline_preflight.ENTRY_REPLAY_SCHEMA
     assert (record["status"], record["reason"]) == ("tolerated", "seen_passing")
@@ -423,16 +439,18 @@ def _assert_refused(
 def test_an_id_that_never_passes_refuses_after_the_bound(
     tmp_path, monkeypatch,
 ):
+    first = _red_entry([_A])
     check = _EntryCheck(
         tmp_path,
         monkeypatch,
-        [_red_entry([_A]), *[_replay([_A]) for _ in range(_N + 1)]],
+        [first, *[_replay([_A]) for _ in range(_N + 1)]],
     )
 
     outcome = check.run()
 
     _assert_refused(check, outcome, calls=1 + _N, reason="not_seen_passing")
     assert check.record["seen_passing"] == []
+    _assert_added_values(first, outcome)
 
 
 def test_more_than_k_differing_ids_refuse_without_replay(
@@ -550,6 +568,11 @@ def test_an_invalid_or_incomplete_first_play_refuses_as_today(
             _play(_side(), _side(), mode="baseline_match"),
             "invalid_play",
             id="compared_with_a_base",
+        ),
+        pytest.param(
+            _play(_side(), _side()),
+            "invalid_play",
+            id="base_side_without_mode",
         ),
         pytest.param(
             _play(
@@ -793,6 +816,55 @@ def test_without_a_green_replay_the_deadline_refuses(tmp_path, monkeypatch):
     assert 3 <= len(check.calls) < 1 + _N
 
 
+@pytest.mark.parametrize(
+    ("plays", "late_proof", "reason"),
+    [
+        pytest.param(
+            [_red_entry([_A]), _replay()], 1, "deadline", id="ids_pending",
+        ),
+        pytest.param(
+            [_red_entry([_A, _B]), _replay([_B]), _replay([_A]), _replay()],
+            3,
+            "no_green_replay",
+            id="none_pending",
+        ),
+    ],
+)
+def test_the_window_running_out_during_the_proof_refuses(
+    tmp_path, monkeypatch, plays, late_proof, reason,
+):
+    # The clock advances one second per reading, and the window's whole
+    # length during the proof numbered ``late_proof``: the time check before
+    # that proof passes, the one after it does not, and no play follows.
+    now = [0.0]
+
+    def monotonic() -> float:
+        now[0] += 1.0
+        return now[0]
+
+    monkeypatch.setattr(
+        baseline_preflight, "time", SimpleNamespace(monotonic=monotonic),
+    )
+    real_reprove = baseline_preflight._entry_replay_reprove
+    proofs: list[bool] = []
+
+    def _reprove(*args, **kwargs) -> bool:
+        proved = real_reprove(*args, **kwargs)
+        proofs.append(proved)
+        if len(proofs) == late_proof:
+            now[0] += _build_verify.DEFAULT_VERIFY_TIMEOUT_S
+        return proved
+
+    monkeypatch.setattr(baseline_preflight, "_entry_replay_reprove", _reprove)
+    check = _EntryCheck(tmp_path, monkeypatch, plays)
+
+    outcome = check.run()
+
+    assert proofs == [True] * late_proof
+    _assert_refused(check, outcome, calls=late_proof, reason=reason)
+    assert check.record["green_replays"] == 0
+
+
 # ---------- checks the rule does not read ----------
 
 
@@ -836,6 +908,56 @@ def test_a_plan_without_build_settings_leaves_the_rule_acting(
     assert outcome.classification == "success"
     assert len(check.calls) == 2
     assert check.record["reason"] == "seen_passing"
+
+
+def _getattr_chains(function: Callable) -> set[tuple[str, ...]]:
+    """The attribute chains a function reads through nested ``getattr``.
+
+    A local name bound to a ``getattr`` result carries its chain on.
+    """
+
+    tree = ast.parse(inspect.getsource(function))
+    bound: dict[str, tuple[str, ...]] = {}
+
+    def _chain(node: ast.AST) -> tuple[str, ...] | None:
+        if isinstance(node, ast.Name):
+            return bound.get(node.id, ())
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            inner = _chain(node.args[0])
+            return None if inner is None else (*inner, node.args[1].value)
+        return None
+
+    chains: set[tuple[str, ...]] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            chain = _chain(node.value)
+            if chain:
+                bound[node.targets[0].id] = chain
+        chain = _chain(node) if isinstance(node, ast.Call) else None
+        if chain:
+            chains.add(chain)
+    return chains
+
+
+def test_the_guard_reads_the_attribute_the_gate_reads():
+    # The guard tests above use a stand-in spec; this ties the guard's
+    # attribute to the one the gate reads before it adds the settings.
+    read = ("tier_dag", "build_settings")
+    guard = baseline_preflight._replay_unchanged_candidate
+    gate = _build_verify._admitted_plan_build_settings
+    assert read in _getattr_chains(guard)
+    assert read in _getattr_chains(gate)
 
 
 # ---------- the mirror case ----------
@@ -1416,6 +1538,8 @@ def test_no_later_comparison_or_gate_reads_the_recorded_ids():
         "ENTRY_REPLAY_TOLERATED_VALUE",
         "dev_verify_entry_replays",
         "dev_verify_entry_replay_tolerated",
+        "green_replays",
+        "no_green_replay",
     )
     readers: dict[str, list[str]] = {}
     for path in sorted(root.rglob("*.py")):
