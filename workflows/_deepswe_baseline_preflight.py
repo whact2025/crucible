@@ -10,13 +10,15 @@ any model backend is constructed.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
 import sys
+import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
@@ -72,6 +74,31 @@ _JOURNAL_FAMILY_MEMBER_KEYS = frozenset({
     "transaction_id",
     "parent_transaction_id",
 })
+
+# The entry check's re-play of unchanged code.  Its two plays run the same
+# commit before any model write, so a one-sided disagreement on a few existing
+# tests is instability, not a regression.  When both plays are valid and
+# complete with equal test counts and at most ``ENTRY_REPLAY_MAX_IDS`` ids
+# differ, the candidate side is played again, at most
+# ``ENTRY_REPLAY_MAX_PLAYS`` times within the call's window, until every
+# differing id has been seen passing there.  The ids are recorded for the
+# task's summary only: no later comparison or gate reads them.
+ENTRY_REPLAY_MAX_IDS = 3
+ENTRY_REPLAY_MAX_PLAYS = 10
+ENTRY_REPLAY_SCHEMA = "crucible.deepswe-entry-replay.v1"
+ENTRY_REPLAY_SUMMARY_KEY = "entry_replay"
+ENTRY_REPLAY_PLAYS_VALUE = "dev_verify_entry_replays"
+ENTRY_REPLAY_TOLERATED_VALUE = "dev_verify_entry_replay_tolerated"
+# A further re-play starts only while twice the longest play so far plus this
+# margin remains of the window of the entry check's own call.
+_ENTRY_REPLAY_TIME_MARGIN_S = 30.0
+# The clean-base identity a re-play leaves out: without it the runner plays
+# only the candidate side and never reads or writes the clean-base cache.
+_CLEAN_BASE_IDENTITY_KEYS = (
+    "baseline_container_id",
+    "image_digest",
+    "base_commit",
+)
 
 
 def _exact_nonnegative_int(value: object, *, field: str) -> int:
@@ -1194,6 +1221,376 @@ def _preflight_workspace_lock_order(
     return (*component, str(workspace))
 
 
+@dataclass(frozen=True)
+class _EntryPlaySide:
+    """What one side of an entry-check play parsed, from the runner's record."""
+
+    returncode: int
+    parser_kind: str
+    tests_run: int
+    non_passing: tuple[tuple[str, int], ...]
+    failing: frozenset[str]
+
+
+def _entry_play_side(raw: object) -> _EntryPlaySide | None:
+    """Read one side; ``None`` unless it is valid, complete and exact."""
+
+    from crucible.products.deepswe.runners.dev_verify_outcome import (  # noqa: PLC0415
+        NON_PASSING_SUMMARY_KEYS,
+    )
+
+    if not isinstance(raw, dict):
+        return None
+    returncode = raw.get("returncode")
+    parser_kind = raw.get("parser_kind")
+    tests_run = raw.get("tests_run")
+    summary = raw.get("summary")
+    total = raw.get("failures_total")
+    ids = raw.get("failing_ids")
+    if (
+        raw.get("structurally_valid") is not True
+        or raw.get("failure_set_complete") is not True
+        or type(returncode) is not int
+        or returncode not in {0, 1}
+        or not isinstance(parser_kind, str)
+        or not parser_kind
+        or type(tests_run) is not int
+        or tests_run <= 0
+        or not isinstance(summary, dict)
+        or any(
+            not isinstance(key, str) or type(value) is not int or value < 0
+            for key, value in summary.items()
+        )
+        or type(total) is not int
+        or not isinstance(ids, list)
+        or any(not isinstance(item, str) or not item for item in ids)
+        or len(set(ids)) != len(ids)
+        or len(ids) != total
+        or (returncode == 0) != (not ids)
+    ):
+        return None
+    return _EntryPlaySide(
+        returncode=returncode,
+        parser_kind=parser_kind,
+        tests_run=tests_run,
+        non_passing=tuple(
+            (key, summary.get(key, 0)) for key in NON_PASSING_SUMMARY_KEYS
+        ),
+        failing=frozenset(ids),
+    )
+
+
+def _entry_play(
+    result: Any,
+) -> tuple[_EntryPlaySide, _EntryPlaySide | None, object] | None:
+    """Read one entry-check play: candidate side, clean-base side, mode.
+
+    Only the bundled runner's record counts, and only for a play with no
+    unavailable or incomparable flag whose process status, gate status and
+    candidate parse agree.
+    """
+
+    from crucible.common.runners.capabilities import (  # noqa: PLC0415
+        CLEAN_PROBE_PLAY_V1,
+        trusted_runner_has_capability,
+    )
+    from crucible.products.deepswe.runners import (  # noqa: PLC0415
+        deepswe_dev_verify,
+    )
+
+    if result is None or not trusted_runner_has_capability(
+        result.runner,
+        CLEAN_PROBE_PLAY_V1,
+    ):
+        return None
+    if any(
+        not isinstance(key, str)
+        or (
+            (key.endswith("_unavailable") or key.endswith("_incomparable"))
+            and value != 0.0
+        )
+        for key, value in result.values.items()
+    ):
+        return None
+    try:
+        payload = json.loads(result.raw_output.decode("utf-8"))
+    except (AttributeError, RecursionError, UnicodeDecodeError, ValueError):
+        return None
+    raw = (
+        payload.get(deepswe_dev_verify.CLEAN_PROBE_PLAY_KEY)
+        if isinstance(payload, dict)
+        else None
+    )
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schema") != deepswe_dev_verify.CLEAN_PROBE_PLAY_SCHEMA
+    ):
+        return None
+    candidate = _entry_play_side(raw.get("candidate"))
+    if (
+        candidate is None
+        or raw.get("process_returncode") != candidate.returncode
+        or result.returncode != candidate.returncode
+    ):
+        return None
+    baseline = None
+    if raw.get("baseline") is not None:
+        baseline = _entry_play_side(raw.get("baseline"))
+        if baseline is None:
+            return None
+    return candidate, baseline, raw.get("comparison_mode")
+
+
+def _entry_side_record(side: _EntryPlaySide) -> dict[str, object]:
+    return {
+        "result": "red" if side.failing else "green",
+        "tests_run": side.tests_run,
+        "failing_ids": sorted(side.failing),
+    }
+
+
+def _replay_unchanged_candidate(
+    first: BuildVerifyOutcome,
+    *,
+    spec: Any,
+    first_seconds: float,
+    play: Callable[[float], BuildVerifyOutcome],
+    reprove: Callable[[], bool],
+    clock: Callable[[], float],
+    started: float,
+    window: float,
+    record_sink: Callable[[dict[str, Any]], None] | None,
+) -> BuildVerifyOutcome:
+    """Re-play the unchanged candidate side after a one-sided red, or not.
+
+    Acts only when the entry check's one call compared two valid, complete
+    plays of the unchanged commit as a regression with no worsened failure:
+    the candidate red on ids a green clean base passed.  A red clean base is
+    never re-played (a green candidate against it already passes as a
+    baseline match).  Every other outcome is returned unchanged.  With equal test counts, the same parser and
+    non-passing counts and at most ``ENTRY_REPLAY_MAX_IDS`` differing ids,
+    ``play`` re-plays the candidate side, after ``reprove`` cleaned and
+    proved the checkout, until each differing id has been seen passing there
+    and one re-play was entirely green (valid, complete, the same tests run
+    and no failing id), so a suite red on every play never passes; an id the
+    clean base passed that turns red only in a re-play joins the differing
+    ids.  When ``spec`` records an accepted plan's build settings, which the
+    gate runs as extra builds that can make a play red without a failing test
+    id, the rule does not act.  Anything else refuses with the first call's
+    outcome.
+    """
+
+    runner = first.dev_verify
+    if first.classification != "dev_verify_failed" or runner is None:
+        return first
+    read = _entry_play(runner)
+    if read is None:
+        return first
+    # The gate adds the accepted plan's build settings from the spec, and they
+    # can make a play red beyond its failing test ids; the rule reads only
+    # those ids.  The entry check passes no declared-test checks.
+    if getattr(getattr(spec, "tier_dag", None), "build_settings", None):
+        return first
+    candidate, baseline, mode = read
+    if (
+        baseline is None
+        or baseline.returncode != 0
+        or mode != "regressed"
+        or candidate.returncode != 1
+        or runner.values.get("dev_verify_worsened_failures") != 0.0
+        or not candidate.failing - baseline.failing
+    ):
+        return first
+    # The clean base is green: the differing ids are the candidate's red ids.
+    differing = set(candidate.failing)
+    seen_passing: set[str] = set()
+    pending = set(candidate.failing)
+    replays: list[dict[str, object]] = []
+    green_replays = 0
+
+    def _finish(reason: str) -> BuildVerifyOutcome:
+        tolerated = reason == "seen_passing"
+        if record_sink is not None:
+            record_sink({
+                "schema": ENTRY_REPLAY_SCHEMA,
+                "status": "tolerated" if tolerated else "refused",
+                "reason": reason,
+                "max_ids": ENTRY_REPLAY_MAX_IDS,
+                "max_replays": ENTRY_REPLAY_MAX_PLAYS,
+                "ids": sorted(differing),
+                "seen_passing": sorted(seen_passing & differing),
+                "green_replays": green_replays,
+                "first_play": {
+                    "seconds": first_seconds,
+                    "candidate": _entry_side_record(candidate),
+                    "baseline": _entry_side_record(baseline),
+                },
+                "replays": list(replays),
+            })
+        values = {
+            **runner.values,
+            ENTRY_REPLAY_PLAYS_VALUE: float(len(replays)),
+            ENTRY_REPLAY_TOLERATED_VALUE: float(tolerated),
+        }
+        return replace(
+            first,
+            classification="success" if tolerated else first.classification,
+            dev_verify=replace(runner, values=values),
+        )
+
+    if candidate.tests_run != baseline.tests_run:
+        return _finish("tests_run_differs")
+    if (
+        candidate.parser_kind != baseline.parser_kind
+        or candidate.non_passing != baseline.non_passing
+    ):
+        return _finish("other_difference")
+    if len(differing) > ENTRY_REPLAY_MAX_IDS:
+        return _finish("too_many_ids")
+    longest = first_seconds
+    # Every id seen passing is not enough: one re-play must be entirely green.
+    while pending or not green_replays:
+        if len(replays) >= ENTRY_REPLAY_MAX_PLAYS:
+            return _finish("not_seen_passing" if pending else "no_green_replay")
+        if window - (clock() - started) < (
+            2.0 * longest + _ENTRY_REPLAY_TIME_MARGIN_S
+        ):
+            return _finish("deadline" if pending else "no_green_replay")
+        if not reprove():
+            return _finish("workspace_unproven")
+        remaining = window - (clock() - started)
+        if remaining <= 0.0:
+            return _finish("deadline" if pending else "no_green_replay")
+        entry: dict[str, object] = {"index": len(replays) + 1}
+        play_started = clock()
+        try:
+            outcome = play(remaining)
+        except Exception:  # noqa: BLE001 - no re-play, refuse as today
+            entry.update({
+                "result": "invalid",
+                "seconds": clock() - play_started,
+            })
+            replays.append(entry)
+            return _finish("replay_raised")
+        seconds = clock() - play_started
+        longest = max(longest, seconds)
+        entry["seconds"] = seconds
+        replays.append(entry)
+        replay_runner = outcome.dev_verify
+        replay = (
+            _entry_play(replay_runner)
+            if outcome.classification in {"success", "dev_verify_failed"}
+            else None
+        )
+        side = replay[0] if replay is not None else None
+        if (
+            replay is None
+            or side is None
+            or replay[1] is not None
+            or replay[2] is not None
+            or side.tests_run != baseline.tests_run
+            or side.parser_kind != baseline.parser_kind
+            or side.non_passing != baseline.non_passing
+        ):
+            entry["result"] = "invalid"
+            timed_out = replay_runner is not None and (
+                replay_runner.returncode == 124
+                or replay_runner.values.get("returncode") == 124.0
+            )
+            return _finish("deadline" if timed_out else "invalid_play")
+        entry.update(_entry_side_record(side))
+        if not side.failing:
+            green_replays += 1
+        new = side.failing - baseline.failing - differing
+        differing |= new
+        pending |= new
+        if len(differing) > ENTRY_REPLAY_MAX_IDS:
+            return _finish("too_many_ids")
+        passed = differing - side.failing
+        seen_passing |= passed
+        pending -= passed
+    return _finish("seen_passing")
+
+
+def _entry_replay_reprove(
+    workspace: Path,
+    *,
+    journal: Any,
+    residue_before: _PreflightGateResidue | None,
+    namespace: frozenset[str],
+    split_namespaces: tuple[tuple[str, frozenset[str], int, int], ...],
+    initialized_gitlinks: tuple[tuple[str, int, int], ...],
+) -> bool:
+    """Clean what the last play created and prove the checkout as before it.
+
+    Removes the paths a slice gate would charge and every new name at the
+    top level and in each split ancestor, as the rollback does, then proves
+    the residue listing equal to the one taken before the first play, no
+    initialized submodule holding untracked residue, Git's status equal to
+    the journal's baseline status and every path dirty at that baseline
+    equal to its snapshot.  Anything unproven is ``False``; the full restore
+    of the journal still follows the entry check either way.
+    """
+
+    from crucible.workflows import _mutation_journal  # noqa: PLC0415
+
+    if residue_before is None:
+        return False
+    try:
+        for root in _preflight_gate_created_roots(
+            residue_before,
+            _preflight_gate_residue(workspace),
+            namespace=namespace,
+            split_namespaces=split_namespaces,
+            initialized_gitlinks=initialized_gitlinks,
+        ):
+            path = workspace / root
+            if os.path.lexists(path):
+                _mutation_journal._remove_path(path)
+        for directory, names in (
+            (workspace, namespace),
+            *(
+                (workspace / relative, ancestor_namespace)
+                for relative, ancestor_namespace, _device, _inode in (
+                    split_namespaces
+                )
+            ),
+        ):
+            for path in directory.iterdir():
+                if path.name not in names:
+                    _mutation_journal._remove_path(path)
+        if any(
+            _preflight_untracked_roots(workspace / gitlink)
+            for gitlink, _device, _inode in initialized_gitlinks
+        ):
+            return False
+        if _preflight_gate_residue(workspace) != residue_before:
+            return False
+        metadata = journal._metadata_relative_roots(workspace)
+        status = {
+            path
+            for path in _mutation_journal._git_status_paths(workspace)
+            if not any(
+                path == root or path.startswith(root + "/") for root in metadata
+            )
+        }
+        baseline_dirty = set(journal._manifest["baseline_dirty"])
+        if status != baseline_dirty:
+            return False
+        entries = journal._manifest["entries"]
+        for relative in sorted(baseline_dirty):
+            expected = entries.get(relative)
+            if expected is None or not _mutation_journal._matches_snapshot(
+                journal,
+                relative,
+                expected,
+            ):
+                return False
+    except Exception:  # noqa: BLE001 - unproven is changed
+        return False
+    return True
+
+
 def run_development_verifier_preflight(
     *,
     spec: Spec,
@@ -1205,8 +1602,15 @@ def run_development_verifier_preflight(
     restoration_callback: (
         Callable[[DevelopmentPreflightRestorationReceipt], None] | None
     ) = None,
+    entry_replay_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> BuildVerifyOutcome:
-    """Qualify and exactly restore both writable public-test checkouts."""
+    """Qualify and exactly restore both writable public-test checkouts.
+
+    When the two plays of the unchanged commit disagree on a few existing
+    tests, the candidate side is re-played inside its journal before the
+    restore (``_replay_unchanged_candidate``); ``entry_replay_callback``
+    receives that rule's record whenever it considered the plays.
+    """
 
     from crucible.workflows import (  # noqa: PLC0415
         _build_verify,
@@ -1371,13 +1775,69 @@ def run_development_verifier_preflight(
                     residue_before[label] = _preflight_gate_residue(workspace)
 
             preflight_ready = True
-            return _build_verify.build_and_verify(
+            started = time.monotonic()
+            first = _build_verify.build_and_verify(
                 spec,
                 slice_id="__preflight__",
                 cwd=str(candidate_workspace),
                 log_dir=log_dir,
                 extra_parameters=preflight_parameters,
                 gate="dev_verify",
+            )
+            first_seconds = time.monotonic() - started
+            (
+                _label,
+                _workspace,
+                candidate_namespace,
+                _device,
+                _inode,
+                candidate_split_namespaces,
+                candidate_gitlinks,
+                _bindings,
+                candidate_journal,
+            ) = sealed[0]
+            replay_metadata = preflight_parameters.get("deepswe_metadata")
+            replay_parameters = {
+                **preflight_parameters,
+                "deepswe_metadata": (
+                    {
+                        key: value
+                        for key, value in replay_metadata.items()
+                        if key not in _CLEAN_BASE_IDENTITY_KEYS
+                    }
+                    if isinstance(replay_metadata, dict)
+                    else replay_metadata
+                ),
+            }
+
+            def _replay(timeout: float) -> BuildVerifyOutcome:
+                return _build_verify.build_and_verify(
+                    spec,
+                    slice_id="__preflight__",
+                    cwd=str(candidate_workspace),
+                    log_dir=log_dir,
+                    verify_timeout=timeout,
+                    extra_parameters=replay_parameters,
+                    gate="dev_verify",
+                )
+
+            return _replay_unchanged_candidate(
+                first,
+                spec=spec,
+                first_seconds=first_seconds,
+                play=_replay,
+                reprove=lambda: _entry_replay_reprove(
+                    resolved[0],
+                    journal=candidate_journal,
+                    residue_before=residue_before.get("candidate"),
+                    namespace=candidate_namespace,
+                    split_namespaces=candidate_split_namespaces,
+                    initialized_gitlinks=candidate_gitlinks,
+                ),
+                clock=time.monotonic,
+                started=started,
+                window=_build_verify.DEFAULT_VERIFY_TIMEOUT_S,
+                record_sink=entry_replay_callback,
             )
         finally:
             primary_error = sys.exception()

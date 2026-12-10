@@ -160,6 +160,7 @@ from crucible.products.deepswe.mutation_settlement import (
     DeepSWEArchitectCheckpointHook,
 )
 from crucible.workflows._deepswe_baseline_preflight import (
+    ENTRY_REPLAY_SUMMARY_KEY,
     DevelopmentPreflightRestorationReceipt,
     build_development_preflight_parameters,
     run_development_verifier_preflight,
@@ -1111,6 +1112,7 @@ def _run_dev_verify_preflight(
     restoration_callback: (
         Callable[[DevelopmentPreflightRestorationReceipt], None] | None
     ) = None,
+    entry_replay_callback: Callable[[dict[str, Any]], None] | None = None,
 ):
     """Compatibility seam for the extracted provider-free preflight."""
 
@@ -1122,6 +1124,7 @@ def _run_dev_verify_preflight(
         journal_root=journal_root,
         extra_parameters=extra_parameters,
         restoration_callback=restoration_callback,
+        entry_replay_callback=entry_replay_callback,
     )
 
 
@@ -3882,6 +3885,8 @@ def _run_task_cascade(
         )
         preflight_log_dir = task_run_dir / "dev-verify-preflight"
         preflight_restorations: list[DevelopmentPreflightRestorationReceipt] = []
+        # The entry check's re-play record: summary only, never a parameter.
+        entry_replays: list[dict[str, Any]] = []
         preflight = _run_dev_verify_preflight(
             spec=instance_corpus.latest_spec(),
             cwd=host_workspace,
@@ -3895,6 +3900,7 @@ def _run_task_cascade(
             ),
             extra_parameters=kwargs["extra_parameters"],
             restoration_callback=preflight_restorations.append,
+            entry_replay_callback=entry_replays.append,
         )
         preflight_runner = preflight.dev_verify
         clean_infrastructure_provenance = (
@@ -3928,6 +3934,11 @@ def _run_task_cascade(
             **gate_created_summary,
             # Without a record the summary keeps its earlier fields exactly.
             **(gate_rewritten_summary if gate_rewritten_paths else {}),
+            **(
+                {ENTRY_REPLAY_SUMMARY_KEY: entry_replays[-1]}
+                if entry_replays
+                else {}
+            ),
         }
         if (
             not preflight.classification.startswith("success")
@@ -5042,6 +5053,21 @@ def _emit_summary(
         "headline_denominator": tasks_selected - len(setup_refusals),
         "tasks_setup_refused": len(setup_refusals),
         "setup_refusals": setup_refusals,
+        # Entry checks whose one-sided red on unchanged code was re-played
+        # and tolerated, among the task summaries this run holds.
+        "tasks_entry_check_tolerated": sum(
+            1
+            for s in task_summaries
+            if isinstance(s.get("dev_verify_preflight"), dict)
+            and isinstance(
+                s["dev_verify_preflight"].get(ENTRY_REPLAY_SUMMARY_KEY),
+                dict,
+            )
+            and s["dev_verify_preflight"][ENTRY_REPLAY_SUMMARY_KEY].get(
+                "status"
+            )
+            == "tolerated"
+        ),
         "pre_oracle_failures": [
             {
                 "task_id": s.get("task_id"),
