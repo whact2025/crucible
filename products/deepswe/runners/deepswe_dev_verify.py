@@ -178,6 +178,7 @@ from crucible.common.runners.pytest_policy import (
     PYTEST_DEV_VERIFY_REPORT_ARG,
 )
 from crucible.common.runners.repair_progress import (
+    FAILING_TEST_ID_MAX_CHARS,
     FAILING_TEST_IDS_OUTPUT_KEY,
     REPAIR_FAILURE_SET_OUTPUT_KEY,
     RepairFailure,
@@ -316,6 +317,15 @@ PROVENANCE_INFRASTRUCTURE_FLAGS = (
     "dev_verify_dependency_unavailable",
     "dev_verify_parser_unavailable",
 )
+# What one play of a workflow-owned clean probe (the entry check) parsed on
+# each side, with exact failing ids: the entry check's re-play of unchanged
+# code compares plays by these facts.  Emitted only on a clean probe.
+CLEAN_PROBE_PLAY_KEY = "dev_verify_clean_probe_play"
+CLEAN_PROBE_PLAY_SCHEMA = "crucible.deepswe-clean-probe-play.v1"
+# A side lists its failing ids only when it has at most this many, each a
+# printable id of at most ``FAILING_TEST_ID_MAX_CHARS`` characters; else the
+# list is null and the side's ids are unknown.
+CLEAN_PROBE_PLAY_MAX_IDS = 20
 GATE_CREATED_PATHS_KEY = "dev_verify_gate_created_paths"
 GATE_CREATED_PATHS_SCHEMA = "crucible.deepswe-gate-created-paths.v1"
 # One contained command carries the complete record as a single ``bash -c``
@@ -1895,6 +1905,63 @@ def _clean_infrastructure_provenance(
             name: values.get(name) == 1.0
             for name in PROVENANCE_INFRASTRUCTURE_FLAGS
         },
+    }
+
+
+def _clean_probe_side(outcome: TestOutcome) -> dict[str, object]:
+    """One side of a clean-probe play: its parse, counts and exact ids."""
+
+    ids = [node_id for node_id, _status, _reason in outcome.failures]
+    exact = len(ids) <= CLEAN_PROBE_PLAY_MAX_IDS and all(
+        isinstance(node_id, str)
+        and 0 < len(node_id) <= FAILING_TEST_ID_MAX_CHARS
+        and node_id == node_id.strip()
+        and all(
+            ord(character) >= 0x20 and ord(character) != 0x7F
+            for character in node_id
+        )
+        for node_id in ids
+    )
+    summary = dict(outcome.summary)
+    return {
+        "returncode": outcome.returncode,
+        "parser_kind": outcome.parser_kind,
+        "structurally_valid": outcome.structurally_valid,
+        "failure_set_complete": outcome.failure_set_complete,
+        "tests_run": outcome.tests_run,
+        "summary": {key: summary[key] for key in sorted(summary)},
+        "failures_total": (
+            summary.get("tests_failed", 0) + summary.get("tests_errored", 0)
+        ),
+        "failing_ids": ids if exact else None,
+    }
+
+
+def _clean_probe_play_record(
+    *,
+    process_returncode: int,
+    candidate: TestOutcome,
+    baseline: TestOutcome | None,
+    comparison: BaselineComparison | None,
+) -> dict[str, object]:
+    """The facts of one clean-probe play the entry check compares plays by.
+
+    ``baseline`` is the clean-base outcome the candidate was compared with,
+    ``None`` when the call made no comparison with a valid clean base (the
+    entry check's re-plays of the candidate side carry no clean-base
+    identity, so they neither play the clean base nor use its cache).
+    """
+
+    return {
+        "schema": CLEAN_PROBE_PLAY_SCHEMA,
+        "process_returncode": process_returncode,
+        "candidate": _clean_probe_side(candidate),
+        "baseline": (
+            _clean_probe_side(baseline) if baseline is not None else None
+        ),
+        "comparison_mode": (
+            comparison.mode if comparison is not None else None
+        ),
     }
 
 
@@ -6388,6 +6455,7 @@ def _emit_kpi(
     declared_verification_reference: dict[str, object] | None = None,
     repair_failure_set: dict[str, object] | None = None,
     clean_infrastructure_provenance: dict[str, object] | None = None,
+    clean_probe_play: dict[str, object] | None = None,
     breach_observation_failure_payload: dict[str, str] | None = None,
     failing_test_ids: tuple[str, ...] = (),
     go_added_test_floor: dict[str, object] | None = None,
@@ -6414,6 +6482,8 @@ def _emit_kpi(
         payload[CLEAN_INFRASTRUCTURE_PROVENANCE_KEY] = (
             clean_infrastructure_provenance
         )
+    if clean_probe_play is not None:
+        payload[CLEAN_PROBE_PLAY_KEY] = clean_probe_play
     if breach_observation_failure_payload is not None:
         payload[BREACH_OBSERVATION_FAILURE_KEY] = (
             breach_observation_failure_payload
@@ -7226,6 +7296,8 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         return _expected_breach_test_delta(parameters)
 
     comparison: BaselineComparison | None = None
+    # The valid clean-base outcome ``compare_outcomes`` judged against.
+    compared_baseline: TestOutcome | None = None
     baseline_attempted = False
     baseline, baseline_error = _baseline_metadata(
         metadata,
@@ -7335,6 +7407,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                     cache_hit=cache_hit,
                     cache_key=cache_key,
                 )
+                compared_baseline = baseline_outcome
             effective_rc = comparison.effective_returncode
             values.update(_comparison_values(
                 comparison,
@@ -7795,6 +7868,16 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                 language=language,
                 command=command,
                 values=values,
+            )
+            if clean_probe
+            else None
+        ),
+        clean_probe_play=(
+            _clean_probe_play_record(
+                process_returncode=rc,
+                candidate=candidate,
+                baseline=compared_baseline,
+                comparison=comparison,
             )
             if clean_probe
             else None

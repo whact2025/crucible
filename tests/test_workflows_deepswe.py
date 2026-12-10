@@ -1165,6 +1165,17 @@ def test_development_preflight_has_closed_provider_free_imports():
         ("crucible.workflows", "_build_verify"),
         ("crucible.workflows", "_mutation_journal"),
         ("crucible.workflows._build_verify", "BuildVerifyOutcome"),
+        # The entry check's re-play reads the bundled runner's record.
+        ("crucible.common.runners.capabilities", "CLEAN_PROBE_PLAY_V1"),
+        (
+            "crucible.common.runners.capabilities",
+            "trusted_runner_has_capability",
+        ),
+        ("crucible.products.deepswe.runners", "deepswe_dev_verify"),
+        (
+            "crucible.products.deepswe.runners.dev_verify_outcome",
+            "NON_PASSING_SUMMARY_KEYS",
+        ),
     }
     assert not any(
         alias.name == "assay"

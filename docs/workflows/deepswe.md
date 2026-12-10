@@ -113,6 +113,56 @@ gate run leaves outside the slice's scope, and a recorded path whose bytes,
 target, kind, mode, xattrs or link count differ from the baseline, still
 fails the slice.
 
+Both plays of that entry check run the same commit before any model write,
+so when they disagree on a few existing tests, a test that fails now and then
+is the likely cause, not a regression. When the comparison finds the
+candidate red on tests a green clean base passed, both plays are valid and
+complete with equal tests run, the same parser and the same skipped and other
+non-passing counts, and at most 3 test ids differ, the entry check plays the
+unchanged candidate side again. The other way round (the clean base red, the
+candidate green) already passes the comparison and is not re-played; a clean
+base that is red itself is never re-played and is refused or passed as
+before. A re-play is the same whole-suite command,
+before the restore, inside the candidate's existing journal and without the
+clean base: the clean-base cache is neither read nor written. Before each
+re-play the paths the last play created are removed and the checkout is
+proved as it was before the first play (the created-path listing, no
+untracked residue in an initialized submodule, Git's status and every path
+that was already dirty). The record of created paths bound for later gates
+is then taken after the last play, as a green check of that play would bind.
+At most 10 re-plays are made, each only while twice the longest play so far
+plus 30 seconds remain of the entry check's own time limit. The check passes
+once every differing id has been seen passing on the candidate side and at
+least one re-play was entirely green (valid, complete, the same tests run and
+no failing test), so a suite that fails on every play never passes, even
+when its failing ids change between plays; an id the clean base passed that
+fails only in a re-play joins the differing ids, counts toward the 3 and must
+itself be seen passing. The rule does not act when the task's spec records an
+accepted plan's build settings, which the gate runs as extra builds that can
+make a play red beyond its failing tests (the entry check runs no declared-test
+checks). It refuses exactly as before (`dev_verify_failed`) in every other
+case: an id never seen passing or no entirely green re-play within the bound,
+more than 3 ids, unequal tests run or another count
+difference, an invalid, incomplete or timed-out play, a checkout that cannot
+be proved, or a re-play that could not run. Plays that agree cost nothing: no
+re-play is made. Otherwise one to 10 more plays of the suite are made, a few
+minutes on a suite that takes seconds to a minute.
+
+The task summary records the rule's view in `dev_verify_preflight.entry_replay`
+(schema `crucible.deepswe-entry-replay.v1`) whenever the first plays were a
+valid one-sided red: `status` (`tolerated` or `refused`), `reason`, the bounds,
+the differing ids, the ids seen passing, the number of entirely green
+re-plays (`green_replays`), both sides of the first call (result,
+tests run, failing ids) with its seconds, and every re-play's index, result,
+tests run, failing ids and seconds. The preflight's KPI values add
+`dev_verify_entry_replays` (re-plays made) and
+`dev_verify_entry_replay_tolerated`; a tolerated check keeps the first call's
+own values and return code with the classification `success`. The run
+summary counts tolerated entry checks in `tasks_entry_check_tolerated`. The
+recorded ids are read by nothing else: no later gate, comparison or replay
+uses them, and no gate on code a model wrote changes. The cascade and
+`--single-call` run the same entry check, so both follow this rule.
+
 A slice's declared JavaScript or TypeScript test file is probed on its own
 beside the full suite, except a type-test file (`*.test-d.ts` or
 `*.test-d.tsx`), which the gate output names as `status=not_selected` without
