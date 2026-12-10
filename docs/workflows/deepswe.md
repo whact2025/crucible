@@ -150,7 +150,7 @@ minutes on a suite that takes seconds to a minute.
 
 The task summary records the rule's view in `dev_verify_preflight.entry_replay`
 (schema `crucible.deepswe-entry-replay.v1`) whenever the first plays were a
-valid one-sided red: `status` (`tolerated` or `refused`), `reason`, the bounds,
+valid one-sided red and the rule acted: `status` (`tolerated` or `refused`), `reason`, the bounds,
 the differing ids, the ids seen passing, the number of entirely green
 re-plays (`green_replays`), both sides of the first call (result,
 tests run, failing ids) with its seconds, and every re-play's index, result,
