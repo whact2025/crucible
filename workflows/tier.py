@@ -5065,6 +5065,22 @@ def _review_retry_gate_verification(
     }
 
 
+# Appended once to the intent of every implementer call this workflow makes
+# (the first call and each of its retries and recoveries); the plan directive
+# itself is unchanged.
+_EXISTING_TEST_IDENTITY_BLOCK = (
+    "\n\n## EXISTING TESTS KEEP THEIR IDENTITY\n"
+    "Existing tests keep their name or title, their file, and the generated "
+    "ids and order of their cases. Add new tests, and new entries in any "
+    "list, table or mapping that existing tests iterate, after the existing "
+    "ones. When an expectation changes, keep the test's name. Rename, move, "
+    "delete or convert an existing test into a parametrized form only where "
+    "the task itself requires it, and then say so in your final report: a "
+    "test whose name changes is lost to everything that tracks tests by "
+    "name.\n"
+)
+
+
 _SCOPE_ESCAPE_FEEDBACK_BLOCK = (
     "\n\n## SCOPE-ESCAPE RETRY (attempt {attempt})\n"
     "Your previous attempt wrote files OUTSIDE this slice's declared "
@@ -5128,7 +5144,9 @@ _DECLARED_TEST_MUTATION_FEEDBACK_BLOCK = (
     "uses ``verify_mode=tests`` and did not locally modify any declared "
     "test-like path. Existing tests passing cannot prove the new behavior "
     "without the requested test evidence. Add or extend at least ONE of the "
-    "alternatives below; you do not need to edit every listed path:\n\n"
+    "alternatives below; you do not need to edit every listed path. To "
+    "extend a file, append the new tests after its existing ones without "
+    "changing any existing test:\n\n"
     "{targets}\n\n"
     "This recovery may edit only those declared test paths. Preserve the "
     "applied production changes, do not restart broad exploration, and write "
@@ -9870,16 +9888,19 @@ def _run_tier_locked_body(
                 else None
             )
 
-            invocation_directive = directive
+            invocation_directive = _replace(
+                directive,
+                intent=directive.intent + _EXISTING_TEST_IDENTITY_BLOCK,
+            )
             if authoring_finalization is not None:
                 materializes = "\n".join(
                     f"- {path}"
                     for path in authoring_finalization.materializes_paths
                 )
                 invocation_directive = _replace(
-                    directive,
+                    invocation_directive,
                     intent=(
-                        directive.intent
+                        invocation_directive.intent
                         + _AUTHORING_FINALIZATION_INSTRUCTION.format(
                             gate=authoring_finalization.gate,
                             materializes_paths=materializes,

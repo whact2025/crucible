@@ -68,6 +68,21 @@ normally and passes the slice gates. Other implementer calls (scope, empty,
 declared-create, declared-test and review-feedback retries) and every review
 call still end at the first cut.
 
+Policy change: every implementer call (the first call and each of its
+retries and recoveries, including the build-feedback and review-feedback
+retries) gets one fixed paragraph appended to its intent: existing tests keep
+their name or title, their file, and the generated ids and order of their
+cases; new tests, and new entries in any list, table or mapping that existing
+tests iterate, go after the existing ones; a changed expectation keeps the
+test's name; an existing test is renamed, moved, deleted or converted into a
+parametrized form only where the task requires it, and the implementer then
+says so in its report. The declared-test recovery adds that extending a file
+means appending after its existing tests without changing them. The plan
+directive is unchanged, nothing checks the paragraph, and no gate, review or
+plan rule decides differently. The DeepSWE single call does not run through
+Tier and does not get the paragraph; its system prompt, shared with the
+cascade's implementer, is unchanged.
+
 Policy change: the exact-bound declared-create completion is judged by its
 obligation. When it ends on its turn limit after every declared create exists,
 with a clear disposition, no write outside its exact path and complete

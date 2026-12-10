@@ -323,6 +323,10 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
 - The shared system prompt mentions workflow-run tests and reinvocation, which
   do not occur in this mode; it is kept identical so the prompt is not a
   variable.
+- The cascade's implementer calls carry one paragraph more, appended to each
+  call's intent by Tier: existing tests keep their names, files and generated
+  ids and order (see [tier.md](workflows/tier.md)). The single call does not
+  get it, so the arms differ in that instruction.
 - The write scope is every tracked top-level entry, so the call cannot create a
   new top-level file. Submodules are left out; a directory that holds one is
   narrowed to its other tracked entries.
