@@ -311,6 +311,18 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   Each request's finish reason
   is in the call's `sdk_<seq>_openai_compat.json` record as
   `result.finish_reasons`.
+- Policy change: in this mode, on the OpenAI-compatible backend only, the first
+  read denied at the limit of 96 consecutive reads without a successful write
+  no longer ends the call. The rest of that reply runs with its reads refused
+  and its writes dispatched under the normal checks; unless one of those
+  writes succeeded, the next turn offers only the scoped write tools and
+  requires a call. It must fit inside the turn limit and the budget. No write
+  in that turn, or a write still refused after the one rejected-write
+  recovery, ends the call as the denial did before (a turn stop). After a
+  successful write the call goes on; a later read limit ends it as before. The
+  call gets this turn once. `summary.json` names the rule and its backend in
+  `single_call_policy.read_limit_write_turn`. Single calls on every other
+  backend keep the stop at that limit, and no cascade call gets the turn.
 - `--lifecycle-out` is required in this mode. Resuming does not repeat a call:
   a task whose one invocation was made and settled is kept as recorded,
   failures included. A row that cannot prove the call was never made, a call

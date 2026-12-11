@@ -40,7 +40,10 @@ from assay.corpus.runs import RunResult
 from assay.corpus.store import Corpus
 from assay.primitives.implement import implement
 
-from crucible.backends.openai_compat import output_limit_continuation
+from crucible.backends.openai_compat import (
+    output_limit_continuation,
+    read_limit_write_turn,
+)
 from crucible.backends.server_error_bound import (
     server_error_bound_call_covered,
     server_error_segments,
@@ -451,11 +454,13 @@ class _TerminalPrecedenceBackend:
         settlement_stack: ProviderSettlementExitStack,
         *,
         output_limit_continuation: bool = False,
+        read_limit_write_turn: bool = False,
     ) -> None:
         self._backend = backend
         self._settlement_stack = settlement_stack
-        # The caller's per-call opt-in; only the single-call path sets it.
+        # The caller's per-call opt-ins; only the single-call path sets them.
         self._output_limit_continuation = output_limit_continuation
+        self._read_limit_write_turn = read_limit_write_turn
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
         self.invocation_started = False
@@ -494,9 +499,9 @@ class _TerminalPrecedenceBackend:
         try:
             if self._output_limit_continuation:
                 with output_limit_continuation():
-                    result = self._backend.invoke(invocation)
+                    result = self._invoke_backend(invocation)
             else:
-                result = self._backend.invoke(invocation)
+                result = self._invoke_backend(invocation)
         except ToolMutationIndeterminate as error:
             self._retain(error)
             raise
@@ -514,6 +519,14 @@ class _TerminalPrecedenceBackend:
             )
             self._retain(ToolMutationIndeterminate(message))
         return result
+
+    def _invoke_backend(self, invocation: Any) -> Any:
+        # The OpenAI-compatible bridge reads this opt-in; every other backend
+        # ignores it and keeps its stop at the read limit.
+        if self._read_limit_write_turn:
+            with read_limit_write_turn():
+                return self._backend.invoke(invocation)
+        return self._backend.invoke(invocation)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._backend, name)
@@ -1364,6 +1377,9 @@ def run_implement(
                 # Set only by the caller's arguments; never defaulted on here.
                 output_limit_continuation=(
                     getattr(args, "output_limit_continuation", False) is True
+                ),
+                read_limit_write_turn=(
+                    getattr(args, "read_limit_write_turn", False) is True
                 ),
             )
             backend_name = observed_backend.name

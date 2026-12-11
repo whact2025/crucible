@@ -318,6 +318,12 @@ SINGLE_CALL_READ_CALL_LIMIT = 96
 SINGLE_CALL_INSTANCE_ROOT = "single_call_instances"
 CASCADE_INSTANCE_ROOT = "instances"
 SINGLE_CALL_WRITE_SCOPE_RULE = "top_level_tracked_roots.v2"
+# The single call's rule at the consecutive-read limit and the one bridge that
+# applies it. Every other backend keeps the stop at that limit.
+SINGLE_CALL_READ_LIMIT_WRITE_TURN = {
+    "rule": "one_write_only_turn_at_read_limit.v1",
+    "bridge": "openai_compat",
+}
 SINGLE_CALL_SETTLEMENT_SCHEMA = "crucible.deepswe.single-call-settlement.v1"
 _SINGLE_CALL_ATTESTATION_TIER_ID = "__deepswe_single_call__"
 _SINGLE_CALL_FAILURE_PHASE = "single_call"
@@ -3309,6 +3315,10 @@ def _single_call_implement_args(
         # A reply cut at the output limit costs one turn of the one call
         # instead of ending it (bounded inside max_turns by the backend).
         output_limit_continuation=True,
+        # The first denial at the consecutive-read limit gives the one call
+        # one write-only turn instead of ending it; the OpenAI-compatible
+        # bridge's rule (see SINGLE_CALL_READ_LIMIT_WRITE_TURN).
+        read_limit_write_turn=True,
     )
 
 
@@ -5163,6 +5173,7 @@ def _single_call_policy_summary(args: argparse.Namespace) -> dict[str, Any]:
         "max_calls": 1,
         "max_turns": args.max_turns,
         "read_call_limit": SINGLE_CALL_READ_CALL_LIMIT,
+        "read_limit_write_turn": dict(SINGLE_CALL_READ_LIMIT_WRITE_TURN),
         "development_budget_digest": (
             _single_call_development_budget_policy(budget).digest
             if budget is not None and budget > 0
@@ -5542,6 +5553,11 @@ def _deepswe_checkpoint_fingerprint(
                 "execution_mode": SINGLE_CALL_MODE,
                 "implementer_read_call_limit": SINGLE_CALL_READ_CALL_LIMIT,
                 "single_call_write_scope_rule": SINGLE_CALL_WRITE_SCOPE_RULE,
+                # A row made before or without the read-limit write turn is
+                # not resumed under it.
+                "single_call_read_limit_write_turn": dict(
+                    SINGLE_CALL_READ_LIMIT_WRITE_TURN
+                ),
                 # A resume recomputes child_budget_usd from the row itself,
                 # so bind the requested ceiling too: changing it halts.
                 "budget_usd_per_instance": args.budget_usd_per_instance,

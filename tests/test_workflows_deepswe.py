@@ -11798,9 +11798,14 @@ def test_single_call_fingerprint_adds_only_conditional_keys(
         "execution_mode",
         "implementer_read_call_limit",
         "single_call_write_scope_rule",
+        "single_call_read_limit_write_turn",
         "budget_usd_per_instance",
     }
     assert single["execution"]["execution_mode"] == "single_call"
+    assert single["execution"]["single_call_read_limit_write_turn"] == {
+        "rule": "one_write_only_turn_at_read_limit.v1",
+        "bridge": "openai_compat",
+    }
     assert single["execution"]["implementer_read_call_limit"] == 96
     assert single["execution"]["single_call_write_scope_rule"] == (
         "top_level_tracked_roots.v2"
@@ -12936,6 +12941,11 @@ def test_single_call_summary_reports_its_own_policy_and_table(tmp_path: Path):
         "max_calls": 1,
         "max_turns": 90,
         "read_call_limit": 96,
+        # The rule at the read limit and the one bridge that applies it.
+        "read_limit_write_turn": {
+            "rule": "one_write_only_turn_at_read_limit.v1",
+            "bridge": "openai_compat",
+        },
         "development_budget_digest": (
             wf._single_call_development_budget_policy(12.0).digest
         ),
