@@ -238,6 +238,10 @@ _PERMANENT = frozenset({
     "storage_quota_exceeded",
     "tasks_failed",
     "tier_exception",
+    # A run with a tier whose attack phase had no ruling only because the
+    # Breaker reply and its re-ask were cut with no visible text: never a
+    # success, and not an automatic retry.
+    "tiers_not_attacked",
     "unresolved",
     "validate_blocked",
     "verification_failed",

@@ -28,6 +28,7 @@ from crucible.workflows._resilience import is_transport_failure_verdict
 from crucible.workflows._review import (
     OUTPUT_LENGTH_EXHAUSTED_REASON,
     is_output_length_exhausted_verdict,
+    output_length_cut_visible_chars,
     review,
 )
 
@@ -374,3 +375,187 @@ def test_call_without_a_cut_is_byte_for_byte_unchanged(tmp_path, model):
     assert len(backend.invocations) == 1
     observed = (_requests_digest(backend), _corpus_digest(root))
     assert observed == _NO_CUT_DIGESTS[model], observed
+
+
+# --- visible size of each attempt of an exhausted cut -----------------------
+
+
+def test_visible_size_is_zero_for_two_cuts_with_no_text(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut(""), _cut(""))
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        response_retry_budget=2,
+    )
+
+    assert is_output_length_exhausted_verdict(verdict, corpus=corpus)
+    assert output_length_cut_visible_chars(verdict, corpus=corpus) == (0, 0)
+
+
+def test_visible_size_counts_partial_text(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut("partial é"), _cut(""))
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        response_retry_budget=2,
+    )
+
+    visible = output_length_cut_visible_chars(verdict, corpus=corpus)
+    assert visible == (len("partial é".encode("utf-8")), 0)
+    assert visible != (0, 0)
+
+
+def test_whitespace_is_visible(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut(" "), _cut("\n"))
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        response_retry_budget=2,
+    )
+
+    assert output_length_cut_visible_chars(verdict, corpus=corpus) == (1, 1)
+
+
+class _NoAssistantBackend:
+    """Wrap a scripted backend; its transcripts keep no assistant message."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.name = inner.name
+        self.model = inner.model
+        self.capability = inner.capability
+        self.supports_review_evidence_anchors = False
+        self.invocations = inner.invocations
+
+    def invoke(self, invocation):
+        import dataclasses
+
+        result = self._inner.invoke(invocation)
+        return dataclasses.replace(result, transcript=tuple(
+            message for message in result.transcript
+            if message.role != "assistant"
+        ))
+
+
+def test_visible_size_is_unreadable_without_an_assistant_message(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _NoAssistantBackend(_open_backend(_cut(""), _cut("")))
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        response_retry_budget=2,
+    )
+
+    assert is_output_length_exhausted_verdict(verdict, corpus=corpus)
+    assert output_length_cut_visible_chars(verdict, corpus=corpus) == (
+        None, None,
+    )
+
+
+def test_visible_size_of_a_repair_then_two_cuts_is_not_two_zeros(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(
+        _Reply("not a structured object", 0.10), _cut(""), _cut(""),
+    )
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        response_retry_budget=3,
+    )
+
+    visible = output_length_cut_visible_chars(verdict, corpus=corpus)
+    assert visible is None or (len(visible) == 3 and visible[0] > 0)
+    assert visible != (0, 0)
+
+
+def test_visible_size_is_none_for_other_terminals(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    # A single cut without a re-ask budget is not the exhausted event.
+    once = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=_open_backend(_cut("")),
+        corpus=corpus,
+    )
+    assert output_length_cut_visible_chars(once, corpus=corpus) is None
+    # A ruling is not a cut.
+    passed = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=_open_backend(_Reply(json.dumps(_pass_response()), 0.10)),
+        corpus=corpus,
+    )
+    assert output_length_cut_visible_chars(passed, corpus=corpus) is None
+
+
+def test_visible_size_refuses_a_chunked_cut_and_unreadable_telemetry(
+    tmp_path, monkeypatch,
+):
+    import dataclasses
+
+    corpus = Corpus(tmp_path / "corpus")
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=_open_backend(_cut(""), _cut("")),
+        corpus=corpus,
+        response_retry_budget=2,
+    )
+    assert output_length_cut_visible_chars(verdict, corpus=corpus) == (0, 0)
+
+    chunked = dataclasses.replace(verdict, findings=(dataclasses.replace(
+        verdict.findings[0], id="chunk_backend_max_turns",
+    ),))
+    assert is_output_length_exhausted_verdict(chunked, corpus=corpus)
+    assert output_length_cut_visible_chars(chunked, corpus=corpus) is None
+
+    def _attempts_payload(attempts) -> object:
+        telemetry = _call_telemetry(corpus, verdict)
+        telemetry["attempts"] = attempts
+        ref = corpus.put_artifact(
+            json.dumps(telemetry).encode("utf-8"),
+            kind="review_call_telemetry",
+            name_hint="forged.json",
+        )
+        return dataclasses.replace(verdict, artifacts={
+            **dict(verdict.artifacts), "review_call_telemetry": ref,
+        })
+
+    good = _call_telemetry(corpus, verdict)["attempts"]
+    assert output_length_cut_visible_chars(
+        _attempts_payload("not a list"), corpus=corpus,
+    ) is None
+    assert output_length_cut_visible_chars(
+        _attempts_payload([good[0], "row"]), corpus=corpus,
+    ) is None
+    assert output_length_cut_visible_chars(
+        _attempts_payload([
+            {**good[0], "raw_response_bytes": False},
+            {**good[1], "raw_response_ref": None},
+        ]),
+        corpus=corpus,
+    ) == (None, None)
+
+    def _unreadable(*_args, **_kwargs):
+        raise OSError("telemetry unreadable")
+
+    monkeypatch.setattr(corpus, "get_artifact", _unreadable)
+    assert output_length_cut_visible_chars(verdict, corpus=corpus) is None
