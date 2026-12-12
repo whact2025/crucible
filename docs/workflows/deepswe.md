@@ -511,7 +511,12 @@ after a reply cut at the reply limit without a tool call (OpenAI-compatible
 backend: one turn per cut reply, at most two consecutive cut replies survived,
 the third ends the call with the max-turns signal), as do the cascade's calls
 that write files and no other call; see
-[Running the benchmark suites](../BENCHMARKS.md). A settled failure after the
+[Running the benchmark suites](../BENCHMARKS.md). Policy change: at the limit
+of 96 consecutive reads without a successful write the one call gets one
+write-only turn instead of ending, on the OpenAI-compatible backend only
+(`single_call_policy.read_limit_write_turn` names the rule and that backend);
+single calls on every other backend keep the stop at that limit, and no
+cascade call gets the turn. A settled failure after the
 call is recorded with
 `status_policy: "permanent"`, so a resume against the required
 `--lifecycle-out` file keeps it instead of calling again. A row that cannot

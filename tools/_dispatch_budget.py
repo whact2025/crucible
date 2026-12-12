@@ -617,8 +617,12 @@ class ProgressBoundedMutatingToolSet:
 
     A denied read raises :class:`ToolDispatchBudgetExceeded`; every supported
     backend bridge treats that signal as terminal and Crucible's mutation
-    journal restores the slice.  Calls are serialized so parallel tool batches
-    cannot race admission against the same invocation counter.
+    journal restores the slice.  The one exception is the OpenAI-compatible
+    bridge inside its ``read_limit_write_turn`` opt-in (the single-call path
+    only): the first denial of a call gives it one write-only turn, and the
+    call ends as before when no write comes.  Calls are serialized so
+    parallel tool batches cannot race admission against the same invocation
+    counter.
     """
 
     def __init__(self, toolset: Any, *, max_consecutive_read_calls: int) -> None:

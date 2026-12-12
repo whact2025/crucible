@@ -445,6 +445,47 @@ def output_limit_continuation() -> Iterator[None]:
         _OUTPUT_LIMIT_CONTINUATION.reset(token)
 
 
+_READ_LIMIT_WRITE_TURN: ContextVar[bool] = ContextVar(
+    "read_limit_write_turn", default=False,
+)
+
+_READ_LIMIT_DENIED_READ = (
+    "ERROR: the limit of consecutive source reads without a successful write "
+    "is reached; this read was not run. No further read runs in this reply, "
+    "and reads open again only after a successful write."
+)
+
+_READ_LIMIT_WRITE_TURN_NUDGE = (
+    "Read limit: this call reached its limit of consecutive source reads "
+    "without a successful write, and reads are refused until a write "
+    "succeeds. The next turn offers only the scoped write tools. Apply your "
+    "best targeted source edit now with one of them; if no write is made, "
+    "the call ends."
+)
+
+
+@contextmanager
+def read_limit_write_turn() -> Iterator[None]:
+    """Opt the tool-loop call made inside this block, on this thread, in.
+
+    Without the opt-in a read denied at the limit of consecutive reads ends
+    the call with the max-turns signal. With it, the first such denial of the
+    call gives it one write-only turn inside ``max_turns`` and the budget: the
+    rest of the denied reply runs with its reads refused and its writes
+    dispatched, then the next turn offers only the scoped write tools. No
+    write in that turn, or a write still refused after the single
+    rejected-write recovery, ends the call as the denial would have. After a
+    successful write the call goes on in its normal loop; a later denial ends
+    it as before.
+    """
+
+    token = _READ_LIMIT_WRITE_TURN.set(True)
+    try:
+        yield
+    finally:
+        _READ_LIMIT_WRITE_TURN.reset(token)
+
+
 def _response_finish_reason(response: Any) -> str | None:
     """The finish reason the provider reported for ``response``, if any."""
 
@@ -2269,6 +2310,13 @@ class OpenAIBackend:
         # OUTPUT_LIMIT_CUT_BOUND consecutive cut replies.
         continue_after_cut = _OUTPUT_LIMIT_CONTINUATION.get()
         consecutive_cut_replies = 0
+        # Opt-in (single-call path only): the first denial at the limit of
+        # consecutive reads gives the call one write-only turn instead of
+        # ending it. ``read_limit_denial`` keeps that denial once the turn is
+        # granted; a call gets at most one.
+        write_turn_at_read_limit = _READ_LIMIT_WRITE_TURN.get()
+        read_limit_denial: ToolDispatchBudgetExceeded | None = None
+        read_limit_turn_pending = False
         turns_taken = 0
         implementation_phase_announced = False
         # Mutation-capable invocations promise the model a bounded
@@ -2344,6 +2392,41 @@ class OpenAIBackend:
                 provider_request_id=provider_request_id,
                 tool_authority_digest=tool_authority_digest,
                 control=control,
+            )
+
+        def read_limit_result(
+            denial: ToolDispatchBudgetExceeded,
+            turns_used: int,
+        ) -> InvocationResult:
+            """The ending of a call stopped at the consecutive-read limit.
+
+            The same result a denied read returns without the opt-in; the
+            caller has recorded the limit event once, at the denial.
+            """
+
+            return self._result_with_evidence(
+                pricing_segments=tuple(pricing_segments),
+                final_message=final_text,
+                transcript=tuple(transcript),
+                usage=self._usage(
+                    total_in,
+                    total_out,
+                    cost_usd=total_cost_usd,
+                ),
+                stop_reason="tool_budget_exhausted",
+                error=MaxTurnsExceeded(
+                    turns_used=turns_used,
+                    turns_limit=max_turns,
+                    message=(
+                        "OpenAI tool loop stopped at a terminal dispatch "
+                        f"boundary: {denial}"
+                    ),
+                ),
+                usage_complete=usage_complete_now(),
+                served_model=served_model,
+                provider_request_id=provider_request_id,
+                events=control.events,
+                tool_authority_digest=tool_authority_digest,
             )
 
         def retain_forced_evidence(
@@ -2427,6 +2510,13 @@ class OpenAIBackend:
             # answer below.
             write_only_continuation_turn = write_only_continuation_pending
             write_only_continuation_pending = False
+            # The opted-in write-only turn at the read limit (or its single
+            # rejected-write recovery); also a write-only continuation turn.
+            read_limit_turn = read_limit_turn_pending
+            read_limit_turn_pending = False
+            read_limit_denied_in_reply = False
+            read_limit_reply_wrote = False
+            turn_source_edit_calls = 0
             request_phase = next_request_phase
             next_request_phase = "tool"
             require_tool_call = write_only_continuation_turn
@@ -2710,6 +2800,11 @@ class OpenAIBackend:
                 else 0
             )
             if not tool_calls:
+                if read_limit_turn:
+                    # The write-only turn at the read limit made no write: the
+                    # call ends as it would have at the denial.
+                    assert read_limit_denial is not None
+                    return read_limit_result(read_limit_denial, turn + 1)
                 if require_tool_call:
                     # Some compatible gateways ignore ``tool_choice=required``.
                     # Preserve their prose for causal context, but do not
@@ -3000,9 +3095,33 @@ class OpenAIBackend:
                         f"ERROR tool {name!r} is unavailable in the current "
                         "workflow phase; use one of the exposed tools"
                     )
+                elif read_limit_denied_in_reply and name not in write_names:
+                    # After the granted denial the rest of the reply runs:
+                    # its reads are refused, its writes are dispatched.
+                    result_str = _READ_LIMIT_DENIED_READ
                 else:
                     try:
                         result_str = toolset.dispatch(name, args)
+                    except ToolDispatchBudgetExceeded as exc:
+                        control.record(
+                            "limit",
+                            name="tool_dispatch_budget",
+                        )
+                        if not (
+                            write_turn_at_read_limit
+                            and read_limit_denial is None
+                            and write_tools
+                            and not write_only_continuation_turn
+                            and turn < max_turns - 1
+                            and (
+                                invocation.budget_usd is None
+                                or total_cost_usd < invocation.budget_usd
+                            )
+                        ):
+                            return read_limit_result(exc, turn + 1)
+                        read_limit_denial = exc
+                        read_limit_denied_in_reply = True
+                        result_str = _READ_LIMIT_DENIED_READ
                     except TerminalToolDispatchError as exc:
                         mutation_indeterminate = isinstance(
                             exc,
@@ -3101,6 +3220,9 @@ class OpenAIBackend:
                         "error"
                     )
                     source_edit_unresolved = edit_failed
+                    turn_source_edit_calls += 1
+                    if read_limit_denied_in_reply and not edit_failed:
+                        read_limit_reply_wrote = True
                 transcript.append(
                     Message(role="assistant", content=f"[tool_call] {name}({args})")
                 )
@@ -3121,6 +3243,47 @@ class OpenAIBackend:
                 stopped = control.stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
+
+            if read_limit_turn:
+                assert read_limit_denial is not None
+                if not turn_source_edit_calls:
+                    # No write was called in the write-only turn.
+                    return read_limit_result(read_limit_denial, turn + 1)
+                if source_edit_unresolved:
+                    # The write was refused: the single rejected-write
+                    # recovery, inside max_turns and the budget, if unused.
+                    if (
+                        source_edit_failure_recovery_used
+                        or turn >= max_turns - 1
+                        or (
+                            invocation.budget_usd is not None
+                            and total_cost_usd >= invocation.budget_usd
+                        )
+                    ):
+                        return read_limit_result(read_limit_denial, turn + 1)
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Bounded source-edit recovery: the scoped write "
+                            "was rejected by the tool's safety contract. "
+                            "Follow the exact tool error and use one "
+                            "available write tool NOW. Do not read, test, or "
+                            "return planning prose."
+                        ),
+                    })
+                    source_edit_failure_recovery_used = True
+                    write_only_continuation_pending = True
+                    read_limit_turn_pending = True
+                    next_request_phase = "rejected_write_recovery"
+            elif read_limit_denied_in_reply and not read_limit_reply_wrote:
+                # The granted denial: the next turn is the one write-only turn.
+                messages.append({
+                    "role": "user",
+                    "content": _READ_LIMIT_WRITE_TURN_NUDGE,
+                })
+                write_only_continuation_pending = True
+                read_limit_turn_pending = True
+                next_request_phase = "read_limit_write_turn"
 
             if (
                 not write_only_continuation_turn
@@ -3188,6 +3351,16 @@ class OpenAIBackend:
                 # Opted in: the write after an output-limit cut succeeded, so
                 # the call returns to its normal loop with the turns it has
                 # left instead of ending.
+                continue
+            if (
+                read_limit_turn
+                and not write_only_continuation_pending
+                and not source_edit_unresolved
+                and turn < max_turns - 1
+            ):
+                # The write-only turn at the read limit wrote: the call goes
+                # on in its normal loop with the turns it has left. Its read
+                # counter was reset by the write; a later denial ends it.
                 continue
             if (
                 write_only_continuation_turn
