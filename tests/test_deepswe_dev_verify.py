@@ -260,6 +260,170 @@ def test_exact_clean_provenance_admits_matching_candidate_signature():
     )
 
 
+_GO_FETCH_FAILURE = (
+    "go: downloading github.com/acme/module v1.0.0; "
+    "Get https://proxy.golang.org/acme: dial tcp: lookup "
+    "proxy.golang.org: no such host"
+)
+
+
+def _go_json(**record) -> str:
+    return json.dumps(record)
+
+
+def _go_test_output_lines(text: str) -> list[str]:
+    return [
+        _go_json(
+            Action="output",
+            Package="example.invalid/project",
+            Test="TestRemoteClient",
+            Output=text + "\n",
+        ),
+        _go_json(
+            Action="fail",
+            Package="example.invalid/project",
+            Test="TestRemoteClient",
+        ),
+    ]
+
+
+def test_go_dependency_phrases_inside_test_output_do_not_count():
+    output = "\n".join((
+        _go_json(Action="run", Package="example.invalid/project", Test="TestRemoteClient"),
+        *_go_test_output_lines(_GO_FETCH_FAILURE),
+        _go_json(Action="output", Package="example.invalid/project", Output="FAIL\n"),
+        _go_json(Action="fail", Package="example.invalid/project"),
+    ))
+
+    values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=output,
+        parser_kind="go-json",
+        clean_probe=True,
+    )
+
+    assert values["dev_verify_dependency_signature"] == 0.0
+    assert values["dev_verify_dependency_unavailable"] == 0.0
+    assert values["dev_verify_infrastructure_unavailable"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "tool_evidence",
+    [
+        pytest.param(
+            [_GO_FETCH_FAILURE],
+            id="tool-line-outside-structured-stream",
+        ),
+        pytest.param(
+            [
+                _go_json(
+                    ImportPath="example.invalid/project [example.invalid/project.test]",
+                    Action="build-output",
+                    Output=_GO_FETCH_FAILURE + "\n",
+                ),
+                _go_json(
+                    ImportPath="example.invalid/project [example.invalid/project.test]",
+                    Action="build-fail",
+                ),
+            ],
+            id="build-output-record",
+        ),
+        pytest.param(
+            [
+                _go_json(
+                    ImportPath="example.invalid/project",
+                    Action="build-fail",
+                    Output=_GO_FETCH_FAILURE + "\n",
+                ),
+            ],
+            id="build-fail-record",
+        ),
+        pytest.param(
+            [
+                _go_json(
+                    Action="output",
+                    Package="example.invalid/other",
+                    Output=_GO_FETCH_FAILURE + "\n",
+                ),
+                _go_json(
+                    Action="output",
+                    Package="example.invalid/other",
+                    Output="FAIL\texample.invalid/other [setup failed]\n",
+                ),
+                _go_json(Action="fail", Package="example.invalid/other"),
+            ],
+            id="package-level-fail-without-test",
+        ),
+        pytest.param(
+            [
+                "example.invalid/project imports",
+                "\tgithub.com/acme/module: " + _GO_FETCH_FAILURE,
+            ],
+            id="failed-build-step",
+        ),
+        pytest.param(
+            [
+                '{"Action": "output", "Package": "example.invalid/project", '
+                '"Test": "TestRemoteClient", "Output": "' + _GO_FETCH_FAILURE,
+            ],
+            id="incomplete-record-is-not-test-output",
+        ),
+    ],
+)
+def test_go_tool_dependency_evidence_still_stops_clean_probe(tool_evidence):
+    output = "\n".join((
+        *_go_test_output_lines("assertion failed"),
+        *tool_evidence,
+    ))
+
+    values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=output,
+        parser_kind="go-json",
+        clean_probe=True,
+    )
+
+    assert values["dev_verify_dependency_signature"] == 1.0
+    assert values["dev_verify_dependency_unavailable"] == 1.0
+    assert values["dev_verify_infrastructure_unavailable"] == 1.0
+
+
+def test_later_gate_honours_proven_clean_dependency_flag():
+    flags = frozenset({"dev_verify_dependency_unavailable"})
+    tool_output = "\n".join((
+        *_go_test_output_lines("assertion failed"),
+        _go_json(
+            ImportPath="example.invalid/project",
+            Action="build-output",
+            Output=_GO_FETCH_FAILURE + "\n",
+        ),
+    ))
+    test_only_output = "\n".join(_go_test_output_lines(_GO_FETCH_FAILURE))
+
+    tool_values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=tool_output,
+        parser_kind="go-json",
+        proven_clean_flags=flags,
+    )
+    test_only_values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=test_only_output,
+        parser_kind="go-json",
+        proven_clean_flags=flags,
+    )
+
+    assert tool_values["dev_verify_dependency_unavailable"] == 1.0
+    assert tool_values["dev_verify_infrastructure_unavailable"] == 1.0
+    assert test_only_values["dev_verify_dependency_signature"] == 0.0
+    assert test_only_values["dev_verify_dependency_unavailable"] == 0.0
+    assert test_only_values["dev_verify_infrastructure_unavailable"] == 0.0
+
+
 def test_candidate_infrastructure_values_leave_model_compile_error_actionable():
     values = dv._candidate_infrastructure_values(
         language="typescript",

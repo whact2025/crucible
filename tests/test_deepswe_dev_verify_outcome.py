@@ -3078,6 +3078,58 @@ def test_clean_probe_infrastructure_cannot_be_forgiven_as_preexisting(
     assert rc == 2
 
 
+def test_clean_probe_judges_go_play_with_phrases_only_in_test_output(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    go_failure = "\n".join((
+        json.dumps({
+            "Action": "output",
+            "Package": "example.invalid/project",
+            "Test": "TestDependency",
+            "Output": (
+                "github.com/acme/module/@v/v1.0.0.mod: "
+                "Get https://proxy.golang.org/acme: dial tcp: lookup "
+                "proxy.golang.org: network is unreachable\n"
+            ),
+        }),
+        json.dumps({
+            "Action": "fail",
+            "Package": "example.invalid/project",
+            "Test": "TestDependency",
+        }),
+        json.dumps({
+            "Action": "fail",
+            "Package": "example.invalid/project",
+        }),
+    ))
+
+    monkeypatch.setattr(
+        runner,
+        "_run_docker_exec",
+        lambda *_args, **_kwargs: (1, go_failure, ""),
+    )
+    monkeypatch.setattr(
+        runner,
+        "_probe_clean_baseline_container",
+        lambda _baseline, **_kwargs: "",
+    )
+    parameters = _baseline_parameters()
+    parameters["deepswe_metadata"]["language"] = "go"
+    parameters["deepswe_metadata"]["dev_verify_clean_probe"] = True
+
+    rc, payload = _run_runner(parameters)
+
+    assert "mode=preexisting_only" in payload["raw_output"]
+    assert payload["values"]["dev_verify_preexisting_failures"] == 1.0
+    assert payload["values"]["dev_verify_dependency_signature"] == 0.0
+    assert payload["values"]["dev_verify_dependency_unavailable"] == 0.0
+    assert payload["values"].get("dev_verify_clean_probe_unavailable", 0.0) == 0.0
+    assert payload["values"]["returncode"] == 0.0
+    assert rc == 0
+
+
 def test_runner_blocks_later_seventeenth_failure_hidden_by_maxfail(
     tmp_path,
     monkeypatch,
