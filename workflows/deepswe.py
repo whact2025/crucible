@@ -2217,7 +2217,52 @@ def _architect_outcome_fields(
     # The adversarial phase's transport re-asks: carried only when a tier's
     # breach rounds record one.
     fields.update(_breach_transport_reask_fields(tier_results))
+    fields.update(_unattacked_tier_fields(architect_summary, tiers))
     return fields
+
+
+def _unattacked_tier_fields(
+    architect_summary: dict[str, Any],
+    tiers: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Name the tiers that completed without an attack phase.
+
+    Written only when the Architect run names any. ``mixed`` coverage needs
+    at least one tier whose attack phase recorded a ruling; otherwise the
+    coverage is ``none``. A malformed record writes only a flag that keeps
+    the row from reading as passed.
+    """
+
+    if (
+        "unattacked_tiers" not in architect_summary
+        and "unattacked_tier_count" not in architect_summary
+    ):
+        return {}
+    names = architect_summary.get("unattacked_tiers")
+    count = architect_summary.get("unattacked_tier_count")
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(name, str) and name for name in names)
+        or len(set(names)) != len(names)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count != len(names)
+    ):
+        return {"unattacked_tiers_malformed": True}
+    ruled = any(
+        tier.get("phase_3_breach_status") in _BREACH_RULING_STATUSES
+        for tier in tiers or ()
+    )
+    return {
+        "unattacked_tiers": list(names),
+        "unattacked_tier_count": count,
+        "attack_phase_coverage": "mixed" if ruled else "none",
+    }
+
+
+# Breach statuses of an attack phase that reached a ruling on its tier.
+_BREACH_RULING_STATUSES = frozenset({"no_attacks", "proceed"})
 
 
 def _breach_transport_reask_fields(tier_results: object) -> dict[str, Any]:
@@ -4370,6 +4415,19 @@ def _run_task_cascade(
             architect_summary = _architect_run_summary(child_run_dir)
             if architect_summary is not None:
                 summary.update(_architect_outcome_fields(architect_summary))
+                # A run with an unattacked tier is never reported passed.
+                if architect_error is None and (
+                    "attack_phase_coverage" in summary
+                    or summary.get("unattacked_tiers_malformed") is True
+                ):
+                    summary["cascade_status"] = (
+                        "failed"
+                        if summary.get("unattacked_tiers_malformed") is True
+                        else "not_attacked"
+                        if summary.get("attack_phase_coverage") == "none"
+                        else "partly_attacked"
+                    )
+                    summary["authoring_status"] = summary["cascade_status"]
                 development_budget = architect_summary.get(
                     "development_budget"
                 )
@@ -5200,6 +5258,31 @@ def _emit_summary(
     if partially_observed:
         payload["tasks_partially_observed"] = len(partially_observed)
         payload["admitted_not_observed_total"] = sum(partially_observed)
+    # Tasks with a tier completed without an attack phase; absent when every
+    # task's tiers were attacked. ``tasks_resolved`` stays the verifier's
+    # count over every graded task.
+    unattacked = [
+        s for s in task_summaries
+        if isinstance(s.get("unattacked_tier_count"), int)
+        and not isinstance(s.get("unattacked_tier_count"), bool)
+        and s["unattacked_tier_count"] > 0
+    ]
+    if unattacked:
+        payload["tasks_not_attacked"] = sum(
+            1 for s in unattacked if s.get("attack_phase_coverage") == "none"
+        )
+        payload["tasks_partly_attacked"] = sum(
+            1 for s in unattacked if s.get("attack_phase_coverage") == "mixed"
+        )
+        payload["tasks_resolved_not_attacked"] = sum(
+            1 for s in unattacked if s.get("status") == "resolved"
+        )
+        payload["tasks_resolved_attacked"] = sum(
+            1 for s in task_summaries
+            if s.get("status") == "resolved"
+            and "unattacked_tiers" not in s
+            and s.get("unattacked_tiers_malformed") is not True
+        )
     server_error_bound = cost_summary.get("server_error_cost_bound")
     if isinstance(server_error_bound, dict):
         # The headline range: observed spend, its upper bound and the count
@@ -6059,7 +6142,49 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
     for field in _TRANSPORT_REASK_LIFECYCLE_KEYS:
         if field in summary:
             record[field] = summary[field]
+    # Tiers completed without an attack phase: copied only when present.
+    for field in _NOT_ATTACKED_LIFECYCLE_KEYS:
+        if field in summary:
+            record[field] = summary[field]
     return record
+
+
+_NOT_ATTACKED_LIFECYCLE_KEYS = (
+    "unattacked_tiers",
+    "unattacked_tier_count",
+    "attack_phase_coverage",
+)
+
+
+def _validate_not_attacked_fields(
+    value: dict[str, Any], *, line_number: int,
+) -> None:
+    """All three keys or none; never with a passed or failed authoring."""
+
+    present = [
+        field for field in _NOT_ATTACKED_LIFECYCLE_KEYS if field in value
+    ]
+    if not present:
+        return
+    names = value.get("unattacked_tiers")
+    count = value.get("unattacked_tier_count")
+    if (
+        len(present) != len(_NOT_ATTACKED_LIFECYCLE_KEYS)
+        or not isinstance(names, list)
+        or not names
+        or not all(isinstance(name, str) and name for name in names)
+        or len(set(names)) != len(names)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count != len(names)
+        or value.get("attack_phase_coverage") not in {"none", "mixed"}
+        or value.get("authoring_status")
+        not in {"not_attacked", "partly_attacked", "error"}
+    ):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has invalid not-attacked "
+            "tier fields"
+        )
 
 
 _ATTACK_DEFERRAL_LIFECYCLE_KEYS = (
@@ -6349,6 +6474,7 @@ def _validate_lifecycle_record(
     _validate_admitted_not_observed_fields(value, line_number=line_number)
     _validate_attack_deferral_fields(value, line_number=line_number)
     _validate_transport_reask_fields(value, line_number=line_number)
+    _validate_not_attacked_fields(value, line_number=line_number)
     secondary_failures = value.get("secondary_failures")
     if (
         not isinstance(secondary_failures, list)

@@ -211,7 +211,9 @@ from ._run import (
 )
 from ._review import (
     AUTONOMOUS_REVIEW_CHUNK_CHARS,
+    OUTPUT_LENGTH_EXHAUSTED_REASON,
     is_output_length_exhausted_verdict,
+    output_length_cut_visible_chars,
     review,
 )
 from ._write_root_guard import (
@@ -1458,6 +1460,9 @@ _BREACH_INCOMPLETE_TERMINAL_CLASSES = frozenset({
 # The attack phase's one re-ask of a mutating role call that ended on a
 # transport failure. See ``_breach_transport_reask_cause`` for the rule.
 _BREACH_TRANSPORT_REASK_SCHEMA = "crucible.breach.transport-reask.v1"
+_BREAKER_CUT_WITHOUT_TEXT_SCHEMA = (
+    "crucible.breach.breaker-cut-without-text.v1"
+)
 _BREACH_TRANSPORT_REASK_EXCLUDED_HTTP_STATUSES = frozenset({401, 403})
 # A 401 or 403 in a status form of the failure text (``unexpected status
 # NNN``, ``http_status=NNN``, ``status NNN``, ``error code: NNN``). Anchored to
@@ -9811,6 +9816,10 @@ class _RoundState:
     # The admitted attacks the round's still-failing recovery turn named;
     # empty, and then not rendered, when that turn did not run.
     defender_still_failing_attack_ids: tuple[str, ...] = ()
+    # Set only when the round-0 Breaker reply and its one re-ask were both
+    # cut at the output limit with zero visible characters and nothing was
+    # owed; None otherwise, and then not rendered.
+    breaker_cut_without_text: dict[str, object] | None = None
 
 
 def _round_state_summary(state: _RoundState) -> dict[str, object]:
@@ -9867,6 +9876,10 @@ def _round_state_summary(state: _RoundState) -> dict[str, object]:
         summary["defender_block_reason"] = dict(state.defender_block_reason)
     if state.round_cause is not None:
         summary["round_cause"] = state.round_cause
+    if state.breaker_cut_without_text is not None:
+        summary["breaker_cut_without_text"] = dict(
+            state.breaker_cut_without_text
+        )
     if state.attack_deferral is not None:
         summary["attack_deferral"] = dict(state.attack_deferral)
     if state.absent_code:
@@ -14573,6 +14586,24 @@ def _main(
                 )
                 if breaker_output_limit:
                     state.round_cause = "output_limit"
+                    if (
+                        r == 0
+                        and not owed_findings
+                        and not transport_reasks
+                        and state.transport_reask is None
+                        and not transport_failed
+                        and output_length_cut_visible_chars(
+                            breaker_verdict, corpus=corpus,
+                        ) == (0, 0)
+                    ):
+                        state.breaker_cut_without_text = {
+                            "schema": _BREAKER_CUT_WITHOUT_TEXT_SCHEMA,
+                            "round": 0,
+                            "role": "impl_breaker",
+                            "calls": 2,
+                            "visible_chars": [0, 0],
+                            "terminal_reason": OUTPUT_LENGTH_EXHAUSTED_REASON,
+                        }
                 rounds.append(state)
                 handle.write_event({
                     "round": r,
@@ -14587,6 +14618,11 @@ def _main(
                             ),
                         }
                         if breaker_output_limit else {}
+                    ),
+                    **(
+                        {"visible_chars": [0, 0]}
+                        if state.breaker_cut_without_text is not None
+                        else {}
                     ),
                 })
                 final_status = (

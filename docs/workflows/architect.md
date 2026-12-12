@@ -142,7 +142,7 @@ files; events, traces, and domain artifacts are conditional. Source:
 | Code | Meaning |
 |---|---|
 | `0` | All tiers completed, or a requested `--stop-after-tier` checkpoint produced explicit `partial_stopped` status. |
-| `1` | A tier failed, the single cumulative budget was exhausted during planning, validation repair, or tier execution, corpus-backed cost accounting became incomplete, or a deferred attack was not observed passing (`pending_attack_unobserved`). |
+| `1` | A tier failed, the single cumulative budget was exhausted during planning, validation repair, or tier execution, corpus-backed cost accounting became incomplete, a deferred attack was not observed passing (`pending_attack_unobserved`), or a tier completed without an attack phase (`tiers_not_attacked`). |
 | `2` | Planning returned a non-budget rejected/inconclusive outcome, or the pre-implementation validation gate failed for a non-budget reason. |
 
 An exit-1 summary may report `retryable_tier_failure` when every failed child
@@ -175,6 +175,19 @@ would otherwise complete ends `pending_attack_unobserved` (exit `1`); a tier
 failure keeps its own status. The summary lists `attack_deferrals` (ids,
 tiers, status, reason kinds and the bound requirements by sha256) only when
 there are any.
+
+A tier whose summary records `attack_phase: not_attacked` (its attack phase
+had no ruling only because the Breaker reply and its re-ask were cut at the
+output limit with no visible text; see [tier.md](tier.md)) gets
+`attack_phase: not_attacked` in its tier result whatever its own outcome. The
+run summary then lists `unattacked_tiers` (tier ids in walk order) and
+`unattacked_tier_count`, the exit code is `1` (also under
+`--stop-after-tier`), and a walk that would otherwise complete ends
+`tiers_not_attacked` (class `permanent_failure`), never `complete`; every
+status listed above keeps precedence. Such a run is never a pass and is its
+own class of result, never pooled with attacked runs. A run without such a
+tier writes none of these keys. A tier skipped as already landed on a resumed
+walk carries no child summary, so its mark is not read.
 
 A call whose only accounting gap is a recovered server error, booked at its
 pre-send upper bound when a development budget ledger replays the call (see

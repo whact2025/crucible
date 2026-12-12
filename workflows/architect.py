@@ -2204,6 +2204,12 @@ def _authoritative_cost_summary(
     return rollup
 
 
+# A walk whose tiers all completed while at least one tier's attack phase had
+# no ruling only because the Breaker reply and its re-ask were cut with no
+# visible text. Never ``complete``; the tiers are named in the summary.
+STATUS_TIERS_NOT_ATTACKED = "tiers_not_attacked"
+
+
 def _terminal_status(
     *,
     failed_tiers: list[dict],
@@ -2212,6 +2218,7 @@ def _terminal_status(
     stopped_early: bool,
     checkpoint_failed: bool = False,
     pending_attacks_unobserved: bool = False,
+    tiers_not_attacked: bool = False,
 ) -> str:
     """Classify the architect walk without conflating stop with completion."""
 
@@ -2249,6 +2256,8 @@ def _terminal_status(
         # A failed attack deferred to a later tier was never observed
         # passing there: the DAG may not complete.
         return "pending_attack_unobserved"
+    if tiers_not_attacked:
+        return STATUS_TIERS_NOT_ATTACKED
     return "complete"
 
 
@@ -5553,6 +5562,22 @@ def run_architect(
                     tier_result["admitted_not_observed_count"] = (
                         unobserved_count
                     )
+                # A tier that completed without an attack phase is named
+                # whatever its own outcome, also when it raised later and its
+                # marked summary was kept as the failure's partial summary.
+                marked_summary = child_run.get("summary") or {}
+                if (
+                    marked_summary.get("attack_phase") == "not_attacked"
+                    or (
+                        isinstance(
+                            marked_summary.get("partial_summary"), dict,
+                        )
+                        and marked_summary["partial_summary"].get(
+                            "attack_phase"
+                        ) == "not_attacked"
+                    )
+                ):
+                    tier_result["attack_phase"] = "not_attacked"
                 # The tier is the writer of pending and observed records.
                 try:
                     deferral_ledger = list(
@@ -6187,6 +6212,11 @@ def run_architect(
                 record["status"] != "observed" for record in deferral_ledger
             )
         )
+        unattacked_tier_ids = [
+            result["tier_id"]
+            for result in tier_results
+            if result.get("attack_phase") == "not_attacked"
+        ]
         status = _terminal_status(
             failed_tiers=failed_tiers,
             accounting_incomplete=accounting_incomplete,
@@ -6194,6 +6224,7 @@ def run_architect(
             stopped_early=stopped_early,
             checkpoint_failed=bool(checkpoints.errors),
             pending_attacks_unobserved=pending_attacks_unobserved,
+            tiers_not_attacked=bool(unattacked_tier_ids),
         )
         # A Tier completion is not the terminal review boundary for a
         # multi-tier DAG: later tiers must retain their mandatory review tail.
@@ -6270,6 +6301,14 @@ def run_architect(
             )
         if deferral_ledger_error is not None:
             summary["attack_deferral_ledger_error"] = deferral_ledger_error
+        if unattacked_tier_ids:
+            summary["unattacked_tiers"] = list(unattacked_tier_ids)
+            summary["unattacked_tier_count"] = len(unattacked_tier_ids)
+            logger.warning(
+                "architect: %d tier(s) completed without an attack phase "
+                "(Breaker cut at the output limit with no visible text): %s",
+                len(unattacked_tier_ids), ", ".join(unattacked_tier_ids),
+            )
         handle.write_summary(summary)
         logger.info(
             "architect: status=%s tiers_executed=%d tiers_failed=%d",
@@ -6294,6 +6333,7 @@ def run_architect(
             or accounting_incomplete
             or checkpoints.errors
             or pending_attacks_unobserved
+            or unattacked_tier_ids
         ) else 0
 
 
