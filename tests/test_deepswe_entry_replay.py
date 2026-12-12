@@ -31,12 +31,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from crucible.common.runners import container_exec
 from crucible.common.runners.capabilities import (
     CLEAN_PROBE_PLAY_V1,
     trusted_runner_has_capability,
 )
+from crucible.products.deepswe import dev_verify_overrides as overrides
 from crucible.products.deepswe.runners import deepswe_dev_verify as dv
 from crucible.workflows import _build_verify
+from crucible.workflows import _mutation_journal as mutation_journal
+from crucible.workflows import breach
 from crucible.workflows import _deepswe_baseline_preflight as baseline_preflight
 from crucible.workflows import deepswe as wf
 from crucible.workflows._build_verify import BuildVerifyOutcome, RunnerResult
@@ -201,8 +205,12 @@ class _EntryCheck:
         extra: dict | None = None,
         on_record: Callable[[Path], None] | None = None,
         spec: object = None,
+        metadata: dict | None = None,
+        listen: bool = False,
     ) -> None:
         self.spec = spec
+        self.metadata = dict(metadata or {})
+        self.listings: list[dict] | None = [] if listen else None
         self.candidate = tmp_path / "candidate"
         self.baseline = tmp_path / "baseline"
         _init_checkout(self.candidate, label="candidate")
@@ -255,11 +263,17 @@ class _EntryCheck:
                     "language": "python",
                     "container_id": "candidate-container",
                     **_IDENTITY,
+                    **self.metadata,
                 },
                 **self.extra,
             },
             restoration_callback=self.receipts.append,
             entry_replay_callback=self._record,
+            **(
+                {"clean_listing_callback": self.listings.append}
+                if self.listings is not None
+                else {}
+            ),
         )
 
     def assert_restored(self) -> None:
@@ -1380,7 +1394,9 @@ def _green_preflight(seen: dict):
     return _preflight
 
 
-def _run_task(tmp_path: Path, monkeypatch, preflight, *, single_call: bool):
+def _run_task(
+    tmp_path: Path, monkeypatch, preflight, *, single_call: bool, seam=None,
+):
     from crucible.common.cost import CostAccumulator
 
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -1411,7 +1427,9 @@ def _run_task(tmp_path: Path, monkeypatch, preflight, *, single_call: bool):
         return None
 
     monkeypatch.setattr(
-        wf, "run_development_verifier_preflight", _seam(preflight(seen)),
+        wf,
+        "run_development_verifier_preflight",
+        (seam or _seam)(preflight(seen)),
     )
     monkeypatch.setattr("crucible.workflows.architect.run_architect", _architect)
     monkeypatch.setattr(wf, "_run_single_call_authoring", _single_call)
@@ -1569,3 +1587,759 @@ def test_no_later_comparison_or_gate_reads_the_recorded_ids():
         "s[\"dev_verify_preflight\"].get(ENTRY_REPLAY_SUMMARY_KEY),",
         "and s[\"dev_verify_preflight\"][ENTRY_REPLAY_SUMMARY_KEY].get(",
     ]
+
+
+# ---------- the clean check's listing of collected test files ----------
+#
+# Once the entry check has finished (after any re-play), a jest task's clean
+# check lists the test files jest collects, once, from the host and outside
+# every play.  These tests pin when that happens, what it records, that no
+# play and no input of the rule contains it, and which outcomes stop.
+
+_LISTED_STDOUT = (
+    "/app/__tests__/b.test.ts\n"
+    "/app/__tests__/a.test.ts\n"
+    "a warning line\n"
+    "/opt/elsewhere/c.test.ts\n"
+    "\x1b[2m/app/src/c.test.ts\x1b[22m\n"
+)
+_LISTED_PATHS = ["__tests__/a.test.ts", "__tests__/b.test.ts", "src/c.test.ts"]
+_JEST_METADATA = {"language": "typescript"}
+
+
+def _jside(failing=(), **kwargs) -> dict:
+    return _side(failing, parser="jest", **kwargs)
+
+
+def _jest_green() -> BuildVerifyOutcome:
+    return _play(_jside(), _jside(), mode="baseline_match")
+
+
+def _jest_red_entry(ids) -> BuildVerifyOutcome:
+    return _play(_jside(ids), _jside(), mode="regressed")
+
+
+def _jest_replay(failing=()) -> BuildVerifyOutcome:
+    return _play(_jside(failing))
+
+
+class _Lister:
+    """The listing exec, scripted; each call is recorded with the number of
+    gate calls made before it."""
+
+    def __init__(
+        self,
+        monkeypatch,
+        check: _EntryCheck,
+        answer: object = (0, _LISTED_STDOUT, ""),
+        effect: Callable[[Path], None] | None = None,
+    ) -> None:
+        self.check = check
+        self.answer = answer
+        self.effect = effect
+        self.execs: list[dict] = []
+        monkeypatch.setattr(baseline_preflight, "_run_listing_exec", self._exec)
+
+    def _exec(self, container_id: str, command: str):
+        self.execs.append({
+            "after_gate_calls": len(self.check.calls),
+            "container_id": container_id,
+            "command": command,
+        })
+        if self.effect is not None:
+            self.effect(self.check.candidate)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+def _listing_check(
+    tmp_path, monkeypatch, plays, *, metadata=None, listen=True, **kwargs,
+) -> _EntryCheck:
+    return _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        plays,
+        metadata={**_JEST_METADATA, **(metadata or {})},
+        listen=listen,
+        **kwargs,
+    )
+
+
+def _one_listing(check: _EntryCheck) -> dict:
+    assert check.listings is not None and len(check.listings) == 1
+    return check.listings[0]
+
+
+def _projection(record: dict) -> dict:
+    return {
+        field: record[field]
+        for field in baseline_preflight.CLEAN_LISTING_PLACEMENT_FIELDS
+    }
+
+
+def _placement_reads(record: dict) -> tuple:
+    return breach.clean_listed_test_paths(
+        {_build_verify.CLEAN_LISTED_TEST_FILES_KEY: _projection(record)}
+    )
+
+
+def test_a_green_jest_entry_check_takes_one_listing_after_its_play(
+    tmp_path, monkeypatch,
+):
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+    lister = _Lister(monkeypatch, check)
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert len(check.calls) == 1
+    assert [item["after_gate_calls"] for item in lister.execs] == [1]
+    assert lister.execs[0]["container_id"] == "candidate-container"
+    command = lister.execs[0]["command"]
+    for part in (
+        "cd /app ", "npx --no-install jest", "--listTests", "--no-watchman",
+        "--cacheDirectory", "mktemp -d /tmp/",
+    ):
+        assert part in command
+    record = _one_listing(check)
+    assert record == {
+        "schema_version": baseline_preflight.CLEAN_LISTING_SCHEMA,
+        "source": "list_tests",
+        "state": "listed",
+        "absent_reason": None,
+        "returncode": 0,
+        "workdir": "",
+        "probe_profile": False,
+        "paths": _LISTED_PATHS,
+        "path_count": 3,
+        "paths_truncated": False,
+        "listing_seconds": record["listing_seconds"],
+        "container_id": "candidate-container",
+    }
+    assert isinstance(record["listing_seconds"], float)
+    paths, state, *_rest = _placement_reads(record)
+    assert (paths, state) == (tuple(_LISTED_PATHS), "recorded")
+    # The gate call carries nothing of the listing.
+    metadata = check.calls[0]["extra_parameters"]["deepswe_metadata"]
+    assert _build_verify.CLEAN_LISTED_TEST_FILES_KEY not in metadata
+    check.assert_restored()
+
+
+def _tolerated_plays() -> list[BuildVerifyOutcome]:
+    return [_jest_red_entry([_A]), _jest_replay([_A]), _jest_replay()]
+
+
+def _without_seconds(record: dict) -> dict:
+    return {
+        **record,
+        "first_play": {**record["first_play"], "seconds": None},
+        "replays": [{**play, "seconds": None} for play in record["replays"]],
+    }
+
+
+def test_a_replay_never_takes_a_listing(tmp_path, monkeypatch):
+    # The listing follows the LAST play, once; no play carries it, and the
+    # rule's record, classification and values equal the run without it.
+    plain = _listing_check(
+        tmp_path / "plain", monkeypatch, _tolerated_plays(), listen=False,
+    )
+    plain_outcome = plain.run()
+    check = _listing_check(tmp_path / "listed", monkeypatch, _tolerated_plays())
+    lister = _Lister(monkeypatch, check)
+
+    outcome = check.run()
+
+    assert outcome.classification == plain_outcome.classification == "success"
+    assert outcome.dev_verify.values == plain_outcome.dev_verify.values
+    assert len(check.calls) == 3
+    assert [item["after_gate_calls"] for item in lister.execs] == [3]
+    assert _one_listing(check)["state"] == "listed"
+    for call in check.calls:
+        metadata = call["extra_parameters"]["deepswe_metadata"]
+        assert _build_verify.CLEAN_LISTED_TEST_FILES_KEY not in metadata
+        assert "listTests" not in json.dumps(call, default=str)
+    assert _without_seconds(check.record) == _without_seconds(plain.record)
+    check.assert_restored()
+
+
+def test_through_the_runner_no_play_runs_a_listing(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path / "c"))
+    containers = _Containers(
+        monkeypatch,
+        [_pytest_red(_A), _pytest_red(_A), _PYTEST_GREEN],
+        _PYTEST_GREEN,
+    )
+    commands: list[str] = []
+    containers_exec = containers._exec
+
+    def _recording(container_id, command, **kwargs):
+        commands.append(command)
+        return containers_exec(container_id, command, **kwargs)
+
+    monkeypatch.setattr(dv, "_run_docker_exec", _recording)
+    check = _EntryCheck(tmp_path / "entry", monkeypatch, [], listen=True)
+    lister = _Lister(monkeypatch, check)
+    monkeypatch.setattr(
+        _build_verify, "build_and_verify", _through_the_runner(containers),
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["status"] == "tolerated"
+    assert commands and not any("listTests" in command for command in commands)
+    # A pytest play is not listed at all.
+    assert lister.execs == [] and check.listings == []
+
+
+def _clock(monkeypatch, step: float) -> list[float]:
+    now = [0.0]
+
+    def monotonic() -> float:
+        now[0] += step
+        return now[0]
+
+    monkeypatch.setattr(
+        baseline_preflight, "time", SimpleNamespace(monotonic=monotonic),
+    )
+    return now
+
+
+@pytest.mark.parametrize(
+    ("step", "status"),
+    [(1.0, "tolerated"), (_build_verify.DEFAULT_VERIFY_TIMEOUT_S / 4, "refused")],
+)
+def test_the_listing_time_is_in_no_input_of_the_rule(
+    tmp_path, monkeypatch, step, status,
+):
+    _clock(monkeypatch, step)
+    plain = _listing_check(
+        tmp_path / "plain", monkeypatch, _tolerated_plays(), listen=False,
+    )
+    plain.run()
+    now = _clock(monkeypatch, step)
+    check = _listing_check(tmp_path / "listed", monkeypatch, _tolerated_plays())
+
+    def _slow(_candidate: Path) -> None:
+        now[0] += 3000.0
+
+    lister = _Lister(monkeypatch, check, effect=_slow)
+
+    outcome = check.run()
+
+    assert check.record == plain.record
+    assert check.record["status"] == status
+    if status == "tolerated":
+        assert outcome.classification == "success"
+        assert len(lister.execs) == 1
+        assert _one_listing(check)["listing_seconds"] >= 3000.0
+    else:
+        assert outcome.classification == "dev_verify_failed"
+        assert lister.execs == [] and check.listings == []
+
+
+def test_a_listing_that_leaves_the_container_unusable_is_recorded(
+    tmp_path, monkeypatch,
+):
+    plain = _listing_check(
+        tmp_path / "plain", monkeypatch, _tolerated_plays(), listen=False,
+    )
+    plain.run()
+    check = _listing_check(tmp_path / "listed", monkeypatch, _tolerated_plays())
+    _Lister(
+        monkeypatch, check,
+        answer=(container_exec.CONTAINMENT_UNUSABLE_RC, "", "quarantined"),
+    )
+
+    outcome = check.run()
+
+    record = _one_listing(check)
+    assert (record["state"], record["absent_reason"], record["returncode"]) == (
+        "absent", "container_unusable", container_exec.CONTAINMENT_UNUSABLE_RC,
+    )
+    assert record["absent_reason"] in baseline_preflight.CLEAN_LISTING_STOP_REASONS
+    assert outcome.classification == "success"
+    assert _without_seconds(check.record) == _without_seconds(plain.record)
+    check.assert_restored()
+
+
+@pytest.mark.parametrize(
+    "plays",
+    [
+        pytest.param(
+            [_jest_red_entry([_A]), *[_jest_replay([_A]) for _ in range(_N)]],
+            id="never_passes",
+        ),
+        pytest.param([_jest_red_entry([_A, _B, _C, _D])], id="too_many_ids"),
+        pytest.param(
+            [_jest_red_entry([_A]), _play(_jside(), _jside())],
+            id="invalid_replay",
+        ),
+    ],
+)
+def test_a_refused_entry_check_takes_no_listing(tmp_path, monkeypatch, plays):
+    check = _listing_check(tmp_path, monkeypatch, plays)
+    lister = _Lister(monkeypatch, check)
+
+    outcome = check.run()
+
+    assert outcome.classification == "dev_verify_failed"
+    assert check.record["status"] == "refused"
+    assert lister.execs == [] and check.listings == []
+    check.assert_restored()
+
+
+@pytest.mark.parametrize(
+    ("first", "metadata"),
+    [
+        pytest.param(
+            _play(_side(), _side(), mode="baseline_match"), {}, id="pytest",
+        ),
+        pytest.param(
+            _play(
+                _side(parser="vitest"), _side(parser="vitest"),
+                mode="baseline_match",
+            ),
+            {},
+            id="vitest",
+        ),
+        pytest.param(
+            _play(
+                _side(parser="mocha"), _side(parser="mocha"),
+                mode="baseline_match",
+            ),
+            {},
+            id="mocha",
+        ),
+        pytest.param(
+            _play(_jside(complete=False), _jside(), mode="baseline_match"),
+            {},
+            id="unreadable_play",
+        ),
+        pytest.param(
+            _play(
+                _jside(), _jside(), mode="baseline_match", runner="other.runner",
+            ),
+            {},
+            id="untrusted_runner",
+        ),
+        pytest.param(_jest_green(), {"container_id": ""}, id="no_container"),
+        pytest.param(_jest_green(), {"container_id": None}, id="null_container"),
+    ],
+)
+def test_no_listing_outside_a_readable_jest_play_with_a_container(
+    tmp_path, monkeypatch, first, metadata,
+):
+    check = _listing_check(tmp_path, monkeypatch, [first], metadata=metadata)
+    lister = _Lister(monkeypatch, check)
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert lister.execs == [] and check.listings == []
+    check.assert_restored()
+
+
+def test_without_the_callback_no_listing_is_taken(tmp_path, monkeypatch):
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first], listen=False)
+    lister = _Lister(monkeypatch, check)
+
+    assert check.run() is first
+    assert lister.execs == []
+    assert baseline_preflight.CLEAN_LISTING_SCHEMA == (
+        breach._CLEAN_LISTED_TEST_FILES_SCHEMA
+    )
+    assert set(baseline_preflight.CLEAN_LISTING_PLACEMENT_FIELDS) == (
+        breach._CLEAN_LISTED_TEST_FILES_FIELDS
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason", "returncode"),
+    [
+        # The listing command's own status: no listing, the task goes on.
+        ((1, "", "config error"), "returncode", 1),
+        ((119, "", ""), "returncode", 119),
+        ((123, "", ""), "returncode", 123),
+        ((0, "", ""), "no_paths", 0),
+        ((0, "a.test.ts\nrelative/b.test.ts\n", ""), "no_paths", 0),
+        ((0, "/opt/elsewhere/a.test.ts\n", ""), "no_paths", 0),
+        # Every verdict of the exec supervisor: the task stops.
+        ((120, "", ""), "signal", 120),
+        ((122, "", ""), "not_started", 122),
+        ((124, "", ""), "timeout", 124),
+        ((125, "", ""), "descendants", 125),
+        ((126, "", ""), "container_unusable", 126),
+        ((127, "", ""), "no_docker", 127),
+        ((121, "", ""), "supervisor_verdict", 121),
+        ((-9, "", ""), "supervisor_verdict", -9),
+        # A host error from the exec call on: the task stops.
+        (OSError("no docker client"), "host_error", None),
+        (RuntimeError("attestation"), "host_error", None),
+        ((0, None, ""), "host_error", 0),
+    ],
+)
+def test_every_listing_failure_is_typed_and_leaves_the_outcome(
+    tmp_path, monkeypatch, answer, reason, returncode,
+):
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+    _Lister(monkeypatch, check, answer=answer)
+
+    outcome = check.run()
+
+    assert outcome is first
+    record = _one_listing(check)
+    assert (record["state"], record["absent_reason"], record["returncode"]) == (
+        "absent", reason, returncode,
+    )
+    assert (record["paths"], record["path_count"]) == ([], 0)
+    stops = reason in baseline_preflight.CLEAN_LISTING_STOP_REASONS
+    assert stops == (reason not in {"returncode", "no_paths"})
+    check.assert_restored()
+
+
+def test_the_listing_command_codes_and_the_supervisor_verdicts_are_disjoint():
+    reason = baseline_preflight._clean_listing_absent_reason
+    stops = baseline_preflight.CLEAN_LISTING_STOP_REASONS
+    assert reason(0) is None
+    assert all(reason(rc) == "returncode" for rc in (*range(1, 120), 123))
+    assert all(
+        reason(rc) in stops
+        for rc in (120, 121, 122, 124, 125, 126, 127, 128, 255, -1)
+    )
+
+
+@pytest.mark.parametrize("raising", ["residue", "rewrites"])
+def test_a_raising_read_after_the_listing_exec_is_a_host_error(
+    tmp_path, monkeypatch, raising,
+):
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+    executed: list[bool] = []
+    _Lister(monkeypatch, check, effect=lambda _candidate: executed.append(True))
+    raised: list[bool] = []
+    if raising == "residue":
+        real = baseline_preflight._preflight_gate_residue
+
+        def _residue(worktree):
+            if executed and not raised:
+                raised.append(True)
+                raise OSError("listing failed")
+            return real(worktree)
+
+        monkeypatch.setattr(
+            baseline_preflight, "_preflight_gate_residue", _residue,
+        )
+    else:
+        journal_class = mutation_journal.WorkspaceMutationJournal
+        real_rewrites = journal_class.same_content_tracked_rewrites
+
+        def _rewrites(self):
+            if executed and not raised:
+                raised.append(True)
+                raise ValueError("unreadable")
+            return real_rewrites(self)
+
+        monkeypatch.setattr(
+            journal_class, "same_content_tracked_rewrites", _rewrites,
+        )
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert raised == [True]
+    record = _one_listing(check)
+    assert (record["absent_reason"], record["returncode"]) == ("host_error", 0)
+
+
+def test_an_error_before_the_exec_continues_without_a_listing(
+    tmp_path, monkeypatch,
+):
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+    lister = _Lister(monkeypatch, check)
+
+    def _broken(**_kwargs):
+        raise RuntimeError("profile table unreadable")
+
+    monkeypatch.setattr(overrides, "resolve_javascript_probe_profile", _broken)
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert lister.execs == []
+    record = _one_listing(check)
+    assert (record["absent_reason"], record["returncode"]) == (
+        "internal_error", None,
+    )
+    assert "internal_error" not in baseline_preflight.CLEAN_LISTING_STOP_REASONS
+
+
+def test_a_raising_eligibility_read_takes_no_listing(tmp_path, monkeypatch):
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+    lister = _Lister(monkeypatch, check)
+
+    def _raises(_result):
+        raise RecursionError("unreadable record")
+
+    monkeypatch.setattr(baseline_preflight, "_entry_play", _raises)
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert lister.execs == [] and check.listings == []
+    check.assert_restored()
+
+
+_PROFILE = overrides.JavaScriptProbeProfile(
+    parser_kind="jest",
+    workdir="/app/packages/widget",
+    executable=("env", "NODE_ENV=test", "pnpm", "exec", "jest"),
+)
+
+
+@pytest.mark.parametrize(
+    ("profile", "command", "reason", "expected"),
+    [
+        pytest.param(
+            _PROFILE, "", None, "cd /app/packages/widget && ",
+            id="sealed_profile",
+        ),
+        pytest.param(
+            overrides.JavaScriptProbeProfile(
+                parser_kind="jest", workdir="/app", executable=("jest",),
+                setup_command="pnpm exec build",
+            ),
+            "", "profile_setup", None,
+            id="profile_setup",
+        ),
+        pytest.param(
+            overrides.JavaScriptProbeProfile(
+                parser_kind="vitest", workdir="/app",
+                executable=("pnpm", "exec", "vitest"),
+            ),
+            "", "profile_parser", None,
+            id="profile_parser",
+        ),
+        pytest.param(
+            overrides.JavaScriptProbeProfile(
+                parser_kind="jest", workdir="/srv/elsewhere",
+                executable=("jest",),
+            ),
+            "", "internal_error", None,
+            id="profile_outside_the_checkout",
+        ),
+        pytest.param(None, "bun test", "unsupported_launcher", None, id="bun"),
+        pytest.param(
+            None, "pnpm test", None, "pnpm exec jest --listTests", id="pnpm",
+        ),
+        pytest.param(
+            None, "yarn test", None, "yarn exec jest --listTests", id="yarn",
+        ),
+    ],
+)
+def test_the_probe_profile_and_launcher_choose_the_listing(
+    tmp_path, monkeypatch, profile, command, reason, expected,
+):
+    monkeypatch.setattr(
+        overrides,
+        "resolve_javascript_probe_profile",
+        lambda *, task_id: profile if task_id == "made-up-task" else None,
+    )
+    stdout = (
+        "/app/packages/widget/__tests__/w.test.ts\n"
+        "/app/packages/other/__tests__/o.test.ts\n"
+        "/app/__tests__/root.test.ts\n"
+    )
+    first = _jest_green()
+    check = _listing_check(
+        tmp_path,
+        monkeypatch,
+        [first],
+        metadata={"task_id": "made-up-task", "dev_verify_command": command},
+    )
+    lister = _Lister(monkeypatch, check, answer=(0, stdout, ""))
+
+    assert check.run() is first
+
+    record = _one_listing(check)
+    assert record["probe_profile"] is (profile is not None)
+    if reason is not None:
+        assert lister.execs == []
+        assert (record["state"], record["absent_reason"]) == ("absent", reason)
+        return
+    assert expected in lister.execs[0]["command"]
+    assert record["state"] == "listed"
+    if profile is not None:
+        assert "env NODE_ENV=test pnpm exec jest --listTests" in (
+            lister.execs[0]["command"]
+        )
+        assert record["workdir"] == "packages/widget"
+        assert record["paths"] == ["packages/widget/__tests__/w.test.ts"]
+    else:
+        assert record["workdir"] == ""
+        assert record["paths"] == [
+            "__tests__/root.test.ts",
+            "packages/other/__tests__/o.test.ts",
+            "packages/widget/__tests__/w.test.ts",
+        ]
+    assert _placement_reads(record)[1] == "recorded"
+
+
+def _listed(tmp_path, monkeypatch, stdout: str) -> dict:
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+    _Lister(monkeypatch, check, answer=(0, stdout, ""))
+    assert check.run() is first
+    record = _one_listing(check)
+    if record["state"] == "listed":
+        assert _placement_reads(record)[1] == "recorded"
+    return record
+
+
+def test_the_listing_is_capped_shallowest_first(tmp_path, monkeypatch):
+    names = [f"/app/deep/er/t{index:03d}.test.ts" for index in range(290)] + [
+        f"/app/top/t{index:02d}.test.ts" for index in range(10)
+    ]
+    record = _listed(tmp_path, monkeypatch, "\n".join(reversed(names)) + "\n")
+
+    assert record["path_count"] == 300
+    assert len(record["paths"]) == 256
+    assert record["paths_truncated"] is True
+    assert record["paths"][:10] == [
+        f"top/t{index:02d}.test.ts" for index in range(10)
+    ]
+    assert record["paths"][10] == "deep/er/t000.test.ts"
+
+
+def test_the_listing_is_capped_by_its_bytes(tmp_path, monkeypatch):
+    names = [f"/app/{'d' * 280}/t{index:03d}.test.ts" for index in range(240)]
+    record = _listed(tmp_path, monkeypatch, "\n".join(names) + "\n")
+
+    kept_bytes = sum(len(path.encode("utf-8")) for path in record["paths"])
+    assert kept_bytes <= 65_536
+    assert kept_bytes + len(names[0]) - len("/app/") > 65_536
+    assert record["path_count"] == 240
+    assert record["paths_truncated"] is True
+    assert record["paths"] == sorted(record["paths"])
+
+
+def test_dash_led_and_repeated_listing_paths_are_dropped_or_kept_once(
+    tmp_path, monkeypatch,
+):
+    record = _listed(
+        tmp_path,
+        monkeypatch,
+        "/app/-x/a.test.ts\n/app/src/--b.test.ts\n/app/src/a.test.ts\n"
+        "/app/src/a.test.ts\n/app/src/../up.test.ts\n",
+    )
+
+    assert record["paths"] == ["src/a.test.ts"]
+    assert record["path_count"] == 1
+
+
+def test_a_listing_that_creates_a_file_in_the_checkout_stops(
+    tmp_path, monkeypatch,
+):
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+
+    def _stray(candidate: Path) -> None:
+        (candidate / "stray.txt").write_text("left by a listing\n")
+
+    _Lister(monkeypatch, check, effect=_stray)
+
+    assert check.run() is first
+
+    record = _one_listing(check)
+    assert (record["absent_reason"], record["returncode"]) == (
+        "checkout_changed", 0,
+    )
+    assert record["absent_reason"] in baseline_preflight.CLEAN_LISTING_STOP_REASONS
+    # The stated exception: a stopped run's restoration names the file.
+    assert "stray.txt" in check.receipts[0].workspaces[0].gate_created_paths
+    check.assert_restored()
+
+
+def test_a_same_bytes_rewrite_by_the_listing_stops(tmp_path, monkeypatch):
+    from tests.test_mutation_journal_recorded_rewrites import _rewrite
+
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first])
+    _Lister(
+        monkeypatch,
+        check,
+        effect=lambda candidate: _rewrite(candidate / "tracked.txt", "recreate"),
+    )
+
+    assert check.run() is first
+
+    record = _one_listing(check)
+    assert (record["absent_reason"], record["returncode"]) == (
+        "checkout_changed", 0,
+    )
+    check.assert_restored()
+
+
+def test_a_file_the_last_play_created_is_not_in_the_listing(tmp_path, monkeypatch):
+    def _creates(_call: int, candidate: Path) -> None:
+        (candidate / "gen" / "__tests__").mkdir(parents=True)
+        (candidate / "gen" / "__tests__" / "x.test.ts").write_text("// gen\n")
+
+    first = _jest_green()
+    check = _listing_check(tmp_path, monkeypatch, [first], effect=_creates)
+    _Lister(
+        monkeypatch,
+        check,
+        answer=(
+            0, "/app/gen/__tests__/x.test.ts\n/app/__tests__/a.test.ts\n", "",
+        ),
+    )
+
+    assert check.run() is first
+
+    record = _one_listing(check)
+    assert record["paths"] == ["__tests__/a.test.ts"]
+    assert check.receipts[0].workspaces[0].gate_created_paths == ("gen",)
+    check.assert_restored()
+
+
+def _capturing_seam(seen_kwargs: list):
+    def _make(preflight):
+        def _call(*, spec, extra_parameters, entry_replay_callback, **kwargs):
+            seen_kwargs.append(kwargs)
+            return preflight(
+                spec=spec,
+                extra_parameters=extra_parameters,
+                entry_replay_callback=entry_replay_callback,
+            )
+
+        return _call
+
+    return _make
+
+
+@pytest.mark.parametrize("single_call", [False, True])
+def test_only_the_cascade_asks_for_a_listing(
+    tmp_path, monkeypatch, single_call,
+):
+    seen_kwargs: list[dict] = []
+    summary, _seen = _run_task(
+        tmp_path / "task",
+        monkeypatch,
+        _green_preflight,
+        single_call=single_call,
+        seam=_capturing_seam(seen_kwargs),
+    )
+
+    assert len(seen_kwargs) == 1
+    callback = seen_kwargs[0]["clean_listing_callback"]
+    assert (callback is None) is single_call
+    assert baseline_preflight.CLEAN_LISTING_SUMMARY_KEY not in (
+        summary["dev_verify_preflight"]
+    )

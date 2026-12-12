@@ -766,6 +766,7 @@ def _seeds(tmp_path, **overrides):
         "breach_metadata": {"container_id": "c"},
         "own_executed": (),
         "accepted_predecessor_reference": _reference({_RAN: 3}),
+        "in_container": True,
     }
     arguments.update(overrides)
     return tier_mod._attack_placement_seeds(**arguments)
@@ -831,6 +832,21 @@ def test_no_seed_and_no_record_where_today_placement_holds(tmp_path):
         tmp_path,
         tier=_seed_tier(files=("src/widget.ts", "__tests__/widget.test.ts")),
     )[0] == (_RAN,)
+
+
+def test_a_host_tier_takes_no_seed_from_any_source(tmp_path):
+    _tree(tmp_path)
+    metadata = {
+        "container_id": "c",
+        _LISTED_KEY: _listing(["__tests__/y.test.ts"]),
+    }
+
+    assert _seeds(tmp_path, breach_metadata=metadata)[0] == (
+        _RAN, "__tests__/y.test.ts",
+    )
+    assert _seeds(
+        tmp_path, breach_metadata=metadata, in_container=False,
+    ) == ((), None)
 
 
 def test_a_listed_file_under_a_nested_package_is_dropped_without_a_profile(
