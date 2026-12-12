@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import dataclasses
 import inspect
 import io
 import json
@@ -979,7 +980,8 @@ def test_the_guard_reads_the_attribute_the_gate_reads():
 
 # The other way round alone (base red, candidate green) passes as today:
 # test_base_red_candidate_green_passes_as_today_without_replay.  A clean base
-# that is red itself is never re-played, whatever the candidate fails.
+# red on failures of its own is re-played too: the differing ids are the
+# candidate's failures the clean base did not fail.
 
 
 @pytest.mark.parametrize(
@@ -989,7 +991,7 @@ def test_the_guard_reads_the_attribute_the_gate_reads():
         pytest.param([_A, _C], [_C], id="base_red_kept_and_one_more"),
     ],
 )
-def test_a_red_clean_base_is_refused_as_today_without_replay(
+def test_a_red_clean_base_is_replayed_on_the_ids_it_did_not_fail(
     tmp_path, monkeypatch, candidate_ids, base_ids,
 ):
     first = _red_entry(candidate_ids, base_ids)
@@ -997,8 +999,15 @@ def test_a_red_clean_base_is_refused_as_today_without_replay(
 
     outcome = check.run()
 
-    assert outcome is first
-    _assert_refused(check, outcome, calls=1, reason=None)
+    assert outcome.classification == "success"
+    assert len(check.calls) == 2
+    record = check.record
+    assert (record["status"], record["reason"]) == ("tolerated", "seen_passing")
+    assert record["ids"] == [_A]
+    assert (record["units"], record["max_raw_ids"]) == (1, 10)
+    assert record["leftover_plays"] == 0
+    assert record["green_replays"] == 1
+    _assert_added_values(first, outcome)
     check.assert_restored()
 
 
@@ -1558,6 +1567,9 @@ def test_no_later_comparison_or_gate_reads_the_recorded_ids():
         "dev_verify_entry_replay_tolerated",
         "green_replays",
         "no_green_replay",
+        "too_many_units",
+        "ENTRY_REPLAY_MAX_RAW_IDS",
+        '"leftover_plays"',
     )
     readers: dict[str, list[str]] = {}
     for path in sorted(root.rglob("*.py")):
@@ -2343,3 +2355,866 @@ def test_only_the_cascade_asks_for_a_listing(
     assert baseline_preflight.CLEAN_LISTING_SUMMARY_KEY not in (
         summary["dev_verify_preflight"]
     )
+
+
+# ---------- a clean base red on failures of its own ----------
+#
+# The entry check's two plays run the same commit, so a clean base red on
+# failures of its own is re-played too.  The differing ids are the
+# candidate's failures the clean base did not fail, a re-play matches when it
+# fails nothing but clean-base failures, and the bound counts units: a go-json
+# top-level test and its failing sub-tests, as the runner records them, are
+# one unit; any other id is one.  Made-up Go packages under paths holding "/".
+
+_GO = "example.test/kit"
+
+
+def _gid(package: str, test: str) -> str:
+    return f"{_GO}/{package}::{test}"
+
+
+_G_BASE = (
+    _gid("alpha", "TestOne"),
+    _gid("beta", "TestTwo"),
+    _gid("gamma", "TestThree"),
+)
+_G_SUITE = _gid("delta", "TestSuite")
+_G_STEPS = tuple(
+    f"{_G_SUITE}/{step}"
+    for step in ("Step_0_Open", "Step_1_Write", "Step_2_Read", "Step_3_List")
+)
+_G_SHAPE = (_G_SUITE, *_G_STEPS)
+_G_OTHER = _gid("epsilon", "TestOther")
+_LEFTOVER_RC = 125
+
+
+def test_named_raw_cap():
+    assert baseline_preflight.ENTRY_REPLAY_MAX_RAW_IDS == 10
+    assert dv._SUPERVISOR_LEFTOVER_RC == _LEFTOVER_RC
+
+
+def _go_parent(failing_id: str) -> str | None:
+    package, _separator, test = failing_id.partition("::")
+    top, slash, _rest = test.partition("/")
+    return f"{package}::{top}" if slash else None
+
+
+def _go_side(
+    failing=(),
+    *,
+    parents: list | None = None,
+    tests_run: int = 40,
+    skipped: int = 4,
+) -> dict:
+    """A go-json side; ``failing_parents`` as the runner writes it."""
+
+    side = _side(failing, tests_run=tests_run, parser="go-json", skipped=skipped)
+    derived = (
+        [_go_parent(failing_id) for failing_id in side["failing_ids"]]
+        if parents is None
+        else parents
+    )
+    if parents is not None or any(parent is not None for parent in derived):
+        side["failing_parents"] = derived
+    return side
+
+
+def _go_entry(candidate_ids, base_ids=_G_BASE, **kwargs) -> BuildVerifyOutcome:
+    candidate_kwargs = {
+        key: kwargs.pop(key) for key in ("tests_run",) if key in kwargs
+    }
+    return _play(
+        _go_side(candidate_ids, **candidate_kwargs),
+        _go_side(base_ids),
+        mode="regressed",
+        **kwargs,
+    )
+
+
+def _go_replay(failing=()) -> BuildVerifyOutcome:
+    return _play(_go_side(failing))
+
+
+def _with_process(
+    outcome: BuildVerifyOutcome,
+    process: int,
+    *,
+    returncode: int | None = None,
+) -> BuildVerifyOutcome:
+    """The same play with another process status (and gate status)."""
+
+    runner = outcome.dev_verify
+    payload = json.loads(runner.raw_output.decode("utf-8"))
+    payload[dv.CLEAN_PROBE_PLAY_KEY]["process_returncode"] = process
+    values = {
+        **runner.values,
+        "dev_verify_candidate_process_returncode": float(process),
+    }
+    payload["values"] = values
+    return dataclasses.replace(
+        outcome,
+        dev_verify=dataclasses.replace(
+            runner,
+            returncode=runner.returncode if returncode is None else returncode,
+            values=values,
+            raw_output=json.dumps(payload).encode("utf-8"),
+        ),
+    )
+
+
+_RED_BASE_RECORD_KEYS = {
+    "schema", "status", "reason", "max_ids", "max_replays", "max_raw_ids",
+    "units", "leftover_plays", "ids", "seen_passing", "green_replays",
+    "first_play", "replays",
+}
+_GREEN_BASE_RECORD_KEYS = {
+    "schema", "status", "reason", "max_ids", "max_replays", "ids",
+    "seen_passing", "green_replays", "first_play", "replays",
+}
+
+
+def test_a_parent_and_its_sub_tests_are_one_unit_on_a_red_clean_base(
+    tmp_path, monkeypatch,
+):
+    # Three clean-base failures, and on the candidate side one more parent
+    # with its four sub-tests: five differing ids, one unit.
+    first = _go_entry([*_G_BASE, *_G_SHAPE])
+    check = _EntryCheck(tmp_path, monkeypatch, [first, _go_replay(_G_BASE)])
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert len(check.calls) == 2
+    _assert_added_values(first, outcome)
+    record = check.record
+    assert set(record) == _RED_BASE_RECORD_KEYS
+    assert (record["status"], record["reason"]) == ("tolerated", "seen_passing")
+    assert record["ids"] == sorted(_G_SHAPE)
+    assert record["seen_passing"] == sorted(_G_SHAPE)
+    assert (record["units"], record["max_raw_ids"]) == (1, 10)
+    assert record["leftover_plays"] == 0
+    # The matching re-play fails the clean base's own failures: it is red,
+    # and counted as the matching re-play.
+    assert record["green_replays"] == 1
+    assert [
+        (play["result"], play["failing_ids"]) for play in record["replays"]
+    ] == [("red", sorted(_G_BASE))]
+    assert record["first_play"]["baseline"]["failing_ids"] == sorted(_G_BASE)
+    check.assert_restored()
+
+
+def test_a_sub_test_still_red_in_a_replay_must_pass_in_a_later_one(
+    tmp_path, monkeypatch,
+):
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _go_entry([*_G_BASE, *_G_SHAPE]),
+            _go_replay([*_G_BASE, _G_STEPS[2]]),
+            _go_replay(_G_BASE),
+        ],
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert len(check.calls) == 3
+    assert check.record["units"] == 1
+    assert check.record["green_replays"] == 1
+    assert [play["result"] for play in check.record["replays"]] == ["red", "red"]
+
+
+def test_an_unrelated_test_is_a_second_unit_and_passes(tmp_path, monkeypatch):
+    # b1: the extra top-level test passes in the re-play.
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [_go_entry([*_G_BASE, *_G_SHAPE, _G_OTHER]), _go_replay(_G_BASE)],
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["status"] == "tolerated"
+    assert check.record["units"] == 2
+    assert len(check.record["ids"]) == 6
+
+
+def test_an_unrelated_test_that_never_passes_refuses(tmp_path, monkeypatch):
+    # b2: the extra top-level test is not absorbed into the parent's unit
+    # and never passes.
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _go_entry([*_G_BASE, *_G_SHAPE, _G_OTHER]),
+            *[_go_replay([*_G_BASE, _G_OTHER]) for _ in range(_N + 1)],
+        ],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=1 + _N, reason="not_seen_passing")
+    assert check.record["units"] == 2
+    assert check.record["seen_passing"] == sorted(_G_SHAPE)
+    assert check.record["green_replays"] == 0
+
+
+def test_more_than_k_units_refuse_without_replay(tmp_path, monkeypatch):
+    # b3: the shape plus three unrelated top-level tests is four units.
+    extra = (_G_OTHER, _gid("epsilon", "TestMore"), _gid("zeta", "TestLast"))
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [_go_entry([*_G_BASE, *_G_SHAPE, *extra]), _go_replay(_G_BASE)],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=1, reason="too_many_units")
+    assert check.record["units"] == 4
+    assert check.record["replays"] == []
+
+
+def test_the_same_test_name_in_another_package_is_another_unit(
+    tmp_path, monkeypatch,
+):
+    # b4: a package whose path extends the first one's holds a test of the
+    # same name; no unit spans two packages.
+    inner = f"{_GO}/delta/inner::TestSuite/Step_0_Open"
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [_go_entry([*_G_BASE, _G_STEPS[0], inner]), _go_replay(_G_BASE)],
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["ids"] == sorted([_G_STEPS[0], inner])
+    assert check.record["units"] == 2
+
+
+@pytest.mark.parametrize(
+    ("sub_tests", "reason", "calls"),
+    [
+        pytest.param(10, "too_many_ids", 1, id="eleven_ids"),
+        pytest.param(9, "seen_passing", 2, id="ten_ids"),
+    ],
+)
+def test_the_raw_id_cap_holds_however_the_ids_group(
+    tmp_path, monkeypatch, sub_tests, reason, calls,
+):
+    unit = (_G_SUITE, *(f"{_G_SUITE}/Step_{index}" for index in range(sub_tests)))
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [_go_entry([*_G_BASE, *unit]), _go_replay(_G_BASE)],
+    )
+
+    outcome = check.run()
+
+    assert len(check.calls) == calls
+    assert check.record["reason"] == reason
+    assert check.record["units"] == 1
+    assert len(check.record["ids"]) == len(unit)
+    assert (outcome.classification == "success") is (reason == "seen_passing")
+
+
+@pytest.mark.parametrize(
+    ("base_ids", "differing"),
+    [
+        pytest.param((*_G_BASE, _G_SUITE), _G_STEPS, id="base_fails_the_parent"),
+        pytest.param(
+            (*_G_BASE, _G_STEPS[0]),
+            (_G_SUITE, *_G_STEPS[1:]),
+            id="base_fails_one_sub_test",
+        ),
+    ],
+)
+def test_a_clean_base_failure_never_shapes_a_unit(
+    tmp_path, monkeypatch, base_ids, differing,
+):
+    first = _go_entry([*_G_BASE, *_G_SHAPE], base_ids)
+    check = _EntryCheck(tmp_path, monkeypatch, [first, _go_replay(base_ids)])
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["ids"] == sorted(differing)
+    assert check.record["seen_passing"] == sorted(differing)
+    assert check.record["units"] == 1
+
+
+def test_a_side_beyond_the_runners_id_bound_is_not_read(tmp_path, monkeypatch):
+    # Twelve clean-base failures and nine more on the candidate side: the
+    # runner writes no ids for a side of more than 20, so the rule cannot act.
+    base_ids = tuple(_gid("alpha", f"TestBase{index}") for index in range(12))
+    unit = (_G_SUITE, *(f"{_G_SUITE}/Step_{index}" for index in range(8)))
+    candidate = _go_side([*base_ids, *unit])
+    candidate["failing_ids"] = None
+    candidate.pop("failing_parents")
+    first = _play(candidate, _go_side(base_ids), mode="regressed")
+    check = _EntryCheck(tmp_path, monkeypatch, [first, _go_replay(base_ids)])
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert len(check.calls) == 1
+    assert check.records == []
+
+
+def test_a_new_sub_test_under_a_differing_parent_joins_its_unit(
+    tmp_path, monkeypatch,
+):
+    late = f"{_G_SUITE}/Step_4_Close"
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _go_entry([*_G_BASE, *_G_SHAPE]),
+            _go_replay([*_G_BASE, late]),
+            _go_replay(_G_BASE),
+        ],
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["ids"] == sorted([*_G_SHAPE, late])
+    assert check.record["seen_passing"] == check.record["ids"]
+    assert check.record["units"] == 1
+    assert len(check.calls) == 3
+
+
+def test_new_top_level_tests_in_replays_beyond_k_units_refuse(
+    tmp_path, monkeypatch,
+):
+    third = _gid("zeta", "TestLast")
+    fourth = _gid("eta", "TestMore")
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _go_entry([*_G_BASE, *_G_SHAPE, _G_OTHER]),
+            _go_replay([*_G_BASE, third]),
+            _go_replay([*_G_BASE, fourth]),
+            _go_replay(_G_BASE),
+        ],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=3, reason="too_many_units")
+    assert check.record["units"] == 4
+
+
+def test_a_green_clean_base_still_counts_ids(tmp_path, monkeypatch):
+    # The same parent with four sub-tests against a green clean base: five
+    # ids, refused on the id bound as before, with today's record.
+    check = _EntryCheck(
+        tmp_path, monkeypatch, [_go_entry(_G_SHAPE, ()), _go_replay()],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=1, reason="too_many_ids")
+    assert set(check.record) == _GREEN_BASE_RECORD_KEYS
+
+
+def test_a_green_clean_base_record_keeps_its_keys_with_recorded_parents(
+    tmp_path, monkeypatch,
+):
+    first = _go_entry(_G_SHAPE[:3], ())
+    assert json.loads(first.dev_verify.raw_output)[dv.CLEAN_PROBE_PLAY_KEY][
+        "candidate"
+    ]["failing_parents"] == [None, _G_SUITE, _G_SUITE]
+    check = _EntryCheck(tmp_path, monkeypatch, [first, _go_replay()])
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert set(check.record) == _GREEN_BASE_RECORD_KEYS
+    assert check.record["ids"] == sorted(_G_SHAPE[:3])
+
+
+@pytest.mark.parametrize(
+    ("differing", "reason", "calls"),
+    [
+        pytest.param([_A, _B, _C, _D], "too_many_units", 1, id="four_ids"),
+        pytest.param([_A, _B, _C], "seen_passing", 2, id="three_ids"),
+    ],
+)
+def test_another_parser_kind_counts_each_id_as_a_unit_on_a_red_clean_base(
+    tmp_path, monkeypatch, differing, reason, calls,
+):
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [_red_entry([_P1, *differing], [_P1]), _replay([_P1])],
+    )
+
+    outcome = check.run()
+
+    assert len(check.calls) == calls
+    assert check.record["reason"] == reason
+    assert check.record["units"] == len(differing)
+    assert (outcome.classification == "success") is (reason == "seen_passing")
+
+
+_DEEP = f"{_G_STEPS[0]}/Deep"
+
+
+def _malformed(change: str) -> BuildVerifyOutcome:
+    candidate = _go_side([*_G_BASE, *_G_SHAPE, _DEEP])
+    baseline = _go_side(_G_BASE)
+    parents = candidate["failing_parents"]
+    index = candidate["failing_ids"].index(_G_STEPS[1])
+    if change == "wrong_length":
+        candidate["failing_parents"] = parents[:-1]
+    elif change == "not_a_prefix":
+        parents[index] = _gid("delta", "TestOther")
+    elif change == "another_package":
+        parents[index] = _gid("gamma", "TestSuite")
+    elif change == "slash_in_the_test_part":
+        parents[candidate["failing_ids"].index(_DEEP)] = _G_STEPS[0]
+    elif change == "another_parser":
+        candidate["parser_kind"] = "pytest"
+    elif change == "all_null":
+        candidate["failing_parents"] = [None] * len(parents)
+    elif change == "not_a_string":
+        parents[index] = 7
+    elif change == "empty_string":
+        parents[index] = ""
+    elif change == "baseline_side":
+        baseline["failing_parents"] = [_G_SUITE]
+    return _play(candidate, baseline, mode="regressed")
+
+
+def test_a_well_formed_parent_field_is_read(tmp_path, monkeypatch):
+    # The fixture the malformed cases change, unchanged: one unit of six ids.
+    check = _EntryCheck(
+        tmp_path, monkeypatch, [_malformed("none"), _go_replay(_G_BASE)],
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["units"] == 1
+    assert len(check.record["ids"]) == 6
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "wrong_length",
+        "not_a_prefix",
+        "another_package",
+        "slash_in_the_test_part",
+        "another_parser",
+        "all_null",
+        "not_a_string",
+        "empty_string",
+        "baseline_side",
+    ],
+)
+def test_a_malformed_parent_field_refuses_as_today(
+    tmp_path, monkeypatch, change,
+):
+    first = _malformed(change)
+    check = _EntryCheck(tmp_path, monkeypatch, [first, _go_replay(_G_BASE)])
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert len(check.calls) == 1
+    assert check.records == []
+
+
+def test_only_the_runner_and_the_entry_check_name_the_parent_field():
+    # A tripwire on names, over source files only (the workflow document
+    # names the field too): the runner writes the field and the entry check
+    # alone reads it; the parser module's function is called by the runner
+    # alone.
+    root = Path(wf.__file__).resolve().parents[1]
+    expected = {
+        "failing_parents": {
+            "products/deepswe/runners/deepswe_dev_verify.py",
+            "workflows/_deepswe_baseline_preflight.py",
+        },
+        "failure_parents": {
+            "products/deepswe/runners/deepswe_dev_verify.py",
+            "products/deepswe/runners/dev_verify_outcome.py",
+        },
+        "go_json_failure_parent": {
+            "products/deepswe/runners/dev_verify_outcome.py",
+        },
+    }
+    found: dict[str, set[str]] = {name: set() for name in expected}
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith(("tests/", ".venv/")) or "/.venv/" in relative:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for name in expected:
+            if name in text:
+                found[name].add(relative)
+    assert found == expected
+
+
+# ---------- the runner's parent field ----------
+
+
+def _go_events(results: dict[str, str]) -> str:
+    lines = []
+    for failing_id, action in results.items():
+        package, _separator, test = failing_id.partition("::")
+        lines.append(json.dumps({
+            "Action": "output", "Package": package, "Test": test,
+            "Output": f"=== RUN   {test}\n",
+        }))
+        lines.append(json.dumps({
+            "Action": action, "Package": package, "Test": test,
+        }))
+    return "\n".join(lines) + "\n"
+
+
+class _GoContainers(_Containers):
+    def _exec(self, container_id, _command, **_kwargs):
+        self.execs.append(container_id)
+        if container_id == "baseline-container":
+            output = self.base_output
+        else:
+            output = self.candidate_outputs.pop(0)
+        return (1 if '"fail"' in output else 0), output, ""
+
+
+_GO_TESTS = (*_G_BASE, *_G_SHAPE)
+_EIGHT_KEYS = [
+    "returncode", "parser_kind", "structurally_valid", "failure_set_complete",
+    "tests_run", "summary", "failures_total", "failing_ids",
+]
+
+
+def _go_runner_parameters() -> dict:
+    parameters = _runner_parameters()
+    parameters["deepswe_metadata"]["language"] = "go"
+    return parameters
+
+
+def test_runner_records_go_parents_aligned_with_the_failing_ids(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    failing = {*_G_STEPS[:2], _G_SUITE}
+    candidate = _go_events({
+        test: "fail" if test in failing else "pass" for test in _GO_TESTS
+    })
+    base = _go_events({test: "pass" for test in _GO_TESTS})
+    _GoContainers(monkeypatch, [candidate], base)
+
+    rc, payload = _run_runner(_go_runner_parameters())
+
+    assert rc == 1
+    record = payload[dv.CLEAN_PROBE_PLAY_KEY]
+    side = record["candidate"]
+    assert side["parser_kind"] == "go-json"
+    assert sorted(side["failing_ids"]) == sorted(failing)
+    assert side["failing_parents"] == [
+        _go_parent(failing_id) for failing_id in side["failing_ids"]
+    ]
+    assert list(record["baseline"]) == _EIGHT_KEYS
+    result = RunnerResult(
+        role="dev_verify", runner=_RUNNER, returncode=rc,
+        values=payload["values"], raw_output=json.dumps(payload).encode(),
+        stderr=b"", duration_s=1.0,
+    )
+    read_candidate, _base, _mode = baseline_preflight._entry_play(result)
+    assert read_candidate.parents == tuple(sorted(
+        (failing_id, _G_SUITE) for failing_id in _G_STEPS[:2]
+    ))
+
+
+def test_runner_records_no_parents_for_top_level_go_failures(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    candidate = _go_events({
+        test: "fail" if test == _G_BASE[0] else "pass" for test in _GO_TESTS
+    })
+    base = _go_events({test: "pass" for test in _GO_TESTS})
+    _GoContainers(monkeypatch, [candidate], base)
+
+    _rc, payload = _run_runner(_go_runner_parameters())
+
+    record = payload[dv.CLEAN_PROBE_PLAY_KEY]
+    assert record["candidate"]["failing_ids"] == [_G_BASE[0]]
+    assert list(record["candidate"]) == _EIGHT_KEYS
+
+
+def test_runner_records_no_parents_for_another_parser(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    _Containers(monkeypatch, [_pytest_red(_A)], _PYTEST_GREEN)
+
+    _rc, payload = _run_runner(_runner_parameters())
+
+    record = payload[dv.CLEAN_PROBE_PLAY_KEY]
+    assert list(record["candidate"]) == _EIGHT_KEYS
+    assert list(record["baseline"]) == _EIGHT_KEYS
+
+
+# ---------- a jest red clean base meets the listing ----------
+
+
+def test_a_tolerated_red_base_jest_check_takes_one_listing_after_the_rule(
+    tmp_path, monkeypatch,
+):
+    check = _listing_check(
+        tmp_path,
+        monkeypatch,
+        [
+            _play(_jside([_A, _C]), _jside([_C]), mode="regressed"),
+            _jest_replay([_C]),
+        ],
+    )
+    lister = _Lister(monkeypatch, check)
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["status"] == "tolerated"
+    assert [item["after_gate_calls"] for item in lister.execs] == [2]
+    assert _one_listing(check)["state"] == "listed"
+    check.assert_restored()
+
+
+# ---------- the supervisor's leftover verdict on a red clean base ----------
+#
+# The supervisor ends a play whose descendants it had to terminate with its
+# own verdict, which hides the foreground command's exit status.  On a red
+# clean base, and for go-json plays only, such a play is read on its valid
+# red parse (code 1, equal to the gate status); nowhere else.
+
+
+def test_a_leftover_verdict_play_is_read_on_its_red_parse_on_a_red_base(
+    tmp_path, monkeypatch,
+):
+    first = _with_process(_go_entry([*_G_BASE, *_G_SHAPE]), _LEFTOVER_RC)
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            first,
+            _with_process(_go_replay([*_G_BASE, _G_STEPS[2]]), _LEFTOVER_RC),
+            _with_process(_go_replay(_G_BASE), _LEFTOVER_RC),
+        ],
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert len(check.calls) == 3
+    _assert_added_values(first, outcome)
+    record = check.record
+    assert (record["status"], record["reason"]) == ("tolerated", "seen_passing")
+    assert (record["units"], len(record["ids"])) == (1, 5)
+    assert record["leftover_plays"] == 3
+    # The first call's own values are kept, its process status included.
+    assert outcome.dev_verify.values[
+        "dev_verify_candidate_process_returncode"
+    ] == float(_LEFTOVER_RC)
+    check.assert_restored()
+
+
+def test_leftover_plays_count_only_the_plays_under_the_verdict(
+    tmp_path, monkeypatch,
+):
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _with_process(_go_entry([*_G_BASE, *_G_SHAPE]), _LEFTOVER_RC),
+            _go_replay(_G_BASE),
+        ],
+    )
+
+    outcome = check.run()
+
+    assert outcome.classification == "success"
+    assert check.record["leftover_plays"] == 1
+
+
+def test_a_leftover_verdict_replay_without_a_failing_id_is_invalid(
+    tmp_path, monkeypatch,
+):
+    # Every failure passed, the clean base's own included: the runner's parse
+    # of a play under the verdict with no failing test is structurally
+    # invalid, so it is no matching re-play.
+    side = _go_side()
+    side.update(
+        returncode=2, structurally_valid=False, failure_set_complete=False,
+    )
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _with_process(_go_entry([*_G_BASE, *_G_SHAPE]), _LEFTOVER_RC),
+            _with_process(_play(side), _LEFTOVER_RC),
+            _go_replay(_G_BASE),
+        ],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=2, reason="invalid_play")
+    assert check.record["leftover_plays"] == 1
+
+
+def test_replays_repeating_the_candidates_failures_refuse(tmp_path, monkeypatch):
+    candidate_ids = [*_G_BASE, *_G_SHAPE]
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _with_process(_go_entry(candidate_ids), _LEFTOVER_RC),
+            *[
+                _with_process(_go_replay(candidate_ids), _LEFTOVER_RC)
+                for _ in range(_N + 1)
+            ],
+        ],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=1 + _N, reason="not_seen_passing")
+    assert check.record["seen_passing"] == []
+    assert check.record["leftover_plays"] == 1 + _N
+
+
+def test_a_lower_tests_run_under_the_verdict_refuses_without_replay(
+    tmp_path, monkeypatch,
+):
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _with_process(
+                _go_entry([*_G_BASE, *_G_SHAPE], tests_run=39), _LEFTOVER_RC,
+            ),
+            _go_replay(_G_BASE),
+        ],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=1, reason="tests_run_differs")
+    assert check.record["leftover_plays"] == 1
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(
+            _with_process(_go_entry([_G_SUITE], ()), _LEFTOVER_RC),
+            id="green_base",
+        ),
+        pytest.param(
+            _with_process(_red_entry([_A, _C], [_C]), _LEFTOVER_RC),
+            id="red_base_another_parser",
+        ),
+        pytest.param(
+            _with_process(
+                _go_entry([*_G_BASE, *_G_SHAPE]), _LEFTOVER_RC, returncode=0,
+            ),
+            id="gate_status_0",
+        ),
+        pytest.param(
+            _with_process(
+                _go_entry([*_G_BASE, *_G_SHAPE]), _LEFTOVER_RC, returncode=2,
+            ),
+            id="gate_status_2",
+        ),
+        pytest.param(
+            _with_process(
+                _go_entry([*_G_BASE, *_G_SHAPE]),
+                _LEFTOVER_RC,
+                returncode=_LEFTOVER_RC,
+            ),
+            id="gate_status_of_the_verdict",
+        ),
+        pytest.param(
+            _with_process(_go_entry([*_G_BASE, *_G_SHAPE]), 2),
+            id="another_process_status",
+        ),
+        pytest.param(
+            _with_process(
+                _go_entry(
+                    [*_G_BASE, *_G_SHAPE],
+                    values={"dev_verify_clean_probe_unavailable": 1.0},
+                ),
+                _LEFTOVER_RC,
+            ),
+            id="unavailable",
+        ),
+        pytest.param(
+            _with_process(
+                _go_entry(
+                    [*_G_BASE, *_G_SHAPE],
+                    values={"dev_verify_baseline_incomparable": 1.0},
+                ),
+                _LEFTOVER_RC,
+            ),
+            id="incomparable",
+        ),
+    ],
+)
+def test_the_leftover_verdict_is_read_nowhere_else(tmp_path, monkeypatch, first):
+    check = _EntryCheck(
+        tmp_path, monkeypatch, [first, _go_replay(_G_BASE), _replay([_C])],
+    )
+
+    outcome = check.run()
+
+    assert outcome is first
+    assert len(check.calls) == 1
+    assert check.records == []
+    check.assert_restored()
+
+
+def test_a_green_base_replay_under_the_verdict_stays_invalid(
+    tmp_path, monkeypatch,
+):
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _go_entry([_G_SUITE], ()),
+            _with_process(_go_replay([_G_SUITE]), _LEFTOVER_RC),
+            _go_replay(),
+        ],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=2, reason="invalid_play")
+    assert set(check.record) == _GREEN_BASE_RECORD_KEYS
+
+
+def test_another_parser_kinds_replay_under_the_verdict_is_invalid(
+    tmp_path, monkeypatch,
+):
+    check = _EntryCheck(
+        tmp_path,
+        monkeypatch,
+        [
+            _red_entry([_A, _C], [_C]),
+            _with_process(_replay([_A, _C]), _LEFTOVER_RC),
+            _replay([_C]),
+        ],
+    )
+
+    outcome = check.run()
+
+    _assert_refused(check, outcome, calls=2, reason="invalid_play")
+    assert check.record["leftover_plays"] == 0

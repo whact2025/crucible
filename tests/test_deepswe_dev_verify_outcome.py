@@ -5328,3 +5328,56 @@ def test_the_repair_roster_refuses_an_accepted_outcome_of_the_previous_schema():
         "crucible.deepswe.dev-verify-outcome.v5"
     )
     assert roster(reference) is None
+
+
+# ---------- the go-json parent of a failing sub-test ----------
+# Made-up package paths (they hold "/") and tests.
+
+
+@pytest.mark.parametrize(
+    ("failure_id", "parent"),
+    [
+        pytest.param("example.test/kit/alpha::TestOne", None, id="top_level"),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/Case_A",
+            "example.test/kit/alpha::TestOne",
+            id="sub_test",
+        ),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/Case_A/Inner",
+            "example.test/kit/alpha::TestOne",
+            id="nested_sub_test",
+        ),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/a/b",
+            "example.test/kit/alpha::TestOne",
+            id="sub_test_name_with_a_slash",
+        ),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/x::y",
+            "example.test/kit/alpha::TestOne",
+            id="sub_test_name_with_the_package_separator",
+        ),
+        pytest.param("example.test/kit/alpha/TestOne/Case_A", None, id="no_separator"),
+        pytest.param("::TestOne/Case_A", None, id="empty_package"),
+        pytest.param("example.test/kit/alpha::", None, id="empty_test"),
+        pytest.param("example.test/kit/alpha::TestOne/", None, id="empty_sub_test"),
+        pytest.param(
+            "example.test/kit/alpha::Test-One/Case_A", None, id="not_an_identifier",
+        ),
+    ],
+)
+def test_go_json_failure_parent(failure_id, parent):
+    assert outcome.go_json_failure_parent(failure_id) == parent
+
+
+def test_failure_parents_only_for_go_json():
+    ids = [
+        "example.test/kit/alpha::TestOne",
+        "example.test/kit/alpha::TestOne/Case_A",
+    ]
+    assert outcome.failure_parents("go-json", ids) == [
+        None, "example.test/kit/alpha::TestOne",
+    ]
+    for kind in ("pytest", "jest", "cargo"):
+        assert outcome.failure_parents(kind, ids) is None
