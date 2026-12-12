@@ -163,6 +163,16 @@ recorded ids are read by nothing else: no later gate, comparison or replay
 uses them, and no gate on code a model wrote changes. The cascade and
 `--single-call` run the same entry check, so both follow this rule.
 
+For Go, the entry check's play is unavailable, not red, when the Go tool
+could not fetch a module: a network-failure phrase and a remote-module phrase
+both appear in the tool's own evidence. That evidence is the whole output
+except a test's own output records: lines outside the `go test -json` stream
+(a failed `go build ./...` step included), build-output and build-fail
+records, and package-level records without a test all count. Phrases a test
+printed inside its own output record are the test's output and do not count,
+so such a play is judged on its results. A later
+gate reads the signature the same way when the entry check proved it.
+
 A slice's declared JavaScript or TypeScript test file is probed on its own
 beside the full suite, except a type-test file (`*.test-d.ts` or
 `*.test-d.tsx`), which the gate output names as `status=not_selected` without

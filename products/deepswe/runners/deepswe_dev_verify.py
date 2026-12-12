@@ -1800,6 +1800,36 @@ def _comparison_values(
     }
 
 
+def _go_tool_evidence_text(output: str) -> str:
+    """Return ``output`` without the lines that are a test's own go-json output.
+
+    A ``go test -json`` record whose ``Action`` is ``output`` and whose
+    ``Test`` names a test carries what that test printed, not what the Go tool
+    reported. Every other line is kept: lines outside the structured stream
+    (including a failed ``go build`` step), build-output and build-fail
+    records, package-level records without a test, and any line that is not a
+    complete JSON object.
+    """
+
+    kept: list[str] = []
+    for line in output.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("{") and '"Test"' in stripped:
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                record = None
+            if (
+                isinstance(record, dict)
+                and record.get("Action") == "output"
+                and isinstance(record.get("Test"), str)
+                and record["Test"]
+            ):
+                continue
+        kept.append(line)
+    return "".join(kept)
+
+
 def _candidate_infrastructure_values(
     *,
     language: str,
@@ -1817,10 +1847,13 @@ def _candidate_infrastructure_values(
         and "crucible supervisor:" in output
         and _TS_CLEAN_SUPERVISOR_FAILURE_RE.search(output)
     )
+    # Only the Go tool's own evidence counts: phrases a test printed inside
+    # its own go-json output record do not prove a missing module.
+    go_tool_output = _go_tool_evidence_text(output) if language == "go" else ""
     dependency_signature = bool(
         language == "go"
-        and _SEALED_NETWORK_FAILURE_RE.search(output)
-        and _GO_REMOTE_DEPENDENCY_RE.search(output)
+        and _SEALED_NETWORK_FAILURE_RE.search(go_tool_output)
+        and _GO_REMOTE_DEPENDENCY_RE.search(go_tool_output)
     )
     supervisor_unavailable = supervisor_signature and (
         clean_probe
