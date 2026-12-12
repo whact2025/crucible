@@ -704,6 +704,41 @@ def _go_json_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOu
     )
 
 
+# The go-json parser names a failure "<Package>::<Test>" (above).  Go names a
+# sub-test "<parent>/<name>", and a top-level test is a Go identifier, so the
+# part of <Test> before its first "/" is the top-level test every sub-test
+# belongs to.  The id is split at its FIRST "::" (a Go import path holds no
+# ":"), never on "/" as a whole: package paths hold "/" too.
+def go_json_failure_parent(failure_id: str) -> str | None:
+    """The top-level test a go-json sub-test failure belongs to, or ``None``.
+
+    ``None`` for a top-level test and for any id this naming does not cover,
+    so such an id counts alone.
+    """
+
+    package, separator, test = failure_id.partition("::")
+    if not separator or not package or not test:
+        return None
+    top, slash, rest = test.partition("/")
+    if not slash or not rest or not top.isidentifier():
+        return None
+    return f"{package}::{top}"
+
+
+def failure_parents(
+    parser_kind: str, failure_ids: Iterable[str],
+) -> list[str | None] | None:
+    """Each failure's top-level parent from the parser kind's own naming.
+
+    Only go-json names sub-tests in a way that guarantees their parent;
+    every other kind records none (``None``).
+    """
+
+    if parser_kind != "go-json":
+        return None
+    return [go_json_failure_parent(failure_id) for failure_id in failure_ids]
+
+
 _GO_TEST_FUNCTION_RE = re.compile(r"(?<![\w.])func\s+(Test\w*)\s*[\[(]")
 
 

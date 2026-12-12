@@ -203,6 +203,7 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     compare_lib0_breach_outcomes,
     compare_outcomes,
     compare_to_clean_base_floor,
+    failure_parents,
     GoFileFacts,
     GoPackageClauseError,
     GoScanError,
@@ -1956,7 +1957,7 @@ def _clean_probe_side(outcome: TestOutcome) -> dict[str, object]:
         for node_id in ids
     )
     summary = dict(outcome.summary)
-    return {
+    record: dict[str, object] = {
         "returncode": outcome.returncode,
         "parser_kind": outcome.parser_kind,
         "structurally_valid": outcome.structurally_valid,
@@ -1968,6 +1969,14 @@ def _clean_probe_side(outcome: TestOutcome) -> dict[str, object]:
         ),
         "failing_ids": ids if exact else None,
     }
+    # Each failing id's top-level parent, aligned with ``failing_ids``, where
+    # the parser kind's own naming records one (go-json sub-tests only); the
+    # key is left out otherwise.  Only the entry check's reader reads it.
+    if exact:
+        parents = failure_parents(outcome.parser_kind, ids)
+        if parents is not None and any(parent is not None for parent in parents):
+            record["failing_parents"] = parents
+    return record
 
 
 def _clean_probe_play_record(

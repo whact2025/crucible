@@ -82,10 +82,19 @@ _JOURNAL_FAMILY_MEMBER_KEYS = frozenset({
 # complete with equal test counts and at most ``ENTRY_REPLAY_MAX_IDS`` ids
 # differ, the candidate side is played again, at most
 # ``ENTRY_REPLAY_MAX_PLAYS`` times within the call's window, until every
-# differing id has been seen passing there.  The ids are recorded for the
-# task's summary only: no later comparison or gate reads them.
+# differing id has been seen passing there.  On a clean base red on failures
+# of its own the bound counts units instead (see
+# ``_replay_unchanged_candidate``).  The ids are recorded for the task's
+# summary only: no later comparison or gate reads them.
 ENTRY_REPLAY_MAX_IDS = 3
 ENTRY_REPLAY_MAX_PLAYS = 10
+# On a red clean base, a failing parent and its failing sub-tests (as the
+# runner records them) count as one unit against ENTRY_REPLAY_MAX_IDS; this
+# caps the raw differing ids however they group.
+ENTRY_REPLAY_MAX_RAW_IDS = 10
+# The one parser kind whose plays are read on their results on a red clean
+# base when the supervisor ended them with its leftover-descendants verdict.
+_ENTRY_LEFTOVER_PARSER_KIND = "go-json"
 ENTRY_REPLAY_SCHEMA = "crucible.deepswe-entry-replay.v1"
 ENTRY_REPLAY_SUMMARY_KEY = "entry_replay"
 ENTRY_REPLAY_PLAYS_VALUE = "dev_verify_entry_replays"
@@ -1270,6 +1279,26 @@ class _EntryPlaySide:
     tests_run: int
     non_passing: tuple[tuple[str, int], ...]
     failing: frozenset[str]
+    # (failing id, its top-level parent) for each failing id the runner
+    # recorded a parent for, sorted; empty when it recorded none.
+    parents: tuple[tuple[str, str], ...] = ()
+
+
+def _entry_parent_of(failing_id: str, parent: object) -> bool:
+    """Whether ``parent`` is a go-json top-level test ``failing_id`` is under."""
+
+    if not isinstance(parent, str) or not parent:
+        return False
+    package, separator, top = parent.partition("::")
+    return bool(
+        separator
+        and package
+        and package == failing_id.partition("::")[0]
+        and top
+        and "/" not in top
+        and failing_id.startswith(parent + "/")
+        and len(failing_id) > len(parent) + 1
+    )
 
 
 def _entry_play_side(raw: object) -> _EntryPlaySide | None:
@@ -1309,6 +1338,24 @@ def _entry_play_side(raw: object) -> _EntryPlaySide | None:
         or (returncode == 0) != (not ids)
     ):
         return None
+    # The runner's optional parent of each failing id; the reader checks the
+    # relation and derives none.  A malformed field refuses the side.
+    raw_parents = raw.get("failing_parents")
+    parents: list[tuple[str, str]] = []
+    if raw_parents is not None:
+        if (
+            parser_kind != _ENTRY_LEFTOVER_PARSER_KIND
+            or not isinstance(raw_parents, list)
+            or len(raw_parents) != len(ids)
+            or all(parent is None for parent in raw_parents)
+        ):
+            return None
+        for failing_id, parent in zip(ids, raw_parents, strict=True):
+            if parent is None:
+                continue
+            if not _entry_parent_of(failing_id, parent):
+                return None
+            parents.append((failing_id, parent))
     return _EntryPlaySide(
         returncode=returncode,
         parser_kind=parser_kind,
@@ -1317,17 +1364,23 @@ def _entry_play_side(raw: object) -> _EntryPlaySide | None:
             (key, summary.get(key, 0)) for key in NON_PASSING_SUMMARY_KEYS
         ),
         failing=frozenset(ids),
+        parents=tuple(sorted(parents)),
     )
 
 
 def _entry_play(
     result: Any,
+    *,
+    leftover_red: bool = False,
 ) -> tuple[_EntryPlaySide, _EntryPlaySide | None, object] | None:
     """Read one entry-check play: candidate side, clean-base side, mode.
 
     Only the bundled runner's record counts, and only for a play with no
     unavailable or incomparable flag whose process status, gate status and
-    candidate parse agree.
+    candidate parse agree.  With ``leftover_red`` a valid red parse (code 1,
+    equal to the gate status) is also read when the process status is the
+    supervisor's leftover-descendants verdict, which hides the foreground
+    command's own exit status; only the red-base rule asks for that.
     """
 
     from crucible.common.runners.capabilities import (  # noqa: PLC0415
@@ -1367,10 +1420,14 @@ def _entry_play(
     ):
         return None
     candidate = _entry_play_side(raw.get("candidate"))
-    if (
-        candidate is None
-        or raw.get("process_returncode") != candidate.returncode
-        or result.returncode != candidate.returncode
+    if candidate is None or result.returncode != candidate.returncode:
+        return None
+    process_returncode = raw.get("process_returncode")
+    if process_returncode != candidate.returncode and not (
+        leftover_red
+        and candidate.returncode == 1
+        and type(process_returncode) is int
+        and process_returncode == deepswe_dev_verify._SUPERVISOR_LEFTOVER_RC
     ):
         return None
     baseline = None
@@ -1405,18 +1462,30 @@ def _replay_unchanged_candidate(
 
     Acts only when the entry check's one call compared two valid, complete
     plays of the unchanged commit as a regression with no worsened failure:
-    the candidate red on ids a green clean base passed.  A red clean base is
-    never re-played (a green candidate against it already passes as a
-    baseline match).  Every other outcome is returned unchanged.  With equal test counts, the same parser and
-    non-passing counts and at most ``ENTRY_REPLAY_MAX_IDS`` differing ids,
-    ``play`` re-plays the candidate side, after ``reprove`` cleaned and
-    proved the checkout, until each differing id has been seen passing there
-    and one re-play was entirely green (valid, complete, the same tests run
-    and no failing id), so a suite red on every play never passes; an id the
-    clean base passed that turns red only in a re-play joins the differing
-    ids.  When ``spec`` records an accepted plan's build settings, which the
-    gate runs as extra builds that can make a play red without a failing test
-    id, the rule does not act.  Anything else refuses with the first call's
+    the candidate red on ids the clean base passed, the clean base green or
+    red only on failures of its own (a green candidate against a red base
+    already passes as a baseline match).  Every other outcome is returned
+    unchanged.  The differing ids are the candidate's failures the clean base
+    did not fail.  With equal test counts, the same parser and non-passing
+    counts and at most ``ENTRY_REPLAY_MAX_IDS`` differing ids, ``play``
+    re-plays the candidate side, after ``reprove`` cleaned and proved the
+    checkout, until each differing id has been seen passing there and one
+    re-play matched (valid, complete, the same tests run and every failing id
+    a clean-base failure: on a green clean base, entirely green), so a suite
+    red beyond the clean base on every play never passes; an id the clean
+    base passed that turns red only in a re-play joins the differing ids.
+
+    On a red clean base the bound counts units: a failing parent and its
+    failing sub-tests, as the runner records them, are one unit, every other
+    id is one, and at most ``ENTRY_REPLAY_MAX_RAW_IDS`` ids differ in all.
+    Units are formed from the differing ids only.  On that path alone, and
+    for go-json plays alone, a play the supervisor ended with its
+    leftover-descendants verdict is read on its valid red parse (the first
+    play and the re-plays), and such plays are counted in the record.
+
+    When ``spec`` records an accepted plan's build settings, which the gate
+    runs as extra builds that can make a play red without a failing test id,
+    the rule does not act.  Anything else refuses with the first call's
     outcome.
     """
 
@@ -1424,8 +1493,19 @@ def _replay_unchanged_candidate(
     if first.classification != "dev_verify_failed" or runner is None:
         return first
     read = _entry_play(runner)
+    leftover_plays = 0
     if read is None:
-        return first
+        # Only a red clean base's go-json play is read on its results under
+        # the supervisor's leftover verdict; a green base stays as it was.
+        read = _entry_play(runner, leftover_red=True)
+        if (
+            read is None
+            or read[1] is None
+            or not read[1].failing
+            or read[0].parser_kind != _ENTRY_LEFTOVER_PARSER_KIND
+        ):
+            return first
+        leftover_plays = 1
     # The gate adds the accepted plan's build settings from the spec, and they
     # can make a play red beyond its failing test ids; the rule reads only
     # those ids.  The entry check passes no declared-test checks.
@@ -1434,19 +1514,44 @@ def _replay_unchanged_candidate(
     candidate, baseline, mode = read
     if (
         baseline is None
-        or baseline.returncode != 0
         or mode != "regressed"
         or candidate.returncode != 1
         or runner.values.get("dev_verify_worsened_failures") != 0.0
         or not candidate.failing - baseline.failing
     ):
         return first
-    # The clean base is green: the differing ids are the candidate's red ids.
-    differing = set(candidate.failing)
+    # The differing ids are the candidate's failures the clean base did not
+    # fail (on a green clean base, all of them).
+    base_red = bool(baseline.failing)
+    leftover_red = (
+        base_red and candidate.parser_kind == _ENTRY_LEFTOVER_PARSER_KIND
+    )
+    differing = set(candidate.failing - baseline.failing)
     seen_passing: set[str] = set()
-    pending = set(candidate.failing)
+    pending = set(differing)
+    # Units are formed from the differing ids only: a clean-base failure
+    # never pulls a parent in or out.
+    parents = {
+        failing_id: parent
+        for failing_id, parent in candidate.parents
+        if failing_id in differing
+    }
     replays: list[dict[str, object]] = []
     green_replays = 0
+
+    def _units() -> int:
+        return len({parents.get(failing_id, failing_id) for failing_id in differing})
+
+    def _over_bound() -> str | None:
+        if not base_red:
+            return (
+                "too_many_ids" if len(differing) > ENTRY_REPLAY_MAX_IDS else None
+            )
+        if len(differing) > ENTRY_REPLAY_MAX_RAW_IDS:
+            return "too_many_ids"
+        if _units() > ENTRY_REPLAY_MAX_IDS:
+            return "too_many_units"
+        return None
 
     def _finish(reason: str) -> BuildVerifyOutcome:
         tolerated = reason == "seen_passing"
@@ -1457,6 +1562,15 @@ def _replay_unchanged_candidate(
                 "reason": reason,
                 "max_ids": ENTRY_REPLAY_MAX_IDS,
                 "max_replays": ENTRY_REPLAY_MAX_PLAYS,
+                **(
+                    {
+                        "max_raw_ids": ENTRY_REPLAY_MAX_RAW_IDS,
+                        "units": _units(),
+                        "leftover_plays": leftover_plays,
+                    }
+                    if base_red
+                    else {}
+                ),
                 "ids": sorted(differing),
                 "seen_passing": sorted(seen_passing & differing),
                 "green_replays": green_replays,
@@ -1485,10 +1599,12 @@ def _replay_unchanged_candidate(
         or candidate.non_passing != baseline.non_passing
     ):
         return _finish("other_difference")
-    if len(differing) > ENTRY_REPLAY_MAX_IDS:
-        return _finish("too_many_ids")
+    reason = _over_bound()
+    if reason is not None:
+        return _finish(reason)
     longest = first_seconds
-    # Every id seen passing is not enough: one re-play must be entirely green.
+    # Every id seen passing is not enough: one re-play must match, failing
+    # nothing but clean-base failures (on a green clean base, entirely green).
     while pending or not green_replays:
         if len(replays) >= ENTRY_REPLAY_MAX_PLAYS:
             return _finish("not_seen_passing" if pending else "no_green_replay")
@@ -1522,6 +1638,14 @@ def _replay_unchanged_candidate(
             if outcome.classification in {"success", "dev_verify_failed"}
             else None
         )
+        if (
+            replay is None
+            and leftover_red
+            and outcome.classification == "dev_verify_failed"
+        ):
+            replay = _entry_play(replay_runner, leftover_red=True)
+            if replay is not None:
+                leftover_plays += 1
         side = replay[0] if replay is not None else None
         if (
             replay is None
@@ -1539,13 +1663,19 @@ def _replay_unchanged_candidate(
             )
             return _finish("deadline" if timed_out else "invalid_play")
         entry.update(_entry_side_record(side))
-        if not side.failing:
+        if side.failing <= baseline.failing:
             green_replays += 1
         new = side.failing - baseline.failing - differing
         differing |= new
         pending |= new
-        if len(differing) > ENTRY_REPLAY_MAX_IDS:
-            return _finish("too_many_ids")
+        parents.update(
+            (failing_id, parent)
+            for failing_id, parent in side.parents
+            if failing_id in new
+        )
+        reason = _over_bound()
+        if reason is not None:
+            return _finish(reason)
         passed = differing - side.failing
         seen_passing |= passed
         pending -= passed

@@ -116,13 +116,14 @@ fails the slice.
 Both plays of that entry check run the same commit before any model write,
 so when they disagree on a few existing tests, a test that fails now and then
 is the likely cause, not a regression. When the comparison finds the
-candidate red on tests a green clean base passed, both plays are valid and
-complete with equal tests run, the same parser and the same skipped and other
-non-passing counts, and at most 3 test ids differ, the entry check plays the
-unchanged candidate side again. The other way round (the clean base red, the
-candidate green) already passes the comparison and is not re-played; a clean
-base that is red itself is never re-played and is refused or passed as
-before. A re-play is the same whole-suite command,
+candidate red on tests the clean base passed (the clean base green, or red
+only on failures of its own), both plays are valid and complete with equal
+tests run, the same parser and the same skipped and other non-passing counts,
+and at most 3 test ids differ (3 units on a red clean base, below), the
+entry check plays the unchanged candidate side again. The differing ids are the candidate's failures that the clean
+base did not fail. The other way round (the clean base red, the candidate
+green, or failing only clean-base failures) already passes the comparison and
+is not re-played. A re-play is the same whole-suite command,
 before the restore, inside the candidate's existing journal and without the
 clean base: the clean-base cache is neither read nor written. Before each
 re-play the paths the last play created are removed and the checkout is
@@ -131,28 +132,54 @@ untracked residue in an initialized submodule, Git's status and every path
 that was already dirty). The record of created paths bound for later gates
 is then taken after the last play, as a green check of that play would bind.
 At most 10 re-plays are made, each only while twice the longest play so far
-plus 30 seconds remain of the entry check's own time limit. The check passes
+plus 30 seconds remain of the entry check's own time limit, so a suite of
+about five minutes whose first call took about eleven gets 5 to 6 re-plays,
+not 10. The check passes
 once every differing id has been seen passing on the candidate side and at
-least one re-play was entirely green (valid, complete, the same tests run and
-no failing test), so a suite that fails on every play never passes, even
+least one re-play matched: valid, complete, the same tests run and entirely
+green on a green clean base, or failing only clean-base failures on a red one.
+So a suite that fails beyond the clean base on every play never passes, even
 when its failing ids change between plays; an id the clean base passed that
 fails only in a re-play joins the differing ids, counts toward the 3 and must
-itself be seen passing. The rule does not act when the task's spec records an
+itself be seen passing.
+
+On a red clean base the bound counts units instead of ids: for `go test -json`
+a top-level test and its failing sub-tests, as the runner records them
+(`failing_parents`), are one unit, and every other parser counts each id as
+one; at most 10 ids may differ in all, units are formed from the differing ids
+only, and every id of a unit must itself be seen passing. On that path, and
+for `go test -json` only, a play the supervisor ended with its
+leftover-descendants verdict (descendants of the suite were left behind and
+terminated) is read on its own valid red parse, for the first play and for
+every re-play; the record counts such plays in `leftover_plays`. That verdict
+hides the foreground command's own exit status (a signal or an exit code
+other than 1), so on this path a red play whose own exit status is hidden this
+way can now be tolerated when its parse matches the clean base's test counts.
+This can never be a defect of a candidate: at the first check nothing has been
+written by a model, and both sides are the same commit. A green clean base and
+every other parser kind read such a play as before (it is not re-played), and
+no later gate changes: a cascade still meets the same suite at its later gates
+with no re-play.
+
+The rule does not act when the task's spec records an
 accepted plan's build settings, which the gate runs as extra builds that can
 make a play red beyond its failing tests (the entry check runs no declared-test
 checks). It refuses exactly as before (`dev_verify_failed`) in every other
-case: an id never seen passing or no entirely green re-play within the bound,
-more than 3 ids, unequal tests run or another count
+case: an id never seen passing or no matching re-play within the bound,
+more than 3 ids (on a red clean base more than 3 units or more than 10 ids),
+unequal tests run or another count
 difference, an invalid, incomplete or timed-out play, a checkout that cannot
 be proved, or a re-play that could not run. Plays that agree cost nothing: no
-re-play is made. Otherwise one to 10 more plays of the suite are made, a few
-minutes on a suite that takes seconds to a minute.
+re-play is made. Otherwise one to 10 more plays of the suite are made, up to
+what the time rule allows.
 
 The task summary records the rule's view in `dev_verify_preflight.entry_replay`
 (schema `crucible.deepswe-entry-replay.v1`) whenever the first plays were a
 valid one-sided red and the rule acted: `status` (`tolerated` or `refused`), `reason`, the bounds,
-the differing ids, the ids seen passing, the number of entirely green
-re-plays (`green_replays`), both sides of the first call (result,
+on a red clean base `max_raw_ids`, `units` and `leftover_plays`,
+the differing ids, the ids seen passing, the number of matching
+re-plays (`green_replays`: entirely green on a green clean base, failing only
+clean-base failures on a red one), both sides of the first call (result,
 tests run, failing ids) with its seconds, and every re-play's index, result,
 tests run, failing ids and seconds. The preflight's KPI values add
 `dev_verify_entry_replays` (re-plays made) and
@@ -160,7 +187,9 @@ tests run, failing ids and seconds. The preflight's KPI values add
 own values and return code with the classification `success`. The run
 summary counts tolerated entry checks in `tasks_entry_check_tolerated`. The
 recorded ids are read by nothing else: no later gate, comparison or replay
-uses them, and no gate on code a model wrote changes. The cascade and
+uses them, nor `units` or `leftover_plays`, and the runner's
+`failing_parents` field is read only by the entry check; no gate on code a
+model wrote changes. The cascade and
 `--single-call` run the same entry check, so both follow this rule.
 
 For Go, the entry check's play is unavailable, not red, when the Go tool
