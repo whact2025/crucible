@@ -4599,17 +4599,20 @@ def _attack_placement_seeds(
     breach_metadata,
     own_executed: tuple[str, ...],
     accepted_predecessor_reference: dict[str, object] | None,
+    in_container: bool,
 ) -> tuple[tuple[str, ...], dict[str, object] | None]:
     """Test files to place a JS/TS attack file beside, and their record.
 
-    Only when the tier's own slices declare no test file and its gate ran
-    none: the files an accepted earlier tier's gate ran, then the files the
-    clean preflight's listing recorded as collected. Any other case, and any
-    failure, gives ``((), None)``: today's placement, and no record.
+    Only for a container tier whose own slices declare no test file and whose
+    gate ran none: the files an accepted earlier tier's gate ran, then the
+    files the clean preflight's listing recorded as collected. Any other
+    case, and any failure, gives ``((), None)``: today's placement, and no
+    record.
     """
     try:
         if (
-            breach_language not in ("typescript", "javascript")
+            not in_container
+            or breach_language not in ("typescript", "javascript")
             or breach_tests is not None
             or breach_workflow._lib0_breach(breach_language, breach_metadata)
             or own_executed
@@ -14067,6 +14070,7 @@ def _run_tier_locked_body(
                     accepted_predecessor_reference=(
                         accepted_predecessor_reference
                     ),
+                    in_container=in_container,
                 )
             )
             predicted_rust_targets: tuple = ()

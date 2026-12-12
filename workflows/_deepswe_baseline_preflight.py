@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import time
@@ -99,6 +100,45 @@ _CLEAN_BASE_IDENTITY_KEYS = (
     "image_digest",
     "base_commit",
 )
+
+# After the entry check has finished, a jest task's clean first check lists
+# the test files jest's own configuration collects on the unchanged code,
+# once, from the host and outside every play (``_clean_listing_after_entry_
+# check``).  The record's shape is the one the attack placement reads
+# (``workflows.breach.clean_listed_test_paths``).
+CLEAN_LISTING_SCHEMA = "crucible.deepswe-clean-listed-test-files.v1"
+CLEAN_LISTING_SUMMARY_KEY = "clean_listed_test_files"
+# The fields of a record that the attack placement reads.
+CLEAN_LISTING_PLACEMENT_FIELDS = (
+    "schema_version",
+    "source",
+    "workdir",
+    "probe_profile",
+    "paths",
+    "path_count",
+    "paths_truncated",
+)
+# Every reason of an absent listing whose exec left the authoring container
+# or the checkout not proven usable: the task stops before planning.  Only
+# the listing command's own return codes (1 to 119, and 123), a profile or
+# launcher the listing does not support, an empty listing and an error before
+# the exec continue without a listing.
+CLEAN_LISTING_STOP_REASONS = frozenset({
+    "not_started",
+    "container_unusable",
+    "timeout",
+    "signal",
+    "descendants",
+    "no_docker",
+    "supervisor_verdict",
+    "host_error",
+    "checkout_changed",
+})
+_CLEAN_LISTING_TIMEOUT_S = 60.0
+_CLEAN_LISTING_CLEANUP_S = 5.0
+_CLEAN_LISTING_MAX_PATHS = 256
+_CLEAN_LISTING_MAX_BYTES = 65_536
+_CLEAN_LISTING_CHECKOUT = "/app"
 
 
 def _exact_nonnegative_int(value: object, *, field: str) -> int:
@@ -1591,6 +1631,239 @@ def _entry_replay_reprove(
     return True
 
 
+def _run_listing_exec(container_id: str, command: str) -> tuple[int, str, str]:
+    """Run the listing command once in the authoring container, contained."""
+
+    from crucible.common.runners import container_exec  # noqa: PLC0415
+
+    return container_exec.run_contained_docker_exec(
+        container_id,
+        command,
+        timeout=_CLEAN_LISTING_TIMEOUT_S,
+        cleanup_timeout=_CLEAN_LISTING_CLEANUP_S,
+    )
+
+
+def _clean_listing_absent_reason(returncode: int) -> str | None:
+    """The reason a non-zero listing exec gives no listing; ``None`` for 0."""
+
+    from crucible.common.runners import container_exec  # noqa: PLC0415
+
+    if returncode == 0:
+        return None
+    if 1 <= returncode <= 119 or returncode == 123:
+        # The listing command's own status (the supervisor folds a status
+        # above 119 into 123).
+        return "returncode"
+    return {
+        container_exec.CONTAINMENT_NOT_STARTED_RC: "not_started",
+        container_exec.CONTAINMENT_UNUSABLE_RC: "container_unusable",
+        container_exec._SUPERVISOR_TIMEOUT_RC: "timeout",
+        container_exec._SUPERVISOR_SIGNAL_RC: "signal",
+        container_exec._SUPERVISOR_DESCENDANT_RC: "descendants",
+        127: "no_docker",
+    }.get(returncode, "supervisor_verdict")
+
+
+def _clean_listing_after_entry_check(
+    outcome: BuildVerifyOutcome,
+    *,
+    workspace: Path,
+    metadata: object,
+    journal: Any,
+    residue_before: _PreflightGateResidue | None,
+    namespace: frozenset[str],
+    split_namespaces: tuple[tuple[str, frozenset[str], int, int], ...],
+    initialized_gitlinks: tuple[tuple[str, int, int], ...],
+) -> dict[str, object] | None:
+    """List the test files jest collects on the unchanged code, at most once.
+
+    Runs after the entry check's last play and its rule, so no play and no
+    input of the rule contains it, and never changes ``outcome``.  Only for
+    a ``success`` outcome whose first play the entry check reads as a valid
+    jest play of the candidate side, with an authoring container; otherwise
+    ``None`` (no exec, no record).  The command runs jest's ``--listTests``
+    in the probe's folder with its cache in a temporary folder under
+    ``/tmp``, bounded by its own time limit.
+
+    Returns the record with ``state`` ``listed`` or ``absent`` and a typed
+    reason; never raises.  An error before the exec gives ``internal_error``;
+    from the exec call onward an error is ``host_error``.  The candidate
+    checkout's residue and the journal's same-content tracked rewrites are
+    read before and after the exec, and any difference is
+    ``checkout_changed``.  A listed path that lies under a root the last play
+    created is left out (the restore removes it).  Truncation keeps the
+    shallowest paths first: a file of the shallowest listed depth survives
+    unless that depth alone exceeds the cap.
+    """
+
+    record: dict[str, object] = {
+        "schema_version": CLEAN_LISTING_SCHEMA,
+        "source": "list_tests",
+        "state": "absent",
+        "absent_reason": None,
+        "returncode": None,
+        "workdir": "",
+        "probe_profile": False,
+        "paths": [],
+        "path_count": 0,
+        "paths_truncated": False,
+        "listing_seconds": 0.0,
+        "container_id": None,
+    }
+
+    def _absent(reason: str) -> dict[str, object]:
+        record.update({
+            "state": "absent",
+            "absent_reason": reason,
+            "paths": [],
+            "path_count": 0,
+            "paths_truncated": False,
+        })
+        return record
+
+    stage = "eligibility"
+    try:
+        task_metadata = metadata if isinstance(metadata, dict) else {}
+        container_id = task_metadata.get("container_id")
+        if (
+            not str(outcome.classification).startswith("success")
+            or outcome.dev_verify is None
+            or not isinstance(container_id, str)
+            or not container_id
+        ):
+            return None
+        read = _entry_play(outcome.dev_verify)
+        if read is None or read[0].parser_kind != "jest":
+            return None
+        stage = "prepare"
+        record["container_id"] = container_id
+
+        from crucible.common.runners.declared_verification import (  # noqa: PLC0415
+            normalize_declared_path,
+        )
+        from crucible.products.deepswe.dev_verify_overrides import (  # noqa: PLC0415
+            resolve_javascript_probe_profile,
+        )
+        from crucible.products.deepswe.runners import (  # noqa: PLC0415
+            deepswe_dev_verify,
+        )
+        from crucible.products.deepswe.runners.dev_verify_outcome import (  # noqa: PLC0415
+            _ANSI_RE,
+        )
+
+        profile = resolve_javascript_probe_profile(
+            task_id=str(task_metadata.get("task_id") or "")
+        )
+        if profile is not None:
+            record["probe_profile"] = True
+            if profile.parser_kind != "jest":
+                return _absent("profile_parser")
+            if profile.setup_command:
+                return _absent("profile_setup")
+            absolute_workdir = profile.workdir.rstrip("/")
+            executable = tuple(profile.executable)
+        else:
+            absolute_workdir = _CLEAN_LISTING_CHECKOUT
+            executable = (
+                *deepswe_dev_verify._javascript_package_prefix(
+                    str(task_metadata.get("dev_verify_command") or "")
+                ),
+                "jest",
+            )
+            if executable[0] == "bunx":
+                return _absent("unsupported_launcher")
+        if absolute_workdir == _CLEAN_LISTING_CHECKOUT:
+            workdir = ""
+        elif absolute_workdir.startswith(_CLEAN_LISTING_CHECKOUT + "/"):
+            workdir = absolute_workdir[len(_CLEAN_LISTING_CHECKOUT) + 1:]
+            if normalize_declared_path(workdir) != workdir:
+                raise ValueError("listing folder is not repository-relative")
+        else:
+            raise ValueError("listing folder lies outside the checkout")
+        record["workdir"] = workdir
+        command = (
+            f"cd {shlex.quote(absolute_workdir)} && "
+            "d=$(mktemp -d /tmp/crucible-jest-list.XXXXXX) && "
+            f"{{ {' '.join(shlex.quote(part) for part in executable)} "
+            '--listTests --no-watchman --cacheDirectory "$d"; rc=$?; '
+            'rm -rf -- "$d"; exit $rc; }'
+        )
+        before = _preflight_gate_residue(workspace)
+        rewrites_before = journal.same_content_tracked_rewrites()[0]
+        created = (
+            _preflight_gate_created_roots(
+                residue_before,
+                before,
+                namespace=namespace,
+                split_namespaces=split_namespaces,
+                initialized_gitlinks=initialized_gitlinks,
+            )
+            if residue_before is not None
+            else ()
+        )
+
+        stage = "exec"
+        started = time.monotonic()
+        try:
+            returncode, stdout, _stderr = _run_listing_exec(container_id, command)
+        finally:
+            record["listing_seconds"] = time.monotonic() - started
+        record["returncode"] = returncode
+        if (
+            _preflight_gate_residue(workspace) != before
+            or journal.same_content_tracked_rewrites()[0] != rewrites_before
+        ):
+            return _absent("checkout_changed")
+        reason = _clean_listing_absent_reason(returncode)
+        if reason is not None:
+            return _absent(reason)
+        prefix = absolute_workdir + "/"
+        kept: set[str] = set()
+        for line in _ANSI_RE.sub("", stdout).splitlines():
+            listed = line.strip()
+            if not listed.startswith(prefix):
+                continue
+            relative = listed[len(_CLEAN_LISTING_CHECKOUT) + 1:]
+            try:
+                if normalize_declared_path(relative) != relative:
+                    continue
+            except ValueError:
+                continue
+            if any(part.startswith("-") for part in relative.split("/")):
+                continue
+            if any(
+                relative == root or relative.startswith(root + "/")
+                for root in created
+            ):
+                continue
+            kept.add(relative)
+        if not kept:
+            return _absent("no_paths")
+        ordered = sorted(kept, key=lambda path: (path.count("/"), path))
+        paths: list[str] = []
+        size = 0
+        for path in ordered[:_CLEAN_LISTING_MAX_PATHS]:
+            size += len(path.encode("utf-8"))
+            if size > _CLEAN_LISTING_MAX_BYTES:
+                break
+            paths.append(path)
+        if not paths:
+            return _absent("no_paths")
+        record.update({
+            "state": "listed",
+            "absent_reason": None,
+            "paths": paths,
+            "path_count": len(ordered),
+            "paths_truncated": len(ordered) > len(paths),
+        })
+        return record
+    except Exception:  # noqa: BLE001 - typed below; never changes the outcome
+        if stage == "eligibility":
+            return None
+        return _absent("internal_error" if stage == "prepare" else "host_error")
+
+
 def run_development_verifier_preflight(
     *,
     spec: Spec,
@@ -1603,13 +1876,16 @@ def run_development_verifier_preflight(
         Callable[[DevelopmentPreflightRestorationReceipt], None] | None
     ) = None,
     entry_replay_callback: Callable[[dict[str, Any]], None] | None = None,
+    clean_listing_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> BuildVerifyOutcome:
     """Qualify and exactly restore both writable public-test checkouts.
 
     When the two plays of the unchanged commit disagree on a few existing
     tests, the candidate side is re-played inside its journal before the
     restore (``_replay_unchanged_candidate``); ``entry_replay_callback``
-    receives that rule's record whenever it considered the plays.
+    receives that rule's record whenever it considered the plays.  With
+    ``clean_listing_callback``, once that rule has returned, the record of
+    ``_clean_listing_after_entry_check`` is passed to it when one was taken.
     """
 
     from crucible.workflows import (  # noqa: PLC0415
@@ -1821,7 +2097,7 @@ def run_development_verifier_preflight(
                     gate="dev_verify",
                 )
 
-            return _replay_unchanged_candidate(
+            outcome = _replay_unchanged_candidate(
                 first,
                 spec=spec,
                 first_seconds=first_seconds,
@@ -1839,6 +2115,23 @@ def run_development_verifier_preflight(
                 window=_build_verify.DEFAULT_VERIFY_TIMEOUT_S,
                 record_sink=entry_replay_callback,
             )
+            if clean_listing_callback is not None:
+                # After the entry check's last play and its rule: one listing
+                # at most, never in a play, its time in no play's measure;
+                # the journals below still restore whatever it might leave.
+                listing = _clean_listing_after_entry_check(
+                    outcome,
+                    workspace=resolved[0],
+                    metadata=preflight_parameters.get("deepswe_metadata"),
+                    journal=candidate_journal,
+                    residue_before=residue_before.get("candidate"),
+                    namespace=candidate_namespace,
+                    split_namespaces=candidate_split_namespaces,
+                    initialized_gitlinks=candidate_gitlinks,
+                )
+                if listing is not None:
+                    clean_listing_callback(listing)
+            return outcome
         finally:
             primary_error = sys.exception()
             restore_errors: list[BaseException] = []

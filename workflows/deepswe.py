@@ -160,6 +160,9 @@ from crucible.products.deepswe.mutation_settlement import (
     DeepSWEArchitectCheckpointHook,
 )
 from crucible.workflows._deepswe_baseline_preflight import (
+    CLEAN_LISTING_PLACEMENT_FIELDS,
+    CLEAN_LISTING_STOP_REASONS,
+    CLEAN_LISTING_SUMMARY_KEY,
     ENTRY_REPLAY_SUMMARY_KEY,
     DevelopmentPreflightRestorationReceipt,
     build_development_preflight_parameters,
@@ -1119,6 +1122,7 @@ def _run_dev_verify_preflight(
         Callable[[DevelopmentPreflightRestorationReceipt], None] | None
     ) = None,
     entry_replay_callback: Callable[[dict[str, Any]], None] | None = None,
+    clean_listing_callback: Callable[[dict[str, Any]], None] | None = None,
 ):
     """Compatibility seam for the extracted provider-free preflight."""
 
@@ -1131,6 +1135,7 @@ def _run_dev_verify_preflight(
         extra_parameters=extra_parameters,
         restoration_callback=restoration_callback,
         entry_replay_callback=entry_replay_callback,
+        clean_listing_callback=clean_listing_callback,
     )
 
 
@@ -3897,6 +3902,9 @@ def _run_task_cascade(
         preflight_restorations: list[DevelopmentPreflightRestorationReceipt] = []
         # The entry check's re-play record: summary only, never a parameter.
         entry_replays: list[dict[str, Any]] = []
+        # The clean check's listing of collected test files: only where an
+        # attack file can be placed (the adversarial phase on, not one call).
+        clean_listings: list[dict[str, Any]] = []
         preflight = _run_dev_verify_preflight(
             spec=instance_corpus.latest_spec(),
             cwd=host_workspace,
@@ -3911,6 +3919,11 @@ def _run_task_cascade(
             extra_parameters=kwargs["extra_parameters"],
             restoration_callback=preflight_restorations.append,
             entry_replay_callback=entry_replays.append,
+            clean_listing_callback=(
+                clean_listings.append
+                if kwargs["breach_policy"].enabled and not single_call_mode
+                else None
+            ),
         )
         preflight_runner = preflight.dev_verify
         clean_infrastructure_provenance = (
@@ -3950,6 +3963,10 @@ def _run_task_cascade(
                 else {}
             ),
         }
+        if clean_listings:
+            summary["dev_verify_preflight"][CLEAN_LISTING_SUMMARY_KEY] = (
+                clean_listings[-1]
+            )
         if (
             not preflight.classification.startswith("success")
             or preflight_runner is None
@@ -4119,6 +4136,54 @@ def _run_task_cascade(
             )
             architect_parameters["deepswe_metadata"] = architect_metadata
             kwargs["extra_parameters"] = architect_parameters
+        if clean_listings:
+            listed = clean_listings[-1]
+            if (
+                listed["state"] == "absent"
+                and listed["absent_reason"] in CLEAN_LISTING_STOP_REASONS
+            ):
+                # The listing ran in the authoring container: one that could
+                # not leave the container and checkout proven usable stops the
+                # task here, before any provider invocation.
+                summary.update({
+                    "rc": 2,
+                    "cascade_status": "failed",
+                    "authoring_status": "failed",
+                    "status": "setup_failed",
+                    "failure_phase": "dev_verify_preflight",
+                    "failure_kind": "dev_verify_unavailable",
+                    "error": (
+                        "the clean check's listing of collected test files "
+                        "could not leave the authoring container and checkout "
+                        "proven usable before provider invocation: "
+                        f"{listed['absent_reason']}, "
+                        f"returncode={listed['returncode']}"
+                    )[:2000],
+                })
+                logger.warning(
+                    "deepswe: task %s clean listing of test files unavailable "
+                    "(%s); skipping Architect",
+                    inst.task_id,
+                    listed["absent_reason"],
+                )
+                return summary
+            if listed["state"] == "listed":
+                from crucible.workflows import _build_verify  # noqa: PLC0415
+
+                projection = {
+                    field: listed[field] for field in CLEAN_LISTING_PLACEMENT_FIELDS
+                }
+                listing_key = _build_verify.CLEAN_LISTED_TEST_FILES_KEY
+                if breach_workflow.clean_listed_test_paths(
+                    {listing_key: projection}
+                )[1] == "recorded":
+                    architect_parameters = dict(kwargs["extra_parameters"])
+                    architect_metadata = dict(
+                        architect_parameters["deepswe_metadata"]
+                    )
+                    architect_metadata[listing_key] = projection
+                    architect_parameters["deepswe_metadata"] = architect_metadata
+                    kwargs["extra_parameters"] = architect_parameters
         if getattr(args, "go_test_file_deps", "on") == "off":
             # Only the product setting writes the key; with the default the
             # metadata, and every gate's payload, stay as they were.

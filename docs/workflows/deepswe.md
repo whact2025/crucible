@@ -173,6 +173,29 @@ printed inside its own output record are the test's output and do not count,
 so such a play is judged on its results. A later
 gate reads the signature the same way when the entry check proved it.
 
+For a jest task with the adversarial phase on (not in `--single-call`), once
+the entry check has passed (after any re-play), the workflow lists the test
+files jest's configuration collects on the unchanged code (`jest --listTests`
+in the probe's folder, its cache in a temporary folder outside the checkout,
+at most 60 s, once, never inside a play) and records them in
+`dev_verify_preflight.clean_listed_test_files`: `state` (`listed` or
+`absent`), `absent_reason`, the exec's `returncode`, the folder, the paths
+(repository-relative, shallowest first, at most 256 and 65,536 bytes;
+`path_count` and `paths_truncated` say whether more were listed), the
+listing's seconds and the container it ran in. A listed record is handed to
+the tiers' attack placement. A listing whose exec the containment did not
+attest as the command's own status (not started, timed out, signalled,
+descendants left behind, no Docker, an unusable container), a host error
+from the exec on, or a listing that changed the checkout (a new or removed
+untracked file or ignored folder, or a tracked file rewritten with the same
+bytes) stops the task with
+`failure_phase` `dev_verify_preflight` and `failure_kind`
+`dev_verify_unavailable`, without a model call; the entry check's
+classification, values and `entry_replay` record are unchanged. Any other
+absent listing (the command's own non-zero status, no listed path, a probe
+profile with a setup step or another parser, a `bun` launcher) continues
+without one.
+
 A slice's declared JavaScript or TypeScript test file is probed on its own
 beside the full suite, except a type-test file (`*.test-d.ts` or
 `*.test-d.tsx`), which the gate output names as `status=not_selected` without
@@ -282,7 +305,10 @@ focused runs ran at least one test, take the place of the tier's own (one the
 folder walk did not reach is still placed beside if it passes the walk's
 folder filter), and the tier summary's `phase_3_attack_file_placement`
 records how many seeds each source gave and why the file sits where it does;
-a first tier has no such files and keeps the order above. When that choice
+a first tier uses the files the clean check's listing recorded (dropping
+one under a nested package without a probe profile; a file of the
+shallowest listed depth survives truncation unless that depth alone exceeds
+the cap); without a listing, and on a host tier, it keeps the order above. When that choice
 is neither near the source nor beside a file the gate ran or an accepted
 earlier tier's file (for example because the repository's test files carry
 no test-name suffix), the file goes beside the shallowest such file, named
