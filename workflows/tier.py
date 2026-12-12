@@ -4237,6 +4237,117 @@ _BREACH_DETERMINISTIC_REFUSAL_STATUSES = frozenset({
     "inconclusive_workspace_mismatch",
 })
 
+# A tier whose attack phase had no ruling ONLY because the round-0 Breaker
+# reply and its one re-ask were both cut at the output limit with no visible
+# text completes marked ``not_attacked`` instead of halting. Every other
+# breach without a ruling halts.
+NOT_ATTACKED = "not_attacked"
+_TIER_NOT_ATTACKED_SCHEMA = "crucible.tier.not-attacked.v1"
+_NOT_ATTACKED_CAUSE = "breaker_output_limit_without_text"
+_BREAKER_CUT_WITHOUT_TEXT_RECORD = {
+    "schema": "crucible.breach.breaker-cut-without-text.v1",
+    "round": 0,
+    "role": "impl_breaker",
+    "calls": 2,
+    "visible_chars": [0, 0],
+    "terminal_reason": "output_length_exhausted",
+}
+# Breach summary keys that mean an attack was admitted, owed, deferred or
+# re-asked; any of them refuses the exit.
+_NOT_ATTACKED_REFUSING_SUMMARY_KEYS = (
+    "owed_attacks",
+    "attack_deferral",
+    "admitted_not_observed",
+    "admitted_not_observed_count",
+    "transport_reasks",
+    "transport_reask_count",
+)
+
+
+def _is_exact_int(value: object, expected: int) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value == expected
+    )
+
+
+def _breach_not_attacked_record(
+    *,
+    breach_error: BaseException | None,
+    breach_rc: int,
+    typed_breach,
+    child_status: str | None,
+    breach_summary: object,
+    admitted_breach_attack_ids: tuple[str, ...],
+    breach_accounting_debt: object,
+    owed_attacks: tuple[Mapping[str, object], ...],
+    deferred_to_breach: bool,
+    attack_deferral_accepted: bool,
+) -> dict | None:
+    """Return the not-attacked record when the exit's every condition holds.
+
+    Pure: reads only its arguments. ``None`` for any other breach, which
+    then halts exactly as before.
+    """
+
+    if (
+        breach_error is not None
+        or not _is_exact_int(breach_rc, 3)
+        or typed_breach is None
+        or typed_breach.terminal_class != _outcome.TerminalClass.INCONCLUSIVE
+        or typed_breach.detail_status != "inconclusive_breaker"
+        or child_status != "inconclusive_breaker"
+        or not isinstance(breach_summary, dict)
+        or breach_summary.get("status") != "inconclusive_breaker"
+        or not _is_exact_int(breach_summary.get("rounds_run"), 1)
+        or not _is_exact_int(breach_summary.get("transport_failure_rounds"), 0)
+        or any(
+            key in breach_summary
+            for key in _NOT_ATTACKED_REFUSING_SUMMARY_KEYS
+        )
+        or admitted_breach_attack_ids
+        or breach_accounting_debt
+        or owed_attacks
+        or deferred_to_breach
+        or attack_deferral_accepted
+    ):
+        return None
+    rounds = breach_summary.get("rounds")
+    if (
+        not isinstance(rounds, list)
+        or len(rounds) != 1
+        or not isinstance(rounds[0], dict)
+    ):
+        return None
+    first = rounds[0]
+    cut = first.get("breaker_cut_without_text")
+    visible = cut.get("visible_chars") if isinstance(cut, dict) else None
+    if (
+        not _is_exact_int(first.get("round"), 0)
+        or first.get("skip_reason") != "breaker_inconclusive"
+        or first.get("round_cause") != "output_limit"
+        or first.get("sdk_transport_failure") is not False
+        or "transport_reask" in first
+        or not _is_exact_int(first.get("admitted_findings"), 0)
+        or first.get("attack_ledger") != []
+        or not isinstance(cut, dict)
+        or cut != _BREAKER_CUT_WITHOUT_TEXT_RECORD
+        or not _is_exact_int(cut.get("round"), 0)
+        or not _is_exact_int(cut.get("calls"), 2)
+        or not isinstance(visible, list)
+        or len(visible) != 2
+        or not all(_is_exact_int(item, 0) for item in visible)
+    ):
+        return None
+    return {
+        "schema": _TIER_NOT_ATTACKED_SCHEMA,
+        "cause": _NOT_ATTACKED_CAUSE,
+        "breach_status": "inconclusive_breaker",
+        "round": 0,
+        "visible_chars": [0, 0],
+    }
+
 
 def _slice_halt_status(impl: Implementation, *, restored: bool) -> str:
     """Tier status for the slice that halts the tier after its restore.
@@ -15319,12 +15430,53 @@ def _run_tier_locked_body(
                 else:
                     summary["attack_deferral_refused"] = deferral_refusal
 
+            # The one narrow exit: the attack phase has no ruling only
+            # because the round-0 Breaker reply and its re-ask were cut at
+            # the output limit with no visible text, and nothing was
+            # admitted, owed or deferred. The tier continues marked not
+            # attacked; its summary is written at once so the mark survives
+            # a later loss of this process.
+            not_attacked_record = (
+                _breach_not_attacked_record(
+                    breach_error=breach_error,
+                    breach_rc=breach_rc,
+                    typed_breach=typed_breach,
+                    child_status=child_status,
+                    breach_summary=breach_summary,
+                    admitted_breach_attack_ids=admitted_breach_attack_ids,
+                    breach_accounting_debt=breach_accounting_debt,
+                    owed_attacks=_tier_owed_attacks(args),
+                    deferred_to_breach=deferred_to_breach,
+                    attack_deferral_accepted=attack_deferral_accepted,
+                )
+                if breach_rc != 0 else None
+            )
+            if not_attacked_record is not None:
+                summary["phase_3_breach"]["not_attacked"] = dict(
+                    not_attacked_record
+                )
+                summary["phase_3_breach"]["reason"] = NOT_ATTACKED
+                summary["attack_phase"] = NOT_ATTACKED
+                handle.write_summary(summary)
+                handle.write_event({
+                    "phase": 3,
+                    "attack_phase": NOT_ATTACKED,
+                    "cause": _NOT_ATTACKED_CAUSE,
+                })
+                logger.warning(
+                    "tier %s: attack phase has no ruling only because the "
+                    "Breaker reply and its re-ask were cut at the output "
+                    "limit with no visible text; tier continues NOT ATTACKED",
+                    args.tier_id,
+                )
+
             if (
                 breach_rc != 0
                 and typed_breach is not None
                 and typed_breach.terminal_class
                 in _outcome.UNJUDGED_TERMINAL_CLASSES
                 and child_status not in _BREACH_DETERMINISTIC_REFUSAL_STATUSES
+                and not_attacked_record is None
             ):
                 # The loop reached no ruling on the candidate (a lost
                 # Breaker, attack-authority reviewer or Judge, a gate that
@@ -15360,7 +15512,11 @@ def _run_tier_locked_body(
                     handle, run_dir, summary, corpus, cur_spec,
                     STATUS_BREACH_REJECT, return_code=2, costs=costs,
                 )
-            if breach_rc != 0 and not attack_deferral_accepted:
+            if (
+                breach_rc != 0
+                and not attack_deferral_accepted
+                and not_attacked_record is None
+            ):
                 logger.error(
                     "tier %s: breach exited %d — halting",
                     args.tier_id, breach_rc,

@@ -4892,3 +4892,155 @@ def test_single_shot_finish_reason_is_in_the_backend_record(tmp_path):
     (record_path,) = tmp_path.glob("sdk_*_openai_compat.json")
     record = json.loads(record_path.read_text(encoding="utf-8"))
     assert record["result"]["finish_reasons"] == ["stop"]
+
+
+def _single_shot_transcript(response) -> tuple[tuple[str, str], ...]:
+    backend = OpenAIBackend(model="x")
+    backend._client = _stub_client(response)
+    result = backend.invoke(Invocation(
+        system="s", user="u", tools=None, max_turns=1, budget_usd=None,
+    ))
+    return tuple(
+        (message.role, message.content) for message in result.transcript
+    )
+
+
+def _with_message(response, **fields):
+    for name, value in fields.items():
+        setattr(response.choices[0].message, name, value)
+    return response
+
+
+def test_length_cut_without_content_keeps_an_empty_assistant_message():
+    assert _single_shot_transcript(
+        _stub_response(None, finish_reason="length"),
+    ) == (("user", "u"), ("assistant", ""))
+    assert _single_shot_transcript(
+        _stub_response("partial", finish_reason="length"),
+    ) == (("user", "u"), ("assistant", "partial"))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"content": [{"type": "text", "text": "parts"}]},
+        {"content": None, "refusal": "declined"},
+        {"content": "", "tool_calls": [_tool_call("c1", "read", "{}")]},
+        None,
+        ["parts"],
+        "parts",
+    ],
+    ids=[
+        "content_parts", "refusal_text", "tool_call", "no_message_object",
+        "message_list", "message_string",
+    ],
+)
+def test_length_cut_with_unreadable_visible_length_has_no_assistant(fields):
+    response = _stub_response(None, finish_reason="length")
+    if not isinstance(fields, dict):
+        response.choices[0].message = fields
+    else:
+        response = _with_message(response, **fields)
+
+    assert _single_shot_transcript(response) == (("user", "u"),)
+
+
+def test_unreadable_visible_length_without_a_cut_is_unchanged():
+    response = _with_message(
+        _stub_response(None), content=[{"type": "text", "text": "parts"}],
+    )
+    transcript = _single_shot_transcript(response)
+
+    assert transcript[0] == ("user", "u")
+    assert transcript[1:] == (("assistant", ""),)
+    response = _with_message(
+        _stub_response("ok", finish_reason="length"), refusal="",
+    )
+    assert _single_shot_transcript(response) == (
+        ("user", "u"), ("assistant", "ok"),
+    )
+
+
+def test_a_cut_reply_inside_and_outside_the_read_limit_write_turn(
+    monkeypatch,
+):
+    """The write-only turn at the read limit is in the tool loop; the
+    reading of a cut reply's visible length is in the tool-free call.
+
+    Inside the turn, a reply cut with no text and no tool call ends the call
+    as the denial did, keeps no empty assistant message and never asks the
+    reading. Outside it, a tool-free call made inside both opt-ins of the one
+    call keeps a cut reply's zero visible count, and keeps no assistant
+    message for a cut reply whose visible length cannot be read.
+    """
+
+    from crucible.tools._dispatch_budget import (
+        ProgressBoundedMutatingToolSet,
+    )
+
+    readings: list[object] = []
+    reading = openai_compat._visible_length_readable
+
+    def _spy(message):
+        readings.append(message)
+        return reading(message)
+
+    monkeypatch.setattr(openai_compat, "_visible_length_readable", _spy)
+    toolset = _CutToolSet()
+    backend = OpenAIBackend(model="x", capability="workspace_write")
+    backend.attach_toolset(ProgressBoundedMutatingToolSet(
+        toolset, max_consecutive_read_calls=2,
+    ))
+    replies = iter([
+        _stub_response(
+            "",
+            tool_calls=[
+                _tool_call(f"c{index}", "lookup", "{}") for index in range(3)
+            ],
+            finish_reason="tool_calls",
+        ),
+        _stub_response(None, out_tokens=64, finish_reason="length"),
+    ])
+    requests: list[dict] = []
+
+    def _create(**kwargs):
+        requests.append(copy.deepcopy(kwargs))
+        return next(replies)
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    with (
+        openai_compat.read_limit_write_turn(),
+        openai_compat.output_limit_continuation(),
+    ):
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=30, budget_usd=None,
+        ))
+
+    assert len(requests) == 2
+    assert requests[1]["tool_choice"] == "required"
+    assert requests[1]["messages"][-1] == {
+        "role": "user",
+        "content": openai_compat._READ_LIMIT_WRITE_TURN_NUDGE,
+    }
+    assert result.stop_reason == "tool_budget_exhausted"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert result.error.turns_used == 2
+    assert toolset.dispatched == [("lookup", {}), ("lookup", {})]
+    assert ("assistant", "") not in [
+        (message.role, message.content) for message in result.transcript
+    ]
+    assert readings == []
+
+    with (
+        openai_compat.read_limit_write_turn(),
+        openai_compat.output_limit_continuation(),
+    ):
+        assert _single_shot_transcript(
+            _stub_response(None, finish_reason="length"),
+        ) == (("user", "u"), ("assistant", ""))
+        assert _single_shot_transcript(_with_message(
+            _stub_response(None, finish_reason="length"), refusal="declined",
+        )) == (("user", "u"),)
+    assert len(readings) == 2

@@ -619,6 +619,25 @@ continues the run, retries, or lands anything:
   unchanged. Before its reviews such a tier requires its breach to report
   every owed attack `observed`, or ends `breach_inconclusive`
   (`owed_attack_unobserved`), and then writes the records `observed`.
+- A tier completes marked not attacked when its breach ended
+  `inconclusive_breaker` (exit 3, typed `inconclusive`) only because the
+  round-0 Breaker reply and its one re-ask were both cut at the output limit
+  with no visible text: the single round carries the exact
+  `breaker_cut_without_text` record (see [breach.md](breach.md)), it admitted
+  nothing and has an empty attack ledger, the breach reports no owed,
+  deferred, admitted-not-observed or re-asked attack and no transport-failed
+  round, and the tier has no breach accounting debt, owes no attack, deferred
+  no broken seed to its breach and accepted no deferral. The tier then writes
+  `attack_phase: not_attacked`, `phase_3_breach.not_attacked`
+  (`crucible.tier.not-attacked.v1`) and `phase_3_breach.reason:
+  not_attacked` to its summary at once, writes the event
+  `{"phase": 3, "attack_phase": "not_attacked"}`, and continues to its
+  reviews and final gate on its gated pre-breach bytes. Its own status stays
+  the one those reach (`complete` when they pass); the Architect never
+  reports such a run `complete` (see [architect.md](architect.md)). Every
+  other breach without a ruling, a cut with visible text, a cut in a later
+  round, an unreadable length, and an admitted or owed attack halt as below.
+  Nothing is deferred to a later tier.
 - `breach_inconclusive`: the breach child ended with an inconclusive,
   retryable, or cancelled outcome and its loop reached no ruling. The child's
   own status stays in `phase_3_breach.status`. This includes a deferred

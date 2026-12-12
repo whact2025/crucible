@@ -356,7 +356,18 @@ Breaker reply cut again after its re-ask skips the round as
 `round_skipped_breaker_inconclusive` with `skip_reason: breaker_inconclusive`,
 `round_cause: output_limit` and the same kind of error; the breach ends
 `inconclusive_breaker` (exit `3`, lifecycle `abandoned`), not
-`inconclusive_transport_failed`.
+`inconclusive_transport_failed`. When that cut happens in round 0, nothing is
+owed to the phase, no transport re-ask was taken, and the call telemetry
+records exactly two attempts whose last assistant message each has a recorded
+length of zero (a reply whose visible length cannot be read records no
+assistant message, and then no length), the round also carries
+`breaker_cut_without_text` (`crucible.breach.breaker-cut-without-text.v1`:
+`round 0`, `role impl_breaker`, `calls 2`, `visible_chars [0, 0]`,
+`terminal_reason output_length_exhausted`) and its event carries
+`visible_chars`. Nothing else about the breach changes; a Tier may then
+complete marked not attacked (see [tier.md](tier.md)). No other round records
+the key. The event is reachable on every backend that takes the output-limit
+re-ask: the OpenAI-compatible backend and the `local` backend built on it.
 
 Policy change: the roles that write files, the Test Author (with its bounded
 completion and its repair turn) and the Defender, go on after a reply cut at

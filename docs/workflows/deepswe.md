@@ -458,6 +458,30 @@ any other status. `tasks_rerun_by_default` counts results a plain re-run does
 not reuse; it is the lifecycle status policy, not a claim that the failure was
 transient. `tasks_by_status` lists every task status.
 
+When the Architect run names tiers completed without an attack phase
+(`unattacked_tiers`, see [architect.md](architect.md)), the task row adds
+`unattacked_tiers`, `unattacked_tier_count` and `attack_phase_coverage`:
+`mixed` when at least one tier's attack phase reached a ruling
+(`phase_3_breach_status` `no_attacks` or `proceed`), else `none`. Its
+`cascade_status` and `authoring_status` are then `not_attacked` (`none`) or
+`partly_attacked` (`mixed`), never `passed`; a malformed list writes only
+`unattacked_tiers_malformed: true` and `failed`. The row's `failure_phase` is
+`architect` and its `failure_kind` the Architect's word: `tiers_not_attacked`
+when nothing else failed, or the other failure (for example
+`partial_failed`). Each tier in `architect_tiers` shows the breach status
+`inconclusive_breaker` with reason `not_attacked`, and
+`graded_by_architect_outcome` counts the row under `other_or_unknown` with
+the recorded status `tiers_not_attacked` when that is the Architect's word.
+The lifecycle record copies the three keys and is refused at load when they
+are inconsistent or its `authoring_status` is not `not_attacked`,
+`partly_attacked` or `error`. When any row names such a tier, `summary.json`
+adds `tasks_not_attacked`, `tasks_partly_attacked`,
+`tasks_resolved_not_attacked` and `tasks_resolved_attacked` (resolved rows
+naming no unattacked tier). `tasks_resolved` stays the verifier's count over
+every graded task and is not a cascade result: such runs are their own class
+and are never pooled with attacked runs. A sweep without such a row writes
+none of these keys.
+
 The headline is `tasks_resolved` over `headline_denominator`: `tasks_selected`
 less `tasks_setup_refused`, the typed refusals raised before Architect started,
 which `setup_refusals` lists: status `setup_failed` with `failure_kind`
@@ -490,7 +514,7 @@ tier failed and the walk was not stopped; a tier the adversarial phase skipped
 does not fail), `inconclusive_tier_failure`, `retryable_tier_failure`,
 `cancelled`, `budget_exhausted`, `budget_accounting_incomplete`,
 `partial_stopped` and `partial_failed`, and `other_or_unknown` for any other
-status or none: `checkpoint_failed`, `pending_attack_unobserved`, the outcome's own `cost_incomplete`,
+status or none: `checkpoint_failed`, `pending_attack_unobserved`, `tiers_not_attacked`, the outcome's own `cost_incomplete`,
 `contract_error` and `process_lost`, and `unknown` for a missing status
 (`recorded_statuses` names them). The rows sum to `tasks_graded`. Each row
 gives `resolved` and `unresolved`, `tiers_executed` against `tiers_planned`

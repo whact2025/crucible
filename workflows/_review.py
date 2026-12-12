@@ -1970,6 +1970,56 @@ def is_output_length_exhausted_verdict(verdict: Any, *, corpus: Any) -> bool:
     )
 
 
+# Finding id of a single-prompt review's backend max-turns error; a chunked
+# review's cut carries a different id.
+OUTPUT_LENGTH_CUT_SINGLE_PROMPT_ID = "backend_max_turns"
+
+
+def output_length_cut_visible_chars(
+    verdict: Any, *, corpus: Any,
+) -> tuple[int | None, ...] | None:
+    """Visible size of each attempt of a review that ended on the typed
+    output-limit cut after its one re-ask.
+
+    ``None`` when the verdict is not that event on a single prompt, or its
+    call telemetry cannot be read. Otherwise one entry per telemetry attempt,
+    in order: the recorded UTF-8 byte length of the attempt's last assistant
+    message (``0`` exactly when it holds no visible character), or ``None``
+    where the attempt records no such message or its length is not an
+    integer with a stored reference. Reasoning is never in that message.
+    """
+
+    if not is_output_length_exhausted_verdict(verdict, corpus=corpus):
+        return None
+    if verdict.findings[0].id != OUTPUT_LENGTH_CUT_SINGLE_PROMPT_ID:
+        return None
+    ref = getattr(verdict, "artifacts", {}).get("review_call_telemetry")
+    try:
+        telemetry = json.loads(corpus.get_artifact(ref))
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+    attempts = (
+        telemetry.get("attempts") if isinstance(telemetry, dict) else None
+    )
+    if not isinstance(attempts, list) or not all(
+        isinstance(attempt, dict) for attempt in attempts
+    ):
+        return None
+    counts: list[int | None] = []
+    for attempt in attempts:
+        raw_ref = attempt.get("raw_response_ref")
+        raw_bytes = attempt.get("raw_response_bytes")
+        counts.append(
+            raw_bytes
+            if isinstance(raw_ref, str)
+            and raw_ref
+            and isinstance(raw_bytes, int)
+            and not isinstance(raw_bytes, bool)
+            else None
+        )
+    return tuple(counts)
+
+
 def _glm_plan_decision_consistency_error(
     *,
     backend: Any,
@@ -4595,9 +4645,11 @@ def review(*args: Any, **kwargs: Any):
 
 
 __all__ = [
+    "OUTPUT_LENGTH_CUT_SINGLE_PROMPT_ID",
     "OUTPUT_LENGTH_EXHAUSTED_REASON",
     "is_output_length_exhausted_verdict",
     "is_review_infrastructure_failure",
+    "output_length_cut_visible_chars",
     "review",
     "review_failure_domain",
 ]

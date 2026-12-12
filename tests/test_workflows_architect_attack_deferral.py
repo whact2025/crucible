@@ -87,7 +87,8 @@ def _record(**overrides) -> dict:
 def _install_tiers(monkeypatch, behaviour: dict[str, str], seen: list[dict]):
     """Stub tiers: ``defer`` writes a pending record, ``observe`` writes its
     owed records observed, ``observe_fail`` writes them observed and fails,
-    ``fail`` fails, anything else lands without touching the ledger."""
+    ``fail`` fails, ``unattacked`` lands marked as completed without an
+    attack phase, anything else lands without touching the ledger."""
 
     def _run_tier(**kwargs):
         tier_id = kwargs["tier_id"]
@@ -134,6 +135,10 @@ def _install_tiers(monkeypatch, behaviour: dict[str, str], seen: list[dict]):
                     "rollup_incomplete": False,
                     "token_rollup_incomplete": False,
                 },
+                **(
+                    {"attack_phase": "not_attacked"}
+                    if action == "unattacked" else {}
+                ),
             })
             child.finalize(RunResult(status=status, cost_usd=0.0))
         return 1 if failed else 0
@@ -283,6 +288,36 @@ def test_run_without_deferrals_writes_nothing(
         assert all(
             (item["ledger"] is not None) is breach for item in seen
         )
+
+
+def test_unattacked_tier_writes_no_ledger_and_owes_nothing(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    rc, summary, seen, ledger_file = _architect(
+        tmp_path, monkeypatch, {"t0": "unattacked"},
+    )
+
+    assert rc == 1
+    assert summary["status"] == "tiers_not_attacked"
+    assert summary["unattacked_tiers"] == ["t0"]
+    assert [item["owed"] for item in seen] == [[], [], []]
+    assert not ledger_file.exists()
+    assert "attack_deferrals" not in summary
+
+
+def test_attack_owed_to_an_unattacked_tier_stays_pending(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    rc, summary, seen, ledger_file = _architect(
+        tmp_path, monkeypatch, {"t0": "defer", "t1": "unattacked"},
+    )
+
+    assert rc == 1
+    assert summary["status"] == "pending_attack_unobserved"
+    assert summary["unattacked_tiers"] == ["t1"]
+    assert [item["owed"] for item in seen] == [[], [("t0", _ATTACK)], []]
+    record = _attack_deferral.load_ledger(ledger_file)[0]
+    assert record["status"] == "pending"
 
 
 def test_dispatch_drops_resets_and_collides() -> None:

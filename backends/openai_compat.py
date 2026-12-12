@@ -1879,9 +1879,17 @@ class OpenAIBackend:
         choice = response.choices[0]
         text = _message_text(choice.message)
         finish_reason = choice.finish_reason or "stop"
+        # A reply cut at the output limit whose visible length cannot be read
+        # (content neither text nor absent, a refusal text, a tool call)
+        # keeps no assistant message, so no visible count is derived from it.
         transcript = (
-            Message(role="user", content=invocation.user),
-            Message(role="assistant", content=text),
+            (Message(role="user", content=invocation.user),)
+            if finish_reason == "length"
+            and not _visible_length_readable(choice.message)
+            else (
+                Message(role="user", content=invocation.user),
+                Message(role="assistant", content=text),
+            )
         )
 
         if (
@@ -3942,6 +3950,26 @@ def _message_text(message: Any) -> str:
 
     content = getattr(message, "content", None)
     return content if isinstance(content, str) else ""
+
+
+def _visible_length_readable(message: Any) -> bool:
+    """Return whether a reply's visible text is exactly its ``content``.
+
+    ``None`` content is the provider's "no text"; a string is counted as it
+    is. Any other content, a non-empty refusal text or any tool call means
+    the visible length cannot be read from the content alone, and so does a
+    missing message or one that is not a message object (no ``content``).
+    """
+
+    if not hasattr(message, "content"):
+        return False
+    content = getattr(message, "content", None)
+    refusal = getattr(message, "refusal", None)
+    return bool(
+        (content is None or isinstance(content, str))
+        and not (isinstance(refusal, str) and refusal)
+        and not getattr(message, "tool_calls", None)
+    )
 
 
 def _assistant_tool_call_message(msg: Any, tool_calls: Any) -> dict[str, Any]:
