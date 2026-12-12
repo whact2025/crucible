@@ -865,7 +865,7 @@ def test_mocha_replays_observed_testem_119_pass_1_failure_frame():
     )
     stderr = (
         "Warning: Cannot find any files matching pattern "
-        '"tests/reporter_bail_output_tests.js"\n'
+        '"tests/example_absent_listing_tests.js"\n'
         "info Seeking for config file...\n"
     )
 
@@ -2973,7 +2973,7 @@ def test_absolute_runner_deadline_stops_later_probes_and_breach_execs(
         ("tests/qunit_adapter_tests.js", "javascript", True),
         ("tests/adapter_contract.js", "javascript", True),
         ("test/browser_abort.js", "javascript", True),
-        ("testing/client_abort.ts", "typescript", True),
+        ("testing/session_close.ts", "typescript", True),
         ("tests/fixtures/processes/echo.js", "javascript", False),
         ("tests/fixtures/processes/ignore_sigterm.js", "javascript", False),
         ("tests/helpers/browser_abort.js", "javascript", False),
