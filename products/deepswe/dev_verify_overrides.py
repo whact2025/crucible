@@ -232,34 +232,10 @@ class GoTestForm:
 
 # task_id → command. Most specific; wins over a repo-level entry.
 _TASK_OVERRIDES: dict[str, str] = {
-    # testem/testem (js): `npm test` runs the full mocha suite, but the
-    # browser-launcher / parallel-instance / executable-hook integration
-    # tests can't pass headless under --network=none. Scope to the bail
-    # task's domain + deterministic core units (incl. the hidden
-    # adapter_abort_tests.js) → green at baseline (114 passing). Task-level
-    # because the file set is bail-specific; a launcher-domain testem task
-    # would need its own subset. (calibrated 2026-06-16)
-    # NOTE: this is an EXPLICIT-file list (not a glob), so it must include
-    # the breach Defender's test file. breach.py mirrors the project's
-    # *_tests.js convention → tests/breach_tests.js; list it here so the
-    # per-round breach gate actually runs the adversarial tests. The
-    # trailing file is harmless when absent (mocha skips a missing path
-    # arg via the shell glob? no — list it only if present): we pass it
-    # unconditionally; mocha errors on a truly-missing file, but the
-    # Defender writes it before the gate runs, and a no-attack round
-    # writes nothing — so guard with a shell test.
-    "testem-bail-on-test-failure": (
-        "cd /app && npx mocha tests/bail_on_test_failure_tests.js "
-        "tests/reporter_bail_output_tests.js tests/adapter_abort_tests.js "
-        "tests/client_abort_tests.js tests/server_abort_tests.js "
-        "tests/config_tests.js tests/fileutils_tests.js "
-        "tests/strutils_tests.js tests/process-ctl_tests.js "
-        "tests/mocha_adapter_tests.js "
-        "$(test -f tests/breach_tests.js && echo tests/breach_tests.js)"
-    ),
     # boa-dev/boa (rust): the whole workspace grows target/ by ~20 GB per
     # checkout and takes ~16 min; the task's storage quota is 20 GiB over
-    # all checkouts. Scope to boa_engine, the task's crate. Left out: the
+    # all checkouts. Scope to boa_engine (calibrated on the unchanged
+    # repository). Left out: the
     # other 19 workspace members (green at base_commit) and CI's
     # annex-b,intl_bundled,experimental,embedded_lz4 features (+7 tests).
     # The reason is the storage quota and time, not the network or the
@@ -317,12 +293,11 @@ _GO_TEST_FORMS: dict[str, GoTestForm] = {
     #     ./...` fails at BASELINE on these repos, making the gate a
     #     false-negative — see benchmark_logs/dev_verify_calib). ---
     #
-    # abs-lang/abs: TestEnv + TestCommand expect CONTEXT=abs in the env
-    # (the dataset's test.sh sets it; the dep-baked container does not);
-    # util/TestUpdateAvailable is a version/update check; the `js` package
+    # abs-lang/abs: CONTEXT=abs in the env is calibrated on the unchanged
+    # repository; util/TestUpdateAvailable is a version/update check; the `js` package
     # is a gopherjs build the container's build constraints exclude. Set
     # the env var, drop js, skip the update check → green at base_commit
-    # (evaluator/parser/ast/etc. — the packages both abs tasks touch — run).
+    # (evaluator/parser/ast/etc. run).
     # evaluator/TestMisc (cd, pwd) calls user.Current(); the runtime uid has
     # no passwd entry, so cgo's lookup fails ("unknown userid"). The
     # osusergo tag selects Go's pure os/user, which falls back to $USER and
@@ -350,9 +325,8 @@ _GO_TEST_FORMS: dict[str, GoTestForm] = {
     ),
     # rhysd/actionlint: the network-dependent scripts/generate-* codegen
     # tests (fetch remote YAML / detect releases) fail under
-    # --network=none. Scope past scripts/ — the main package (where
-    # rule_action_pinning + its hidden test live) is green at baseline
-    # (1732 passed, 16 skipped as a form, offline, 2026-11-29).
+    # --network=none. Scope past scripts/ — the main package is green at
+    # baseline (1732 passed, 16 skipped as a form, offline, 2026-11-29).
     "rhysd/actionlint": GoTestForm(exclude_packages=("scripts",)),
 }
 
@@ -373,11 +347,11 @@ _REPO_OVERRIDES: dict[str, str] = {
     # Green at baseline (1693 passing); pin pnpm to avoid npm→pnpm drift.
     "arktypeio/arktype": "cd /app && pnpm test",
     # bombshell-dev/clack: pnpm workspace monorepo; `pnpm test` builds then
-    # runs every package's vitest suite (packages/core + packages/prompts,
-    # where the task's hidden tests live). Green at baseline.
+    # runs every package's vitest suite. Green at baseline.
     "bombshell-dev/clack": "cd /app && pnpm test",
-    # dahlia/optique: no root package.json. The affected @optique/core
-    # workspace package builds then runs Node's TAP-emitting test runner.
+    # dahlia/optique: no root package.json. The @optique/core workspace
+    # package builds then runs Node's TAP-emitting test runner; the choice
+    # of that package is calibrated on the unchanged repository.
     "dahlia/optique": "cd /app/packages/core && pnpm test",
     # vadimdemedes/ink: npm test includes a base-red typecheck/lint phase.
     # AVA's TAP reporter is deterministic and covers the project's real tests.

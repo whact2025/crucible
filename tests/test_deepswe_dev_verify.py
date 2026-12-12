@@ -2329,16 +2329,15 @@ def test_calibrated_per_project_default_misfire_overrides():
     # katex: jest only (skip yarn lint/ts + yarn-version pin).
     k = resolve_dev_verify_command(task_id="x", repo="KaTeX/KaTeX")
     assert k is not None and "jest" in k
-    # testem: task-level scoped mocha (excludes headless-failing browser tests).
+    # testem: no task entry; the task resolves like a task of its repository
+    # without one, to the language default.
     t = resolve_dev_verify_command(
         task_id="testem-bail-on-test-failure", repo="testem/testem",
     )
-    assert t is not None and "mocha" in t and "bail_on_test_failure" in t
-    assert "browser_launcher" not in t  # the headless-failing files are excluded
-    # Explicit-file list must include the mirrored breach test (mocha
-    # globs *_tests.js → breach.py writes tests/breach_tests.js) so the
-    # per-round breach gate actually runs the adversarial tests.
-    assert "breach_tests.js" in t
+    assert t == resolve_dev_verify_command(
+        task_id="example-task-without-entry", repo="testem/testem",
+    )
+    assert t is None
 
 
 def test_python_gate_commands_report_failed_and_errored_ids():
