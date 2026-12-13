@@ -403,7 +403,11 @@ rejection; cancellation and interruption; an indeterminate tool mutation;
 budget and turn limits; a forbidden delegation; a terminal `BLOCKED` or
 incomplete completion report; a missing or unreadable error. The backends
 are unchanged: they do not retry such a failure themselves, and no booking is
-added.
+added. A call of the OpenAI-compatible backend that ended because its 429
+wait allowance was spent ends on a transport failure with status 429 and, when
+nothing else of the call is unknown, complete usage (see
+[BENCHMARKS](../BENCHMARKS.md)); it is re-asked once with the cause
+`http_status:429`.
 
 The re-ask is made only when the failed call's usage is complete and the run
 has no accounting debt (otherwise the phase ends `incomplete_accounting` as
