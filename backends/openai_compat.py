@@ -363,6 +363,20 @@ class _ForcedFinalOutcome:
     retried: bool
     # The finish reason the forced reply itself reported, if any.
     finish_reason: str | None = None
+    # Opaque reasoning the reply carried; sent back only with a re-ask.
+    reasoning_content: str | None = None
+
+
+@dataclass(frozen=True)
+class PlannerDraftRefusal:
+    """A planner draft's strict decoder refusing a forced reply.
+
+    ``kind`` is a fixed word, recorded only; ``message`` is the decoder's own
+    error text, the only text a re-ask names.
+    """
+
+    kind: str
+    message: str
 
 
 @dataclass(frozen=True)
@@ -389,11 +403,27 @@ class PlannerDraftFinalization:
     ends normally instead of with the max-turns signal. Anything else, a
     failing check included, keeps the max-turns signal as without it. It is
     never consulted after a turn-limit, tool-limit or budget end.
+
+    When ``keeps_after_cut`` returns a :class:`PlannerDraftRefusal` with a
+    message and ``keeps_after_reask`` is set, the call asks once more: the
+    forced request's messages, the forced reply as the assistant's turn, and
+    one fixed user turn naming that message, with the same schema, output
+    limit and no tools; it is sent only while a full-size reply's cost fits
+    the call's remaining budget and the call's wall has not run out.
+    ``keeps_after_reask`` receives the outcome (``replied``, or why nothing
+    usable came back), the reply's text and its finish reason, and returns
+    ``True`` to keep a reply that finished within the budget as the answer.
+    ``records_after_cut`` (if set) receives the forced reply's finish reason
+    and whether it was offered to ``keeps_after_cut``.
     """
 
     accepts: Callable[[str], str | None]
     record_forced: Callable[[str, str | None], None]
-    keeps_after_cut: Callable[[str, str | None], bool] | None = None
+    keeps_after_cut: (
+        Callable[[str, str | None], bool | PlannerDraftRefusal] | None
+    ) = None
+    keeps_after_reask: Callable[[str, str | None, str | None], bool] | None = None
+    records_after_cut: Callable[[str | None, bool], None] | None = None
 
 
 _PLANNER_DRAFT_FINALIZATION: ContextVar[PlannerDraftFinalization | None] = (
@@ -521,25 +551,107 @@ def _record_forced_draft(
         pass
 
 
-def _draft_keeps_after_cut(
-    opt_in: PlannerDraftFinalization, forced: _ForcedFinalOutcome,
+_FORCED_AFTER_LOOP_NUDGE = (
+    "Tool exploration is complete. Produce the final "
+    "answer now in the exact structured format the "
+    "system prompt requires. Return only that final "
+    "structured response."
+)
+
+# The decoder's message is named up to this many characters.
+_REASK_ERROR_CHARS = 1000
+# Added to a re-ask's input estimate for the two added turns' framing.
+_REASK_INPUT_OVERHEAD_TOKENS = 64
+
+
+def _reask_nudge(refusal: PlannerDraftRefusal) -> str:
+    """The fixed re-ask text; only the decoder's own message is inserted."""
+
+    message = refusal.message
+    if len(message) > _REASK_ERROR_CHARS:
+        message = message[:_REASK_ERROR_CHARS] + " [error text cut]"
+    return (
+        "Your previous answer was not used: the plan decoder refused it with "
+        f"this error: {message}. Return the complete plan again with that "
+        "corrected, in the exact structured format the system prompt "
+        "requires. Return only that final structured response."
+    )
+
+
+def _offered_after_cut(
+    opt_in: PlannerDraftFinalization, forced: _ForcedFinalOutcome | None,
 ) -> bool:
+    """Whether a forced reply after a cut is offered to ``keeps_after_cut``."""
+
+    return (
+        opt_in.keeps_after_cut is not None
+        and forced is not None
+        and bool(forced.text)
+        and forced.finish_reason is not None
+        and forced.finish_reason != "length"
+    )
+
+
+def _record_cut_draft(
+    opt_in: PlannerDraftFinalization,
+    forced: _ForcedFinalOutcome | None,
+    offered: bool,
+) -> None:
+    """Hand a forced reply after a cut to the opt-in; never fails the call."""
+
+    if opt_in.records_after_cut is None:
+        return
+    try:
+        opt_in.records_after_cut(
+            None if forced is None else forced.finish_reason, offered,
+        )
+    except Exception:  # noqa: BLE001 - the record is recorded only
+        pass
+
+
+def _draft_verdict_after_cut(
+    opt_in: PlannerDraftFinalization, forced: _ForcedFinalOutcome,
+) -> bool | PlannerDraftRefusal:
     """Whether an opted-in draft keeps a forced reply that followed a cut.
 
     Only a reply with text that finished with a reported reason other than
     the output limit is offered; a failing check keeps the max-turns signal.
+    A refusal with a message is returned, to re-ask once, only when the
+    opt-in can judge the re-ask; every other result is ``False``.
     """
 
     keeps = opt_in.keeps_after_cut
-    if (
-        keeps is None
-        or not forced.text
-        or forced.finish_reason is None
-        or forced.finish_reason == "length"
-    ):
+    if keeps is None or not _offered_after_cut(opt_in, forced):
         return False
     try:
-        return keeps(forced.text, forced.finish_reason) is True
+        verdict: Any = keeps(forced.text, forced.finish_reason)
+    except Exception:  # noqa: BLE001 - the opt-in never fails the call
+        return False
+    if verdict is True:
+        return True
+    if (
+        isinstance(verdict, PlannerDraftRefusal)
+        and isinstance(verdict.message, str)
+        and verdict.message
+        and opt_in.keeps_after_reask is not None
+    ):
+        return verdict
+    return False
+
+
+def _draft_keeps_after_reask(
+    opt_in: PlannerDraftFinalization,
+    outcome: str,
+    text: str | None,
+    finish_reason: str | None,
+) -> bool:
+    """Hand a re-ask's outcome to the opt-in; only ``True`` keeps."""
+
+    keeps = opt_in.keeps_after_reask
+    if keeps is None:
+        return False
+    try:
+        return keeps(outcome, text, finish_reason) is True
     except Exception:  # noqa: BLE001 - the opt-in never fails the call
         return False
 
@@ -2663,6 +2775,24 @@ class OpenAIBackend:
             ):
                 provider_request_id = outcome.provider_request_id
 
+        def spent_allowance_refusals(
+            outcome: _ForcedFinalOutcome | None,
+            error: ClassifiedError | None,
+        ) -> int:
+            """The 429 replies of a no-tools request whose allowance was spent
+            with nothing else of the call unknown (its request is then a typed
+            zero), else 0. Read before ``retain_forced_evidence``."""
+
+            return (
+                control.finalization_unserved_refusals
+                if outcome is None
+                and error is not None
+                and all_usage_complete
+                and served_usage_complete
+                and control.nothing_unknown()
+                else 0
+            )
+
         for turn in range(max_turns + 1):
             stopped = control.stopped()
             if stopped is not None:
@@ -3161,24 +3291,13 @@ class OpenAIBackend:
                         response_schema=invocation.response_schema,
                         max_response_tokens=response_token_limit,
                         served_segments_before=len(pricing_segments),
-                        nudge=(
-                            "Tool exploration is complete. Produce the final "
-                            "answer now in the exact structured format the "
-                            "system prompt requires. Return only that final "
-                            "structured response."
-                        ),
+                        nudge=_FORCED_AFTER_LOOP_NUDGE,
                         control=control,
                     )
                     # A spent 429 allowance of the finalization, with nothing
                     # else of the call unknown: its request is a typed zero.
-                    unserved_refusals = (
-                        control.finalization_unserved_refusals
-                        if forced is None
-                        and final_error is not None
-                        and all_usage_complete
-                        and served_usage_complete
-                        and control.nothing_unknown()
-                        else 0
+                    unserved_refusals = spent_allowance_refusals(
+                        forced, final_error,
                     )
                     retain_forced_evidence(forced, final_error)
                     if draft_opt_in is not None:
@@ -3241,19 +3360,169 @@ class OpenAIBackend:
                             transcript.append(Message(
                                 role="assistant", content=forced.text,
                             ))
-                        if (
-                            finish_reason == "length"
-                            and draft_opt_in is not None
-                            and (
-                                invocation.budget_usd is None
-                                or total_cost_usd <= invocation.budget_usd
-                            )
-                            and _draft_keeps_after_cut(draft_opt_in, forced)
-                        ):
-                            # An opted-in planner draft whose reply was cut
-                            # and whose forced reply finished keeps that
-                            # reply, if its check accepts it, as its answer.
+                    if finish_reason == "length" and draft_opt_in is not None:
+                        # An opted-in planner draft whose reply was cut and
+                        # whose forced reply finished keeps that reply, if its
+                        # check accepts it, as its answer; a refusal its check
+                        # names is asked once more, below.
+                        offered = (
+                            invocation.budget_usd is None
+                            or total_cost_usd <= invocation.budget_usd
+                        ) and _offered_after_cut(draft_opt_in, forced)
+                        _record_cut_draft(draft_opt_in, forced, offered)
+                        verdict = (
+                            _draft_verdict_after_cut(draft_opt_in, forced)
+                            if offered and forced is not None
+                            else False
+                        )
+                        if verdict is True:
                             stop_reason = "end_turn"
+                        elif (
+                            isinstance(verdict, PlannerDraftRefusal)
+                            and forced is not None
+                        ):
+                            reask_nudge = _reask_nudge(verdict)
+                            stopped = control.stopped()
+                            reask_input = (
+                                forced.input_tokens + forced.output_tokens
+                                + len(reask_nudge) + _REASK_INPUT_OVERHEAD_TOKENS
+                            )
+                            if stopped is not None:
+                                # Nothing is sent; the draft ends as before.
+                                _draft_keeps_after_reask(
+                                    draft_opt_in, f"not_sent_{stopped}", None, None,
+                                )
+                            elif invocation.budget_usd is not None and compute_cost(
+                                self.model,
+                                input_tokens=reask_input,
+                                output_tokens=response_token_limit,
+                            ) > invocation.budget_usd - total_cost_usd:
+                                # A full-size reply would not fit what is
+                                # left: nothing is sent.
+                                _draft_keeps_after_reask(
+                                    draft_opt_in, "not_sent_budget", None, None,
+                                )
+                            else:
+                                try:
+                                    reask, reask_error = self._force_final_answer(
+                                        client,
+                                        final_messages + [
+                                            {
+                                                "role": "user",
+                                                "content": _FORCED_AFTER_LOOP_NUDGE,
+                                            },
+                                            # The forced reply, with any
+                                            # reasoning it carried.
+                                            _assistant_text_message(
+                                                forced, forced.text
+                                            ),
+                                        ],
+                                        policy,
+                                        total_cost_usd,
+                                        budget_usd=invocation.budget_usd,
+                                        response_schema=invocation.response_schema,
+                                        max_response_tokens=response_token_limit,
+                                        served_segments_before=len(pricing_segments),
+                                        nudge=reask_nudge,
+                                        control=control,
+                                        request_label="planner_draft_reask",
+                                    )
+                                except BaseException:
+                                    _draft_keeps_after_reask(
+                                        draft_opt_in, "raised", None, None,
+                                    )
+                                    raise
+                                reask_unserved = spent_allowance_refusals(
+                                    reask, reask_error,
+                                )
+                                retain_forced_evidence(reask, reask_error)
+                                # As the forced call's: a fault, a stop or a
+                                # substituted model ends the call, and a spent
+                                # 429 allowance with nothing else unknown is
+                                # booked complete, the re-ask a typed zero.
+                                identity = (
+                                    reask.model_identity_error
+                                    if reask is not None and reask_error is None
+                                    else None
+                                )
+                                if reask_error is not None or identity is not None:
+                                    stopped = (
+                                        control.stopped() if identity is None
+                                        else None
+                                    )
+                                    _draft_keeps_after_reask(
+                                        draft_opt_in,
+                                        "identity_rejected" if identity is not None
+                                        else "stopped" if stopped is not None
+                                        else "http_429_unserved" if reask_unserved
+                                        else "transport_error",
+                                        None,
+                                        None,
+                                    )
+                                    if stopped is not None:
+                                        return stopped_result(stopped)
+                                    if identity is not None:
+                                        control.record(
+                                            "limit", name="served_model_identity"
+                                        )
+                                    if reask_unserved:
+                                        control.book_unserved_refusal(reask_unserved)
+                                    reask_model = (
+                                        reask.served_model
+                                        if identity is not None and reask is not None
+                                        else served_model
+                                    )
+                                    return self._result_with_evidence(
+                                        pricing_segments=tuple(pricing_segments),
+                                        final_message=(
+                                            final_text if identity is None else ""
+                                        ),
+                                        transcript=tuple(transcript),
+                                        usage=self._usage(
+                                            total_in,
+                                            total_out,
+                                            cost_usd=total_cost_usd,
+                                        ),
+                                        stop_reason=(
+                                            "error" if identity is None
+                                            else "missing_model_identity"
+                                            if reask_model is None
+                                            else "model_mismatch"
+                                        ),
+                                        error=reask_error or identity,
+                                        usage_complete=bool(reask_unserved),
+                                        served_model=reask_model,
+                                        provider_request_id=provider_request_id,
+                                        events=control.events,
+                                        tool_authority_digest=tool_authority_digest,
+                                    )
+                                if reask is None:
+                                    _draft_keeps_after_reask(
+                                        draft_opt_in, "not_sent_budget", None, None,
+                                    )
+                                else:
+                                    if reask.text:
+                                        # The re-ask's text as written: never
+                                        # joined to an earlier text.
+                                        final_text = reask.text
+                                        transcript.append(Message(
+                                            role="assistant", content=reask.text,
+                                        ))
+                                    if (
+                                        _draft_keeps_after_reask(
+                                            draft_opt_in,
+                                            "replied",
+                                            reask.text,
+                                            reask.finish_reason,
+                                        )
+                                        and _offered_after_cut(draft_opt_in, reask)
+                                        and (
+                                            invocation.budget_usd is None
+                                            or total_cost_usd
+                                            <= invocation.budget_usd
+                                        )
+                                    ):
+                                        stop_reason = "end_turn"
                 break
 
             # Echo the assistant's tool-call turn back verbatim so the
@@ -3594,15 +3863,7 @@ class OpenAIBackend:
             )
             # As after a schema finalization: a spent 429 allowance with
             # nothing else of the call unknown ends the call on that error.
-            unserved_refusals = (
-                control.finalization_unserved_refusals
-                if forced is None
-                and final_error is not None
-                and all_usage_complete
-                and served_usage_complete
-                and control.nothing_unknown()
-                else 0
-            )
+            unserved_refusals = spent_allowance_refusals(forced, final_error)
             retain_forced_evidence(forced, final_error)
             draft_opt_in = _PLANNER_DRAFT_FINALIZATION.get()
             if draft_opt_in is not None:
@@ -3735,6 +3996,7 @@ class OpenAIBackend:
         max_response_tokens: int | None = None,
         served_segments_before: int = 0,
         control: _InvocationControl,
+        request_label: str = "forced_finalization",
     ) -> tuple[_ForcedFinalOutcome | None, ClassifiedError | None]:
         """One final completion with NO tools after the loop maxes out.
 
@@ -3788,7 +4050,7 @@ class OpenAIBackend:
             self._record_schema_omissions(control, omitted_keywords)
             control.record(
                 "request",
-                name=f"forced_finalization_attempt_{request_number}",
+                name=f"{request_label}_attempt_{request_number}",
             )
             # One keyword set, bound and sent.
             final_kwargs: dict[str, Any] = {
@@ -3930,6 +4192,7 @@ class OpenAIBackend:
             usage_complete=usage_complete,
             retried=retried,
             finish_reason=finish_reason,
+            reasoning_content=_message_reasoning_content(choice.message),
         ), None
 
     def _usage(

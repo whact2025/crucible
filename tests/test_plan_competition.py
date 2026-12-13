@@ -260,6 +260,8 @@ class Backend:
                 self.pool.draft_edit[self.label](payload)
                 text = json.dumps(payload)
             error = _finalize(self.pool.finalize.get(self.label), opt_in, text)
+            if self.pool.finalize.get(self.label) == "after_cut_reask_liar":
+                text = "not a plan"
             self.pool.drafts[self.label] = text
             if self.pool.defect == "unknown_usage" and self.label == "plan_2":
                 complete = replace(COMPLETE, cost_complete=False)
@@ -400,15 +402,29 @@ def _finalize(mode, opt_in, text):
         assert opt_in.accepts(natural) is None
         opt_in.record_forced(natural, text)
         return
-    if mode in {"after_cut", "after_cut_fenced"}:
+    if mode.startswith("after_cut"):
         # The reply was cut at the output limit; the forced reply finished.
         # Without a kept reply the adapter ends with the max-turns signal.
         natural = text[: len(text) // 2]
         forced = text if mode == "after_cut" else "```json\n" + text + "\n```"
         opt_in.record_forced(natural, forced)
         keeps = getattr(opt_in, "keeps_after_cut", None)
-        if keeps is not None and keeps(forced, "stop") is True:
+        verdict = keeps(forced, "stop") if keeps is not None else False
+        if verdict is True:
             return None
+        if mode != "after_cut_fenced" and isinstance(
+            verdict, openai_compat.PlannerDraftRefusal
+        ):
+            # The one re-ask: the plan as written, the fenced form again, or
+            # (a lying adapter) a text kept whatever the check says.
+            again = {
+                "after_cut_reask": text,
+                "after_cut_reask_refused": forced,
+                "after_cut_reask_liar": "not a plan",
+            }[mode]
+            kept = opt_in.keeps_after_reask("replied", again, "stop")
+            if kept or mode == "after_cut_reask_liar":
+                return None
         return MaxTurnsExceeded(
             turns_used=2,
             turns_limit=5,
@@ -892,8 +908,14 @@ def test_a_truncated_fenced_draft_is_forced_whatever_its_finish_reason(
     assert ("kept_after_cut" in call) is (finish_reason == "length")
 
 
-def _draft_through_the_adapter(tmp_path, monkeypatch, replies, *, max_turns=5):
-    """Play ``replies`` through a real OpenAI-compatible draft call."""
+def _draft_through_the_adapter(
+    tmp_path, monkeypatch, replies, *, max_turns=5, without_reask=False,
+):
+    """Play ``replies`` through a real OpenAI-compatible draft call.
+
+    ``without_reask`` clears the opt-in's re-ask and cut-record fields, which
+    leaves the keep-after-cut opt-in as it was before the re-ask.
+    """
 
     from assay import Invocation
     from tests.test_backends_openai_compat import _policy, _StubToolSet
@@ -909,7 +931,10 @@ def _draft_through_the_adapter(tmp_path, monkeypatch, replies, *, max_turns=5):
 
     def create(**kwargs):
         sent.append(kwargs)
-        return next(script)
+        step = next(script)
+        if isinstance(step, BaseException):
+            raise step
+        return step
 
     adapter = openai_compat.OpenAIBackend(model="x", capability="read_only")
     toolset = _StubToolSet()
@@ -918,9 +943,12 @@ def _draft_through_the_adapter(tmp_path, monkeypatch, replies, *, max_turns=5):
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))
     )
     record = {}
-    draft = competition._DraftBackend(
-        adapter, spec, toolset, competition._draft_finalization(spec, root, record)
-    )
+    finalization = competition._draft_finalization(spec, root, record)
+    if without_reask:
+        finalization = replace(
+            finalization, keeps_after_reask=None, records_after_cut=None,
+        )
+    draft = competition._DraftBackend(adapter, spec, toolset, finalization)
     result = draft.invoke(
         Invocation(
             system="s",
@@ -965,45 +993,239 @@ def test_a_finished_forced_reply_after_a_cut_is_the_draft_and_is_recorded(
     assert call["forced_finish_reason"] == "stop"
     assert call["kept_after_cut"] is True
     assert call["forced_slice_ids"] == ["plan_1"]
+    # A kept forced reply records exactly what it recorded before.
+    assert set(call) == {
+        "natural_slice_ids",
+        "natural_reference_ids",
+        "forced_slice_ids",
+        "lost_slice_ids",
+        "after_output_cut",
+        "forced_finish_reason",
+        "kept_after_cut",
+    }
+    assert set(record) == {"natural_end_kept", "natural_end_unwrapped", "forced_calls"}
+
+
+def test_a_forced_reply_the_decode_accepts_is_kept_as_without_the_reask(
+    tmp_path, monkeypatch,
+):
+    # The rule this change extends: an accepted forced reply after a cut is
+    # kept with no re-ask, the same requests and the same record, whether or
+    # not the opt-in carries the re-ask.
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    text = _plan_text()
+    played = []
+    for index, without_reask in enumerate((False, True)):
+        (tmp_path / str(index)).mkdir()
+        result, record, sent = _draft_through_the_adapter(
+            tmp_path / str(index),
+            monkeypatch,
+            [
+                _tool_round(),
+                _stub_response(text[: len(text) // 2], finish_reason="length"),
+                _stub_response(text),
+            ],
+            without_reask=without_reask,
+        )
+        played.append((
+            [
+                json.dumps(
+                    {key: value for key, value in kwargs.items() if key != "timeout"},
+                    sort_keys=True,
+                    default=repr,
+                )
+                for kwargs in sent
+            ],
+            json.dumps(record, sort_keys=True),
+            result.final_message,
+            result.stop_reason,
+            type(result.error),
+            [(event.kind, event.name) for event in result.execution_trace.events],
+        ))
+
+    assert played[0] == played[1]
+    requests, _record, final_message, stop_reason, error_type, events = played[0]
+    assert len(requests) == 3
+    assert final_message == text and stop_reason == "end_turn"
+    assert error_type is type(None)
+    assert ("request", "planner_draft_reask_attempt_1") not in events
+
+
+def _not_strictly_a_plan(form):
+    text = _plan_text()
+    payload = json.loads(text)
+    payload["unexpected"] = True
+    return {
+        "fenced": "```json\n" + text + "\n```",
+        "undecodable": "The plan is ready.",
+        "extra_key": json.dumps(payload),
+    }[form]
 
 
 @pytest.mark.parametrize("form", ["fenced", "undecodable", "extra_key"])
 def test_a_forced_reply_after_a_cut_that_is_not_strictly_a_plan_still_fails(
     tmp_path, monkeypatch, form,
 ):
+    # Each refused forced reply is now asked once more; a re-asked reply in
+    # the same refused form still fails the draft.
     from tests.test_backends_openai_compat import _stub_response, _tool_round
 
     text = _plan_text()
-    payload = json.loads(text)
-    payload["unexpected"] = True
-    forced = {
-        "fenced": "```json\n" + text + "\n```",
-        "undecodable": "The plan is ready.",
-        "extra_key": json.dumps(payload),
-    }[form]
-    result, record, _sent = _draft_through_the_adapter(
+    forced = _not_strictly_a_plan(form)
+    result, record, sent = _draft_through_the_adapter(
         tmp_path,
         monkeypatch,
         [
             _tool_round(),
             _stub_response(text[: len(text) // 2], finish_reason="length"),
             _stub_response(forced),
+            _stub_response(forced),
         ],
     )
 
     assert result.stop_reason == "max_turns"
     assert isinstance(result.error, MaxTurnsExceeded)
+    assert len(sent) == 4
     (call,) = record["forced_calls"]
     assert call["after_output_cut"] is True
     assert call["forced_finish_reason"] == "stop"
     assert call["kept_after_cut"] is False
+    kind = "closed_schema" if form == "extra_key" else "strict_json"
+    assert call["keep_refusal_kind"] == call["reask_refusal_kind"] == kind
+    assert call["reask_offered"] is True
+    assert call["reask_outcome"] == "refused"
+    assert call["kept_after_reask"] is False
+    from crucible.workflows._plan_selection import _decode_authored_dag
+
+    # The strict part refuses before the spec is read.
+    with pytest.raises(ValueError) as refusal:
+        _decode_authored_dag(forced.encode(), _spec(), None)
+    named = sent[3]["messages"][-1]["content"]
+    assert named == openai_compat._reask_nudge(
+        openai_compat.PlannerDraftRefusal(kind, str(refusal.value))
+    )
+    assert call["keep_refusal_chars"] == len(str(refusal.value))
+    # The record keeps the message's length and digest, never its text.
+    assert str(refusal.value) not in json.dumps(record)
+
+
+def test_a_reasked_reply_that_decodes_is_the_draft_as_written(
+    tmp_path, monkeypatch,
+):
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    text = _plan_text()
+    result, record, sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [
+            _tool_round(),
+            _stub_response(text[: len(text) // 2], finish_reason="length"),
+            _stub_response(_not_strictly_a_plan("extra_key")),
+            _stub_response(text),
+        ],
+    )
+
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == text
+    assert len(sent) == 4
+    (call,) = record["forced_calls"]
+    assert call["kept_after_cut"] is False
+    assert call["kept_after_reask"] is True
+    assert call["reask_outcome"] == "kept"
+    assert call["reask_slice_ids"] == ["plan_1"]
+    assert call["reask_lost_slice_ids"] == []
+    assert record["reask_offered_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "finish_reason", "outcome"),
+    [
+        ("fenced", "stop", "refused"),
+        ("plan", "length", "cut"),
+        ("plan", None, "no_finish"),
+    ],
+)
+def test_a_reasked_reply_is_held_to_the_same_strict_decode(
+    tmp_path, monkeypatch, reply, finish_reason, outcome,
+):
+    # A fenced re-ask is refused (nothing is unwrapped); a cut or unfinished
+    # one is never kept, and nothing is asked a third time.
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    text = _plan_text()
+    again = "```json\n" + text + "\n```" if reply == "fenced" else text
+    result, record, sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [
+            _tool_round(),
+            _stub_response(text[: len(text) // 2], finish_reason="length"),
+            _stub_response(_not_strictly_a_plan("extra_key")),
+            _stub_response(again, finish_reason=finish_reason),
+        ],
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert result.final_message == again
+    assert len(sent) == 4
+    (call,) = record["forced_calls"]
+    assert call["reask_outcome"] == outcome
+    assert call["kept_after_reask"] is False
+
+
+def test_a_reask_refused_until_its_429_allowance_is_spent_fails_and_is_recorded(
+    tmp_path, monkeypatch,
+):
+    # The re-ask is never served: the draft is not kept, the call is booked
+    # complete (a lost call), and the record names the re-ask's end.
+    from tests.test_backends_openai_compat import (
+        _SPENT_429,
+        _RateLimitReply,
+        _stub_response,
+        _tool_round,
+        _virtual_429_clock,
+    )
+
+    text = _plan_text()
+    _virtual_429_clock(monkeypatch)
+    result, record, sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [
+            _tool_round(),
+            _stub_response(text[: len(text) // 2], finish_reason="length"),
+            _stub_response(_not_strictly_a_plan("extra_key")),
+            *(_RateLimitReply() for _ in range(_SPENT_429)),
+        ],
+    )
+
+    assert len(sent) == 3 + _SPENT_429
+    assert result.stop_reason == "error"
+    assert (result.error.kind, result.error.http_status) == ("transport", 429)
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    (call,) = record["forced_calls"]
+    assert call["kept_after_cut"] is False
+    assert call["keep_refusal_kind"] == "closed_schema"
+    assert call["keep_refusal_chars"] > 0
+    assert call["reask_offered"] is True
+    assert call["reask_outcome"] == "http_429_unserved"
+    assert call["reask_finish_reason"] is None
+    assert call["kept_after_reask"] is False
+    assert "reask_refusal_kind" not in call
+    assert "reask_slice_ids" not in call
+    assert record["reask_offered_count"] == 1
 
 
 def test_a_forced_reply_cut_again_after_a_cut_still_fails(tmp_path, monkeypatch):
     from tests.test_backends_openai_compat import _stub_response, _tool_round
 
     text = _plan_text()
-    result, record, _sent = _draft_through_the_adapter(
+    result, record, sent = _draft_through_the_adapter(
         tmp_path,
         monkeypatch,
         [
@@ -1015,8 +1237,115 @@ def test_a_forced_reply_cut_again_after_a_cut_still_fails(tmp_path, monkeypatch)
 
     assert result.stop_reason == "max_turns"
     assert isinstance(result.error, MaxTurnsExceeded)
+    # Never asked again; the cut forced reply is now recorded as such.
+    assert len(sent) == 3
     (call,) = record["forced_calls"]
-    assert "after_output_cut" not in call and "kept_after_cut" not in call
+    assert call["after_output_cut"] is True
+    assert call["forced_finish_reason"] == "length"
+    assert call["kept_after_cut"] is False
+    assert call["keep_offered"] is False
+    assert "reask_offered" not in call and "reask_offered_count" not in record
+
+
+def test_the_refusal_kind_is_the_decoders_own(tmp_path):
+    text = _plan_text()
+    payload = json.loads(text)
+    scope = json.loads(text)
+    scope["tiers"][0]["slices"][0]["directive"]["files_in_scope"] = ["./"]
+    cycle = json.loads(text)
+    cycle["tiers"][0]["depends_on"] = [cycle["tiers"][0]["tier_id"]]
+    payload["tiers"][0]["unexpected"] = True
+    kinds = {}
+    for name, forced in {
+        "strict_json": "not JSON",
+        "closed_schema": json.dumps(payload),
+        "topology": json.dumps(cycle),
+        "scope_path": json.dumps(scope),
+    }.items():
+        record = {}
+        opt_in = competition._draft_finalization(_spec(), tmp_path, record)
+        opt_in.record_forced(text[:10], forced)
+        verdict = opt_in.keeps_after_cut(forced, "stop")
+        assert isinstance(verdict, openai_compat.PlannerDraftRefusal)
+        kinds[name] = (verdict.kind, record["forced_calls"][0]["keep_refusal_kind"])
+
+    assert kinds == {name: (name, name) for name in kinds}
+
+
+def test_only_the_decoders_own_refusal_is_named(tmp_path, monkeypatch):
+    from crucible.workflows import _plan_selection
+
+    def broken(*_args):
+        raise TypeError("internal fault at /abs/path")
+
+    monkeypatch.setattr(_plan_selection, "_decode_authored_dag", broken)
+    record = {}
+    opt_in = competition._draft_finalization(_spec(), tmp_path, record)
+    opt_in.record_forced("x", "y")
+
+    assert opt_in.keeps_after_cut("y", "stop") is False
+    (call,) = record["forced_calls"]
+    assert call["keep_refusal_kind"] == "internal"
+    assert "keep_refusal_chars" not in call and "reask_offered" not in call
+    assert "/abs/path" not in json.dumps(record)
+
+
+def test_a_fault_of_the_check_is_never_sent_to_the_model(tmp_path, monkeypatch):
+    from crucible.workflows import _plan_selection
+    from tests.test_backends_openai_compat import _stub_response, _tool_round
+
+    def broken(*_args):
+        raise TypeError("internal fault at /abs/path")
+
+    text = _plan_text()
+    monkeypatch.setattr(_plan_selection, "_decode_authored_dag", broken)
+    result, record, sent = _draft_through_the_adapter(
+        tmp_path,
+        monkeypatch,
+        [
+            _tool_round(),
+            _stub_response(text[: len(text) // 2], finish_reason="length"),
+            _stub_response(text),
+        ],
+    )
+
+    assert result.stop_reason == "max_turns"
+    assert len(sent) == 3
+    assert "/abs/path" not in json.dumps(sent, default=repr)
+
+
+def test_a_draft_is_asked_again_at_most_once_over_its_attempts(tmp_path):
+    record = {}
+    opt_in = competition._draft_finalization(_spec(), tmp_path, record)
+    verdicts = []
+    for _attempt in range(2):
+        opt_in.record_forced("cut", "not JSON")
+        verdicts.append(opt_in.keeps_after_cut("not JSON", "stop"))
+        opt_in.keeps_after_reask("replied", "still not JSON", "stop")
+
+    assert isinstance(verdicts[0], openai_compat.PlannerDraftRefusal)
+    assert verdicts[1] is False
+    first, second = record["forced_calls"]
+    assert first["reask_offered"] is True and "reask_offered" not in second
+    assert record["reask_offered_count"] == 1
+
+
+def test_a_slice_the_reasked_reply_dropped_is_noted_to_the_reviewers():
+    record = {
+        "forced_calls": [
+            {
+                "natural_slice_ids": ["plan_1", "gone"],
+                "natural_reference_ids": [],
+                "forced_slice_ids": None,
+                "lost_slice_ids": [],
+                "reask_lost_slice_ids": ["gone"],
+            }
+        ]
+    }
+
+    notes = competition._draft_note_checks(record)(_dag("plan_1"))
+
+    assert "planner_draft_lost_slice__gone" in [note.id for note in notes]
 
 
 def test_a_turn_limit_draft_is_not_kept_even_when_its_forced_reply_decodes(
@@ -1074,6 +1403,79 @@ def test_a_fenced_forced_reply_after_a_cut_leaves_the_draft_failed(tmp_path):
     assert "turn budget" in rows["plan_1"]["reason"]
     assert "kept_after_cut_count" not in report
     assert "plan_1_critic" not in [label for label, _result in pool.order]
+    # The failed draft's record is kept: a refused keep, not offered again
+    # because this fake adapter sends no re-ask.
+    (call,) = rows["plan_1"]["finalization"]["forced_calls"]
+    assert call["kept_after_cut"] is False
+    assert call["keep_refusal_kind"] == "strict_json"
+    assert call["reask_offered"] is True and "reask_outcome" not in call
+    assert report["draft_finalization"]["plan_1"] == rows["plan_1"]["finalization"]
+    assert "reask_count" not in report
+
+
+def test_a_draft_kept_after_a_reask_is_reviewed_compared_and_counted(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, finalize={"plan_1": "after_cut_reask"}
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    row = _rows(report)["plan_1"]
+    assert row["accepted"] is True
+    assert "verdict_refs" in row
+    (call,) = row["finalization"]["forced_calls"]
+    assert call["kept_after_cut"] is False
+    assert call["kept_after_reask"] is True
+    assert report["kept_after_reask_count"] == 1
+    assert report["reask_count"] == 1
+    assert "kept_after_cut_count" not in report
+    labels = [label for label, _result in pool.order]
+    assert {"plan_1_critic", "plan_1_judge", "comparison"} <= set(labels)
+
+
+def test_a_failed_reask_leaves_the_draft_failed_and_recorded(tmp_path):
+    pool, _, _, _, outcome, report = _run(
+        tmp_path, finalize={"plan_1": "after_cut_reask_refused"}
+    )
+
+    row = _rows(report)["plan_1"]
+    assert "verdict_refs" not in row
+    assert "turn budget" in row["reason"]
+    (call,) = row["finalization"]["forced_calls"]
+    assert call["keep_refusal_kind"] == call["reask_refusal_kind"] == "strict_json"
+    assert call["reask_outcome"] == "refused"
+    assert call["reask_finish_reason"] == "stop"
+    assert call["kept_after_reask"] is False
+    assert report["reask_count"] == 1
+    assert "kept_after_reask_count" not in report
+    assert "plan_1_critic" not in [label for label, _result in pool.order]
+
+
+def test_a_reask_a_lying_adapter_keeps_is_still_refused_by_the_competition(
+    tmp_path,
+):
+    pool, _, _, _, _outcome, report = _run(
+        tmp_path, finalize={"plan_1": "after_cut_reask_liar"}
+    )
+
+    row = _rows(report)["plan_1"]
+    assert row["status"] == "invalid_candidate"
+    assert "verdict_refs" not in row
+    assert "kept_after_reask_count" not in report
+    assert "plan_1_critic" not in [label for label, _result in pool.order]
+
+
+def test_a_failed_drafts_record_is_kept_when_the_competition_stops(tmp_path):
+    _pool, _, _, _, outcome, report = _run(
+        tmp_path,
+        defect="unknown_usage",
+        finalize={"plan_1": "after_cut_reask_refused"},
+    )
+
+    assert outcome.status == "budget_accounting_incomplete"
+    assert report["candidates"] == []
+    (call,) = report["draft_finalization"]["plan_1"]["forced_calls"]
+    assert call["reask_outcome"] == "refused"
+    assert report["reask_count"] == 1
 
 
 def test_a_run_without_a_cut_draft_writes_what_it_wrote_before(
@@ -1086,7 +1488,12 @@ def test_a_run_without_a_cut_draft_writes_what_it_wrote_before(
     made = competition._draft_finalization
 
     def without_the_keep(*args, **kwargs):
-        return replace(made(*args, **kwargs), keeps_after_cut=None)
+        return replace(
+            made(*args, **kwargs),
+            keeps_after_cut=None,
+            keeps_after_reask=None,
+            records_after_cut=None,
+        )
 
     monkeypatch.setattr(competition, "_draft_finalization", without_the_keep)
     _pool_b, _, _, _, before, before_report = _run(

@@ -61,10 +61,37 @@ runs, and the call ends with the max-turns signal as before unless the forced
 reply finished with a reported reason other than that limit, kept within the
 call's budget, and that same strict decoder accepts it as written (no fence is
 unwrapped); the draft is then that reply, and it is noted, reviewed, compared
-and corrected like any other draft. A forced reply that is cut again, fenced
-or refused by the decoder still ends with the max-turns signal; an end at the
-turn limit, a tool limit or the budget, and every other role, keep their
-ending as before. Planning still never goes on after a cut reply.
+and corrected like any other draft. When the decoder refuses that finished
+reply with its own error, the draft is asked once more, at most once per
+draft over all its adapter attempts: the forced request's messages, the
+forced reply as the assistant's turn, and one fixed user turn naming the
+decoder's error message (up to 1,000 characters; any other exception of the
+check is never named and the draft fails as before), with the same response
+schema, output limit, retries and no tools. The re-ask is sent only while the
+call's wall has not run out and the cost of a full-size reply (the forced
+call's input and output tokens, the added turn's characters and 64 tokens of
+framing as input, the output limit as output) fits the call's remaining
+budget; otherwise nothing is sent and the draft fails as before. Its reply is
+the draft only when it finished with a reported reason other than the output
+limit, the booked cost stays within the call's budget, and the same strict
+decoder accepts it as written; nothing is unwrapped, joined to an earlier
+text or repaired. A transport fault, a stop or a substituted model of the
+re-ask ends the call as the forced call's would: a re-ask that ends because
+its HTTP 429 wait allowance is spent, with nothing else of the call unknown,
+is booked as a forced request in that case is, complete with the re-ask as a
+typed zero, so the draft is a lost call and the competition is not stopped on
+accounting and goes on with any other drafts. Every other such draft, and one
+whose re-ask reply came without usage or needed a retried attempt, lacks
+complete accounting, and the competition then stops as it does for any such
+draft, where without the re-ask the draft alone would have failed. The re-ask
+adds
+up to one output limit to the planner role's cumulative output allowance,
+which a later correction or revision then finds spent sooner. A forced reply
+that is cut again, fenced or refused by the decoder (after the re-ask, when
+one was sent) still ends with the max-turns signal; an end at the turn limit,
+a tool limit or the budget, and every other role, keep their ending as
+before. Planning still never goes on after a cut reply: the re-ask asks for
+the whole plan again after a finished reply.
 Whenever the ended-with text is not taken, the forced call runs unchanged, and
 its record keeps the slice ids of the text the planner ended with and of the
 forced reply, the reference ids the ended-with text declared, and the slice
@@ -618,11 +645,33 @@ when its adapter consulted the opt-in above (`natural_end_kept`,
 unreadable text records `null` ids and no lost ids; an unwrapped natural end
 adds `natural_end_chars_outside`, `natural_end_as_written_sha256`,
 `natural_end_body_sha256` and `natural_end_as_written_ref`; a forced call
-after a cut reply whose forced reply finished adds `after_output_cut`,
-`forced_finish_reason` and `kept_after_cut`), and
-`draft_notes` (id, category, location) when a decoded draft has notes.
-`kept_after_cut_count` counts the drafts kept after a cut reply and is
-present only in a run that has one.
+after a cut reply adds `after_output_cut`, `forced_finish_reason` and
+`kept_after_cut`, and `keep_offered` false when the forced reply was not
+offered to the keep: cut again, empty, without a finish reason or past the
+budget; a refused offer adds `keep_refusal_kind` (`strict_json`,
+`closed_schema`, `topology`, `scope_path`, `internal` for an exception that
+is not the decoder's refusal, `other` for every other refusal) and, except
+for `internal`, the length and digest of the decoder's message
+(`keep_refusal_chars`, `keep_refusal_sha256`; never its text); a re-asked
+call adds `reask_offered`, `reask_outcome` (`kept`, `refused`, `cut`,
+`no_finish`, `no_text`, `not_sent_budget`, `not_sent_deadline`,
+`not_sent_cancellation`, `transport_error`, `http_429_unserved` for a re-ask
+booked as a typed zero, `stopped`, `identity_rejected`, `raised`),
+`reask_finish_reason`, `kept_after_reask`, `reask_refusal_kind`
+for a refused reply, and for a reply with text `reask_slice_ids` and
+`reask_lost_slice_ids`, the slices of the cut text the reply lacks, which are
+noted to the reviewers like lost slices; the record then also holds
+`reask_offered_count`), and
+`draft_notes` (id, category, location) when a decoded draft has notes. A
+draft that failed holds `finalization` too when its forced reply after a cut
+was not kept as written. `kept_after_cut_count` counts the drafts kept after
+a cut reply and is present only in a run that has one;
+`kept_after_reask_count` counts the drafts that succeeded with a reply kept
+after a re-ask (`kept_after_cut` stays false for them), and `reask_count`
+the drafts whose re-ask was sent, failed ones included; each is present only
+when not zero. `draft_finalization` maps each draft whose forced reply after
+a cut was not kept as written to its record, whatever the competition's
+status; it is absent otherwise.
 `natural_end_unwrap_count` counts the unwrapped drafts of the run, so per
 route; it is 0 on a route that never consults the opt-in. Like
 `forced_calls`, the unwrap keys cover every attempt of the draft: if the

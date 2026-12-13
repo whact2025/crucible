@@ -197,9 +197,16 @@ def test_the_kept_after_cut_rule_moves_the_planning_and_backend_recipes(tmp_path
     root = Path(planning.__file__).resolve().parents[1]
     opt_in = competition._draft_finalization(_spec(), tmp_path, {})
     rule = Path(inspect.getsourcefile(opt_in.keeps_after_cut)).resolve(strict=True)
+    # The re-ask's rule lives beside the keep, so changing it moves the same
+    # planning identity; the adapter that sends it is in the backend recipe.
+    assert Path(inspect.getsourcefile(opt_in.keeps_after_reask)).resolve() == rule
+    assert Path(inspect.getsourcefile(opt_in.records_after_cut)).resolve() == rule
     adapter = Path(
-        inspect.getsourcefile(openai_compat._draft_keeps_after_cut)
+        inspect.getsourcefile(openai_compat._draft_verdict_after_cut)
     ).resolve(strict=True)
+    assert Path(
+        inspect.getsourcefile(openai_compat._draft_keeps_after_reask)
+    ).resolve() == adapter
     assert rule.relative_to(root).as_posix() in planning._RECIPE_PATHS
     original = planning._digest_file
 

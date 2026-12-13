@@ -58,6 +58,7 @@ from assay.types.policy import PlanPolicy
 from crucible.backends.features import FeatureRequirement
 from crucible.backends.openai_compat import (
     PlannerDraftFinalization,
+    PlannerDraftRefusal,
     planner_draft_finalization,
 )
 from crucible.rules import available as available_rules
@@ -477,6 +478,16 @@ def _sha256_text(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# Fixed words for the strict decoder's refusals, recorded only and never used
+# to steer anything; every other refusal is ``other``.
+_REFUSAL_KINDS = (
+    ("candidate file is not strict UTF-8 JSON", "strict_json"),
+    ("does not match the closed TierDAG schema", "closed_schema"),
+    ("candidate TierDAG topology is invalid", "topology"),
+    ("is empty after canonicalization", "scope_path"),
+)
+
+
 def _draft_finalization(
     spec: Any,
     root: Path,
@@ -503,7 +514,18 @@ def _draft_finalization(
     with a reason other than that limit is kept as the draft's answer only
     when the same strict decoder accepts it as written (no fence is
     unwrapped); its forced call then also records ``after_output_cut``, the
-    reply's ``forced_finish_reason`` and whether it was ``kept_after_cut``.
+    reply's ``forced_finish_reason`` and whether it was ``kept_after_cut``. A
+    forced reply after a cut that is not offered (cut again, empty, without a
+    finish reason, or past the budget) records the same three keys and
+    ``keep_offered`` false.
+
+    When that decoder refuses the reply with its own error (a ``ValueError``),
+    the call records the refusal's kind, length and digest, and the draft is
+    asked once more naming that error, at most once over all adapter attempts
+    of the draft; the re-asked reply is kept only when the same strict decoder
+    accepts it as written. The re-ask's outcome, finish reason, slice ids and
+    lost slice ids are recorded on the same forced call. Any other exception
+    is recorded as ``internal`` and never named to the model.
     """
 
     from ._plan_selection import _decode_authored_dag
@@ -512,12 +534,22 @@ def _draft_finalization(
     record.setdefault("natural_end_unwrapped", False)
     record.setdefault("forced_calls", [])
 
-    def decodes(text: str) -> bool:
+    def decode_refusal(text: str) -> PlannerDraftRefusal | None:
         try:
             _decode_authored_dag(text.encode("utf-8"), spec, str(root))
-        except Exception:  # noqa: BLE001 - any refusal means: force as today
-            return False
-        return True
+        except ValueError as exc:
+            message = str(exc)
+            kind = next(
+                (word for marker, word in _REFUSAL_KINDS if marker in message),
+                "other",
+            )
+            return PlannerDraftRefusal(kind=kind, message=message)
+        except Exception:  # noqa: BLE001 - not the decoder's refusal: unnamed
+            return PlannerDraftRefusal(kind="internal", message="")
+        return None
+
+    def decodes(text: str) -> bool:
+        return decode_refusal(text) is None
 
     def accepts(text: str) -> str | None:
         if decodes(text):
@@ -559,26 +591,92 @@ def _draft_finalization(
             }
         )
 
-    def keeps_after_cut(forced: str, finish_reason: str | None) -> bool:
+    def keeps_after_cut(
+        forced: str, finish_reason: str | None,
+    ) -> bool | PlannerDraftRefusal:
         # The strict decode every forced reply gets: no fence is unwrapped
         # and the natural-end check above is never used.
-        kept = (
-            finish_reason is not None
-            and finish_reason != "length"
-            and decodes(forced)
-        )
-        if record["forced_calls"]:
-            record["forced_calls"][-1].update(
+        finished = finish_reason is not None and finish_reason != "length"
+        refusal = decode_refusal(forced) if finished else None
+        kept = finished and refusal is None
+        call = record["forced_calls"][-1] if record["forced_calls"] else None
+        if call is not None:
+            call.update(
                 after_output_cut=True,
                 forced_finish_reason=finish_reason,
                 kept_after_cut=kept,
             )
-        return kept
+        if refusal is None or call is None:
+            return kept
+        call["keep_refusal_kind"] = refusal.kind
+        if refusal.kind == "internal":
+            return False
+        call.update(
+            keep_refusal_chars=len(refusal.message),
+            keep_refusal_sha256=_sha256_text(refusal.message),
+        )
+        if "reask_offered_count" in record:
+            return False
+        call["reask_offered"] = True
+        record["reask_offered_count"] = 1
+        return refusal
+
+    def keeps_after_reask(
+        outcome: str, text: str | None, finish_reason: str | None,
+    ) -> bool:
+        refusal = None
+        if outcome == "replied":
+            if not text:
+                outcome = "no_text"
+            elif finish_reason is None or finish_reason == "length":
+                outcome = "cut" if finish_reason == "length" else "no_finish"
+            else:
+                # The same strict decode, as written: nothing is unwrapped,
+                # joined or repaired.
+                refusal = decode_refusal(text)
+                outcome = "kept" if refusal is None else "refused"
+        if not record["forced_calls"]:
+            return False
+        call = record["forced_calls"][-1]
+        call.update(
+            reask_outcome=outcome,
+            reask_finish_reason=finish_reason,
+            kept_after_reask=outcome == "kept",
+        )
+        if refusal is not None:
+            call["reask_refusal_kind"] = refusal.kind
+        if text:
+            try:
+                reask_ids = draft_slice_ids(text)
+                lost = [
+                    note.evidence[0].excerpt
+                    for note in lost_slice_notes(call["natural_slice_ids"], reask_ids)
+                ]
+            except Exception:  # noqa: BLE001 - recorded only
+                reask_ids, lost = None, []
+            call.update(
+                reask_slice_ids=None if reask_ids is None else list(reask_ids),
+                reask_lost_slice_ids=lost,
+            )
+        return outcome == "kept"
+
+    def records_after_cut(finish_reason: str | None, offered: bool) -> None:
+        # Only a reply that was not offered: an offered one is recorded by
+        # ``keeps_after_cut`` exactly as before.
+        if not offered and record["forced_calls"]:
+            record["forced_calls"][-1].update(
+                after_output_cut=True,
+                forced_finish_reason=finish_reason,
+                kept_after_cut=False,
+                keep_offered=False,
+            )
 
     return PlannerDraftFinalization(
         accepts=accepts,
         record_forced=record_forced,
         keeps_after_cut=keeps_after_cut,
+        keeps_after_reask=keeps_after_reask,
+        records_after_cut=records_after_cut,
     )
 
 
@@ -592,8 +690,15 @@ def _draft_note_checks(
     """
 
     calls = record.get("forced_calls", ())
+    # A slice a re-asked reply dropped is lost like one the forced reply did.
     lost = tuple(
-        dict.fromkeys(slice_id for call in calls for slice_id in call["lost_slice_ids"])
+        dict.fromkeys(
+            slice_id
+            for call in calls
+            for slice_id in (
+                *call["lost_slice_ids"], *call.get("reask_lost_slice_ids", ())
+            )
+        )
     )
     known = tuple(
         dict.fromkeys(
@@ -2450,6 +2555,27 @@ def run_plan_competition(
             )
             raise
         report["drafts"] = drafted.to_summary()
+        # The record of each draft whose forced reply after a cut was not kept
+        # as written, persisted whatever the status below; absent otherwise.
+        cut_records = {
+            child_id: record
+            for child_id, record in draft_records.items()
+            if any(
+                call.get("after_output_cut") and call.get("kept_after_cut") is not True
+                for call in record.get("forced_calls", ())
+            )
+        }
+        if cut_records:
+            report["draft_finalization"] = cut_records
+        reask_sent = sum(
+            any(
+                not str(call.get("reask_outcome", "not_sent")).startswith("not_sent")
+                for call in record.get("forced_calls", ())
+            )
+            for record in cut_records.values()
+        )
+        if reask_sent:
+            report["reask_count"] = reask_sent
         if cancelled() or drafted.status == "cancelled":
             status, reason = (
                 "cancelled",
@@ -2500,6 +2626,8 @@ def run_plan_competition(
                 report["candidates"].append(row)
                 if not child.successful or child.result is None:
                     row["reason"] = child.error_message
+                    if child.child_id in cut_records:
+                        row["finalization"] = cut_records[child.child_id]
                     continue
                 raw_ref = corpus.put_artifact(
                     child.result.final_message.encode("utf-8"),
@@ -2523,6 +2651,13 @@ def run_plan_competition(
                     # Only a run with such a draft carries the count.
                     report["kept_after_cut_count"] = (
                         report.get("kept_after_cut_count", 0) + 1
+                    )
+                if any(
+                    call.get("kept_after_reask") is True
+                    for call in record.get("forced_calls", ())
+                ):
+                    report["kept_after_reask_count"] = (
+                        report.get("kept_after_reask_count", 0) + 1
                     )
                 written = draft_as_written.get(child.child_id, {}).get("text")
                 if record.get("natural_end_unwrapped") and written is not None:
