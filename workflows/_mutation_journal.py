@@ -27747,6 +27747,108 @@ class WorkspaceMutationJournal:
         )
         return self.locally_changed_paths(tuple(self._manifest["scope"]))
 
+    def locally_changed_entries_beneath(
+        self,
+        root: str,
+    ) -> tuple[str, ...] | None:
+        """List the entries a directory scope root changed since this began.
+
+        ``locally_changed_paths`` names a changed directory root as a whole,
+        and restoring that root removes and re-creates every directory under
+        it, so a live enclosing journal no longer finds the directories it
+        captured.  This read-only call compares the live subtree, walked
+        through held descriptors without following any symbolic link, with
+        the root's own snapshot entries.  It returns, sorted by depth, every
+        file or symbolic link that changed, appeared or disappeared, every
+        added entry of any kind (an ignored one included: the walk does not
+        consult version-control status), and a directory only when it is
+        absent or its kind, mode or extended attributes differ.  A captured
+        directory is never listed merely because something beneath it
+        changed.  The root itself is listed when it differs that way.
+
+        It returns ``None`` when ``root`` is not a captured directory scope
+        root; the caller then restores the root as a whole.  It refuses a path
+        this journal does not authorize exactly as ``locally_changed_paths``
+        does, and refuses a subtree it cannot list completely and stably.  It
+        writes nothing to the workspace or to the journal.
+        """
+
+        self._require_writer_epoch_quiescence(
+            frontier="local-change entry inspection"
+        )
+        cwd = self._bound_workspace_cwd()
+        scope = tuple(self._manifest["scope"])
+        recursive_scope = set(self._manifest.get("recursive_scope", ()))
+        entries: dict[str, dict] = self._manifest["entries"]
+        relative = _normalize_relative(cwd, root)
+        if not any(
+            relative == scope_root
+            or (
+                scope_root in recursive_scope
+                and relative.startswith(scope_root.rstrip("/") + "/")
+            )
+            for scope_root in scope
+        ):
+            raise MutationJournalError(
+                "local-mutation query escapes journal scope: "
+                f"{[relative]!r}"
+            )
+        captured = entries.get(relative)
+        if (
+            relative not in recursive_scope
+            or not isinstance(captured, dict)
+            or captured.get("kind") != "directory"
+        ):
+            return None
+        prefix = relative + "/"
+        subtree = {
+            path: item
+            for path, item in entries.items()
+            if path == relative or path.startswith(prefix)
+        }
+        for path, item in subtree.items():
+            if not isinstance(item, dict) or item.get("kind") not in {
+                "file", "directory", "symlink", "missing",
+            }:
+                raise MutationJournalError(
+                    f"local-change entry listing cannot compare {path!r}"
+                )
+        metadata_relatives = self._metadata_relative_roots(cwd)
+        if any(
+            metadata == relative or metadata.startswith(prefix)
+            or relative.startswith(metadata + "/")
+            for metadata in metadata_relatives
+        ):
+            raise MutationJournalError(
+                "local-change entry listing reaches workflow metadata: "
+                f"{relative!r}"
+            )
+        budget = _SettlementCaptureBudget()
+        with _bound_workspace_restore_root(self) as root_fd:
+            live = _descriptor_recursive_postimage_paths(root_fd, relative)
+            changed: list[str] = []
+            for path in sorted(
+                set(subtree) | set(live),
+                key=lambda item: (item.count("/"), item),
+            ):
+                expected = subtree.get(path)
+                if expected is None:
+                    changed.append(path)
+                    continue
+                observed = _current_postimage_state(root_fd, path, budget)
+                if not _snapshot_matches_observed(
+                    self, path, expected, observed,
+                ):
+                    changed.append(path)
+            if _descriptor_recursive_postimage_paths(
+                root_fd, relative,
+            ) != live:
+                raise MutationJournalError(
+                    "directory scope changed while its entries were listed: "
+                    f"{relative!r}"
+                )
+        return tuple(changed)
+
     def validate_implementation(self, impl: "Implementation") -> "Implementation":
         """Fail closed on ref movement and merge byte-level scope escapes."""
 
