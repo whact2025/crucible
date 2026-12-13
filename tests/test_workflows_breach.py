@@ -11609,6 +11609,248 @@ def test_still_failing_requires_an_exact_failed_row_before_and_after():
     ) == ()
 
 
+_NEW_FAILURE_WIDGET = "tests/test_widget.py::test_renders_index"
+_NEW_FAILURE_VALUES = {
+    "dev_verify_failure_set_complete": 1.0,
+    "dev_verify_baseline_attempted": 1.0,
+    "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_candidate_incomparable": 0.0,
+    "dev_verify_worsened_failures": 0.0,
+    "dev_verify_new_failures": 1.0,
+}
+_NO_KEY = object()
+
+
+def _new_failure_play(
+    *,
+    classification: str = "dev_verify_failed",
+    values: dict[str, object] | None = None,
+    ids: object = (_NEW_FAILURE_WIDGET,),
+    raw_output: bytes | None = None,
+    extra: dict[str, object] | None = None,
+):
+    from crucible.workflows._build_verify import BuildVerifyOutcome, RunnerResult
+
+    merged = {**_NEW_FAILURE_VALUES, **(values or {})}
+    merged = {k: v for k, v in merged.items() if v is not _NO_KEY}
+    payload: dict[str, object] = {
+        "values": merged,
+        "raw_output": "",
+        "test_observations": [
+            {
+                "language": "python",
+                "id": f"tests/test_breach.py::test_{attack}",
+                "status": "passed",
+                "line": f"tests/test_breach.py::test_{attack} PASSED",
+            }
+            for attack in ("race_a", "race_b")
+        ],
+        **(extra or {}),
+    }
+    if ids is not _NO_KEY:
+        payload["failing_test_ids"] = list(ids)
+    return BuildVerifyOutcome(
+        classification,
+        build=None,
+        verify=None,
+        dev_verify=RunnerResult(
+            role="verify",
+            runner="tests.new_failure_runner",
+            returncode=1,
+            values=merged,
+            raw_output=(
+                json.dumps(payload).encode("utf-8")
+                if raw_output is None else raw_output
+            ),
+            stderr=b"",
+            duration_s=0.01,
+        ),
+    )
+
+
+def _new_failure_ledger(**statuses: str) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {"attack_id": attack, "post_fix": {"status": status}}
+        for attack, status in statuses.items()
+    )
+
+
+def _new_failure_findings():
+    from assay import AttackSpec, Finding
+
+    return tuple(
+        Finding(
+            id=attack_id,
+            severity="High",
+            category="correctness",
+            evidence=(),
+            suggested_action=f"exercise {attack_id}",
+            source="deterministic",
+            attack_spec=AttackSpec("setup", "stimulus", "oracle"),
+        )
+        for attack_id in ("race_a", "race_b")
+    )
+
+
+_PASSED_ROWS = {"race_a": "passed", "race_b": "passed"}
+_LONG_ID = "tests/test_widget.py::" + "x" * 275 + "..."
+
+
+@pytest.mark.parametrize(
+    ("play", "rows", "options", "fact", "detail"),
+    [
+        # Fact 1: attacks and a failed, classified play.
+        (lambda: None, _PASSED_ROWS, {}, "gate_outcome", "no attack or no play"),
+        (_new_failure_play, _PASSED_ROWS, {"findings": ()},
+         "gate_outcome", "no attack or no play"),
+        (lambda: _new_failure_play(classification="success"), _PASSED_ROWS,
+         {}, "gate_outcome", "success"),
+        (lambda: _new_failure_play(classification="dev_verify_unavailable"),
+         _PASSED_ROWS, {}, "gate_outcome", "dev_verify_unavailable"),
+        # Fact 2: no observation failure.
+        (lambda: _new_failure_play(extra={"breach_observation_failure": {
+            "kind": "channel", "detail": "made-up channel failure",
+        }}), _PASSED_ROWS, {}, "gate_observation", "observation_failure"),
+        # Fact 3: every admitted attack has a row, and it passed.
+        (_new_failure_play, {"race_a": "passed"}, {},
+         "attack_rows", "missing_row"),
+        (_new_failure_play, {"race_a": "passed", "race_b": "failed"}, {},
+         "attack_rows", "not_passed"),
+        (_new_failure_play, {"race_a": "not_observed", "race_b": "passed"},
+         {}, "attack_rows", "not_passed"),
+        (_new_failure_play, {"race_a": "passed", "race_b": "runner_error"},
+         {}, "attack_rows", "not_passed"),
+        # Fact 4: not lib0.
+        (_new_failure_play, _PASSED_ROWS, {"lib0": True}, "lib0", "lib0"),
+        # Fact 5: compared with a valid clean base; nothing worsened.
+        *(
+            (
+                (lambda key=key, value=value: _new_failure_play(
+                    values={key: value},
+                )),
+                _PASSED_ROWS, {}, "base_comparison", key,
+            )
+            for key, value in (
+                ("dev_verify_failure_set_complete", 0.0),
+                ("dev_verify_failure_set_complete", _NO_KEY),
+                ("dev_verify_baseline_attempted", 0.0),
+                ("dev_verify_baseline_unavailable", 1.0),
+                ("dev_verify_candidate_incomparable", 1.0),
+                ("dev_verify_candidate_incomparable", _NO_KEY),
+                ("dev_verify_worsened_failures", 1.0),
+                ("dev_verify_infrastructure_unavailable", 1.0),
+                ("dev_verify_build_setting_runs", 0.0),
+                ("dev_verify_new_failures", 0.0),
+                ("dev_verify_new_failures", 1.5),
+                ("dev_verify_new_failures", float("nan")),
+                ("dev_verify_new_failures", _NO_KEY),
+            )
+        ),
+        # Fact 6: the exported ids, exactly and unaltered.
+        (lambda: _new_failure_play(raw_output=b"not json at all"),
+         _PASSED_ROWS, {}, "failing_ids", "payload"),
+        (lambda: _new_failure_play(raw_output=b"\xff\xfe"),
+         _PASSED_ROWS, {}, "failing_ids", "payload"),
+        (lambda: _new_failure_play(ids=_NO_KEY, extra={
+            "repair_failure_set": {"complete": True},
+        }), _PASSED_ROWS, {}, "failing_ids", "failing_test_ids"),
+        (lambda: _new_failure_play(ids=[_NEW_FAILURE_WIDGET, 7]),
+         _PASSED_ROWS, {}, "failing_ids", "failing_test_ids"),
+        (lambda: _new_failure_play(ids=["tests/test_widget.py::bell\x07"]),
+         _PASSED_ROWS, {}, "failing_ids", "altered"),
+        (lambda: _new_failure_play(
+            values={"dev_verify_new_failures": 2.0},
+            ids=[_NEW_FAILURE_WIDGET, _NEW_FAILURE_WIDGET],
+        ), _PASSED_ROWS, {}, "failing_ids", "duplicate"),
+        (lambda: _new_failure_play(ids=[_LONG_ID]),
+         _PASSED_ROWS, {}, "failing_ids", "shortened"),
+        (lambda: _new_failure_play(values={"dev_verify_new_failures": 2.0}),
+         _PASSED_ROWS, {}, "failing_ids", "count"),
+        # Fact 7: the canonical attack ids can be formed.
+        (_new_failure_play, _PASSED_ROWS, {"language": "made-up-lane"},
+         "attack_ids", "made-up-lane"),
+    ],
+)
+def test_post_fix_new_failure_reader_names_the_fact_that_refused(
+    play, rows, options, fact, detail,
+):
+    from crucible.workflows.breach import (
+        _NewFailureRefusal,
+        _post_fix_new_failure_ids,
+    )
+
+    assert len(_LONG_ID) == 300
+    arguments = {
+        "findings": _new_failure_findings(),
+        "language": "python",
+        "test_files_rel": ("tests/test_breach.py",),
+        "lib0": False,
+        **options,
+    }
+    assert _post_fix_new_failure_ids(
+        play(), _new_failure_ledger(**rows), **arguments,
+    ) == _NewFailureRefusal(fact, detail)
+
+
+def test_post_fix_new_failure_reader_names_only_non_attack_new_failures():
+    from crucible.workflows.breach import (
+        _NewFailureRefusal,
+        _build_attack_ledger,
+        _post_fix_new_failure_ids,
+    )
+
+    findings = _new_failure_findings()
+
+    def read(ids: list[str], *, new: float | None = None):
+        play = _new_failure_play(
+            values={"dev_verify_new_failures": float(new or len(ids))},
+            ids=ids,
+        )
+        return _post_fix_new_failure_ids(
+            play,
+            _new_failure_ledger(**_PASSED_ROWS),
+            findings=findings,
+            language="python",
+            test_files_rel=("tests/test_breach.py",),
+            lib0=False,
+        )
+
+    # The firing row, with the ledger built from the play itself.
+    play = _new_failure_play()
+    ledger = _build_attack_ledger(
+        findings, _new_failure_play(), play, language="python",
+    )
+    assert _post_fix_new_failure_ids(
+        play, ledger, findings=findings, language="python",
+        test_files_rel=("tests/test_breach.py",), lib0=False,
+    ) == (_NEW_FAILURE_WIDGET,)
+    # An attack is removed by its canonical id, by that id after ``::``,
+    # or by an attack file before the first ``::``.
+    assert read([
+        "tests/test_breach.py::test_race_a",
+        _NEW_FAILURE_WIDGET,
+        "test_race_b",
+        "made_up_pkg::module::test_race_b",
+        "tests/test_breach.py::test_helper_case",
+    ]) == (_NEW_FAILURE_WIDGET,)
+    # Never by substring: these name no attack and no attack file.
+    kept = [
+        "tests/test_widget.py::test_race_a_neighbour",
+        "test_race_ab",
+        "tests/test_breach.py.orig::test_other",
+        "vendor/tests/test_breach.py::test_other",
+        "tests/test_widget.py::test_race_a::case",
+    ]
+    assert read(kept) == tuple(kept)
+    # Facts held and every failure was an attack's: no id, not a refusal.
+    held_empty = read(["tests/test_breach.py::test_race_a"])
+    assert held_empty == ()
+    assert not isinstance(held_empty, _NewFailureRefusal)
+    # Twenty-five new failures: the runner exports and the reader names 20.
+    twenty = [f"tests/test_widget.py::test_case_{n}" for n in range(20)]
+    assert read(twenty, new=25.0) == tuple(twenty)
+
+
 def test_still_failing_turn_fires_once_for_a_partial_fix(
     tmp_path: Path,
     monkeypatch,

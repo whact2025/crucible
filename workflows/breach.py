@@ -129,7 +129,12 @@ from crucible.common.runners.parameters import (
     for_slice,
     resolve_project_working_dir,
 )
-from crucible.common.runners.repair_progress import runner_failing_test_ids
+from crucible.common.runners.repair_progress import (
+    FAILING_TEST_IDS_MAX_COUNT,
+    FAILING_TEST_IDS_OUTPUT_KEY,
+    FAILING_TEST_ID_MAX_CHARS,
+    runner_failing_test_ids,
+)
 from crucible.tools import ToolMutationIndeterminate
 from crucible.tools._context import ToolContext
 from crucible.tools._dispatch_budget import ProgressBoundedMutatingToolSet
@@ -12145,6 +12150,131 @@ def _attacks_still_failing_after_fix(
         if before.get("status") == "failed" and after.get("status") == "failed":
             still.append(finding)
     return tuple(still)
+
+
+@dataclasses.dataclass(frozen=True)
+class _NewFailureRefusal:
+    """The first fact of ``_post_fix_new_failure_ids`` that did not hold.
+
+    A refusal is not "no new failure remains": the play did not establish
+    which of its failures are new. ``detail`` names the input that failed.
+    """
+
+    fact: Literal[
+        "gate_outcome", "gate_observation", "attack_rows", "lib0",
+        "base_comparison", "failing_ids", "attack_ids",
+    ]
+    detail: str
+
+
+# Runner values a play must carry, exactly, for its failing ids to be the
+# failures the clean base did not have.
+_NEW_FAILURE_EXACT_VALUES = (
+    ("dev_verify_failure_set_complete", 1.0),
+    ("dev_verify_baseline_attempted", 1.0),
+    ("dev_verify_baseline_unavailable", 0.0),
+    ("dev_verify_candidate_incomparable", 0.0),
+    ("dev_verify_worsened_failures", 0.0),
+)
+
+
+def _post_fix_new_failure_ids(
+    outcome: _build_verify.BuildVerifyOutcome | None,
+    ledger: tuple[dict[str, object], ...],
+    *,
+    findings: tuple[Finding, ...],
+    language: str,
+    test_files_rel: tuple[str, ...],
+    lib0: bool,
+) -> tuple[str, ...] | _NewFailureRefusal:
+    """Name a post-fix play's new failures outside the admitted attacks.
+
+    Pure. Facts, in order; the first that fails is the refusal: 1 attacks
+    and a failed, classified play; 2 no observation failure, gate available;
+    3 every admitted attack has a row and it passed; 4 not lib0; 5 the play
+    was compared with a valid clean base, no failure worsened, its new
+    failures a whole number of at least one, no build-setting variant; 6 the
+    exported ids are exactly the first ``min(new, cap)`` new ids, unaltered;
+    7 the canonical attack ids can be formed. The ids left after removing
+    each id that equals an admitted attack's canonical test id, ends in it
+    after ``::`` (the named-observation form) or whose part before the first
+    ``::`` equals an attack file, in the runner's order, possibly none.
+    """
+
+    if not findings or outcome is None:
+        return _NewFailureRefusal("gate_outcome", "no attack or no play")
+    result = _gate_result(outcome)
+    if (
+        outcome.classification.startswith("success")
+        or outcome.classification == "dev_verify_unavailable"
+        or result is None
+    ):
+        return _NewFailureRefusal("gate_outcome", outcome.classification)
+    observation_failure = _gate_observation_failure(outcome)
+    if observation_failure is not None or _round_gate_unavailable(
+        outcome, observation_failure,
+    ):
+        return _NewFailureRefusal("gate_observation", "observation_failure")
+    required = frozenset(finding.id for finding in findings)
+    if not required <= {row.get("attack_id") for row in ledger}:
+        return _NewFailureRefusal("attack_rows", "missing_row")
+    if _post_fix_blockers(ledger, required):
+        return _NewFailureRefusal("attack_rows", "not_passed")
+    if lib0:
+        return _NewFailureRefusal("lib0", "lib0")
+    values = result.values
+    for key, expected in _NEW_FAILURE_EXACT_VALUES:
+        if values.get(key) != expected:
+            return _NewFailureRefusal("base_comparison", key)
+    if values.get("dev_verify_infrastructure_unavailable", 0.0) != 0.0:
+        return _NewFailureRefusal(
+            "base_comparison", "dev_verify_infrastructure_unavailable",
+        )
+    if "dev_verify_build_setting_runs" in values:
+        return _NewFailureRefusal(
+            "base_comparison", "dev_verify_build_setting_runs",
+        )
+    new =values.get("dev_verify_new_failures")
+    if (
+        isinstance(new, bool)
+        or not isinstance(new, (int, float))
+        or not math.isfinite(new)
+        or float(new) != float(int(new))
+        or new < 1
+    ):
+        return _NewFailureRefusal("base_comparison", "dev_verify_new_failures")
+    try:
+        payload = json.loads(result.raw_output.decode("utf-8"))
+    except (AttributeError, RecursionError, UnicodeDecodeError, ValueError):
+        return _NewFailureRefusal("failing_ids", "payload")
+    raw = payload.get(FAILING_TEST_IDS_OUTPUT_KEY) if isinstance(
+        payload, dict,
+    ) else None
+    if not isinstance(raw, list) or not all(isinstance(i, str) for i in raw):
+        return _NewFailureRefusal("failing_ids", FAILING_TEST_IDS_OUTPUT_KEY)
+    ids = runner_failing_test_ids(payload)
+    for failed, detail in (
+        (ids != raw, "altered"),
+        (len(set(ids)) != len(ids), "duplicate"),
+        (any(len(i) >= FAILING_TEST_ID_MAX_CHARS for i in ids), "shortened"),
+        (len(ids) != min(int(new), FAILING_TEST_IDS_MAX_COUNT), "count"),
+    ):
+        if failed:
+            return _NewFailureRefusal("failing_ids", detail)
+    try:
+        canonical = {
+            canonical_attack_test_id(finding.id, language)
+            for finding in findings
+        }
+    except ValueError:
+        return _NewFailureRefusal("attack_ids", language)
+    attack_files = set(test_files_rel)
+    return tuple(
+        i for i in ids
+        if i not in canonical
+        and i.rsplit("::", 1)[-1] not in canonical
+        and i.split("::", 1)[0] not in attack_files
+    )
 
 
 def _build_judge_evidence(
