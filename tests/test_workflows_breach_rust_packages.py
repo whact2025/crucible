@@ -34,6 +34,7 @@ from .test_workflows_breach import (
     _review_v2,
     _setup_corpus,
     _suppress_test_author_writes,
+    _with_new_failures,
 )
 
 
@@ -1159,6 +1160,99 @@ def test_single_package_still_failing_turn_keeps_its_file_denied(
         assert rel not in write_scope
     assert gates[2]["slice_id"].endswith("_post_fix_still_failing_1")
     assert gates[2]["extra"]["breach_test_file"] == rel
+
+
+_SIBLING_FAILURE = "crates/beta/src/lib.rs::tests::keeps_insertion_order"
+_ATTACK_FILE_FAILURE = "crates/alpha/tests/breach_round.rs::helper_case"
+
+
+def test_multi_package_new_failure_in_a_sibling_package_takes_the_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    corpus, diff = _setup_corpus(tmp_path)
+    targets = _targets(tmp_path)
+    _patch_rust_preflight(monkeypatch, targets)
+    _in_container(monkeypatch)
+    contexts = _record_tool_contexts(monkeypatch)
+    scripted = _RustAuthorBackend(
+        [
+            _breaker_with_attacks("race_a", "race_b"),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_dismisses("race_a", "race_b", ledger_excerpt=True),
+        ],
+        author_writes=[{
+            "crates/alpha/tests/breach_round.rs": _ALPHA_FILE,
+            "crates/gamma/tests/breach_round.rs": _GAMMA_FILE,
+        }],
+        contexts=contexts,
+        mutate_production=True,
+    )
+    _patch_backend(monkeypatch, scripted)
+    gates = _patch_gates(monkeypatch, [
+        _dev_verify(
+            _exact("test_race_a", "failed", "alpha"),
+            _exact("test_race_b", "failed", "gamma"),
+            returncode=1,
+            classification="dev_verify_failed",
+        ),
+        # Both attacks pass; the sealed play fails a test of a sibling
+        # package, and one in an attack file, both new on the clean base.
+        _with_new_failures(
+            _dev_verify(
+                _exact("test_race_a", "passed", "alpha"),
+                _exact("test_race_b", "passed", "gamma"),
+                returncode=1,
+                classification="dev_verify_failed",
+            ),
+            _SIBLING_FAILURE,
+            _ATTACK_FILE_FAILURE,
+        ),
+        _dev_verify(
+            _exact("test_race_a", "passed", "alpha"),
+            _exact("test_race_b", "passed", "gamma"),
+        ),
+        _dev_verify(),
+    ])
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(corpus, diff) == 0
+
+    rels = tuple(target.test_file_rel for target in targets)
+    defender_scopes = [
+        scope for scope in scripted.role_scopes if scope[0] == "defender"
+    ]
+    # The new turn is denied every generated file, like the main turn.
+    assert len(defender_scopes) == 2
+    for _role, write_scope, denied in defender_scopes:
+        assert denied == rels
+        assert not set(write_scope) & set(rels)
+    defender_prompts = [
+        call.user for call in scripted.calls
+        if "# BREACH DEFENDER — production fix" in call.user
+    ]
+    assert "NEW-FAILURE REPAIR (attempt 1)" in defender_prompts[1]
+    assert all(
+        _ATTACK_FILE_FAILURE not in prompt for prompt in defender_prompts
+    )
+    summary, _outcome, events = _breach_run_files(corpus)
+    assert summary["status"] == "proceed"
+    # Only the sibling package's id is named; the attack file's is removed.
+    assert [
+        event.get("failing_test_ids") for event in events
+        if event.get("status") == "defender_new_failure_repair"
+    ] == [[_SIBLING_FAILURE]]
+    record = summary["rounds"][0]["defender_new_failure_repair"]
+    assert record["ids_before"] == [_SIBLING_FAILURE]
+    assert record["result"] == "passed"
+    assert gates[2]["slice_id"].endswith("_post_fix_new_failure_1")
+    # The replay plays the same targets as the post-fix play, strictly.
+    assert gates[2]["extra"]["breach_rust_targets"] == (
+        gates[1]["extra"]["breach_rust_targets"]
+    )
+    assert "breach_rust_isolate_discovery" not in gates[2]["extra"]
 
 
 def test_multi_package_duplicate_name_gets_one_repair_turn(
