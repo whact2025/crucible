@@ -834,3 +834,146 @@ def test_gating_review_rejects_after_the_exit(tmp_path, monkeypatch):
     assert summary["status"] == "review_failed"
     assert summary["attack_phase"] == "not_attacked"
     assert summary["phase_3_breach"]["not_attacked"] == _NOT_ATTACKED_RECORD
+
+
+def _install_cut_breach_real_journal(monkeypatch, repo, corpus, *, summary):
+    """A cut breach child that opens a real journal and rolls it back.
+
+    Unlike ``_install_cut_breach`` it does not settle the parent family: the
+    family stays never armed, the child's journal ends through its real
+    rollback with a root-retained terminal proof, and the final gate's
+    journal joins that family later.
+    """
+
+    from crucible.workflows._mutation_journal import MutationTransaction
+
+    def _child(argv, *, fresh_lineage: bool, development_budget_ledger):
+        parent_id = argv[argv.index("--parent-mutation-transaction-id") + 1]
+        with open_run_with_capture(corpus, "breach") as handle:
+            transaction = MutationTransaction.begin(
+                cwd=repo,
+                journal_root=handle.run_dir / "mutations",
+                slice_id="breach",
+                scope=("a.py",),
+                sequence=1,
+                spec=corpus.latest_spec(),
+                parent_transaction_id=parent_id,
+            )
+            assert transaction.restore() is True
+            handle.write_summary(summary)
+            handle.finalize(
+                RunResult(status="inconclusive_breaker", cost_usd=0.0)
+            )
+        return 3
+
+    monkeypatch.setattr("crucible.workflows.tier.breach_workflow.main", _child)
+
+
+def test_not_attacked_exit_settles_through_a_real_final_gate_arm(
+    tmp_path, monkeypatch,
+):
+    """A never-armed family whose breach journal ended with a proof is
+    joined by the final gate's journal; the gate's arm and every cleanup
+    settle with real journals."""
+
+    import json
+
+    from crucible.products.swebench.spec_synthesis import SWEBENCH_BREACH_POLICY
+    from crucible.workflows import _mutation_journal
+
+    repo, corpus, tier, _slice = _setup(tmp_path)
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: _UnusedBackend(),
+    )
+    _install_cut_breach_real_journal(
+        monkeypatch, repo, corpus, summary=_cut_summary(),
+    )
+    gates = _install_successful_final_gate(monkeypatch)
+    live_before = set(_mutation_journal._LIVE_JOURNAL_OBJECTS)
+    rc = _run_tier(
+        repo, corpus, tier, skip_build=True,
+        breach_policy=SWEBENCH_BREACH_POLICY,
+    )
+    runs = corpus.spec_dir.joinpath("runs")
+    run_dir = sorted(runs.glob("*tier*"))[-1]
+    summary = json.loads((run_dir / "summary.json").read_text())
+
+    assert summary["status"] == "complete", summary.get("status")
+    assert rc == 0
+    assert summary["attack_phase"] == "not_attacked"
+    assert summary["phase_3_breach"]["not_attacked"] == _NOT_ATTACKED_RECORD
+    assert len(gates) == 2
+    for call in gates:
+        members = call.get("writer_epoch_members")
+        assert isinstance(members, tuple) and members
+    assert "tier_cleanup" not in summary.get("accounting_debt_by_gate", {})
+    assert not [
+        key for key, value in summary.items()
+        if key.endswith("_cleanup_pending") and value
+    ]
+    breach_runs = [path for path in runs.glob("*breach*") if path.is_dir()]
+    assert breach_runs
+    for root in (
+        run_dir / "post_breach_mutations",
+        run_dir / "breach_test_mutations",
+        run_dir / "final_gate_mutations",
+        *(path / "mutations" for path in breach_runs),
+    ):
+        assert not list(root.rglob("manifest.json")), root
+    assert set(_mutation_journal._LIVE_JOURNAL_OBJECTS) <= live_before
+
+
+def test_review_retry_after_the_exit_settles_with_real_journals(
+    tmp_path, monkeypatch,
+):
+    """A gating review that asks for a retry after the not-attacked exit:
+    the retry's checkpoint joins the never-armed family whose breach journal
+    already ended with a proof, and the tier still settles its journals."""
+
+    import json
+
+    from crucible.common.policies import ReviewPolicy
+    from crucible.products.swebench.spec_synthesis import SWEBENCH_BREACH_POLICY
+    from crucible.workflows import _mutation_journal
+
+    from .test_workflows_tier_final_binding import _AlwaysRejectReviewBackend
+
+    repo, corpus, tier, _slice = _setup(tmp_path)
+    backend = _AlwaysRejectReviewBackend(repo)
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda *args, **kwargs: backend,
+    )
+    _install_cut_breach_real_journal(
+        monkeypatch, repo, corpus, summary=_cut_summary(),
+    )
+    gates = _install_successful_final_gate(monkeypatch)
+    live_before = set(_mutation_journal._LIVE_JOURNAL_OBJECTS)
+    rc = _run_tier(
+        repo, corpus, tier, skip_build=True, skip_review=False,
+        review_policy=ReviewPolicy(
+            rubrics=("tier_completeness",), retry_budget=1,
+        ),
+        breach_policy=SWEBENCH_BREACH_POLICY,
+    )
+    runs = corpus.spec_dir.joinpath("runs")
+    run_dir = sorted(runs.glob("*tier*"))[-1]
+    summary = json.loads((run_dir / "summary.json").read_text())
+
+    assert summary["status"] == "review_failed", summary.get("status")
+    assert rc != 0
+    assert backend.review_calls >= 2
+    assert gates == []
+    assert summary["attack_phase"] == "not_attacked"
+    assert "tier_cleanup" not in summary.get("accounting_debt_by_gate", {})
+    assert not [
+        key for key, value in summary.items()
+        if key.endswith("_cleanup_pending") and value
+    ]
+    for root in (
+        run_dir / "post_breach_mutations",
+        run_dir / "breach_test_mutations",
+    ):
+        assert not list(root.rglob("manifest.json")), root
+    assert set(_mutation_journal._LIVE_JOURNAL_OBJECTS) <= live_before

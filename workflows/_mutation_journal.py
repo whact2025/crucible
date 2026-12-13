@@ -1272,6 +1272,80 @@ def _live_journal_component_locked(transaction_id: str) -> set[str]:
     return component
 
 
+def _generation_zero_retirements_locked(component: set[str]) -> frozenset[str]:
+    """Return ended members a join retires from a never-armed projection.
+
+    Called with the live lock held, only for a component that adds an id to
+    its root's generation-zero projection.  The decision is made on a fresh
+    read of the root's manifest under its manifest lock, through the same
+    bound directory and manifest load as the first arm, and only when that
+    copy agrees with the in-memory one.  A member that is live, or held by
+    recovery as the calling thread sees it (the view the arm also uses), is
+    never a candidate.  Any doubt or exception retires nothing.
+    """
+
+    try:
+        roots = [
+            member_id
+            for member_id in component
+            if _LIVE_JOURNAL_OBJECTS[member_id].parent_transaction_id is None
+        ]
+        if len(roots) != 1:
+            return frozenset()
+        root = _LIVE_JOURNAL_OBJECTS[roots[0]]
+        for member_id in component:
+            epoch = _writer_epoch_module._parse_epoch_record(
+                _LIVE_JOURNAL_OBJECTS[member_id]._manifest.get(
+                    WRITER_EPOCH_MANIFEST_KEY
+                )
+            )
+            if epoch.state != "never_armed" or epoch.generation != 0:
+                return frozenset()
+        if component <= {
+            member_id
+            for member_id, _parent in _generation_zero_writer_epoch_family(
+                root._manifest
+            )
+        }:
+            return frozenset()
+        with root._manifest_lock:
+            with root._bound_writer_epoch_journal_directory() as (
+                artifact_dir,
+                journal_fd,
+            ):
+                observed = _load_mutation_journal_manifest_at(
+                    journal_fd,
+                    artifact_dir,
+                )
+            if observed.get("transaction_id") != root.transaction_id or any(
+                observed.get(key) != root._manifest.get(key)
+                for key in (
+                    WRITER_EPOCH_MANIFEST_KEY,
+                    "writer_epoch_family",
+                    "writer_epoch_family_parents",
+                    "writer_epoch_terminal_proofs",
+                )
+            ):
+                return frozenset()
+            family = _generation_zero_writer_epoch_family(observed)
+            if family[0] != (root.transaction_id, None):
+                return frozenset()
+            absent = {member_id for member_id, _parent in family}.difference(
+                component,
+                _writer_epoch_available_members_locked(),
+            )
+            if not absent:
+                return frozenset()
+            return _writer_epoch_module._generation_zero_retirable_members(
+                epoch_record=observed[WRITER_EPOCH_MANIFEST_KEY],
+                family=family,
+                absent_ids=frozenset(absent),
+                terminal_proofs=_writer_epoch_terminal_proof_records(observed),
+            )
+    except Exception:
+        return frozenset()
+
+
 def _refresh_live_journal_families_locked(transaction_ids: Iterable[str]) -> None:
     """Persist only lineage components touched by a register/unregister."""
 
@@ -1288,12 +1362,20 @@ def _refresh_live_journal_families_locked(transaction_ids: Iterable[str]) -> Non
             ].parent_transaction_id
             for member_id in sorted(component)
         }
-        for member_id in sorted(component):
+        retired = _generation_zero_retirements_locked(component)
+        ordered = sorted(component)
+        if retired:
+            # The root's manifest is the retirement authority: write it last,
+            # so an interrupted refresh leaves it unchanged and a retry
+            # recomputes the same retired set from it.
+            ordered.sort(key=lambda member_id: parents[member_id] is None)
+        for member_id in ordered:
             member = _LIVE_JOURNAL_OBJECTS[member_id]
             member._set_registry_transaction_family(
                 family,
                 failed=failed,
                 parents=parents,
+                retired=retired,
             )
 
 
@@ -19154,9 +19236,16 @@ class WorkspaceMutationJournal:
             "state": "invoking",
             WRITER_EPOCH_MANIFEST_KEY: initial_writer_epoch_record(),
             # Unlike the operational registry projection, this family claim
-            # is monotonic until the first epoch arm.  A child disappearing or
-            # being acknowledged cannot shrink the authority used to decide
-            # whether generation zero is safe.
+            # is monotonic until the first epoch arm, except that a join first
+            # retires the members the first arm would already accept as ended
+            # (an exact root-retained terminal proof, no live or recovery
+            # owner).  A child disappearing or being acknowledged cannot
+            # otherwise shrink the authority used to decide whether
+            # generation zero is safe.  A proof from an earlier state of the
+            # projection still cannot be replayed: every retirement comes
+            # with a joiner whose id is fresh and random, and a retired id
+            # never returns as an active member, so no later projection
+            # equals an earlier one.
             "writer_epoch_family": [transaction_id],
             "writer_epoch_family_parents": {
                 transaction_id: parent_transaction_id,
@@ -23912,6 +24001,7 @@ class WorkspaceMutationJournal:
         *,
         failed: Iterable[str] = (),
         parents: dict[str, str | None] | None = None,
+        retired: frozenset[str] = frozenset(),
     ) -> None:
         """Atomically merge a process-local lineage refresh into the manifest."""
 
@@ -23941,6 +24031,15 @@ class WorkspaceMutationJournal:
                         (),
                     )
                 }
+                if retired:
+                    if (
+                        retired.intersection(rendered_family)
+                        or self.transaction_id in retired
+                    ):
+                        raise MutationJournalError(
+                            "generation-zero retirement names a live member"
+                        )
+                    durable_family.difference_update(retired)
                 durable_family.update(rendered_family)
                 self._manifest["writer_epoch_family"] = sorted(
                     durable_family
@@ -23954,6 +24053,8 @@ class WorkspaceMutationJournal:
                         {},
                     ).items()
                 }
+                for transaction_id in retired:
+                    durable_parents.pop(transaction_id, None)
                 if parents is not None:
                     for transaction_id, parent in parents.items():
                         transaction_id = str(transaction_id)
