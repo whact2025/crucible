@@ -33,6 +33,14 @@ entry does not list test files; the gate runs the repository's own
 selection. Test fixtures, documents and role instructions are not gate
 settings and are outside this rule.
 
+A gate setting that names a path absent from the unchanged checkout is
+refused before any model call (``gate_names_absent_path``), a guarded form
+such as ``$(test -f <file> && echo <file>)`` included. Not admissible for
+that reason, although they could be legitimate: a command naming a file
+that an earlier step of the same command generates, a path the command
+creates, and an option value or positional word with a ``/`` that is not
+a path (a pattern or a module name) written as its own word.
+
 Resolution precedence: an exact ``task_id`` entry wins over a
 ``repo``-level entry (some overrides apply to a whole repo, some to a
 single task). A resolved command is threaded into

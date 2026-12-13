@@ -255,6 +255,53 @@ checks the form only: one such line per entry, the exact number of
 `none-stated-yet` entries, no listed code file, a `cd /app` head on every
 command entry, and a closed list of words no comment of the module uses.
 
+Before the first check's first play, in the cascade and `--single-call`
+alike, the workflow reads the paths the task's gate settings name and judges
+each against the populated candidate checkout on the host. It reads the
+configured command (or, without one, the language default), the task's
+probe profile (its folder, setup command and executable) and the
+repository's Go form (from its fields: the root and its excluded package
+folders, never its rendered text). In a command it follows `cd /app` and
+`cd /app/<folder>` (that folder is read) and reads a word that holds a `/`
+or ends with a code suffix (`.py`, `.js`, `.ts`, `.rs`, `.go` and their
+kin): not an option, not a scoped package name (`@scope/name`), not a word
+holding a variable, glob, pattern, `=`, `,`, quote, backquote or `:` (a
+`path::name` test id reads its path), not a path outside
+`/app`, and a trailing `/...` is dropped. Each path is judged by an `lstat`
+of every component. A path judged absent, or a present non-folder where a
+folder is read, stops the task with status `setup_failed`, `failure_phase`
+`dev_verify_preflight`, `failure_kind` `gate_names_absent_path`, at zero
+cost: no play, no provider or backend, no Architect operation id. A file
+named inside a guarded form such as `$(test -f <file> && echo <file>)` is
+read like any other. Not admissible for that reason, although they could be
+legitimate: a file an earlier step of the same command generates, a path
+the command creates, and a word with a `/` that is not a path (a pattern
+or a module name) given as its own word. The
+guard fails toward running: an unbalanced quote (`unparsable`), a
+path-like word it cannot follow (`unfollowable`: after an unknown working
+directory, or holding whitespace or a character it does not read), a
+path behind an
+intermediate symbolic link or an error other than a missing component
+(`unjudged`), or any error of the guard itself (`internal_error`) leaves
+the task running to the first check unchanged. Only then, or on a refusal,
+does the task summary carry `gate_setting_paths` (schema
+`crucible.deepswe-gate-setting-paths.v1`): `state` (`refused` or
+`undecided`), `reason` (`absent`, `unparsable`, `unfollowable`, `unjudged`
+or `internal_error`), `source` (`task_entry`, `repository_entry`,
+`go_form` or `language_default`, plus `probe_profile`), `paths_read`,
+`paths_absent`, `paths_unjudged` and `settings_module_sha256`, the SHA-256
+of the settings module `products/deepswe/dev_verify_overrides.py` as the
+checkpoint recipe digests it (the command's own digest is not written). No path and no digest of a path is
+written: not in the summary,
+the error, the log or any parameter. A task whose settings name no absent
+path and are decided runs exactly as before. The guard cannot see a name
+that is not a path (a test-name filter, a skipped test, an environment
+setting, a package or feature selection), a path written as
+`--option=value`, a narrow command that leaves visible tests out, or a
+folder that container start-up creates before the check (the Rust
+toolchain's `target` folder counts as present). Test fixtures, documents
+and role instructions are outside the guard as they are outside the rule.
+
 A slice's declared JavaScript or TypeScript test file is probed on its own
 beside the full suite, except a type-test file (`*.test-d.ts` or
 `*.test-d.tsx`), which the gate output names as `status=not_selected` without
@@ -516,8 +563,8 @@ The headline is `tasks_resolved` over `headline_denominator`: `tasks_selected`
 less `tasks_setup_refused`, the typed refusals raised before Architect started,
 which `setup_refusals` lists: status `setup_failed` with `failure_kind`
 `unsafe_breach_runner_parameters` (breach admission),
-`gate_created_paths_unbindable` or `gate_rewritten_paths_unbindable`
-(preflight). A gate or toolchain that could not
+`gate_created_paths_unbindable`, `gate_rewritten_paths_unbindable` or
+`gate_names_absent_path` (preflight). A gate or toolchain that could not
 run or failed is not a refusal. Every other selected task stays in the
 denominator, and each one that is not resolved counts as not resolved:
 unresolved, ungraded, lease-busy, unrecorded and not-started tasks alike. The

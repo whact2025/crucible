@@ -10,14 +10,16 @@ any model backend is constructed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import stat
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -25,10 +27,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 from assay import Spec
 
-from crucible.common.benchmark_runtime import canonical_fingerprint
+from crucible.common.benchmark_runtime import canonical_fingerprint, file_digest
 from crucible.products.deepswe.dataset import DeepSWEInstance
 from crucible.products.deepswe.dev_verify_overrides import (
     resolve_dev_verify_command,
+    resolve_go_test_form,
+    resolve_javascript_probe_profile,
 )
 
 if TYPE_CHECKING:
@@ -885,6 +889,355 @@ def build_development_preflight_parameters(
     if dev_verify_command:
         metadata["dev_verify_command"] = dev_verify_command
     return {"deepswe_metadata": metadata}
+
+
+# ---- gate settings that name a path absent from the unchanged checkout ----
+#
+# Before the first check's first play, the paths the task's gate settings
+# name (the configured command or the language default, the task's probe
+# profile, the repository's Go form) are judged against the populated
+# candidate checkout on the host.  Only counts leave this code: no path and
+# no digest of a path is returned, recorded or logged.  The guard fails
+# toward running: only a path judged absent refuses.
+
+GATE_SETTING_PATHS_SCHEMA = "crucible.deepswe-gate-setting-paths.v1"
+GATE_SETTING_PATHS_SUMMARY_KEY = "gate_setting_paths"
+GATE_NAMES_ABSENT_PATH = "gate_names_absent_path"
+_GATE_CHECKOUT = "/app"
+# The settings module, digested as the checkpoint recipe digests it.
+_GATE_SETTINGS_MODULE = (
+    Path(__file__).resolve().parents[1]
+    / "products" / "deepswe" / "dev_verify_overrides.py"
+)
+_GATE_OPERATOR_CHARS = frozenset("();<>|&")
+# A word holding one of these (or whitespace) is not read: variables, globs,
+# regular expressions, brace forms, assignments, lists, backquoted command
+# substitutions and escaped quotes.
+_GATE_UNREAD_CHARS = frozenset("$*?[]{}()|^=~<>\\,`\"'")
+_GATE_PATH_SUFFIXES = (
+    ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts",
+    ".rs", ".go",
+)
+
+
+@dataclass(frozen=True)
+class CommandPaths:
+    """Checkout-relative paths one command names, by the pinned rule.
+
+    ``paths`` pairs each path with whether it is read as a folder (a ``cd``
+    target or a word ending in ``/``); ``unfollowable`` counts path-like
+    words the rule could not read (an unknown working directory, or a
+    variable, glob, quote or other unread character in the word).
+    """
+
+    paths: tuple[tuple[str, bool], ...]
+    unfollowable: int
+
+
+@dataclass(frozen=True)
+class GateSettingPaths:
+    """What a task's gate settings name, before any model call."""
+
+    sources: tuple[str, ...]
+    command_sha256: str | None
+    paths: tuple[tuple[str, bool], ...]
+    undecided_reason: str | None
+
+
+@dataclass(frozen=True)
+class GatePathsPresence:
+    """Counts of one judgement against the unchanged checkout."""
+
+    paths_read: int
+    paths_absent: int
+    paths_unjudged: int
+
+
+def _gate_checkout_relative(word: str) -> str | None:
+    """``/app`` or ``/app/<rel>`` as a normalised relative path, else None."""
+
+    normal = posixpath.normpath(word)
+    if normal == _GATE_CHECKOUT:
+        return "."
+    if normal.startswith(_GATE_CHECKOUT + "/"):
+        return normal[len(_GATE_CHECKOUT) + 1:]
+    return None
+
+
+def command_path_tokens(command: str) -> CommandPaths | None:
+    """The paths a gate command names, or None for an unbalanced quote.
+
+    The working directory is unknown until a ``cd /app`` or ``cd /app/<rel>``
+    (whose folder is read); any other ``cd``, ``pushd``, ``popd``, ``-C``,
+    ``--cwd`` or ``--chdir`` makes it unknown, and so does the closing
+    parenthesis of a group in which it changed.  A word is read when it is
+    not an operator, does not start with ``-`` or ``@``, holds no unread
+    character, has no ``:`` once a ``::`` test-id suffix is cut, and holds
+    a ``/`` or ends with a code suffix.  A trailing ``/...`` is removed; a path outside
+    ``/app`` or one escaping the checkout through ``..`` is not read.
+    """
+
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    read: dict[str, bool] = {}
+    unfollowable = 0
+    cwd: str | None = None
+    groups: list[bool] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word and set(word) <= _GATE_OPERATOR_CHARS:
+            for char in word:
+                if char == "(":
+                    groups.append(False)
+                elif char == ")" and groups and groups.pop():
+                    cwd = None
+            continue
+        changes_cwd = word in {"cd", "pushd", "popd", "-C"} or word.startswith(
+            ("--cwd", "--chdir")
+        )
+        if changes_cwd:
+            cwd = None
+            if groups:
+                groups[-1] = True
+            if word == "cd" and index < len(words):
+                target = words[index]
+                if not (target and set(target) <= _GATE_OPERATOR_CHARS):
+                    index += 1
+                    cwd = _gate_checkout_relative(target)
+                    if cwd is not None:
+                        read[cwd] = True
+            continue
+        # An option, or a scoped package name such as ``@scope/name``.
+        if word.startswith(("-", "@")):
+            continue
+        name = word.split("::", 1)[0]
+        if "/" not in name and not name.endswith(_GATE_PATH_SUFFIXES):
+            continue
+        if any(char in _GATE_UNREAD_CHARS or char.isspace() for char in name):
+            unfollowable += 1
+            continue
+        if ":" in name:
+            continue
+        folder = name.endswith("/")
+        if name.endswith("/..."):
+            name = name[: -len("/...")] or "/"
+        if name.startswith("/"):
+            relative = _gate_checkout_relative(name)
+        elif cwd is None:
+            unfollowable += 1
+            continue
+        else:
+            relative = posixpath.normpath(posixpath.join(cwd, name))
+            if relative == ".." or relative.startswith("../"):
+                relative = None
+        if relative is not None:
+            read[relative] = read.get(relative, False) or folder
+    return CommandPaths(paths=tuple(read.items()), unfollowable=unfollowable)
+
+
+def gate_setting_paths(
+    metadata: Mapping[str, Any],
+    *,
+    task_id: str,
+    repo: str,
+    language: str,
+) -> GateSettingPaths:
+    """Gather the paths of the three sources fixed before any model call.
+
+    1. The configured ``dev_verify_command`` (the task's own entry, else a
+       repository's) or, without one, the runner's language default.  A Go
+       form is read from its fields only: the checkout root and its
+       excluded package folders, never its rendered text.
+    2. The task's probe profile: its working directory, and its setup
+       command and executable words run there.
+    ``repo`` is accepted for the caller's symmetry: the Go form is found
+    from the command itself.
+    """
+
+    from crucible.products.deepswe.runners import (  # noqa: PLC0415
+        deepswe_dev_verify,
+    )
+
+    del repo
+    raw = metadata.get("dev_verify_command")
+    configured = raw.strip() if isinstance(raw, str) else ""
+    normal_language = language.strip().lower()
+    sources: list[str] = []
+    read: dict[str, bool] = {}
+    reasons: list[str] = []
+
+    def _read(command: str) -> None:
+        found = command_path_tokens(command)
+        if found is None:
+            reasons.append("unparsable")
+            return
+        if found.unfollowable:
+            reasons.append("unfollowable")
+        for relative, folder in found.paths:
+            read[relative] = read.get(relative, False) or folder
+
+    command: str | None
+    form = resolve_go_test_form(configured) if configured else None
+    if form is not None:
+        sources.append("go_form")
+        command = configured
+        read["."] = True
+        for prefix in form.exclude_packages:
+            read[prefix] = True
+    elif configured:
+        own = (resolve_dev_verify_command(task_id=task_id) or "").strip()
+        sources.append("task_entry" if configured == own else "repository_entry")
+        command = configured
+        _read(command)
+    else:
+        sources.append("language_default")
+        command = (
+            deepswe_dev_verify._rust_breach_command({})
+            if normal_language == "rust"
+            else deepswe_dev_verify._LANG_TO_COMMAND.get(normal_language)
+        )
+        if command is not None:
+            _read(command)
+    profile = resolve_javascript_probe_profile(task_id=task_id)
+    if profile is not None:
+        sources.append("probe_profile")
+        head = f"cd {shlex.quote(profile.workdir)}"
+        _read(head)
+        for text in (profile.setup_command, shlex.join(profile.executable)):
+            if text.strip():
+                _read(f"{head} && {text}")
+    return GateSettingPaths(
+        sources=tuple(sources),
+        command_sha256=(
+            hashlib.sha256(command.encode("utf-8")).hexdigest()
+            if command is not None else None
+        ),
+        paths=tuple(read.items()),
+        undecided_reason=reasons[0] if reasons else None,
+    )
+
+
+def _gate_path_verdict(workspace: Path, relative: str, *, folder: bool) -> str:
+    """``present``, ``absent`` or ``unjudged`` by a component-wise lstat."""
+
+    if relative == ".":
+        return "present"
+    parts = relative.split("/")
+    current = workspace
+    mode = 0
+    for position, part in enumerate(parts):
+        current = current / part
+        try:
+            mode = os.lstat(current).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return "absent"
+        except OSError:
+            return "unjudged"
+        last = position == len(parts) - 1
+        if stat.S_ISLNK(mode):
+            # An intermediate link would resolve on the host, not in the
+            # container; a last-component link counts as present.
+            return "present" if last else "unjudged"
+        if not last and not stat.S_ISDIR(mode):
+            return "absent"
+    return "absent" if folder and not stat.S_ISDIR(mode) else "present"
+
+
+def gate_paths_presence(
+    workspace: Path,
+    paths: Iterable[tuple[str, bool]],
+    *,
+    exempt: frozenset[str] = frozenset(),
+) -> GatePathsPresence:
+    """Judge each read path against the unchanged checkout; counts only.
+
+    An exempt path is never counted.  A path read as a folder that is
+    present as something else counts as absent.
+    """
+
+    verdicts = [
+        _gate_path_verdict(workspace, relative, folder=folder)
+        for relative, folder in paths
+        if relative not in exempt
+    ]
+    return GatePathsPresence(
+        paths_read=len(verdicts),
+        paths_absent=verdicts.count("absent"),
+        paths_unjudged=verdicts.count("unjudged"),
+    )
+
+
+def gate_paths_state(
+    settings: GateSettingPaths,
+    presence: GatePathsPresence,
+) -> tuple[str, str | None]:
+    """(``refused`` | ``undecided`` | ``decided``, closed reason or None)."""
+
+    if presence.paths_absent:
+        return "refused", "absent"
+    if settings.undecided_reason is not None:
+        return "undecided", settings.undecided_reason
+    if presence.paths_unjudged:
+        return "undecided", "unjudged"
+    return "decided", None
+
+
+def judge_gate_setting_paths(
+    parameters: Mapping[str, Any],
+    *,
+    task_id: str,
+    repo: str,
+    language: str,
+    workspace: Path,
+) -> dict[str, Any] | None:
+    """The guard's summary record, or None when decided with nothing absent.
+
+    The record names the settings module's file digest
+    (``settings_module_sha256``), never the command's digest.  Never
+    raises: any exception is recorded as ``undecided`` with the reason
+    ``internal_error`` and no exception text.
+    """
+
+    record: dict[str, Any] = {
+        "schema_version": GATE_SETTING_PATHS_SCHEMA,
+        "state": "undecided",
+        "reason": "internal_error",
+        "source": [],
+        "paths_read": 0,
+        "paths_absent": 0,
+        "paths_unjudged": 0,
+        "settings_module_sha256": None,
+    }
+    try:
+        module = file_digest(_GATE_SETTINGS_MODULE)
+        record["settings_module_sha256"] = module["sha256"] if module else None
+        settings = gate_setting_paths(
+            parameters["deepswe_metadata"],
+            task_id=task_id,
+            repo=repo,
+            language=language,
+        )
+        presence = gate_paths_presence(workspace, settings.paths)
+        state, reason = gate_paths_state(settings, presence)
+    except Exception:  # noqa: BLE001 - the guard fails toward running
+        return record
+    if state == "decided":
+        return None
+    record.update({
+        "state": state,
+        "reason": reason,
+        "source": list(settings.sources),
+        "paths_read": presence.paths_read,
+        "paths_absent": presence.paths_absent,
+        "paths_unjudged": presence.paths_unjudged,
+    })
+    return record
 
 
 def _preflight_journal_scope(

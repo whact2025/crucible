@@ -164,8 +164,11 @@ from crucible.workflows._deepswe_baseline_preflight import (
     CLEAN_LISTING_STOP_REASONS,
     CLEAN_LISTING_SUMMARY_KEY,
     ENTRY_REPLAY_SUMMARY_KEY,
+    GATE_NAMES_ABSENT_PATH,
+    GATE_SETTING_PATHS_SUMMARY_KEY,
     DevelopmentPreflightRestorationReceipt,
     build_development_preflight_parameters,
+    judge_gate_setting_paths,
     run_development_verifier_preflight,
 )
 from crucible.products.deepswe.spec_synthesis import (
@@ -3974,6 +3977,51 @@ def _run_task_cascade(
             budget_usd=child_budget_usd,
             execution_fingerprint=summary["checkpoint_fingerprint"],
         )
+        # The gate settings fixed before any model call may name only paths
+        # the unchanged checkout holds.  Only counts are recorded, and only
+        # when a path is absent or the guard could not decide; a path judged
+        # absent stops the task before the first check's first play.
+        gate_paths = judge_gate_setting_paths(
+            kwargs["extra_parameters"],
+            task_id=checkout_inst.task_id,
+            repo=checkout_inst.repo,
+            language=checkout_inst.language,
+            workspace=host_workspace,
+        )
+        if gate_paths is not None:
+            summary[GATE_SETTING_PATHS_SUMMARY_KEY] = gate_paths
+            if gate_paths["state"] == "refused":
+                summary.update({
+                    "rc": 2,
+                    "cascade_status": "failed",
+                    "authoring_status": "failed",
+                    "status": "setup_failed",
+                    "failure_phase": "dev_verify_preflight",
+                    "failure_kind": GATE_NAMES_ABSENT_PATH,
+                    "error": (
+                        "the task's gate settings name "
+                        f"{gate_paths['paths_absent']} path(s) absent from "
+                        "the unchanged checkout "
+                        f"({gate_paths['paths_read']} read); refused before "
+                        "provider invocation"
+                    ),
+                })
+                logger.warning(
+                    "deepswe: task %s gate settings name %d path(s) absent "
+                    "from the unchanged checkout (%d read); skipping Architect",
+                    inst.task_id,
+                    gate_paths["paths_absent"],
+                    gate_paths["paths_read"],
+                )
+                return summary
+            logger.warning(
+                "deepswe: task %s gate settings undecided (reason=%s, %d read, "
+                "%d unjudged); the first check runs",
+                inst.task_id,
+                gate_paths["reason"],
+                gate_paths["paths_read"],
+                gate_paths["paths_unjudged"],
+            )
         preflight_log_dir = task_run_dir / "dev-verify-preflight"
         preflight_restorations: list[DevelopmentPreflightRestorationReceipt] = []
         # The entry check's re-play record: summary only, never a parameter.
@@ -5403,12 +5451,14 @@ _HIDDEN_VERIFIER_FAILURE_STATUSES = frozenset({
 
 
 # Typed refusals of a task before Architect starts: the breach admission
-# refuses its runner parameters, or its preflight gate record cannot be bound.
+# refuses its runner parameters, its preflight gate record cannot be bound,
+# or its gate settings name a path absent from the unchanged checkout.
 # A gate or toolchain that could not run or failed is not a refusal.
 _TYPED_SETUP_REFUSALS = frozenset({
     ("breach_admission", "unsafe_breach_runner_parameters"),
     ("dev_verify_preflight", "gate_created_paths_unbindable"),
     ("dev_verify_preflight", "gate_rewritten_paths_unbindable"),
+    ("dev_verify_preflight", GATE_NAMES_ABSENT_PATH),
 })
 
 
