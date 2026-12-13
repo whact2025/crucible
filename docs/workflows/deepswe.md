@@ -41,6 +41,13 @@ per-slice figure times the slice bound. The output-token and wall-second
 ceilings scale by the same tier or slice count. These ceilings change no USD
 share, reserve or protected tail.
 
+The planner's task-wide output-token ceiling is its call ceiling times the
+per-reply output limit its route states for `architect_planner`
+(`extra.max_tokens`, or `extra.max_response_tokens` on Kimi and DeepSeek
+routes), counted as at least 16,384 per call: three planners get 163,840 when
+the route states no planner limit or 16,384, and 327,680 at 32,768. It changes
+no call count, per-reply limit, USD share or check before dispatch.
+
 The serial task loop does not serialize the active task's draft requests: up
 to three can run concurrently. `--planner-count 1` explicitly selects the
 single-track path and is required for `--diagnostic-cost-policy`; the same task
