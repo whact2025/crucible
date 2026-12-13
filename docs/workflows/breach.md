@@ -23,23 +23,52 @@ blocking attacks, or non-pass adjudication cannot count as success.
 The Defender's pre-fix results, and its no-progress and still-failing repair
 feedback, list the failing test ids the gate runner parsed (bounded as for
 Tier's build-feedback retries) under `failing_tests`, ahead of the runner
-records. The Judge's evidence does not change.
+records; the new-failure repair feedback (below) lists only its own ids, under
+`new_failing_tests`. The Judge's evidence does not change, except for the one
+key `defender_repair`, present only when the new-failure turn ran.
 
 In container mode a round has one Defender recovery turn, shared by its kinds
 and never given twice: an empty edit, then after the post-fix play a build
 break, no progress (every attack's status and failure signature unchanged),
-or, last, an admitted attack whose exact pre-fix and post-fix rows are both
-`failed` (a partial fix). That last turn's feedback lists only those attacks
+an admitted attack whose exact pre-fix and post-fix rows are both `failed` (a
+partial fix), or, last, a new failure outside the admitted attacks (below).
+The still-failing turn's feedback lists only those attacks
 (event `defender_still_failing_repair` and round key
 `defender_still_failing_attack_ids`, both present only when it ran). Every
 admitted attack is played again after any recovery turn, under the same test
 deny scope, frozen-bytes check and gate; the ledger, observation gate and
-Judge then run once on that play. The still-failing turn can end the phase
-through the same exits as the existing recovery turn: an accounting or budget
-stop, a blocked or terminal Defender, a transport failure, a replay that
-cannot be observed, a gate error, or changed frozen test bytes. So a round
-that would otherwise go on to the Judge and a later round can now end the
-phase there, fail-closed. Nothing is carried into the next round.
+Judge then run once on that play. The still-failing and new-failure turns can
+end the phase through the same exits as the existing recovery turn: an
+accounting or budget stop, a blocked or terminal Defender, a transport
+failure, a replay that cannot be observed, a gate error, or changed frozen
+test bytes. So a round that would otherwise go on to the Judge and a later
+round can now end the phase there, fail-closed. Nothing is carried into the
+next round.
+
+The new-failure turn is taken only where no other kind applies, after a
+Defender turn that made a fix (not the no-change record of a round whose
+attacks all passed before the fix, not an authority rejection, not an empty
+edit), and only when code reads from the post-fix play that every admitted
+attack row is exactly `passed`, the play is a failed, classified run without
+an observation failure, it is not the lib0 lane, the runner compared it with a
+valid clean base (failure set complete, base attempted and available,
+candidate comparable, no worsened base failure, no build-setting variant, at
+least one new failure), and its exported failing ids are exactly the first
+new ones, unaltered. The ids it names are those ids minus the admitted
+attacks' tests and the attack files' tests; with none left, or any fact
+missing, the round goes on exactly as before. Its feedback lists only those
+ids under `new_failing_tests` and forbids any test edit. Event
+`defender_new_failure_repair` names them; after the replay, event
+`defender_new_failure_repair_result` gives the result. The typed record
+`crucible.breach.defender-new-failure-repair.v1` (round key
+`defender_new_failure_repair`, and the same record under the Judge's
+`defender_repair` key) holds the ids before, the ids after (`null` unless
+the replay carries every fact above), whether the turn was rejected, and the
+result: `passed`, `attack_not_passed`, `new_failures_remain`, `failed_other`,
+`replay_gate_error`, `replay_observation_failure`, `replay_unavailable`, or
+`not_replayed` when the turn ended before its replay. The key and both events
+exist only when the turn ran. The observation gate, the final shipping gate
+and the rollback decide as before.
 
 No Defender turn (the main turn, the empty-edit turn or a recovery turn) may
 change a test. After the turn's other authority checks pass, code reads the
@@ -293,8 +322,8 @@ generated test can cause it. One post-fix case is attributed to the Defender:
 when the pre-fix gate parsed a complete run and the post-fix gate's own
 command did not, a `channel` failure sends the Defender its single recovery
 turn with the gate's compiler output, if that turn (shared with the
-empty-edit, no-progress and still-failing repairs) is still unspent and
-budget remains.
+empty-edit, no-progress, still-failing and new-failure repairs) is still
+unspent and budget remains.
 Otherwise the round ends `incomplete` as before. After the turn, the round
 ends as an observation failure only if its gate still cannot be observed.
 A gate that changed source or Git state keeps its

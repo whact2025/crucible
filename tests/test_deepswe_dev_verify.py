@@ -4096,3 +4096,135 @@ def test_the_runner_reads_the_request_only_from_its_parameters():
             assert isinstance(node.func.value, ast.Name)
             uses.append(f"{node.func.value.id}.{node.func.attr}")
     assert sorted(uses) == ["in parameters", "parameters.get"]
+
+
+# --- the values a breach round's new-failure reader relies on ----------------
+
+_NF_OLD = "tests/test_widget.py::test_keeps_order"
+_NF_NEW = "tests/test_widget.py::test_renders_index"
+_NF_COMMAND = dv._LANG_TO_COMMAND["python"]
+
+
+def _nf_run(monkeypatch, tmp_path, *, candidate, base):
+    """One gate play against a clean base; every container command answered
+    here, the clean-base cache in ``tmp_path``."""
+
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    monkeypatch.setattr(
+        dv, "_probe_clean_baseline_container", lambda _b, **_k: "",
+    )
+    calls: list[tuple[str, str]] = []
+
+    def _exec(container_id, command, **_kwargs):
+        calls.append((container_id, command))
+        return {"cand": candidate, "base": base}[container_id]
+
+    monkeypatch.setattr(dv, "_run_docker_exec", _exec)
+    rc, payload = _run({
+        "role": "dev_verify",
+        "deepswe_metadata": {
+            "container_id": "cand",
+            "language": "python",
+            "baseline_container_id": "base",
+            "image_digest": "registry.test/image@sha256:" + "e" * 64,
+            "base_commit": "f" * 40,
+        },
+    })
+    assert calls == [("cand", _NF_COMMAND), ("base", _NF_COMMAND)]
+    return rc, payload
+
+
+def test_regressed_play_on_a_valid_base_exports_only_its_new_failures(
+    monkeypatch, tmp_path,
+):
+    from crucible.common.runners.repair_progress import runner_failing_test_ids
+
+    rc, payload = _nf_run(
+        monkeypatch, tmp_path,
+        candidate=_ev_suite(_NF_OLD, _NF_NEW, passed=3),
+        base=_ev_suite(_NF_OLD, passed=4),
+    )
+
+    assert rc == 1
+    values = payload["values"]
+    assert values["dev_verify_failure_set_complete"] == 1.0
+    assert values["dev_verify_baseline_attempted"] == 1.0
+    assert values["dev_verify_baseline_unavailable"] == 0.0
+    assert values["dev_verify_candidate_incomparable"] == 0.0
+    assert values.get("dev_verify_infrastructure_unavailable", 0.0) == 0.0
+    assert values["dev_verify_worsened_failures"] == 0.0
+    assert values["dev_verify_new_failures"] == 1.0
+    assert "dev_verify_build_setting_runs" not in values
+    # The base's own failure is not exported: only the new one.
+    assert payload["failing_test_ids"] == [_NF_NEW]
+    assert runner_failing_test_ids(payload) == [_NF_NEW]
+
+
+def test_invalid_clean_base_sets_base_unavailable_and_exports_no_ids(
+    monkeypatch, tmp_path,
+):
+    rc, payload = _nf_run(
+        monkeypatch, tmp_path,
+        candidate=_ev_suite(_NF_NEW, passed=4),
+        base=(1, "no test summary here\n", ""),
+    )
+
+    assert rc == 2
+    values = payload["values"]
+    assert values["dev_verify_baseline_attempted"] == 1.0
+    assert values["dev_verify_baseline_unavailable"] == 1.0
+    assert values["dev_verify_infrastructure_unavailable"] == 1.0
+    assert "failing_test_ids" not in payload
+
+
+def test_non_passing_increase_is_worsened_without_ids(monkeypatch, tmp_path):
+    rc, payload = _nf_run(
+        monkeypatch, tmp_path,
+        candidate=(0, "5 passed, 1 skipped in 0.50s\n", ""),
+        base=(0, "5 passed in 0.50s\n", ""),
+    )
+
+    assert rc == 1
+    values = payload["values"]
+    assert values["dev_verify_baseline_unavailable"] == 0.0
+    assert values["dev_verify_worsened_failures"] == 1.0
+    assert values["dev_verify_new_failures"] == 0.0
+    assert "failing_test_ids" not in payload
+
+
+def test_build_setting_runs_are_named_beside_their_failing_ids(
+    monkeypatch, tmp_path,
+):
+    from .test_deepswe_dev_verify_go_floor import (
+        MODULE,
+        OLD_SUITE,
+        GoContainer,
+        _plain_params,
+        _settings,
+        _suite,
+    )
+
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    monkeypatch.setattr(
+        dv, "_probe_clean_baseline_container", lambda _b, **_k: "",
+    )
+    container = GoContainer(
+        files={},
+        suites={
+            ("candidate", ""): (0, OLD_SUITE),
+            ("candidate", "widgets"): (1, _suite(("fail", "TestOld"))),
+            ("baseline", ""): (0, OLD_SUITE),
+            ("baseline", "widgets"): (0, OLD_SUITE),
+        },
+    )
+    monkeypatch.setattr(dv, "_run_docker_exec", container)
+
+    rc, payload = _run({**_plain_params(), **_settings("widgets")})
+
+    # The exported id comes from the setting's build, not from the default
+    # comparison (no new failure there): the runs key says so.
+    assert rc == 1
+    values = payload["values"]
+    assert values["dev_verify_build_setting_runs"] == 1.0
+    assert values["dev_verify_new_failures"] == 0.0
+    assert payload["failing_test_ids"] == [f"{MODULE}::TestOld"]

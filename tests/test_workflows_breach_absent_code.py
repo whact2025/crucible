@@ -46,6 +46,7 @@ from .test_workflows_breach import (
     _patch_backend,
     _review_v2,
     _setup_corpus,
+    _with_new_failures,
 )
 from .test_workflows_breach_block_reason import _reason_finding, _reason_response
 from .test_workflows_breach_rust_packages import (
@@ -833,6 +834,61 @@ def test_changed_frozen_bytes_stop_the_still_failing_play(
     assert summary["rounds"][0]["skip_reason"] == "absence_frozen_bytes_changed"
     assert "defender_still_failing_repair" in _statuses(events)
     assert len(_event(events, "absence_frozen_bytes_changed")) == 1
+    assert _judge_calls(run.scripted) == []
+
+
+_NEW_FAILURE_ID = "quill/src/store.rs::tests::purge_keeps_other_scopes"
+
+
+def test_changed_frozen_bytes_stop_the_new_failure_play(
+    tmp_path: Path, monkeypatch,
+):
+    # The absence attack passes after the fix, read through its override
+    # row; the runner names one new failure elsewhere: the new-failure turn.
+    run = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission(AID),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+        ],
+        writes=[{FILE: ABSENT_FILE}],
+        gates=[
+            _compile_failure(AID),
+            _gate(),
+            _with_new_failures(_failed(_rec(AID, "passed")), _NEW_FAILURE_ID),
+        ],
+    )
+    _tamper_after_defender(monkeypatch, on_call=2)
+
+    assert breach_mod.main(run.argv) == 3
+
+    # The frozen bytes changed in the new turn: no replay, no Judge.
+    assert len(run.gates) == 3
+    defenders = _defender_calls(run.scripted)
+    assert len(defenders) == 2
+    assert "NEW-FAILURE REPAIR (attempt 1)" in defenders[1]
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    assert summary["status"] == "incomplete"
+    round_summary = summary["rounds"][0]
+    assert round_summary["skip_reason"] == "absence_frozen_bytes_changed"
+    assert len(_event(events, "absence_frozen_bytes_changed")) == 1
+    assert _event(events, "defender_new_failure_repair") == [{
+        "round": 0, "status": "defender_new_failure_repair", "attempt": 1,
+        "failing_test_ids": [_NEW_FAILURE_ID],
+    }]
+    assert _event(events, "defender_new_failure_repair_result") == []
+    assert round_summary["defender_new_failure_repair"] == {
+        "schema": "crucible.breach.defender-new-failure-repair.v1",
+        "kind": "new_failure",
+        "round": 0,
+        "attempt": 1,
+        "ids_before": [_NEW_FAILURE_ID],
+        "ids_after": None,
+        "turn_rejected": False,
+        "result": "not_replayed",
+    }
     assert _judge_calls(run.scripted) == []
 
 
