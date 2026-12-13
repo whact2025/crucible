@@ -373,6 +373,11 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   call's intent by Tier: existing tests keep their names, files and generated
   ids and order (see [tier.md](workflows/tier.md)). The single call does not
   get it, so the arms differ in that instruction.
+- The cascade's build-feedback retries also carry one fixed sentence: files
+  outside the slice's files in scope and files to create, a failing test's own
+  file included, cannot be changed by that slice, so such a failure is fixed in in-scope source or left
+  failing (see [tier.md](workflows/tier.md)). The single call has no such
+  retry and does not get it.
 - The write scope is every tracked top-level entry, so the call cannot create a
   new top-level file. Submodules are left out; a directory that holds one is
   narrowed to its other tracked entries.

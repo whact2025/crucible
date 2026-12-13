@@ -22,7 +22,10 @@ A retry's diagnostic lists first the failing test ids the gate runner parsed
 when the runner gives none, the ids of a valid repair failure set; at most
 20 ids of at most 300 characters), then the output tail, which gives up the
 characters the ids take so a record's ids and tail together stay within 8,000
-characters (the record's keys and JSON quoting come on top).
+characters (the record's keys and JSON quoting come on top). When a play was
+stopped at the gate's time limit (return code 124), one fixed note ahead of
+the records says that the test suite did not finish within the time limit and
+that the tail shows how far it got.
 Only verified, in-scope changes can enter the tier union diff.
 
 Breach and rubric review follow typed policy and explicit options. An optional
@@ -99,6 +102,17 @@ directive is unchanged, nothing checks the paragraph, and no gate, review or
 plan rule decides differently. The DeepSWE single call does not run through
 Tier and does not get the paragraph; its system prompt, shared with the
 cascade's implementer, is unchanged.
+
+Policy change: every build-feedback retry (including the one that follows a
+retry that changed nothing) carries one fixed sentence in its trusted
+directive text, ahead of the untrusted diagnostic: files outside the slice's
+`files_in_scope` and `creates_paths`, a failing test's own file included when
+it lies outside them, are refused or reverted and cannot be changed by this
+slice, so a failure that can only be cleared there is fixed in the in-scope
+source or left failing. It names no task, file or test, and test files in
+either list stay writable. The write guard, the revert of out-of-scope writes, the retry limit
+and every exit of the retry loop are unchanged. The first call, the other
+retries and recoveries, and the DeepSWE single call do not get the sentence.
 
 Policy change: the exact-bound declared-create completion is judged by its
 obligation. When it ends on its turn limit after every declared create exists,
