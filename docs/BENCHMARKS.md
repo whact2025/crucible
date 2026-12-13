@@ -142,6 +142,40 @@ prompt, so that they are reviewed in chunks, still stops that review on
 accounting. Under `--backend-limit-mode` such a call still revokes. On a zero-rate route the
 bound is 0 USD, so the count of lost attempts is the only signal.
 
+The adapter waits on 429 replies from an allowance of its own for each
+request: the wait the reply asks for, or 4 seconds doubling, at most 60
+seconds a wait, 8 waits and 300 seconds in all, the same for every role and
+route. When the allowance is spent, the 429 ends the call as a transport
+error with status 429, which the workflows treat as any transport stop: the
+step is restored, and the tier's one recovery call or the attack phase's one
+re-ask of the Test Author may follow under their existing rules. Every reply
+of that last request was a 429 read from the reply itself, a refusal before
+service, so the request is booked as a zero (a `usage` event
+`http_429_unserved:<number of 429 replies>`) and the call keeps the
+accounting of its served requests: complete when each of them reported its
+usage. This holds for the final-answer request that a turn limit forces as
+well: when that request's allowance is spent with nothing else of the call
+unknown, the call ends on its 429 transport error with complete accounting,
+not on the turn limit, so a partial answer is never handed on as a complete
+turn-limit result; when anything else is unknown, the turn-limit stop stays
+incomplete as before. Before this change, such a call was booked as incomplete and stopped
+the run on accounting; the waits themselves are unchanged, and only the end
+of a call whose allowance is spent changed. A 429 beside any other unknown
+in the same call (a connection, timeout or status-less error, a 408 or
+server-error reply even when bounded, a 429 whose own reply does not report
+429, a served reply without usage) keeps the call incomplete as before, and a
+wall or stop reached during a 429 wait ends the call as any wall or stop
+does. For each 429 reply, the call's `sdk_<seq>_openai_compat.json` record
+keeps `result.rate_limit_replies`: the wait the reply asked for, as read and
+before any cap (`null` when it named none), and the reply's rate-limit
+headers (names starting `x-ratelimit-`, `x-rate-limit-`, `ratelimit` or
+`retry-after`) whose name has no part naming an account, key, organization,
+project, user, team, tenant, owner, customer, partition or id, and whose value
+is a number, a duration, an HTTP date or a list of counter items; any other
+header is left out. It is record only: nothing books, waits, retries or
+decides on it, and a call without a 429 reply writes the same record as
+before.
+
 When the call's wall deadline or a stop ends an OpenAI-compatible call while a
 request raised, the call's `sdk_<seq>_openai_compat.json` record keeps
 `result.stop_exception`: the caught exception's class, its cause's class, the

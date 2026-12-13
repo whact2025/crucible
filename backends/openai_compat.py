@@ -47,6 +47,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -756,6 +757,35 @@ class _InvocationControl:
         # When the single-shot request in flight was handed its own bound
         # instead of the remaining wall: the time that bound runs out.
         self.request_bound_deadline: float | None = None
+        # Record only: what each HTTP 429 reply of the call asked for (see
+        # ``_rate_limit_reply_record``). Written to the SDK debug record;
+        # nothing books, waits, retries or decides on it.
+        self.rate_limit_replies: list[dict[str, Any]] = []
+        # Set by the forced finalization when its 429 allowance is spent
+        # with no other fault: the number of 429 replies its request got.
+        self.finalization_unserved_refusals = 0
+
+    def nothing_unknown(self) -> bool:
+        """No discarded attempt, server-error bound or error-reply usage.
+
+        A call ended by a spent 429 allowance is booked complete only when
+        this holds: an unknown of any kind, bounded or not, keeps the call
+        as it is booked without this rule.
+        """
+
+        return not (
+            self.unbounded_unknowns
+            or self.server_error_bounds
+            or self.reported_error_usage
+        )
+
+    def book_unserved_refusal(self, refusals: int) -> None:
+        """Book the request a spent 429 allowance ended as a typed zero."""
+
+        self.record(
+            "usage",
+            name=f"{_RATE_LIMIT_UNSERVED_EVENT_PREFIX}{refusals}",
+        )
 
     def new_request_key(self) -> str:
         """Name one logical request; its retries share the name."""
@@ -967,7 +997,7 @@ def _mark_prior_attempts_incomplete(
 # up to the total bound exactly: 4, 8, 16, 32, then 60 four times.
 _RATE_LIMIT_MAX_WAITS = 8
 # At most this many seconds of 429 waits for one request. A wait that would
-# go past it is not started and the 429 ends the call as it does today.
+# go past it is not started and the 429 ends the call.
 _RATE_LIMIT_TOTAL_WAIT_SECONDS = 300.0
 # The first wait when the reply names none; each further one doubles. A rate
 # limit is usually counted per minute, so a wait of seconds is the start.
@@ -979,6 +1009,55 @@ _RATE_LIMIT_MAX_WAIT_SECONDS = 60.0
 # of a second) is raised to this, so refusals are never answered back to back.
 _RATE_LIMIT_MIN_WAIT_SECONDS = 1.0
 _RATE_LIMIT_EVENT_NAME = "http_429"
+# When the allowance is spent, the 429 ends the call as a transport error
+# (status 429, retriable). Every reply of that request was a refusal before
+# service, so the request consumed nothing: it is booked as a typed zero, a
+# ``usage`` event named with this prefix and the number of 429 replies it
+# got, and the call keeps the completeness of its served requests. That holds
+# only when nothing else of the call is unknown: a discarded attempt of any
+# other kind (bounded or not), usage a server-error reply carried, a served
+# reply without usage, or a 429 that is not read from the reply itself keeps
+# the call incomplete. A wall or stop reached during a 429 wait ends the call
+# as any wall or stop does.
+_RATE_LIMIT_UNSERVED_EVENT_PREFIX = "http_429_unserved:"
+# Record only: the rate-limit headers kept for each 429 reply. A header is
+# kept when its lower-cased name starts with one of these prefixes, no part
+# of its name (split on ``-`` and ``_``) is one of the identity words below,
+# and its value is a number, a duration, an HTTP date, or a list of
+# ``name=number`` items whose names are counters, not identities. Any other
+# value could carry an account, key or organization and is left out with
+# its name.
+_RATE_LIMIT_HEADER_PREFIXES = (
+    "x-ratelimit-",
+    "x-rate-limit-",
+    "ratelimit",
+    "retry-after",
+)
+_RATE_LIMIT_IDENTITY_WORDS = frozenset({
+    "account",
+    "customer",
+    "id",
+    "key",
+    "org",
+    "organization",
+    "owner",
+    "partition",
+    "pk",
+    "project",
+    "team",
+    "tenant",
+    "user",
+})
+_RATE_LIMIT_HEADER_VALUE = re.compile(
+    r"[0-9]{1,12}(?:\.[0-9]{1,6})?"
+    r"|(?:[0-9]{1,9}(?:\.[0-9]{1,6})?(?:ms|h|m|s)){1,4}"
+    r"|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} "
+    r"[0-9]{2}:[0-9]{2}:[0-9]{2} GMT"
+    r"|(?:limit|remaining|reset|r|t|q|w)=[0-9]{1,12}(?:\.[0-9]{1,6})?"
+    r"(?: ?[,;] ?(?:limit|remaining|reset|r|t|q|w)=[0-9]{1,12}"
+    r"(?:\.[0-9]{1,6})?){0,7}"
+)
+_RATE_LIMIT_HEADERS_KEPT = 32
 
 
 def _is_rate_limit_refusal(
@@ -1048,21 +1127,79 @@ def _retry_after_seconds(exc: BaseException) -> float | None:
     return None
 
 
+def _rate_limit_headers(exc: BaseException) -> dict[str, str]:
+    """The rate-limit headers of a 429 reply that carry no identity."""
+
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    kept: dict[str, str] = {}
+    try:
+        items = list(headers.items()) if headers is not None else []
+    except Exception:  # noqa: BLE001 - an odd header object keeps nothing
+        return kept
+    for name, value in items:
+        if len(kept) >= _RATE_LIMIT_HEADERS_KEPT:
+            break
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        lowered = name.strip().lower()
+        if not lowered.startswith(_RATE_LIMIT_HEADER_PREFIXES):
+            continue
+        if _RATE_LIMIT_IDENTITY_WORDS.intersection(re.split(r"[-_]", lowered)):
+            continue
+        value = value.strip()
+        if _RATE_LIMIT_HEADER_VALUE.fullmatch(value) is None:
+            continue
+        kept[lowered] = value
+    return kept
+
+
+def _rate_limit_reply_record(exc: BaseException) -> dict[str, Any]:
+    """Record only: the wait one 429 reply asked for and its headers.
+
+    ``asked_wait_seconds`` is the wait as read from the reply, before any
+    cap or floor, or ``None`` when it named none. Nothing reads it back.
+    """
+
+    try:
+        asked = _retry_after_seconds(exc)
+    except Exception:  # noqa: BLE001 - the record never fails the call
+        asked = None
+    try:
+        headers = _rate_limit_headers(exc)
+    except Exception:  # noqa: BLE001 - the record never fails the call
+        headers = {}
+    return {"asked_wait_seconds": asked, "rate_limit_headers": headers}
+
+
 class _RateLimitWaits:
     """The HTTP 429 allowance of one provider request.
 
     A route whose retry budget is 1 is held to exactly one physical request
-    per call, so it never waits and a 429 ends the call as before.
+    per call, so it never waits and a 429 ends the call. ``refusals`` counts
+    the 429 replies of the request; ``replies``, when given, receives the
+    record of each.
     """
 
-    def __init__(self, retry_budget: int) -> None:
+    def __init__(
+        self,
+        retry_budget: int,
+        replies: list[dict[str, Any]] | None = None,
+    ) -> None:
         self._enabled = retry_budget > 1
         self.count = 0
         self.waited_seconds = 0.0
+        self.refusals = 0
+        self._replies = replies
 
     def next_wait(self, exc: BaseException) -> float | None:
-        """Return the wait before sending again, or ``None`` when spent."""
+        """Return the wait before sending again, or ``None`` when spent.
 
+        Called once for each 429 reply of the request.
+        """
+
+        self.refusals += 1
+        if self._replies is not None:
+            self._replies.append(_rate_limit_reply_record(exc))
         if not self._enabled or self.count >= _RATE_LIMIT_MAX_WAITS:
             return None
         asked = _retry_after_seconds(exc)
@@ -1289,7 +1426,9 @@ class OpenAIBackend:
         # and leaves both the count and the accounting of the call as they
         # were. Only a discarded attempt of another kind makes the usage of
         # a later reply a lower bound.
-        rate_limits = _RateLimitWaits(policy.retry_budget)
+        rate_limits = _RateLimitWaits(
+            policy.retry_budget, control.rate_limit_replies,
+        )
         attempt_discarded = False
         attempt = 0
         while attempt < max(1, policy.retry_budget):
@@ -1350,6 +1489,7 @@ class OpenAIBackend:
                         stop_exception=_stop_exception_evidence(
                             exc, limit=limit,
                         ),
+                        rate_limit_replies=control.rate_limit_replies,
                     )
                     return result
                 err = self._classify(exc)
@@ -1389,14 +1529,32 @@ class OpenAIBackend:
                 # The tool loop waits on its own 429 refusals; one that
                 # escaped it may follow served replies and is not waited on.
                 if self._toolset is None and _is_rate_limit_refusal(exc, err):
+                    delay = rate_limits.next_wait(exc)
+                    if (
+                        delay is None
+                        and not attempt_discarded
+                        and control.nothing_unknown()
+                    ):
+                        # The allowance is spent and every reply of the
+                        # request was a 429: nothing was served.
+                        control.book_unserved_refusal(rate_limits.refusals)
+                        result = self._result_with_evidence(
+                            final_message="",
+                            transcript=(),
+                            usage=Usage(),
+                            stop_reason="error",
+                            error=err,
+                            usage_complete=True,
+                            events=control.events,
+                        )
                     self._sdk_sink.dump(
                         invocation=invocation, result=result,
                         started_iso=started_iso,
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        rate_limit_replies=control.rate_limit_replies,
                     )
-                    delay = rate_limits.next_wait(exc)
                     if delay is None:
                         return result
                     stopped = rate_limits.wait(
@@ -1418,6 +1576,7 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        rate_limit_replies=control.rate_limit_replies,
                     )
                     return result
                 self._sdk_sink.dump(
@@ -1426,6 +1585,7 @@ class OpenAIBackend:
                     duration_s=time.monotonic() - start_mono,
                     attempt=attempt,
                     finish_reasons=control.finish_reasons,
+                    rate_limit_replies=control.rate_limit_replies,
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
                 logger.info(
@@ -1469,6 +1629,7 @@ class OpenAIBackend:
                 attempt=attempt,
                 finish_reasons=control.finish_reasons,
                 stop_exception=stop_exception,
+                rate_limit_replies=control.rate_limit_replies,
             )
             # Single-shot calls can return a structured retriable error (the
             # empty-completion guard below is the current producer) without
@@ -2608,7 +2769,9 @@ class OpenAIBackend:
             # A wait on an HTTP 429 refusal uses the request's own allowance:
             # it neither spends an attempt nor marks the usage incomplete,
             # because the provider refused the request before serving it.
-            rate_limits = _RateLimitWaits(policy.retry_budget)
+            rate_limits = _RateLimitWaits(
+                policy.retry_budget, control.rate_limit_replies,
+            )
             request_key = control.new_request_key()
             attempt = 1
             request_number = 0
@@ -2698,6 +2861,16 @@ class OpenAIBackend:
                             return stopped_result(stopped)
                         attempt += 1
                         continue
+                    # A spent 429 allowance books the refused request as a
+                    # typed zero when nothing else of the call is unknown.
+                    unserved = (
+                        refused
+                        and all_usage_complete
+                        and served_usage_complete
+                        and control.nothing_unknown()
+                    )
+                    if unserved:
+                        control.book_unserved_refusal(rate_limits.refusals)
                     return self._result_with_evidence(
                         pricing_segments=tuple(pricing_segments),
                         final_message=final_text,
@@ -2709,7 +2882,7 @@ class OpenAIBackend:
                         ),
                         stop_reason="error",
                         error=err,
-                        usage_complete=False,
+                        usage_complete=unserved,
                         served_model=served_model,
                         provider_request_id=provider_request_id,
                         events=control.events,
@@ -2996,6 +3169,17 @@ class OpenAIBackend:
                         ),
                         control=control,
                     )
+                    # A spent 429 allowance of the finalization, with nothing
+                    # else of the call unknown: its request is a typed zero.
+                    unserved_refusals = (
+                        control.finalization_unserved_refusals
+                        if forced is None
+                        and final_error is not None
+                        and all_usage_complete
+                        and served_usage_complete
+                        and control.nothing_unknown()
+                        else 0
+                    )
                     retain_forced_evidence(forced, final_error)
                     if draft_opt_in is not None:
                         _record_forced_draft(
@@ -3007,6 +3191,8 @@ class OpenAIBackend:
                         stopped = control.stopped()
                         if stopped is not None:
                             return stopped_result(stopped)
+                        if unserved_refusals:
+                            control.book_unserved_refusal(unserved_refusals)
                         return self._result_with_evidence(
                             pricing_segments=tuple(pricing_segments),
                             final_message=final_text,
@@ -3018,7 +3204,7 @@ class OpenAIBackend:
                             ),
                             stop_reason="error",
                             error=final_error,
-                            usage_complete=False,
+                            usage_complete=bool(unserved_refusals),
                             served_model=served_model,
                             provider_request_id=provider_request_id,
                             events=control.events,
@@ -3406,6 +3592,17 @@ class OpenAIBackend:
                 served_segments_before=len(pricing_segments),
                 control=control,
             )
+            # As after a schema finalization: a spent 429 allowance with
+            # nothing else of the call unknown ends the call on that error.
+            unserved_refusals = (
+                control.finalization_unserved_refusals
+                if forced is None
+                and final_error is not None
+                and all_usage_complete
+                and served_usage_complete
+                and control.nothing_unknown()
+                else 0
+            )
             retain_forced_evidence(forced, final_error)
             draft_opt_in = _PLANNER_DRAFT_FINALIZATION.get()
             if draft_opt_in is not None:
@@ -3418,6 +3615,25 @@ class OpenAIBackend:
                 stopped = control.stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
+                if unserved_refusals:
+                    control.book_unserved_refusal(unserved_refusals)
+                    return self._result_with_evidence(
+                        pricing_segments=tuple(pricing_segments),
+                        final_message=final_text,
+                        transcript=tuple(transcript),
+                        usage=self._usage(
+                            total_in,
+                            total_out,
+                            cost_usd=total_cost_usd,
+                        ),
+                        stop_reason="error",
+                        error=final_error,
+                        usage_complete=True,
+                        served_model=served_model,
+                        provider_request_id=provider_request_id,
+                        events=control.events,
+                        tool_authority_digest=tool_authority_digest,
+                    )
             if forced is not None:
                 if forced.model_identity_error is not None:
                     control.record("limit", name="served_model_identity")
@@ -3551,7 +3767,10 @@ class OpenAIBackend:
         )
         # As in the tool loop, an HTTP 429 refusal is waited on from its own
         # allowance and does not make the finalization's accounting partial.
-        rate_limits = _RateLimitWaits(policy.retry_budget)
+        rate_limits = _RateLimitWaits(
+            policy.retry_budget, control.rate_limit_replies,
+        )
+        control.finalization_unserved_refusals = 0
         max_tokens = (
             self._max_tokens
             if max_response_tokens is None
@@ -3660,6 +3879,9 @@ class OpenAIBackend:
                 logger.warning(
                     "OpenAIBackend: forced finalization turn faulted: %s", exc,
                 )
+                if refused and not retried and control.nothing_unknown():
+                    # Spent allowance: the caller may book it as a zero.
+                    control.finalization_unserved_refusals = rate_limits.refusals
                 return None, err
         assert response is not None
         control.check_served(request_key, response)
