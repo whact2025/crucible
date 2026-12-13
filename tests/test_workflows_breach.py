@@ -12111,6 +12111,532 @@ def test_build_break_and_no_progress_rounds_are_unchanged(
     assert "defender_still_failing_attack_ids" not in summary["rounds"][0]
 
 
+# ----------------------------------------------------------------------
+# The Defender's no-test-edit rule: no Defender turn may change a test path
+# of its write scope or a Rust test item, measured on what the turn itself
+# changed. Every end-to-end test below runs in container mode.
+# ----------------------------------------------------------------------
+
+
+_RUST_TESTS_MODULE = (
+    "#[cfg(test)]\n"
+    "mod tests {\n"
+    "    use super::*;\n"
+    "\n"
+    "    #[test]\n"
+    "    fn answers() {\n"
+    "        assert_eq!(answer(), 41);\n"
+    "    }\n"
+    "}\n"
+)
+_RUST_LIB = "pub fn answer() -> u32 {\n    41\n}\n\n" + _RUST_TESTS_MODULE
+_TS_TEST = "test('widget renders', () => {\n  expect(1).toBe(1);\n});\n"
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    pytest.param("#[test]\nfn a() { x(); }\nfn b() {}\n",
+                 ("#[test]\nfn a() { x(); }",), id="test-fn"),
+    pytest.param(_RUST_LIB, (_RUST_TESTS_MODULE.rstrip("\n"),), id="cfg-test-mod"),
+    pytest.param("#[tokio::test]\nasync fn a() {}\n",
+                 ("#[tokio::test]\nasync fn a() {}",), id="path-test"),
+    pytest.param('#[tokio::test(flavor = "multi_thread")]\nasync fn a() {}\n',
+                 ('#[tokio::test(flavor = "multi_thread")]\nasync fn a() {}',),
+                 id="path-test-with-arguments"),
+    pytest.param('#[cfg(all(test, feature = "x,y"))]\nfn a() {}\n',
+                 ('#[cfg(all(test, feature = "x,y"))]\nfn a() {}',), id="cfg-all"),
+    pytest.param("#[cfg(test)]\nuse std::fmt;\nfn a() {}\n",
+                 ("#[cfg(test)]\nuse std::fmt;",), id="use-ends-at-semicolon"),
+    pytest.param("#[cfg(not(test))]\nfn a() {}\n", (), id="cfg-not-test"),
+    pytest.param("#[cfg(any(test, feature = \"x\"))]\nfn a() {}\n", (),
+                 id="cfg-any-is-production"),
+    pytest.param("#[cfg_attr(test, derive(Debug))]\nstruct S;\n", (),
+                 id="cfg-attr-is-production"),
+    pytest.param(
+        "#[test]\nfn a() {\n    let s = \"}\";\n    let r = r#\"}\"#;\n"
+        "    let b = b\"}\";\n    let c = '{';\n    // }\n    /* } /* } */ } */\n}\n"
+        "fn after() {}\n",
+        ("#[test]\nfn a() {\n    let s = \"}\";\n    let r = r#\"}\"#;\n"
+         "    let b = b\"}\";\n    let c = '{';\n    // }\n    /* } /* } */ } */\n}",),
+        id="braces-in-literals-and-comments",
+    ),
+    pytest.param("#[test]\nfn a<'a>(x: &'a str) -> &'a str { x }\nfn b() {}\n",
+                 ("#[test]\nfn a<'a>(x: &'a str) -> &'a str { x }",),
+                 id="lifetimes-are-not-literals"),
+    pytest.param("mod tests {\n    #[test]\n    fn a() {}\n}\n",
+                 ("#[test]\n    fn a() {}",), id="test-in-plain-module"),
+    pytest.param("#[test]\n#[should_panic]\nfn a() { panic!() }\n",
+                 ("#[test]\n#[should_panic]\nfn a() { panic!() }",),
+                 id="attribute-run"),
+    pytest.param("#[test]\nfn a() {\n", ("#[test]\nfn a() {\n",),
+                 id="unterminated-item"),
+    pytest.param("#![cfg(test)]\nfn a() {}\n", ("#![cfg(test)]\nfn a() {}\n",),
+                 id="inner-cfg-test"),
+    pytest.param("pub fn answer() -> u32 { 41 }\n", (), id="no-tests"),
+])
+def test_rust_test_items_reads_each_test_item_once(source: str, expected):
+    from crucible.workflows.breach import _rust_test_items
+
+    assert _rust_test_items(source) == expected
+
+
+def _new_file_patch(relative: str, data: bytes) -> bytes:
+    lines = data.splitlines(keepends=True)
+    return (
+        f"diff --git a/{relative} b/{relative}\nnew file mode 100644\n"
+        f"--- /dev/null\n+++ b/{relative}\n@@ -0,0 +1,{len(lines)} @@\n"
+    ).encode() + b"".join(b"+" + line for line in lines)
+
+
+def _test_guard_round(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    gates: tuple,
+    responses: list[str],
+    edits: dict[int, dict[str, bytes | None]],
+    files: dict[str, bytes] | None = None,
+):
+    """A container round whose diff also adds ``files`` (new against HEAD,
+    so in the Defender's write scope); the Defender's n-th turn applies
+    ``edits[n]`` (None deletes) after its production edit to ``file``. The
+    last value holds the workspace bytes at the start of each Defender call
+    and of the last call (the Judge): the run's end restores the pre-breach
+    bytes, so only these show what a Defender turn left."""
+
+    corpus, diff, scripted, defender_prompts, gate_slices = _build_break_round(
+        tmp_path, monkeypatch, gates=gates, responses=responses,
+    )
+    if files is None:
+        files = {
+            "src/lib.rs": _RUST_LIB.encode(),
+            "__tests__/widget.test.ts": _TS_TEST.encode(),
+        }
+    patch = b"diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+    for relative, data in files.items():
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_bytes(data)
+        patch += _new_file_patch(relative, data)
+    diff.write_bytes(patch)
+    inner = scripted.invoke
+    seen: dict[str, list[dict[str, bytes | None]]] = {"defender": [], "last": []}
+
+    def invoke(invocation: Invocation) -> InvocationResult:
+        defender = "# BREACH DEFENDER — production fix" in invocation.user
+        snapshot = {
+            relative: path.read_bytes() if path.is_file() else None
+            for relative in ("file", *files)
+            for path in (tmp_path / relative,)
+        }
+        seen["last"][:] = [snapshot]
+        if defender:
+            seen["defender"].append(snapshot)
+        # An edited path keeps its pre-turn mode (the scripted Defender also
+        # sets the executable bit of ``file``).
+        modes = {
+            relative: path.stat().st_mode
+            for relative in edits.get(len(defender_prompts) + 1, {})
+            for path in (tmp_path / relative,)
+            if defender and path.is_file()
+        }
+        result = inner(invocation)
+        if defender:
+            for relative, data in edits.get(len(defender_prompts), {}).items():
+                if data is None:
+                    (tmp_path / relative).unlink()
+                else:
+                    (tmp_path / relative).write_bytes(data)
+                    if relative in modes:
+                        (tmp_path / relative).chmod(modes[relative])
+        return result
+
+    scripted.invoke = invoke
+    return corpus, diff, defender_prompts, gate_slices, seen
+
+
+def _rejections(events: list[dict]) -> list[dict]:
+    return [
+        {key: event[key] for key in ("violations", "restored_paths")}
+        for event in events
+        if event.get("status") == "defender_authority_scope_rejected"
+    ]
+
+
+def _no_progress_round_gates(replay: str = "PASSED") -> tuple:
+    """The main turn makes no progress; the one recovery turn's replay."""
+
+    return (
+        _attack_gate(race_a="FAILED"),
+        _attack_gate(race_a="FAILED"),
+        _attack_gate(race_a=replay),
+        *_spare_success_gates(),
+    )
+
+
+def _one_attack_responses(defender_turns: int) -> list[str]:
+    return [
+        _breaker_with_attacks("race_a"),
+        *(_implementation_response() for _ in range(1 + defender_turns)),
+        _judge_confirms("race_a"),
+    ]
+
+
+_EDITED_PRODUCTION = _RUST_LIB.replace("    41\n}", "    42\n}", 1)
+_RUST_TEST_EDITED = _RUST_LIB.replace(
+    "assert_eq!(answer(), 41)", "assert_eq!(answer(), 42)",
+)
+
+
+@pytest.mark.parametrize("move_lines", [False, True])
+def test_defender_production_edit_beside_test_items_and_test_files_is_kept(
+    tmp_path: Path,
+    monkeypatch,
+    move_lines: bool,
+):
+    """A production-only turn is kept in a scope holding a test file that is
+    new against HEAD (cumulatively modified, untouched by this turn) and a
+    Rust file whose test module only moves."""
+
+    edited = _EDITED_PRODUCTION
+    if move_lines:
+        edited = "// moved\n\n" + edited.replace(
+            "\n\n#[cfg(test)]", "\n\n\nfn helper() {}\n\n#[cfg(test)]",
+        )
+    corpus, diff, defender_prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=(
+            _attack_gate(race_a="FAILED"),
+            _attack_gate(race_a="PASSED"),
+            *_spare_success_gates(),
+        ),
+        responses=_one_attack_responses(1),
+        edits={1: {"src/lib.rs": edited.encode()}},
+    )
+
+    _main_one_round(corpus, diff)
+
+    assert len(defender_prompts) == 1
+    summary, _outcome, events = _breach_run_files(corpus)
+    assert _rejections(events) == []
+    assert summary["rounds"][0]["defender_classification"] != (
+        "hard_fail_authority_scope"
+    )
+    assert summary["rounds"][0]["defender_recovery_attempts"] == 0
+    assert seen["last"][0]["src/lib.rs"] == edited.encode()
+    assert seen["last"][0]["file"] == b"defender-mutated\n"
+    assert seen["last"][0]["__tests__/widget.test.ts"] == _TS_TEST.encode()
+
+
+def test_defender_change_to_a_rust_test_item_is_rejected_and_restored(
+    tmp_path: Path,
+    monkeypatch,
+):
+    corpus, diff, defender_prompts, gate_slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        edits={1: {"src/lib.rs": _RUST_TEST_EDITED.encode()}},
+    )
+
+    _main_one_round(corpus, diff)
+
+    summary, _outcome, events = _breach_run_files(corpus)
+    rejections = _rejections(events)
+    assert [r["violations"] for r in rejections] == [
+        ["defender_test_item_edit:src/lib.rs"],
+    ]
+    assert {"file", "src/lib.rs"} <= set(rejections[0]["restored_paths"])
+    # The rejected turn left the pre-turn bytes (its production edit too);
+    # the round's one recovery turn is today's no-progress turn.
+    assert seen["defender"][1] == seen["defender"][0]
+    assert len(defender_prompts) == 2
+    assert "NO-PROGRESS REPAIR" in defender_prompts[1]
+    assert gate_slices[2].endswith("_post_fix_no_progress_1")
+    assert summary["rounds"][0]["defender_recovery_attempts"] == 1
+    assert seen["last"][0]["file"] == b"defender-repaired\n"
+
+
+@pytest.mark.parametrize("edit", ["add_test", "delete_file", "not_utf8_after"])
+def test_defender_adding_or_deleting_rust_test_items_is_rejected(
+    tmp_path: Path,
+    monkeypatch,
+    edit: str,
+):
+    data = {
+        "add_test": (_EDITED_PRODUCTION + "\n#[test]\nfn more() {}\n").encode(),
+        "delete_file": None,
+        "not_utf8_after": b"\xff\xfe" + _EDITED_PRODUCTION.encode(),
+    }[edit]
+    corpus, diff, _prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        edits={1: {"src/lib.rs": data}},
+    )
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert [r["violations"] for r in _rejections(events)] == [
+        ["defender_test_item_edit:src/lib.rs"],
+    ]
+    assert seen["defender"][1]["src/lib.rs"] == _RUST_LIB.encode()
+
+
+def test_defender_change_to_an_unreadable_rust_file_is_rejected(
+    tmp_path: Path,
+    monkeypatch,
+):
+    unreadable = b"\xff\xfe" + _RUST_LIB.encode()
+    corpus, diff, _prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        files={"src/lib.rs": unreadable},
+        edits={1: {"src/lib.rs": unreadable.replace(b"41", b"42", 1)}},
+    )
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert [r["violations"] for r in _rejections(events)] == [
+        ["defender_test_item_edit:src/lib.rs"],
+    ]
+    assert seen["defender"][1]["src/lib.rs"] == unreadable
+
+
+def test_defender_edit_of_a_declared_test_file_in_scope_is_rejected(
+    tmp_path: Path,
+    monkeypatch,
+):
+    corpus, diff, _prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        edits={1: {"__tests__/widget.test.ts": b"test.skip('widget');\n"}},
+    )
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert [r["violations"] for r in _rejections(events)] == [
+        ["defender_test_file_edit:__tests__/widget.test.ts"],
+    ]
+    assert seen["defender"][1] == seen["defender"][0]
+
+
+@pytest.mark.parametrize("edit_test", [True, False])
+def test_defender_edit_beneath_a_directory_scope_reads_its_test_paths(
+    tmp_path: Path,
+    monkeypatch,
+    edit_test: bool,
+):
+    """A directory scope root reports only itself as changed: a declared
+    test file the pre-fix gate ran beneath it is still refused, and a
+    production edit beside it is kept."""
+
+    from crucible.workflows import breach as breach_mod
+
+    test_file = "pkg/__tests__/widget.test.ts"
+    original = breach_mod._defender_authority_constraints
+
+    def directory_scope(authority, diff_files, *, language):
+        files, creates, blast_radius, regions = original(
+            authority, diff_files, language=language,
+        )
+        files = tuple(p for p in files if not p.startswith("pkg/")) + ("pkg/",)
+        return files, creates, blast_radius, regions
+
+    monkeypatch.setattr(
+        breach_mod, "_defender_authority_constraints", directory_scope,
+    )
+    monkeypatch.setattr(
+        breach_mod, "executed_declared_test_paths", lambda _outcome: (test_file,),
+    )
+    edits = {"pkg/index.ts": b"export const answer = 42;\n"}
+    if edit_test:
+        edits[test_file] = b"test.skip('widget');\n"
+    corpus, diff, defender_prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates() if edit_test else (
+            _attack_gate(race_a="FAILED"),
+            _attack_gate(race_a="PASSED"),
+            *_spare_success_gates(),
+        ),
+        responses=_one_attack_responses(2 if edit_test else 1),
+        files={
+            test_file: _TS_TEST.encode(),
+            "pkg/index.ts": b"export const answer = 41;\n",
+        },
+        edits={1: edits},
+    )
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    if edit_test:
+        rejections = _rejections(events)
+        assert [r["violations"] for r in rejections] == [
+            [f"defender_test_file_edit:{test_file}"],
+        ]
+        assert "pkg" in rejections[0]["restored_paths"]
+        assert seen["defender"][1] == seen["defender"][0]
+    else:
+        assert _rejections(events) == []
+        assert len(defender_prompts) == 1
+        assert seen["last"][0]["pkg/index.ts"] == edits["pkg/index.ts"]
+        assert seen["last"][0][test_file] == _TS_TEST.encode()
+
+
+def test_rejected_recovery_turn_restores_only_its_own_paths(
+    tmp_path: Path,
+    monkeypatch,
+):
+    corpus, diff, defender_prompts, gate_slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(replay="FAILED"),
+        responses=_one_attack_responses(2),
+        edits={
+            1: {"src/lib.rs": _EDITED_PRODUCTION.encode()},
+            2: {"src/lib.rs": _EDITED_PRODUCTION.replace(
+                "assert_eq!(answer(), 41)", "assert!(true)",
+            ).encode()},
+        },
+    )
+
+    _main_one_round(corpus, diff)
+
+    assert len(defender_prompts) == 2
+    assert "NO-PROGRESS REPAIR" in defender_prompts[1]
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert [r["violations"] for r in _rejections(events)] == [
+        ["defender_test_item_edit:src/lib.rs"],
+    ]
+    # The main turn's edits stay; the recovery turn's are gone; the replay
+    # still plays.
+    assert seen["last"][0] == seen["defender"][1]
+    assert seen["last"][0]["src/lib.rs"] == _EDITED_PRODUCTION.encode()
+    assert seen["last"][0]["file"] == b"defender-mutated\n"
+    assert gate_slices[2].endswith("_post_fix_no_progress_1")
+
+
+@pytest.mark.parametrize("recovery_changes", [True, False])
+def test_failed_test_classifier_refuses_only_a_turn_that_changed_bytes(
+    tmp_path: Path,
+    monkeypatch,
+    recovery_changes: bool,
+):
+    from crucible.workflows import breach as breach_mod
+
+    def broken(**_kwargs):
+        raise RuntimeError("classifier failed")
+
+    corpus, diff, defender_prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        # Without a change, the recovery turn puts back its pre-turn bytes.
+        edits={} if recovery_changes else {2: {"file": b"new\n"}},
+    )
+    monkeypatch.setattr(breach_mod, "_tier_declared_test_paths", broken)
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert len(defender_prompts) == 2
+    # The main turn changed ``file`` and is refused; the recovery turn is
+    # refused only when it changed bytes too.
+    assert [r["violations"] for r in _rejections(events)] == [
+        ["defender_test_guard_unavailable:file"],
+    ] * (2 if recovery_changes else 1)
+    assert seen["defender"][1]["file"] == b"new\n"
+    assert seen["last"][0]["file"] == b"new\n"
+
+
+def test_todays_authority_rejection_keeps_its_violations_when_a_test_changed(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.workflows import breach as breach_mod
+
+    class _Finding:
+        id = "mutation_outside_region"
+
+    corpus, diff, _prompts, _slices, _seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        edits={1: {"__tests__/widget.test.ts": b"test.skip('widget');\n"}},
+    )
+    monkeypatch.setattr(
+        breach_mod, "check_mutation_scope", lambda *a, **k: (_Finding(),),
+    )
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    assert [r["violations"] for r in _rejections(events)] == [
+        ["mutation_outside_region"], ["mutation_outside_region"],
+    ]
+
+
+def test_defender_turn_is_kept_beside_rust_files_it_did_not_change(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Rust shape of the turn-local rule, with no other test file in scope:
+    an in-scope ``.rs`` file that is new against HEAD (so in the cumulative
+    modified list) and cannot be read as text, untouched by this turn, and an
+    earlier tier's ``.rs`` change outside the scope (never in that list, which
+    the scope bounds) refuse nothing. A guard reading the cumulative list
+    would refuse the unreadable file."""
+
+    from crucible.workflows import breach as breach_mod
+
+    unreadable = b"\xff\xfe" + _RUST_LIB.encode()
+    corpus, diff, defender_prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=(
+            _attack_gate(race_a="FAILED"),
+            _attack_gate(race_a="PASSED"),
+            *_spare_success_gates(),
+        ),
+        responses=_one_attack_responses(1),
+        edits={1: {"src/lib.rs": _EDITED_PRODUCTION.encode()}},
+        files={"src/lib.rs": _RUST_LIB.encode(), "src/raw.rs": unreadable},
+    )
+    original_check = breach_mod.check_mutation_scope
+    modified_seen: list[tuple[str, ...]] = []
+
+    def recording_check(directive, impl, *args, **kwargs):
+        modified_seen.append(tuple(impl.files_modified))
+        return original_check(directive, impl, *args, **kwargs)
+
+    monkeypatch.setattr(breach_mod, "check_mutation_scope", recording_check)
+    earlier = tmp_path / "early" / "lib.rs"
+    earlier.parent.mkdir()
+    earlier.write_text(_RUST_LIB, encoding="utf-8")
+    subprocess.run(["git", "add", "early/lib.rs"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "earlier tier"], cwd=tmp_path, check=True,
+    )
+    earlier.write_text(_RUST_TEST_EDITED, encoding="utf-8")
+
+    _main_one_round(corpus, diff)
+
+    assert len(defender_prompts) == 1
+    # The premise: the untouched unreadable file is in the cumulative list
+    # the Defender's turn carries; the out-of-scope file is not.
+    assert modified_seen
+    for modified in modified_seen:
+        assert "src/raw.rs" in modified
+        assert "early/lib.rs" not in modified
+    summary, _outcome, events = _breach_run_files(corpus)
+    assert _rejections(events) == []
+    assert summary["rounds"][0]["defender_recovery_attempts"] == 0
+    assert seen["last"][0]["src/lib.rs"] == _EDITED_PRODUCTION.encode()
+    assert seen["last"][0]["src/raw.rs"] == unreadable
+
+
 def test_pre_fix_attack_pass_skips_defender_but_retains_judge(
     tmp_path: Path,
     monkeypatch,
