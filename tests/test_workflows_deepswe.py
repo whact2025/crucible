@@ -1162,7 +1162,14 @@ def test_development_preflight_has_closed_provider_free_imports():
             "crucible.products.deepswe.dev_verify_overrides",
             "resolve_dev_verify_command",
         ),
+        # The guard on gate settings finds a Go form from its command.
+        (
+            "crucible.products.deepswe.dev_verify_overrides",
+            "resolve_go_test_form",
+        ),
         ("crucible.common.benchmark_runtime", "canonical_fingerprint"),
+        # The guard's record names the settings module's file digest.
+        ("crucible.common.benchmark_runtime", "file_digest"),
         ("crucible.workflows", "_build_verify"),
         ("crucible.workflows", "_mutation_journal"),
         ("crucible.workflows._build_verify", "BuildVerifyOutcome"),
@@ -3468,12 +3475,14 @@ def _breach_admission_task(
     clean_listing: dict | None = None,
     seam_calls: list | None = None,
     entry_record: dict | None = None,
+    candidate_folders: tuple[str, ...] = (),
 ):
     """Play one fixture task to Architect with a recorded clean preflight.
 
     ``clean_listing`` is handed to the listing callback the seam receives,
     when it receives one; ``entry_record`` to the entry check's record
-    callback; ``seam_calls`` collects the seam's keywords.
+    callback; ``seam_calls`` collects the seam's keywords;
+    ``candidate_folders`` are made in the populated candidate checkout.
     """
 
     from crucible.products.deepswe import spec_synthesis
@@ -3499,6 +3508,19 @@ def _breach_admission_task(
         inst = wf.dataclasses.replace(inst, language=language)
     calls: dict = {}
     _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    if candidate_folders:
+        populate = wf.populate_workspace_from_image
+
+        def _populate_with_folders(image, ws, **kwargs):
+            result = populate(image, ws, **kwargs)
+            if Path(ws).name == "candidate":
+                for folder in candidate_folders:
+                    (Path(ws) / folder).mkdir(parents=True, exist_ok=True)
+            return result
+
+        monkeypatch.setattr(
+            wf, "populate_workspace_from_image", _populate_with_folders,
+        )
     runner_stdout = json.dumps({
         "values": {"returncode": 0.0},
         "wall_seconds": 0.0,
@@ -3636,15 +3658,21 @@ def test_breach_admission_admits_a_go_gate_rendered_from_its_form(
 ):
     from crucible.products.deepswe.dev_verify_overrides import (
         resolve_dev_verify_command,
+        resolve_go_test_form,
     )
 
     gate = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
+    form = resolve_go_test_form(gate)
+    assert form is not None
+    # The populated checkout holds the folders the form leaves out, as the
+    # repository does; the gate-settings guard reads them before the check.
     summary, architect_calls, _calls = _breach_admission_task(
         tmp_path,
         monkeypatch,
         language="go",
         parser_kind="go-json",
         gate_override=gate,
+        candidate_folders=form.exclude_packages,
     )
 
     assert len(architect_calls) == 1
@@ -13071,6 +13099,59 @@ def test_single_call_oracle_checkpoint_of_another_mode_is_refused(
     ]
     with pytest.raises(ValueError, match="instance root"):
         wf._load_hidden_oracle_checkpoint(ns.spec, inst, instance_root="other")
+
+
+def test_absent_gate_path_refusal_is_a_typed_setup_refusal_counted_in_the_run(
+    tmp_path: Path,
+):
+    from crucible.common.cost import CostAccumulator
+
+    refusal = {
+        "task_id": "t1",
+        "ext_id": "e1",
+        "status": "setup_failed",
+        "architect_operation_id": None,
+        "architect_terminal_class": None,
+        "failure_phase": "dev_verify_preflight",
+        "failure_kind": "gate_names_absent_path",
+    }
+    assert wf._is_typed_setup_refusal(refusal) is True
+    assert wf._is_typed_setup_refusal({
+        **refusal, "failure_phase": "breach_admission",
+    }) is False
+    assert wf._is_typed_setup_refusal({
+        **refusal, "architect_operation_id": "architect-t1",
+    }) is False
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--implement", "--planner-count", "1",
+    ])
+    tasks = [
+        refusal,
+        {"task_id": "t2", "ext_id": "e2", "status": "cascade_error"},
+    ]
+    corpus = wf._open_or_create_corpus(ns.spec)
+    with wf.open_run_with_capture(corpus, "deepswe") as handle:
+        out = wf._emit_summary(
+            handle=handle,
+            args=ns,
+            task_summaries=tasks,
+            cost=CostAccumulator(),
+            status="tasks_failed",
+            halt_reason=None,
+            tasks_selected=2,
+            tasks_not_started=0,
+        )
+    payload = json.loads(out.read_text())
+    assert payload["tasks_setup_refused"] == 1
+    assert payload["headline_denominator"] == 1
+    assert payload["setup_refusals"] == [{
+        "task_id": "t1",
+        "status": "setup_failed",
+        "failure_phase": "dev_verify_preflight",
+        "failure_kind": "gate_names_absent_path",
+    }]
 
 
 def test_single_call_operation_id_is_never_a_typed_refusal_or_unjudged():
