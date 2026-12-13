@@ -340,6 +340,29 @@ def test_planning_counts_a_spent_planner_call_as_lost(tmp_path, monkeypatch):
     _nothing_landed(three)
 
 
+def test_planning_goes_on_past_a_draft_whose_reask_spent_its_allowance(
+    tmp_path, monkeypatch,
+):
+    # A draft whose forced reply was refused by the decoder and whose re-ask
+    # spent its 429 allowance: a lost draft, not an accounting stop.
+    from .test_backends_openai_compat import _cut_then_forced, _spent_429_play
+
+    spent, _requests = _spent_429_play(
+        monkeypatch, tmp_path, _cut_then_forced(), [],
+    )
+    assert spent.completeness.token_usage_complete is True
+    assert spent.error.http_status == 429
+
+    run = _compete(tmp_path / "three", monkeypatch, faults={"plan_1": lambda _r: spent})
+
+    assert run.status != "budget_accounting_incomplete", run.reason
+    assert run.report["drafts"]["evidence_complete"] is True
+    assert run.rows["plan_1"] == "failed"
+    # The other drafts go on to review; the lost one is never reviewed.
+    assert {"plan_2_critic", "plan_3_critic"} <= set(run.calls)
+    assert "plan_1_critic" not in run.calls
+
+
 @pytest.mark.parametrize("role", ["critic", "judge"])
 def test_planning_never_takes_a_spent_review_call_as_a_ruling(
     tmp_path, monkeypatch, role,
