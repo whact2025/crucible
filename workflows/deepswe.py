@@ -432,16 +432,44 @@ def _deepswe_development_role_limits(
     return limits
 
 
+def _configured_planner_response_max_tokens(
+    args: argparse.Namespace,
+) -> int | None:
+    """Return the planner route's stated per-reply output limit, if any.
+
+    OpenAI-compatible routes state it as ``extra.max_tokens``; Kimi and
+    DeepSeek routes as ``extra.max_response_tokens``.
+    """
+
+    extra = load_routing(
+        config_path=args.backend_config, spec_dir=args.spec,
+    ).for_role("architect_planner").extra
+    for key in ("max_tokens", "max_response_tokens"):
+        value = extra.get(key)
+        if type(value) is int and value > 0:
+            return value
+    return None
+
+
 def _deepswe_development_budget_policy(
     task_budget_usd: float,
     *,
     planner_count: int = DEFAULT_PLANNER_COUNT,
+    planner_response_max_tokens: int | None = None,
 ) -> DevelopmentBudgetPolicy:
-    """Freeze DeepSWE's shared 40/50/10 role authority for one task."""
+    """Freeze DeepSWE's shared 40/50/10 role authority for one task.
+
+    ``planner_response_max_tokens`` is the planner route's configured
+    per-reply output limit; a limit above 16,384 raises only the planner's
+    cumulative output allowance to that limit times its calls.
+    """
 
     validate_competition_admission(planner_count, task_budget_usd)
     planner_calls = (
         _PLANNER_PHYSICAL_CALL_LIMIT if planner_count == 1 else 3 * planner_count + 1
+    )
+    planner_reply_tokens = max(
+        _KIMI_PLANNER_RESPONSE_MAX_TOKENS, planner_response_max_tokens or 0,
     )
     critic_calls = (
         _REVIEW_PHYSICAL_CALL_LIMIT
@@ -465,7 +493,7 @@ def _deepswe_development_budget_policy(
             planner_calls,
             max(
                 _PLANNER_CUMULATIVE_OUTPUT_TOKENS,
-                planner_calls * _KIMI_PLANNER_RESPONSE_MAX_TOKENS,
+                planner_calls * planner_reply_tokens,
             ),
             3_600.0,
         ),
@@ -1037,6 +1065,9 @@ def _build_run_architect_kwargs(
         development_budget_policy=(
             _deepswe_development_budget_policy(
                 effective_task_budget, planner_count=args.planner_count,
+                planner_response_max_tokens=(
+                    _configured_planner_response_max_tokens(args)
+                ),
             )
             if effective_task_budget is not None
             and effective_task_budget > 0
@@ -5669,6 +5700,9 @@ def _deepswe_checkpoint_fingerprint(
             if single_call
             else _deepswe_development_budget_policy(
                 child_budget_usd, planner_count=args.planner_count,
+                planner_response_max_tokens=(
+                    _configured_planner_response_max_tokens(args)
+                ),
             )
         )
         if child_budget_usd is not None and child_budget_usd > 0
