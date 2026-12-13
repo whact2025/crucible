@@ -6312,6 +6312,7 @@ def _render_tier_completeness_artifact(
     *,
     verification_evidence: tuple[dict[str, object], ...] = (),
     review_view: _review_diff.ReviewDiffView | None = None,
+    background_left_out: bool = False,
 ) -> bytes:
     """Build the complete evidence surface for ``tier_completeness``.
 
@@ -6322,7 +6323,9 @@ def _render_tier_completeness_artifact(
     With ``review_view`` the tier's own change relative to its accepted
     predecessors precedes the union diff, which is then labelled as the
     cumulative background. Evidence still binds to the union-diff digest.
-    Without it the output is unchanged.
+    With ``background_left_out`` as well, the union text is replaced by the
+    program-written notice while its digest stays printed under its heading.
+    Without a view the output is unchanged.
     """
     union_diff_digest = "sha256:" + hashlib.sha256(union_diff).hexdigest()
     bound_verification_evidence: list[dict[str, object]] = []
@@ -6440,9 +6443,12 @@ def _render_tier_completeness_artifact(
             "cumulative change versus the project base, including content "
             "accepted from earlier tiers."
         )
-    lines.append("```diff")
-    lines.append(union_diff.decode("utf-8", errors="replace").rstrip())
-    lines.append("```")
+    if review_view is not None and background_left_out:
+        lines.append(_review_diff.OWN_CHANGE_BACKGROUND_NOTICE)
+    else:
+        lines.append("```diff")
+        lines.append(union_diff.decode("utf-8", errors="replace").rstrip())
+        lines.append("```")
     if bound_verification_evidence:
         lines.extend(
             [
@@ -6461,6 +6467,105 @@ def _render_tier_completeness_artifact(
     return "\n".join(lines).encode("utf-8")
 
 
+# What a gating rubric was shown on the predecessor-relative path.
+REVIEW_VIEW_TWO_SECTIONS = "predecessor_relative"
+REVIEW_VIEW_OWN_CHANGE = "predecessor_relative_own_change"
+REVIEW_VIEW_OWN_CHANGE_CHUNKED = "predecessor_relative_own_change_chunked"
+_REVIEW_VIEW_FORMS = frozenset({
+    REVIEW_VIEW_TWO_SECTIONS,
+    REVIEW_VIEW_OWN_CHANGE,
+    REVIEW_VIEW_OWN_CHANGE_CHUNKED,
+})
+
+
+def _own_change_review_rubric(rubric, form: str | None):
+    """Carry the own-change heading into every chunk of a chunked review.
+
+    The library splits an oversized artifact by characters but repeats the
+    rubric's request in every chunk, so the heading is stated there. Any
+    other form returns the rubric unchanged. The completeness artifact also
+    holds the requirements and the recorded verification, so its statement
+    names the section as the artifact's only diff.
+    """
+
+    if form != REVIEW_VIEW_OWN_CHANGE_CHUNKED:
+        return rubric
+    if rubric.name != "diff_scope":
+        return _replace(
+            rubric,
+            user_template=(
+                rubric.user_template.rstrip("\n")
+                + "\n\nThe artifact may reach you in chunks; every chunk is "
+                "part of one artifact. Its only diff is the section "
+                + _review_diff.tier_change_section_heading()
+                + ", which holds this tier's whole change, every added and "
+                "removed line of it. The diff text of the cumulative "
+                "background was left out for size; its digest stays printed "
+                "under its heading.\n"
+            ),
+        )
+    return _replace(
+        rubric,
+        user_template=(
+            rubric.user_template.rstrip("\n")
+            + "\n\nThe artifact holds only the section "
+            + _review_diff.tier_change_section_heading()
+            + " and may reach you in chunks; every chunk is part of that "
+            "section. "
+            + _review_diff.OWN_CHANGE_BACKGROUND_NOTICE
+            + "\n"
+        ),
+    )
+
+
+SCOPE_REREVIEW_REASON: Literal["scope_citations_outside_tier_change"] = (
+    "scope_citations_outside_tier_change"
+)
+
+
+def _scope_rereview_input(
+    view: _review_diff.ReviewDiffView,
+    context: Mapping[str, str] | None,
+) -> tuple[bytes, str] | None:
+    """Render the tier's own change for a scope re-review, with its form.
+
+    ``None`` when not even the chunked review can take it; the finding then
+    keeps today's route.
+    """
+
+    artifact = _review_diff.render_own_change_scope_artifact(view)
+    if _review_diff.fits_single_review_call(artifact, context):
+        return artifact, REVIEW_VIEW_OWN_CHANGE
+    if _review_diff.fits_chunked_review(
+        artifact,
+        context,
+        chunk_chars=AUTONOMOUS_REVIEW_CHUNK_CHARS,
+    ):
+        return artifact, REVIEW_VIEW_OWN_CHANGE_CHUNKED
+    return None
+
+
+def _scope_rereview_rubric(rubric, measures: Mapping[str, object]):
+    """Return the scope rubric with the program's measure stated after it."""
+
+    findings = measures["finding_count"]
+    lines = measures["cited_content_lines"]
+    return _replace(
+        rubric,
+        user_template=(
+            rubric.user_template.rstrip("\n")
+            + "\n\nThis scope review is asked once more. The program measured "
+            f"the previous review of this tier: its {findings} finding(s) "
+            f"cited {lines} diff line(s), and every one of them lies outside "
+            "this tier's change (a context line, or content earlier tiers "
+            "delivered and had accepted), measured against the added and "
+            "removed lines of the section "
+            + _review_diff.tier_change_section_heading()
+            + ". The artifact holds only that section.\n"
+        ),
+    )
+
+
 def _gating_review_artifacts(
     rubric_names,
     *,
@@ -6469,13 +6574,19 @@ def _gating_review_artifacts(
     review_view: _review_diff.ReviewDiffView | None,
     verification_evidence: tuple[dict[str, object], ...],
     diff_scope_context: dict[str, str],
+    chunk_chars: int = AUTONOMOUS_REVIEW_CHUNK_CHARS,
 ) -> tuple[dict[str, bytes], dict[str, dict[str, object]]]:
     """Render the ``diff_scope`` and ``tier_completeness`` review inputs.
 
     Without a view both inputs are exactly today's. With one, each rubric is
-    shown its two-section input only when that review still fits one prompt;
-    otherwise it falls back to today's input. The second mapping records, per
-    rubric, the input's size and which form it took (empty without a view).
+    shown its two-section input when that review fits one prompt. Otherwise
+    it is shown the tier's whole own change with the cumulative background
+    left out and a notice saying so (the union digest stays printed); that
+    input goes to the chunked review when it does not fit one prompt either,
+    and raises ``ReviewInputError`` when even that path cannot take it. The
+    base-relative union is never the reviewed text on this path. The second
+    mapping records, per rubric, the input's size and which form it took
+    (empty without a view).
     """
 
     def base_relative(name: str) -> bytes:
@@ -6510,10 +6621,34 @@ def _gating_review_artifacts(
             )
             context = None
         if _review_diff.fits_single_review_call(artifact, context):
-            form = "predecessor_relative"
+            form = REVIEW_VIEW_TWO_SECTIONS
         else:
-            artifact = base_relative(name)
-            form = "base_relative_fallback"
+            if name == "diff_scope":
+                artifact = _review_diff.render_own_change_scope_artifact(
+                    review_view,
+                )
+            else:
+                artifact = _render_tier_completeness_artifact(
+                    tier,
+                    candidate_diff,
+                    verification_evidence=verification_evidence,
+                    review_view=review_view,
+                    background_left_out=True,
+                )
+            if _review_diff.fits_single_review_call(artifact, context):
+                form = REVIEW_VIEW_OWN_CHANGE
+            elif _review_diff.fits_chunked_review(
+                artifact,
+                context,
+                chunk_chars=chunk_chars,
+            ):
+                form = REVIEW_VIEW_OWN_CHANGE_CHUNKED
+            else:
+                raise _review_diff.ReviewInputError(
+                    f"{name}: the tier's own change "
+                    f"({len(review_view.review_diff)} bytes) does not fit "
+                    "the chunked review"
+                )
         artifacts[name] = artifact
         shown[name] = {
             "artifact_chars": len(artifact.decode("utf-8", errors="replace")),
@@ -15691,6 +15826,14 @@ def _run_tier_locked_body(
         # Base-relative candidate digest -> the predecessor-relative view
         # digest a gating reviewer was shown for those exact bytes.
         reviewed_view_sha_by_candidate: dict[str, str] = {}
+        # What each gating rubric was shown by the latest input rendering,
+        # and the view it was rendered from.
+        gating_review_forms: dict[str, str] = {}
+        gating_review_views: dict[str, _review_diff.ReviewDiffView] = {}
+        # True once this tier run has spent its one scope re-review (a scope
+        # verdict whose every cited line lies outside the tier's change);
+        # never reset by a feedback retry.
+        scope_rereview_spent = False
         if not args.skip_review:
             # Resolve the rubric set from policy (already validated at
             # the run_tier entry). Mandatory gates always run before optional
@@ -15757,14 +15900,36 @@ def _run_tier_locked_body(
                             error_kind="review_diff_unavailable",
                             error_message=str(exc),
                         )
-                gating, shown = _gating_review_artifacts(
-                    rubric_names,
-                    tier=review_tier,
-                    candidate_diff=candidate,
-                    review_view=view,
-                    verification_evidence=tuple(summary["phase_1_slices"]),
-                    diff_scope_context=review_context,
+                gating_review_forms.clear()
+                gating_review_views.clear()
+                try:
+                    gating, shown = _gating_review_artifacts(
+                        rubric_names,
+                        tier=review_tier,
+                        candidate_diff=candidate,
+                        review_view=view,
+                        verification_evidence=tuple(
+                            summary["phase_1_slices"]
+                        ),
+                        diff_scope_context=review_context,
+                    )
+                except _review_diff.ReviewInputError as exc:
+                    return {}, {}, _finalize_tier_failure(
+                        handle,
+                        run_dir,
+                        summary,
+                        corpus,
+                        cur_spec,
+                        STATUS_REVIEW_FAILED,
+                        costs=costs,
+                        error_kind="review_input_unreviewable",
+                        error_message=str(exc),
+                    )
+                gating_review_forms.update(
+                    (name, str(item["view"])) for name, item in shown.items()
                 )
+                if view is not None:
+                    gating_review_views["view"] = view
                 view_digests: dict[str, str] = {}
                 if view is not None:
                     record = _review_diff.review_view_record(
@@ -15783,7 +15948,7 @@ def _run_tier_locked_body(
                     view_digests = {
                         name: view.review_diff_sha256
                         for name, item in shown.items()
-                        if item["view"] == "predecessor_relative"
+                        if item["view"] in _REVIEW_VIEW_FORMS
                     }
                     if view_digests:
                         reviewed_view_sha_by_candidate[
@@ -15847,6 +16012,9 @@ def _run_tier_locked_body(
                 review_unjudged = False
                 review_feedback_retryable = True
                 gating_failures: list[tuple[str, tuple]] = []
+                # What an implementer is sent: the gating failures less the
+                # scope findings withheld from repair below.
+                repair_failures: list[tuple[str, tuple]] = []
                 for rubric_name in policy_rubrics:
                     paid_work_terminal = _paid_work_terminal_status(costs)
                     advisory_skip = _advisory_review_skip_record(
@@ -15886,7 +16054,10 @@ def _run_tier_locked_body(
                             paid_work_terminal,
                             costs=costs,
                         )
-                    rubric = load_rubric(rubric_name)
+                    rubric = _own_change_review_rubric(
+                        load_rubric(rubric_name),
+                        gating_review_forms.get(rubric_name),
+                    )
                     # Review is an independent, no-tool role. Never reuse the
                     # implementer backend carrying source/write/build MCP
                     # capabilities or its authoring conversation state.
@@ -16065,6 +16236,134 @@ def _run_tier_locked_body(
                             "review_attempt": review_attempt,
                             "review_reask_reason": COVERAGE_REASK_REASON,
                         })
+                    rereview_view = gating_review_views.get("view")
+                    scope_rereviewed = False
+                    rereview_measures = (
+                        _review_diff.scope_rereview_measures(
+                            verdict.findings,
+                            artifact=artifacts[rubric_name],
+                            review_diff=rereview_view.review_diff,
+                        )
+                        if (
+                            rubric_name == "diff_scope"
+                            and not verdict.passed
+                            and not infrastructure_failure
+                            and not scope_rereview_spent
+                            and rubric_name
+                            not in args.review_policy.advisory_rubrics
+                            and rereview_view is not None
+                            and gating_review_forms.get(rubric_name)
+                            in _REVIEW_VIEW_FORMS
+                        )
+                        else None
+                    )
+                    rereview_input = (
+                        _scope_rereview_input(rereview_view, rubric_ctx)
+                        if rereview_measures is not None
+                        and rereview_view is not None
+                        else None
+                    )
+                    if rereview_input is not None and _coverage_reask_admitted(
+                        costs,
+                        rubric_name=rubric_name,
+                        first_cost_usd=verdict.cost_usd,
+                        development_budget_ledger=getattr(
+                            args,
+                            "development_budget_ledger",
+                            None,
+                        ),
+                    ):
+                        # Every line the scope findings cite lies outside the
+                        # tier's change: no implementer is sent to repair it.
+                        # The scope review is asked once more, on the tier's
+                        # own change with that measure stated, and its fresh
+                        # verdict takes the unchanged branches below.
+                        assert rereview_measures is not None
+                        assert rereview_view is not None
+                        rereview_artifact, rereview_form = rereview_input
+                        scope_rereview_spent = True
+                        scope_rereviewed = True
+                        handle.write_event({
+                            "phase": 4,
+                            "rubric": rubric_name,
+                            "review_rereview": SCOPE_REREVIEW_REASON,
+                            "review_attempt": review_attempt,
+                            "review_rereview_measures": rereview_measures,
+                        })
+                        logger.info(
+                            "tier %s: every line the %d scope finding(s) "
+                            "cite lies outside the tier's change; asking the "
+                            "scope review once more on the tier's own change",
+                            args.tier_id,
+                            rereview_measures["finding_count"],
+                        )
+                        verdict = review(
+                            rereview_artifact,
+                            _scope_rereview_rubric(
+                                _own_change_review_rubric(
+                                    load_rubric(rubric_name),
+                                    rereview_form,
+                                ),
+                                rereview_measures,
+                            ),
+                            diagnostic_cost_policy=args.diagnostic_cost_policy,
+                            server_error_admission=costs.server_error_admission,
+                            backend=review_backend, corpus=corpus,
+                            max_turns=args.max_turns,
+                            budget_usd=costs.remaining(),
+                            context=rubric_ctx,
+                            chunk_chars=AUTONOMOUS_REVIEW_CHUNK_CHARS,
+                            response_retry_budget=args.response_retry_budget,
+                        )
+                        _record_completed_call(
+                            handle,
+                            summary,
+                            costs,
+                            role=rubric_name,
+                            usage=verdict,
+                            backend_name=review_backend.name,
+                            model=review_backend.model,
+                        )
+                        infrastructure_failure = (
+                            is_review_infrastructure_failure(verdict)
+                        )
+                        cur_spec, _ = persist_and_attach(
+                            corpus,
+                            verdict,
+                            kind="verdicts",
+                            attachment="verdict",
+                        )
+                        cur_spec_digest = _persisted_spec_digest(
+                            corpus, cur_spec
+                        )
+                        summary["phase_4_reviews"].append({
+                            "rubric": rubric_name,
+                            "passed": verdict.passed,
+                            "infrastructure_failure": infrastructure_failure,
+                            "finding_count": len(verdict.findings),
+                            "cost_usd": verdict.cost_usd,
+                            "review_attempt": review_attempt,
+                            "review_diff_sha256": (
+                                rereview_view.review_diff_sha256
+                            ),
+                            "review_rereview_reason": SCOPE_REREVIEW_REASON,
+                            "review_rereview_measures": rereview_measures,
+                            "review_rereview_view": rereview_form,
+                            "review_rereview_artifact_chars": len(
+                                rereview_artifact.decode(
+                                    "utf-8", errors="replace",
+                                )
+                            ),
+                        })
+                        handle.write_event({
+                            "phase": 4,
+                            "rubric": rubric_name,
+                            "passed": verdict.passed,
+                            "infrastructure_failure": infrastructure_failure,
+                            "finding_count": len(verdict.findings),
+                            "review_attempt": review_attempt,
+                            "review_rereview_reason": SCOPE_REREVIEW_REASON,
+                        })
                     if not verdict.passed:
                         if rubric_name in args.review_policy.advisory_rubrics:
                             # Advisory rubric (e.g. spec_clarity): findings are
@@ -16109,6 +16408,60 @@ def _run_tier_locked_body(
                             gating_failures.append(
                                 (rubric_name, verdict.findings)
                             )
+                            repair_findings = tuple(verdict.findings)
+                            if (
+                                rubric_name == "diff_scope"
+                                and not scope_rereviewed
+                                and rereview_view is not None
+                                and gating_review_forms.get(rubric_name)
+                                in _REVIEW_VIEW_FORMS
+                            ):
+                                # A finding every cited line of which lies
+                                # outside the tier's change is not sent to an
+                                # implementer. It stays in the failed verdict
+                                # (gating), and the tier's next review pass,
+                                # a fresh scope review after the named retry
+                                # of the other findings, decides it.
+                                withheld = (
+                                    _review_diff
+                                    .scope_findings_outside_tier_change(
+                                        repair_findings,
+                                        artifact=artifacts[rubric_name],
+                                        review_diff=rereview_view.review_diff,
+                                    )
+                                )
+                                withheld_indexes = withheld["finding_indexes"]
+                                assert isinstance(withheld_indexes, tuple)
+                                if 0 < len(withheld_indexes) < len(
+                                    repair_findings
+                                ):
+                                    repair_findings = tuple(
+                                        finding
+                                        for index, finding in enumerate(
+                                            repair_findings
+                                        )
+                                        if index not in withheld_indexes
+                                    )
+                                    handle.write_event({
+                                        "phase": 4,
+                                        "rubric": rubric_name,
+                                        "review_attempt": review_attempt,
+                                        "review_withheld_from_repair": (
+                                            SCOPE_REREVIEW_REASON
+                                        ),
+                                        "review_withheld_finding_count": len(
+                                            withheld_indexes
+                                        ),
+                                        "review_withheld_cited_lines": (
+                                            withheld["cited_content_lines"]
+                                        ),
+                                        "review_repair_finding_count": len(
+                                            repair_findings
+                                        ),
+                                    })
+                            repair_failures.append(
+                                (rubric_name, repair_findings)
+                            )
                             review_rejected_candidates.add(union_diff)
 
 
@@ -16136,7 +16489,7 @@ def _run_tier_locked_body(
                         paid_work_terminal,
                         costs=costs,
                     )
-                feedback = _build_review_feedback_text(gating_failures)
+                feedback = _build_review_feedback_text(repair_failures)
                 logger.info(
                     "tier %s: review failed (%s) — re-implementing with "
                     "review feedback (retry %d/%d)",
@@ -16251,7 +16604,7 @@ def _run_tier_locked_body(
                 # prior Implementation as provenance; the shipping state is
                 # recaptured from the live workspace below.
                 retry_selected_slices = _review_retry_slice_selection(
-                    tier, gating_failures
+                    tier, repair_failures
                 )
                 refreshed: list = []
                 for s in tier.slices:
@@ -17412,7 +17765,10 @@ def _run_tier_locked_body(
                                     "unsupported review-conflict rubric "
                                     f"{rubric_name!r}"
                                 )
-                            rubric = load_rubric(rubric_name)
+                            rubric = _own_change_review_rubric(
+                                load_rubric(rubric_name),
+                                gating_review_forms.get(rubric_name),
+                            )
                             review_backend = _active_provider_pool().get(
                                 rubric_name
                             )
@@ -17669,7 +18025,10 @@ def _run_tier_locked_body(
                     raise AssertionError(
                         f"unsupported fallback review rubric {rubric_name!r}"
                     )
-                rubric = load_rubric(rubric_name)
+                rubric = _own_change_review_rubric(
+                    load_rubric(rubric_name),
+                    gating_review_forms.get(rubric_name),
+                )
                 review_backend = _active_provider_pool().get(rubric_name)
                 verdict = review(
                     fallback_artifact,
