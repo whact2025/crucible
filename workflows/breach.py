@@ -10657,6 +10657,64 @@ class _DefenderTestGuard:
     items: Mapping[str, tuple[str, ...] | None | Literal["unreadable"]]
 
 
+def _changed_entries_beneath_roots(
+    checkpoint: MutationTransaction,
+    changed: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Replace each changed directory scope root by its changed entries.
+
+    Returns the paths to restore and the directory roots so expanded. A root
+    that is not a captured directory, that differs itself, or whose listing
+    fails or is in doubt is restored as a whole, as before."""
+
+    paths: list[str] = []
+    roots: list[str] = []
+    for root in changed:
+        try:
+            entries = checkpoint.locally_changed_entries_beneath(root)
+        except Exception:  # noqa: BLE001 - in doubt: restore the root
+            entries = None
+        if (
+            not isinstance(entries, tuple)
+            or root in entries
+            or not all(
+                isinstance(path, str) and path.startswith(f"{root}/")
+                for path in entries
+            )
+        ):
+            paths.append(root)
+            continue
+        paths.extend(entries)
+        roots.append(root)
+    return tuple(dict.fromkeys(paths)), tuple(roots)
+
+
+def _restore_defender_turn_paths(
+    checkpoint: MutationTransaction,
+    restore: tuple[str, ...],
+    directory_roots: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Restore a rejected turn's paths, then re-ask each expanded directory
+    root and restore it as a whole if anything beneath it still differs.
+    Returns the roots so restored."""
+
+    if restore:
+        checkpoint.restore_paths_from_snapshot(restore)
+    leftover: list[str] = []
+    for root in directory_roots:
+        try:
+            differs = bool(checkpoint.locally_changed_paths((root,))) or (
+                checkpoint.locally_changed_entries_beneath(root) != ()
+            )
+        except Exception:  # noqa: BLE001 - in doubt: restore the root
+            differs = True
+        if differs:
+            leftover.append(root)
+    if leftover:
+        checkpoint.restore_paths_from_snapshot(tuple(leftover))
+    return tuple(leftover)
+
+
 def _capped_untrusted_text(text: str) -> str:
     cleaned = "".join(
         "�" if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in text
@@ -14689,7 +14747,11 @@ def _main(
                 finding.id for finding in mutation_findings
             )
             restore = modified
+            # Directory scope roots whose changed entries are restored in
+            # place of the root; each is re-asked after the restore.
+            directory_roots: tuple[str, ...] = ()
             if not violations and test_guard is not None:
+                guard_available = True
                 try:
                     changed = checkpoint.locally_changed_scope_paths()
                     # A directory root reports only itself: ask for the test
@@ -14702,6 +14764,7 @@ def _main(
                         checkpoint.locally_changed_paths(beneath) if beneath else ()
                     )
                 except Exception:  # noqa: BLE001 - unknown: refuse and restore all
+                    guard_available = False
                     violations.append("defender_test_guard_unavailable")
                     changed = tuple(dict.fromkeys((
                         *directive.files_in_scope, *directive.creates_paths,
@@ -14720,14 +14783,23 @@ def _main(
                             (before or ()) != (after or ())
                         ):
                             violations.append(f"defender_test_item_edit:{path}")
+                if violations and guard_available:
+                    # Restoring a directory root would re-create every
+                    # directory beneath it, which a live enclosing journal
+                    # then refuses: restore only its changed entries.
+                    changed, directory_roots = _changed_entries_beneath_roots(
+                        checkpoint, changed,
+                    )
                 restore = tuple(dict.fromkeys((*modified, *changed)))
             if not violations:
                 return impl
-            if restore:
-                _after_provider_quiescence(
-                    checkpoint.restore_paths_from_snapshot,
+            if restore or directory_roots:
+                restore = (*restore, *_after_provider_quiescence(
+                    _restore_defender_turn_paths,
+                    checkpoint,
                     restore,
-                )
+                    directory_roots,
+                ))
             handle.write_event({
                 "round": round_number,
                 "status": "defender_authority_scope_rejected",

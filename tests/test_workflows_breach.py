@@ -12437,13 +12437,18 @@ def _test_guard_round(
     responses: list[str],
     edits: dict[int, dict[str, bytes | None]],
     files: dict[str, bytes] | None = None,
+    watch: tuple[str, ...] = (),
+    before_defender=None,
+    after_defender=None,
 ):
     """A container round whose diff also adds ``files`` (new against HEAD,
     so in the Defender's write scope); the Defender's n-th turn applies
     ``edits[n]`` (None deletes) after its production edit to ``file``. The
     last value holds the workspace bytes at the start of each Defender call
     and of the last call (the Judge): the run's end restores the pre-breach
-    bytes, so only these show what a Defender turn left."""
+    bytes, so only these show what a Defender turn left. ``watch`` adds
+    paths to those snapshots; ``before_defender(n)`` runs at the start of
+    the n-th Defender call and ``after_defender(n)`` after its edits."""
 
     corpus, diff, scripted, defender_prompts, gate_slices = _build_break_round(
         tmp_path, monkeypatch, gates=gates, responses=responses,
@@ -12464,9 +12469,11 @@ def _test_guard_round(
 
     def invoke(invocation: Invocation) -> InvocationResult:
         defender = "# BREACH DEFENDER — production fix" in invocation.user
+        if defender and before_defender is not None:
+            before_defender(len(defender_prompts) + 1)
         snapshot = {
             relative: path.read_bytes() if path.is_file() else None
-            for relative in ("file", *files)
+            for relative in ("file", *files, *watch)
             for path in (tmp_path / relative,)
         }
         seen["last"][:] = [snapshot]
@@ -12489,6 +12496,8 @@ def _test_guard_round(
                     (tmp_path / relative).write_bytes(data)
                     if relative in modes:
                         (tmp_path / relative).chmod(modes[relative])
+            if after_defender is not None:
+                after_defender(len(defender_prompts))
         return result
 
     scripted.invoke = invoke
@@ -12666,15 +12675,15 @@ def test_defender_edit_of_a_declared_test_file_in_scope_is_rejected(
     assert seen["defender"][1] == seen["defender"][0]
 
 
-@pytest.mark.parametrize("edit_test", [True, False])
+# The rejected case of this test is the deterministic test that follows it.
+@pytest.mark.parametrize("edit_test", [False])
 def test_defender_edit_beneath_a_directory_scope_reads_its_test_paths(
     tmp_path: Path,
     monkeypatch,
     edit_test: bool,
 ):
-    """A directory scope root reports only itself as changed: a declared
-    test file the pre-fix gate ran beneath it is still refused, and a
-    production edit beside it is kept."""
+    """A directory scope root reports only itself as changed: a production
+    edit beside a declared test file beneath it is kept."""
 
     from crucible.workflows import breach as breach_mod
 
@@ -12694,17 +12703,16 @@ def test_defender_edit_beneath_a_directory_scope_reads_its_test_paths(
     monkeypatch.setattr(
         breach_mod, "executed_declared_test_paths", lambda _outcome: (test_file,),
     )
+    assert not edit_test
     edits = {"pkg/index.ts": b"export const answer = 42;\n"}
-    if edit_test:
-        edits[test_file] = b"test.skip('widget');\n"
     corpus, diff, defender_prompts, _slices, seen = _test_guard_round(
         tmp_path, monkeypatch,
-        gates=_no_progress_round_gates() if edit_test else (
+        gates=(
             _attack_gate(race_a="FAILED"),
             _attack_gate(race_a="PASSED"),
             *_spare_success_gates(),
         ),
-        responses=_one_attack_responses(2 if edit_test else 1),
+        responses=_one_attack_responses(1),
         files={
             test_file: _TS_TEST.encode(),
             "pkg/index.ts": b"export const answer = 41;\n",
@@ -12715,18 +12723,484 @@ def test_defender_edit_beneath_a_directory_scope_reads_its_test_paths(
     _main_one_round(corpus, diff)
 
     _summary, _outcome, events = _breach_run_files(corpus)
-    if edit_test:
-        rejections = _rejections(events)
-        assert [r["violations"] for r in rejections] == [
-            [f"defender_test_file_edit:{test_file}"],
-        ]
-        assert "pkg" in rejections[0]["restored_paths"]
-        assert seen["defender"][1] == seen["defender"][0]
-    else:
-        assert _rejections(events) == []
-        assert len(defender_prompts) == 1
-        assert seen["last"][0]["pkg/index.ts"] == edits["pkg/index.ts"]
-        assert seen["last"][0][test_file] == _TS_TEST.encode()
+    assert _rejections(events) == []
+    assert len(defender_prompts) == 1
+    assert seen["last"][0]["pkg/index.ts"] == edits["pkg/index.ts"]
+    assert seen["last"][0][test_file] == _TS_TEST.encode()
+
+
+_DIR_TEST_FILE = "pkg/__tests__/widget.test.ts"
+_DIR_ADDED = "pkg/added.ts"
+_DIR_TRACKED = "pkg/tracked.ts"
+_DIR_IGNORED = "pkg/build.log"
+_DIR_TRACKED_BYTES = b"export const tracked = 1;\n"
+_DIR_TEST_EDIT = b"test.skip('widget');\n"
+
+
+def _directory_scope_round(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    edits: dict[str, bytes | None],
+    before_defender=None,
+    after_defender=None,
+):
+    """The rejected round of ``_test_guard_round`` with ``pkg/`` as one
+    directory scope root. Beneath it: a test subdirectory with the declared
+    test file the pre-fix gate ran (new against HEAD), a tracked and
+    committed file, and an ignore rule naming one more file. The main
+    Defender turn applies ``edits``; the attack phase ends not accepted, so
+    its own journal rolls back after the guard's restore."""
+
+    from crucible.workflows import breach as breach_mod
+
+    original = breach_mod._defender_authority_constraints
+
+    def directory_scope(authority, diff_files, *, language):
+        files, creates, blast_radius, regions = original(
+            authority, diff_files, language=language,
+        )
+        files = tuple(p for p in files if not p.startswith("pkg/")) + ("pkg/",)
+        # Room for the turn's own files, so the no-test-edit guard decides.
+        return files, creates, {**blast_radius, "max_files": 8}, regions
+
+    original_scope = breach_mod._implementation_scope
+
+    # The attack phase's scope covers the Defender's, as in a real run.
+    def directory_implementation_scope(authority, diff_files):
+        scope = original_scope(authority, diff_files)
+        return tuple(p for p in scope if not p.startswith("pkg/")) + ("pkg/",)
+
+    monkeypatch.setattr(
+        breach_mod, "_defender_authority_constraints", directory_scope,
+    )
+    monkeypatch.setattr(
+        breach_mod, "_implementation_scope", directory_implementation_scope,
+    )
+    monkeypatch.setattr(
+        breach_mod, "executed_declared_test_paths",
+        lambda _outcome: (_DIR_TEST_FILE,),
+    )
+    round_ = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        files={_DIR_TEST_FILE: _TS_TEST.encode()},
+        edits={1: edits},
+        watch=(_DIR_TRACKED, _DIR_IGNORED, _DIR_ADDED),
+        before_defender=before_defender,
+        after_defender=after_defender,
+    )
+    (tmp_path / _DIR_TRACKED).write_bytes(_DIR_TRACKED_BYTES)
+    (tmp_path / ".gitignore").write_text(f"/{_DIR_IGNORED}\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", ".gitignore", _DIR_TRACKED], cwd=tmp_path, check=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-qm", "tracked file beneath the scope"],
+        cwd=tmp_path, check=True,
+    )
+    return round_
+
+
+def _hold_directory_scope(tmp_path: Path, held: dict[str, int], seen: dict):
+    """At the main Defender turn, hold the inodes of the scope root, its
+    test subdirectory and the tracked file open until the test closes them,
+    so a re-created one always receives another inode number. At the next
+    turn, record which of them are still the live objects."""
+
+    def before_defender(turn: int) -> None:
+        if turn == 1:
+            for relative in ("pkg", "pkg/__tests__", _DIR_TRACKED):
+                held[relative] = os.open(
+                    tmp_path / relative, os.O_RDONLY | os.O_NOFOLLOW,
+                )
+        elif turn == 2:
+            seen["live"] = {
+                relative: (
+                    (tmp_path / relative).lstat().st_ino
+                    == os.fstat(descriptor).st_ino
+                )
+                for relative, descriptor in held.items()
+            }
+
+    return before_defender
+
+
+def _beneath_root(paths) -> list[str]:
+    return sorted(
+        path for path in paths if path == "pkg" or path.startswith("pkg/")
+    )
+
+
+def test_rejected_turn_beneath_a_directory_scope_restores_its_entries_not_the_root(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """A rejected turn's test edit sits one level beneath a directory scope
+    root, beside a changed tracked file and an added ignored file. The guard restores those entries and leaves the root
+    and its test subdirectory in place, so the attack phase's own rollback,
+    which compares every directory it captured, completes. The old inodes are
+    held open: a re-created directory would always be refused."""
+
+    held: dict[str, int] = {}
+    observed: dict = {}
+    try:
+        corpus, diff, defender_prompts, _slices, seen = _directory_scope_round(
+            tmp_path, monkeypatch,
+            edits={
+                _DIR_TEST_FILE: _DIR_TEST_EDIT,
+                _DIR_TRACKED: b"export const tracked = 2;\n",
+                _DIR_IGNORED: b"build output\n",
+            },
+            before_defender=_hold_directory_scope(tmp_path, held, observed),
+        )
+
+        _main_one_round(corpus, diff)
+    finally:
+        for descriptor in held.values():
+            os.close(descriptor)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    rejections = _rejections(events)
+    assert [r["violations"] for r in rejections] == [
+        [f"defender_test_file_edit:{_DIR_TEST_FILE}"],
+    ]
+    # The changed entries beneath the root, never the root itself.
+    assert _beneath_root(rejections[0]["restored_paths"]) == sorted([
+        _DIR_IGNORED, _DIR_TEST_FILE, _DIR_TRACKED,
+    ])
+    # The rejected turn left its pre-turn bytes: the test edit and the
+    # tracked file restored, the ignored file gone.
+    assert len(defender_prompts) == 2
+    assert seen["defender"][1] == seen["defender"][0]
+    assert seen["defender"][1][_DIR_TRACKED] == _DIR_TRACKED_BYTES
+    assert seen["defender"][1][_DIR_IGNORED] is None
+    # The root and its test subdirectory are the captured objects; the
+    # tracked file was re-created, and the enclosing rollback took it in.
+    assert observed["live"] == {
+        "pkg": True, "pkg/__tests__": True, _DIR_TRACKED: False,
+    }
+
+
+def test_unclassified_turn_beneath_a_directory_scope_restores_its_entries(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """With the test classifier failing every changed path is refused; a
+    directory scope root is still restored through its changed entries."""
+
+    from crucible.workflows import breach as breach_mod
+
+    def broken(**_kwargs):
+        raise RuntimeError("classifier failed")
+
+    held: dict[str, int] = {}
+    observed: dict = {}
+    try:
+        corpus, diff, _prompts, _slices, seen = _directory_scope_round(
+            tmp_path, monkeypatch,
+            edits={_DIR_ADDED: b"export const added = 1;\n"},
+            before_defender=_hold_directory_scope(tmp_path, held, observed),
+        )
+        monkeypatch.setattr(breach_mod, "_tier_declared_test_paths", broken)
+
+        _main_one_round(corpus, diff)
+    finally:
+        for descriptor in held.values():
+            os.close(descriptor)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    rejections = _rejections(events)
+    assert "defender_test_guard_unavailable:pkg" in rejections[0]["violations"]
+    # The added file and the cumulative test file (new against HEAD), never
+    # the root.
+    assert _beneath_root(rejections[0]["restored_paths"]) == sorted([
+        _DIR_ADDED, _DIR_TEST_FILE,
+    ])
+    assert seen["defender"][1][_DIR_ADDED] is None
+    assert observed["live"]["pkg"] is True
+    assert observed["live"]["pkg/__tests__"] is True
+
+
+def test_guard_never_follows_a_symbolic_link_beneath_a_directory_scope(
+    tmp_path: Path,
+    tmp_path_factory,
+    monkeypatch,
+):
+    """A link the turn adds beneath the root, pointing to a directory outside
+    the checkout, is restored as one added entry: nothing beneath it is
+    listed and the directory it names is untouched."""
+
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "deep").mkdir()
+    (outside / "deep" / "kept.txt").write_bytes(b"outside the checkout\n")
+    link = tmp_path / "pkg" / "out"
+    present: dict[int, bool] = {}
+
+    def add_link(turn: int) -> None:
+        if turn == 1:
+            os.symlink(outside, link)
+
+    def look(turn: int) -> None:
+        present[turn] = os.path.lexists(link)
+
+    corpus, diff, _prompts, _slices, seen = _directory_scope_round(
+        tmp_path, monkeypatch,
+        edits={_DIR_TEST_FILE: _DIR_TEST_EDIT},
+        before_defender=look,
+        after_defender=add_link,
+    )
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    rejections = _rejections(events)
+    assert [r["violations"] for r in rejections] == [
+        [f"defender_test_file_edit:{_DIR_TEST_FILE}"],
+    ]
+    assert _beneath_root(rejections[0]["restored_paths"]) == sorted([
+        _DIR_TEST_FILE, "pkg/out",
+    ])
+    assert present == {1: False, 2: False}
+    assert sorted(p.name for p in outside.rglob("*")) == ["deep", "kept.txt"]
+    assert (outside / "deep" / "kept.txt").read_bytes() == (
+        b"outside the checkout\n"
+    )
+    assert seen["defender"][1] == seen["defender"][0]
+
+
+def test_unavailable_guard_still_restores_every_scope_root_without_a_listing(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """When the guard cannot read what the turn changed, it restores every
+    scope root and created path as before and never asks for a listing."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    journal_type = journals.WorkspaceMutationJournal
+    real_scope_paths = journal_type.locally_changed_scope_paths
+    real_listing = journal_type.locally_changed_entries_beneath
+    listed: list[str] = []
+
+    def scope_paths(self):
+        if sys._getframe(1).f_code.co_name == "_enforce_defender_constraints":
+            raise RuntimeError("scope inspection failed")
+        return real_scope_paths(self)
+
+    def listing(self, root):
+        listed.append(root)
+        return real_listing(self, root)
+
+    monkeypatch.setattr(journal_type, "locally_changed_scope_paths", scope_paths)
+    monkeypatch.setattr(journal_type, "locally_changed_entries_beneath", listing)
+    corpus, diff, _prompts, _slices, seen = _test_guard_round(
+        tmp_path, monkeypatch,
+        gates=_no_progress_round_gates(),
+        responses=_one_attack_responses(2),
+        edits={1: {"src/lib.rs": _EDITED_PRODUCTION.encode()}},
+    )
+
+    _main_one_round(corpus, diff)
+
+    _summary, _outcome, events = _breach_run_files(corpus)
+    rejections = _rejections(events)
+    assert rejections
+    assert all(
+        r["violations"] == ["defender_test_guard_unavailable"]
+        for r in rejections
+    )
+    assert {"file", "src/lib.rs", "__tests__/widget.test.ts"} <= set(
+        rejections[0]["restored_paths"]
+    )
+    assert listed == []
+    assert seen["defender"][1]["src/lib.rs"] == _RUST_LIB.encode()
+
+
+def _journal_directory_scope(tmp_path: Path):
+    """An attack-phase journal and a Defender journal beneath it, both
+    scoped to the directory ``pkg/`` holding tracked files one and two
+    levels down and an ignore rule for one more file."""
+
+    from .test_mutation_journal_nested_full_rollback import _begin
+    from .test_workflows_tier_mutation_transaction import _git, _setup
+
+    repo, corpus = _setup(tmp_path)
+    (repo / "pkg" / "sub").mkdir(parents=True)
+    (repo / "pkg" / "mod.py").write_text("# baseline module\n")
+    (repo / "pkg" / "sub" / "b.py").write_text("# baseline b\n")
+    (repo / ".gitignore").write_text("/pkg/cache.log\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "pkg")
+    parent = _begin(repo, corpus, "attack", scope=("pkg/",), sequence=1)
+    child = _begin(
+        repo, corpus, "defender", scope=("pkg/", "b.py"), sequence=2,
+        parent=parent,
+    )
+    assert "pkg" in child._manifest["recursive_scope"]
+    return repo, corpus, parent, child
+
+
+def _directory_identity(path: Path) -> tuple[int, int]:
+    metadata = path.lstat()
+    return metadata.st_dev, metadata.st_ino
+
+
+def test_directory_scope_listing_names_changed_entries_and_follows_no_link(
+    tmp_path: Path,
+):
+    """The listing names changed, added (an ignored one too) and removed
+    entries and a link as itself; it never names a captured directory only
+    because something beneath it changed; it refuses a path outside the
+    journal's authority; and it changes nothing."""
+
+    import copy
+    import shutil
+
+    from crucible.workflows import _mutation_journal as journals
+    from .test_workflows_tier_mutation_transaction import _git
+
+    repo, _corpus, _parent, child = _journal_directory_scope(tmp_path)
+    outside = tmp_path / "outside"
+    (outside / "deep").mkdir(parents=True)
+    (outside / "deep" / "kept.txt").write_text("outside\n")
+    (repo / "pkg" / "mod.py").write_text("# changed module\n")
+    (repo / "pkg" / "sub" / "new.py").write_text("# added\n")
+    (repo / "pkg" / "cache.log").write_text("ignored\n")
+    os.symlink(outside, repo / "pkg" / "out")
+    _git(repo, "check-ignore", "-q", "pkg/cache.log")
+    manifest = copy.deepcopy(child._manifest)
+    identities = {
+        relative: _directory_identity(repo / relative)
+        for relative in ("pkg", "pkg/sub", "pkg/mod.py", "pkg/out")
+    }
+
+    assert child.locally_changed_entries_beneath("pkg") == (
+        "pkg/cache.log", "pkg/mod.py", "pkg/out", "pkg/sub/new.py",
+    )
+    assert child._manifest == manifest
+    assert {
+        relative: _directory_identity(repo / relative)
+        for relative in identities
+    } == identities
+    assert (repo / "pkg" / "mod.py").read_text() == "# changed module\n"
+    assert (outside / "deep" / "kept.txt").read_text() == "outside\n"
+    # A file root is not a directory root: the caller restores it whole.
+    assert child.locally_changed_entries_beneath("b.py") is None
+    with pytest.raises(journals.MutationJournalError, match="escapes journal scope"):
+        child.locally_changed_entries_beneath("a.py")
+
+    shutil.rmtree(repo / "pkg" / "sub")
+    assert child.locally_changed_entries_beneath("pkg") == (
+        "pkg/cache.log", "pkg/mod.py", "pkg/out", "pkg/sub", "pkg/sub/b.py",
+    )
+
+
+def test_directory_scope_entries_restored_then_the_enclosing_rollback_passes(
+    tmp_path: Path,
+):
+    """The guard's two steps on real journals: the entries a turn changed
+    beneath the root are restored, the root and its subdirectory stay the
+    captured objects (held open, so a replacement would get another number),
+    and the enclosing journal's rollback completes."""
+
+    from crucible.workflows.breach import (
+        _changed_entries_beneath_roots,
+        _restore_defender_turn_paths,
+    )
+
+    repo, _corpus, parent, child = _journal_directory_scope(tmp_path)
+    (repo / "pkg" / "mod.py").write_text("# changed module\n")
+    (repo / "pkg" / "sub" / "b.py").write_text("# changed b\n")
+    (repo / "pkg" / "cache.log").write_text("ignored\n")
+    root = os.open(repo / "pkg", os.O_RDONLY | os.O_NOFOLLOW)
+    sub = os.open(repo / "pkg" / "sub", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        restore, roots = _changed_entries_beneath_roots(
+            child, child.locally_changed_scope_paths(),
+        )
+        assert restore == ("pkg/cache.log", "pkg/mod.py", "pkg/sub/b.py")
+        assert roots == ("pkg",)
+        assert _restore_defender_turn_paths(child, restore, roots) == ()
+        assert os.fstat(root).st_nlink > 0 and os.fstat(sub).st_nlink > 0
+        assert _directory_identity(repo / "pkg")[1] == os.fstat(root).st_ino
+        assert _directory_identity(repo / "pkg" / "sub")[1] == os.fstat(sub).st_ino
+        assert not (repo / "pkg" / "cache.log").exists()
+        child.commit()
+        (repo / "pkg" / "mod.py").write_text("# changed after the turn\n")
+        assert parent.restore()
+    finally:
+        os.close(root)
+        os.close(sub)
+    assert (repo / "pkg" / "mod.py").read_text() == "# baseline module\n"
+    assert (repo / "pkg" / "sub" / "b.py").read_text() == "# baseline b\n"
+
+
+def test_directory_swapped_by_another_writer_is_still_refused(tmp_path: Path):
+    """A directory replaced by another writer with the same content is not
+    laundered by the listing: the restore beneath it refuses it."""
+
+    import shutil
+
+    from crucible.workflows import _mutation_journal as journals
+    from crucible.workflows.breach import (
+        _changed_entries_beneath_roots,
+        _restore_defender_turn_paths,
+    )
+
+    repo, _corpus, _parent, child = _journal_directory_scope(tmp_path)
+    (repo / "pkg" / "mod.py").write_text("# changed module\n")
+    away = tmp_path / "pkg-away"
+    os.rename(repo / "pkg", away)
+    shutil.copytree(away, repo / "pkg", symlinks=True)
+
+    restore, roots = _changed_entries_beneath_roots(
+        child, child.locally_changed_scope_paths(),
+    )
+    assert (restore, roots) == (("pkg/mod.py",), ("pkg",))
+    with pytest.raises(journals.MutationJournalError):
+        _restore_defender_turn_paths(child, restore, roots)
+
+
+def test_removed_captured_subdirectory_is_recreated_and_still_refused(
+    tmp_path: Path,
+    caplog,
+):
+    """A captured subdirectory the turn removed can only be re-created, and
+    the enclosing journal still refuses its new identity (fail closed)."""
+
+    import shutil
+
+    from crucible.workflows import _mutation_journal as journals
+    from crucible.workflows.breach import (
+        _changed_entries_beneath_roots,
+        _restore_defender_turn_paths,
+    )
+
+    repo, _corpus, parent, child = _journal_directory_scope(tmp_path)
+    sub = os.open(repo / "pkg" / "sub", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        shutil.rmtree(repo / "pkg" / "sub")
+        restore, roots = _changed_entries_beneath_roots(
+            child, child.locally_changed_scope_paths(),
+        )
+        assert (restore, roots) == (("pkg/sub", "pkg/sub/b.py"), ("pkg",))
+        assert _restore_defender_turn_paths(child, restore, roots) == ()
+        assert (repo / "pkg" / "sub" / "b.py").read_text() == "# baseline b\n"
+        assert _directory_identity(repo / "pkg" / "sub")[1] != os.fstat(sub).st_ino
+        child.commit()
+        caplog.set_level(logging.INFO, logger=journals.__name__)
+        caplog.clear()
+        assert parent.restore() is False
+        assert parent.active
+        assert any(
+            "changed identity" in record.getMessage()
+            or "changed identity" in str(record.exc_info)
+            for record in caplog.records
+        )
+    finally:
+        os.close(sub)
 
 
 def test_rejected_recovery_turn_restores_only_its_own_paths(
