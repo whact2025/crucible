@@ -432,3 +432,258 @@ def test_view_record_names_what_each_rubric_was_shown(tmp_path):
     assert record["review_diff_reproduces_candidate"] is True
     assert "round_trip_verified" not in record
     json.dumps(record)
+
+
+# --- the tier's own change without background --------------------------------
+
+
+def _own_change_fixture(tmp_path):
+    return _chain(
+        tmp_path,
+        accepted={"pkg/plugin.py": b"base = 0\naccepted_a0 = 1\n"},
+        candidate={"pkg/plugin.py": b"base = 0\naccepted_a0 = 1\nnew_b1 = 2\n"},
+        base_files={"pkg/plugin.py": b"base = 0\n"},
+    )
+
+
+def test_own_change_input_keeps_the_whole_change_and_drops_only_background(
+    tmp_path,
+):
+    _repo_path, state, candidate_diff, view = _own_change_fixture(tmp_path)
+    artifact = _review_diff.render_own_change_scope_artifact(view)
+    own, background = _sections(artifact)
+
+    assert artifact.startswith(b"<!-- crucible.review-diff-base.v1 -->")
+    assert "+new_b1 = 2" in own
+    assert " accepted_a0 = 1" in own
+    assert f"review_diff_sha256: sha256:{view.review_diff_sha256}" in own
+    assert f"predecessor_state_sha256: {state.state_sha256}" in own
+    # The background keeps its heading and the candidate digest; only the
+    # cumulative diff text is replaced by the notice.
+    assert (
+        f"candidate_diff_sha256: sha256:{view.candidate_diff_sha256}"
+        in background
+    )
+    assert _review_diff.OWN_CHANGE_BACKGROUND_NOTICE in background
+    assert "+accepted_a0 = 1" not in artifact.decode()
+    assert "```diff" not in background
+    assert candidate_diff.decode() not in artifact.decode()
+
+
+def test_own_change_notice_says_the_change_is_whole_and_only_background_left_out():
+    notice = _review_diff.OWN_CHANGE_BACKGROUND_NOTICE
+    assert "only this cumulative background" in notice
+    assert "The whole change of this tier is in the section above" in notice
+    lowered = notice.lower()
+    for word in ("incomplete", "partial", "truncat", "coverage", "elided"):
+        assert word not in lowered
+    assert "{" not in notice and "}" not in notice
+
+
+def test_chunked_review_capacity_follows_the_library_mapper_limit(monkeypatch):
+    context = {"files_in_scope": "a", "creates_paths": "b"}
+    # Three sources of one chunk each at this size.
+    assert _review_diff.fits_chunked_review(
+        b"x" * 100, context, chunk_chars=100,
+    )
+    # 4 chunks for the artifact plus 2 for the context.
+    monkeypatch.setattr(_review_diff, "_MAX_MAPPER_CHUNKS", 6)
+    assert _review_diff.fits_chunked_review(b"x" * 400, context, chunk_chars=100)
+    assert not _review_diff.fits_chunked_review(
+        b"x" * 401, context, chunk_chars=100,
+    )
+    assert not _review_diff.fits_chunked_review(b"x", None, chunk_chars=0)
+
+
+# --- where a scope finding's cited lines lie ---------------------------------
+
+
+def _cite(*excerpts: str, source_id: str = "artifact"):
+    return tuple(
+        SimpleNamespace(source_id=source_id, excerpt=excerpt, kind="diff_line")
+        for excerpt in excerpts
+    )
+
+
+def _classify(artifact: bytes, view, evidence):
+    text = artifact.decode("utf-8")
+    added, removed = _review_diff.tier_change_lines(view.review_diff)
+    return _review_diff.scope_citation_class(
+        evidence,
+        artifact_text=text,
+        body_lines=_review_diff._diff_body_lines(text),
+        tier_added=added,
+        tier_removed=removed,
+    )
+
+
+@pytest.mark.parametrize(
+    "render", ["own_change", "two_sections", "base_relative"],
+)
+def test_citation_of_accepted_context_lies_outside_the_tiers_change(
+    tmp_path, render,
+):
+    _repo_path, _state_value, candidate_diff, view = _own_change_fixture(
+        tmp_path,
+    )
+    artifact = {
+        "own_change": _review_diff.render_own_change_scope_artifact(view),
+        "two_sections": _review_diff.render_diff_scope_artifact(
+            view, candidate_diff,
+        ),
+        "base_relative": candidate_diff,
+    }[render]
+
+    word, count = _classify(artifact, view, _cite("accepted_a0 = 1"))
+
+    assert word == _review_diff.CITATION_OUTSIDE_TIER_CHANGE
+    assert count >= 1
+    # One excerpt spanning that line and the tier's added line is mixed.
+    if render == "own_change":
+        assert _classify(
+            artifact, view, _cite("accepted_a0 = 1\n+new_b1 = 2"),
+        )[0] == _review_diff.CITATION_MIXED
+
+
+def test_citation_classes_keep_every_other_finding_on_the_tiers_change(
+    tmp_path,
+):
+    _repo_path, _state_value, candidate_diff, view = _chain(
+        tmp_path,
+        accepted={
+            "pkg/plugin.py": (
+                b"base = 0\naccepted_a0 = 1\ndef test_a0():\n    pass\n"
+            ),
+        },
+        candidate={"pkg/plugin.py": b"base = 0\naccepted_a0 = 1\nnew_b1 = 2\n"},
+        base_files={"pkg/plugin.py": b"base = 0\n"},
+    )
+    artifact = _review_diff.render_own_change_scope_artifact(view)
+    two = _review_diff.render_diff_scope_artifact(view, candidate_diff)
+
+    def word(item, rendered=artifact):
+        return _classify(rendered, view, item)[0]
+
+    assert word(_cite("+new_b1 = 2")) == _review_diff.CITATION_TIER_CHANGE
+    # The same added line, cited in the background, is still the tier's.
+    assert word(_cite("+new_b1 = 2"), two) == _review_diff.CITATION_TIER_CHANGE
+    # A deletion of accepted content is the tier's removal.
+    assert word(_cite("-def test_a0():")) == _review_diff.CITATION_REMOVED_LINE
+    assert word(
+        _cite("accepted_a0 = 1", "+new_b1 = 2"),
+    ) == _review_diff.CITATION_MIXED
+    # One excerpt spanning a context line and a removed line is the tier's.
+    assert word(
+        _cite("accepted_a0 = 1\n-def test_a0():"),
+    ) == _review_diff.CITATION_REMOVED_LINE
+    # A header or a path names no diff line.
+    assert word(_cite("diff --git a/pkg/plugin.py")) == _review_diff.CITATION_NONE
+    assert word(_cite("pkg/plugin.py")) == _review_diff.CITATION_NONE
+    assert word(()) == _review_diff.CITATION_NONE
+    # Context evidence is a locator, not a cited line.
+    assert word(
+        _cite("accepted_a0 = 1", source_id="context:files_in_scope"),
+    ) == _review_diff.CITATION_NONE
+    # An excerpt the input does not hold cannot be placed.
+    assert word(_cite("never_written = 9")) == _review_diff.CITATION_UNLOCATED
+    assert word(
+        _cite("accepted_a0 = 1", "never_written = 9"),
+    ) == _review_diff.CITATION_UNLOCATED
+
+
+def test_citation_whose_text_the_tier_also_adds_is_the_tiers_change(tmp_path):
+    # The tier adds a second copy of an accepted line: a citation of either
+    # copy cannot be told apart, so it stays on the tier's change.
+    _repo_path, _state_value, _candidate_diff, view = _chain(
+        tmp_path,
+        accepted={"pkg/plugin.py": b"base = 0\nshared = 1\n"},
+        candidate={"pkg/plugin.py": b"base = 0\nshared = 1\nshared = 1\n"},
+        base_files={"pkg/plugin.py": b"base = 0\n"},
+    )
+    artifact = _review_diff.render_own_change_scope_artifact(view)
+
+    assert _classify(artifact, view, _cite("shared = 1"))[0] in {
+        _review_diff.CITATION_TIER_CHANGE,
+        _review_diff.CITATION_MIXED,
+    }
+
+
+def test_body_lines_follow_hunk_counts_not_line_prefixes():
+    text = (
+        "diff --git a/f b/f\n"
+        "--- a/f\n"
+        "+++ b/f\n"
+        "@@ -1,2 +1,3 @@\n"
+        " keep\n"
+        "--- dashes\n"
+        "+++ pluses\n"
+        "+added\n"
+        "\\ No newline at end of file\n"
+        "+++ b/not-in-a-hunk\n"
+    )
+    lines = _review_diff._diff_body_lines(text)
+    markers = [(text[start:end], marker) for start, end, marker in lines]
+
+    assert markers == [
+        (" keep", " "),
+        ("--- dashes", "-"),
+        ("+++ pluses", "+"),
+        ("+added", "+"),
+    ]
+
+
+def test_rereview_measures_need_every_finding_outside_the_tiers_change(
+    tmp_path,
+):
+    _repo_path, _state_value, _candidate_diff, view = _own_change_fixture(
+        tmp_path,
+    )
+    artifact = _review_diff.render_own_change_scope_artifact(view)
+    outside = SimpleNamespace(evidence=_cite("accepted_a0 = 1"))
+    inside = SimpleNamespace(evidence=_cite("+new_b1 = 2"))
+    uncited = SimpleNamespace(evidence=_cite("pkg/plugin.py"))
+
+    measures = _review_diff.scope_rereview_measures(
+        (outside, outside), artifact=artifact, review_diff=view.review_diff,
+    )
+    assert measures == {
+        "finding_count": 2,
+        "cited_content_lines": 2,
+        "cited_lines_outside_tier_change": 2,
+        "tier_added_lines": 1,
+        "tier_removed_lines": 0,
+    }
+    json.dumps(measures)
+    for findings in ((), (outside, inside), (inside,), (outside, uncited)):
+        assert _review_diff.scope_rereview_measures(
+            findings, artifact=artifact, review_diff=view.review_diff,
+        ) is None
+
+
+def test_each_finding_outside_the_tiers_change_is_named_by_index(tmp_path):
+    _repo_path, _state_value, _candidate_diff, view = _own_change_fixture(
+        tmp_path,
+    )
+    artifact = _review_diff.render_own_change_scope_artifact(view)
+    outside = SimpleNamespace(evidence=_cite("accepted_a0 = 1"))
+    inside = SimpleNamespace(evidence=_cite("+new_b1 = 2"))
+    uncited = SimpleNamespace(evidence=_cite("pkg/plugin.py"))
+    spanning = SimpleNamespace(evidence=_cite("accepted_a0 = 1", "+new_b1 = 2"))
+
+    measures = _review_diff.scope_findings_outside_tier_change(
+        (inside, outside, uncited, spanning, outside),
+        artifact=artifact,
+        review_diff=view.review_diff,
+    )
+    assert measures == {
+        "finding_indexes": (1, 4),
+        "cited_content_lines": 2,
+        "tier_added_lines": 1,
+        "tier_removed_lines": 0,
+    }
+    json.dumps(measures)
+    assert _review_diff.scope_findings_outside_tier_change(
+        (inside, uncited, spanning),
+        artifact=artifact,
+        review_diff=view.review_diff,
+    )["finding_indexes"] == ()

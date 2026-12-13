@@ -44,8 +44,20 @@ removed line is the tier deleting accepted content, and the base-relative
 candidate as background. A view that does not reproduce the candidate ends
 the tier `review_failed` (`review_diff_unavailable`). A rubric whose
 two-section input would not fit one review prompt, counting each source at
-its anchored frame size, gets today's input instead;
-`phase_4_review_inputs` records what each rubric was shown. Candidate
+its anchored frame size, is shown the tier's whole own change with the
+background's diff text left out; in its place a program-written notice says
+that only the cumulative background was left out, for size, and the union
+digest stays printed under its heading. This replaces the earlier choice of
+falling back to the base-relative union, so on this path the union is never
+the reviewed text and a deletion of accepted content is always shown. When
+the own change does not fit one prompt either, it goes to the chunked review
+on its own, with the own-change heading stated in the rubric's request so
+that every chunk carries it; when even the chunked review cannot take it
+(more chunks than the review library's mapper limit), the tier ends
+`review_failed` (`review_input_unreviewable`) before the review call.
+`phase_4_review_inputs` records what each rubric was shown
+(`predecessor_relative`, `predecessor_relative_own_change` or
+`predecessor_relative_own_change_chunked`). Candidate
 identity, verification-evidence bindings, `api_contract_fidelity` and the
 conflict authority's live checks stay on the base-relative candidate; the
 review-conflict authority packet carries the same view beside it, checked
@@ -122,7 +134,41 @@ rejects the only selected slice's repair and its journal restores it, the
 union is the reviewed candidate again and the review-conflict authority
 rules on the standing findings under its unchanged checks. The retry's
 `review_retry` event lists `review_retry_selected_slices` only when the
-retry left a slice out.
+retry left a slice out. The authority may dismiss a finding as a
+verification conflict only when the finding comes from `tier_completeness`
+and is not of a scope category; its rubric says so, and for every other
+finding, every `diff_scope` finding included, it rules actionable or
+inconclusive.
+
+Before a gating `diff_scope` verdict reaches that retry, on the
+predecessor-relative path, the program measures where the findings' cited
+lines lie. Every diff line an evidence excerpt of the reviewed input touches
+is a cited line; it lies outside the tier's change when it is a context or
+added line of the input whose content the tier's own change neither adds nor
+removes. When every finding of the verdict has at least one cited line and
+all of them lie outside the tier's change, no implementer is sent to repair
+them: the scope review is asked once more on the tier's own change (the
+background left out), with the measure stated after the rubric's request,
+and that fresh verdict decides through the usual branches. A finding with no
+cited diff line, citing a removed line, citing a line the tier added or
+removed, or whose excerpt cannot be found keeps the usual route. In a
+verdict where such a finding stands beside findings whose cited lines all lie
+outside the tier's change, the verdict still fails and the review-feedback
+retry runs for the findings on the usual route only: the others are not sent
+to the implementer, stay in the failed verdict, and are decided by the
+tier's next review pass, a fresh scope review of the retried change; an event
+records how many were withheld and their cited lines (counts only). Where no
+further pass runs, the failed verdict stands. Nothing is passed by the
+measure itself. The re-review happens at most once per tier run,
+feedback retries included, only when the remaining budget and the role's
+capacity are each at least the first verdict's cost, and it is neither the
+review-feedback retry nor the coverage re-ask below. `phase_4_reviews` gains
+a row with `review_rereview_reason` (`scope_citations_outside_tier_change`),
+`review_rereview_measures` (counts only), `review_rereview_view` and
+`review_rereview_artifact_chars`, and an event before the call records the
+reason and the measures. The re-review is one more call of the review
+role within its per-tier calls; a re-review that ends without a verdict ends
+the tier `review_inconclusive`, as any gating review does.
 
 A gating `diff_scope` or `tier_completeness` review that returns
 `inconclusive` with no finding of any source, and whose only ground is
