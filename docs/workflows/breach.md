@@ -41,6 +41,25 @@ cannot be observed, a gate error, or changed frozen test bytes. So a round
 that would otherwise go on to the Judge and a later round can now end the
 phase there, fail-closed. Nothing is carried into the next round.
 
+No Defender turn (the main turn, the empty-edit turn or a recovery turn) may
+change a test. After the turn's other authority checks pass, code reads the
+paths of the Defender's write scope that this turn itself changed (against the
+turn's own pre-turn snapshot, never the cumulative modified-file list) and
+rejects the turn when one of them is a path the tier's test classifier names
+in that scope, a declared test file the pre-fix gate ran, or an attack test
+file, or when a changed Rust file's test items (items under a `#[test]`,
+`#[<path>::test]` or `cfg` attribute that implies a test build, or a whole
+file under an inner one) differ from their state before the turn. A file that
+cannot be read as text on either side, or a classifier that fails, counts as
+a change. A rejected turn is restored whole, writes
+`defender_authority_scope_rejected` with `defender_test_file_edit:<path>`,
+`defender_test_item_edit:<path>` or `defender_test_guard_unavailable`
+violations, and is classified `hard_fail_authority_scope`, as for any other
+authority rejection; a turn that changes no test is untouched. The pinned list
+of languages with inline test items is Rust only. For a directory in the scope,
+the test paths named above that lie beneath it are checked one by one; the
+Rust test items of files beneath a directory scope are not read.
+
 A Defender that ends with the terminal `BLOCKED` report, made no change (its
 own call observed an empty diff: no file it wrote, no scope escape, no
 authority-scope rejection, no transport failure) and faced at least one admitted attack whose pre-fix result is

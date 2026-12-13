@@ -10642,6 +10642,16 @@ class _SafetyExemption:
     bound_requirements: tuple[dict[str, object], ...]
 
 
+@dataclasses.dataclass(frozen=True)
+class _DefenderTestGuard:
+    """What the Defender's no-test-edit rule read before one turn: the test
+    paths (None: the classifier failed, so any changed path is refused) and
+    each in-scope inline-suffix file's test items (see _inline_test_items)."""
+
+    test_paths: frozenset[str] | None
+    items: Mapping[str, tuple[str, ...] | None | Literal["unreadable"]]
+
+
 def _capped_untrusted_text(text: str) -> str:
     cleaned = "".join(
         "�" if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in text
@@ -10872,6 +10882,175 @@ def _python_safety_reason(source: str, test_id: str) -> str | None:
         return None
     reason = call.keywords[0].value.value
     return reason if _safety_reason_ok(reason) else None
+
+
+_RUST_RAW_STRING_START_RE = re.compile(r'[bc]?r(#*)"')
+
+
+def _rust_code_tokens(text: str) -> list[tuple[int, str]]:
+    """(start, first character) of each Rust code token. Whitespace and
+    (nested) comments give none; a literal gives one ``"``; an identifier or
+    number gives one; any other character is its own. ``'``, one code point
+    and ``'`` is a char literal, else a lifetime or label. Unterminated
+    literals and comments run to the end of the text."""
+
+    tokens: list[tuple[int, str]] = []
+    n, i = len(text), 0
+    while i < n:
+        ch, start = text[i], i
+        if ch.isspace():
+            i += 1
+            continue
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end + 1
+            continue
+        if text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                step = text[i:i + 2]
+                depth += {"/*": 1, "*/": -1}.get(step, 0)
+                i += 2 if step in {"/*", "*/"} else 1
+            continue
+        raw = _RUST_RAW_STRING_START_RE.match(text, i) if ch in "bcr" else None
+        if raw is not None:
+            end = text.find('"' + raw.group(1), raw.end())
+            i, ch = (n if end < 0 else end + 1 + len(raw.group(1))), '"'
+        elif ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+        elif ch == "'" and text.startswith("\\", i + 1):
+            end = text.find("'", i + 3)
+            i, ch = (n if end < 0 else end + 1), '"'
+        elif ch == "'" and text[i + 2:i + 3] == "'" and text[i + 1] != "'":
+            i, ch = i + 3, '"'
+        elif ch.isalnum() or ch == "_":
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] == "_"):
+                i += 1
+        else:
+            i += 1
+        tokens.append((start, ch))
+    return tokens
+
+
+def _rust_cfg_implies_test(predicate: str) -> bool:
+    """A whitespace-free ``cfg`` predicate true only in test builds: ``test``,
+    or ``all(...)`` holding one (never ``any(...)`` or ``not(...)``)."""
+
+    if not (predicate.startswith("all(") and predicate.endswith(")")):
+        return predicate == "test"
+    inner = re.sub(r'"(?:\\.|[^"\\])*"', '""', predicate[4:-1])
+    parts, depth, start = [], 0, 0
+    for index, ch in enumerate(inner):
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if ch == "," and depth == 0:
+            parts.append(inner[start:index])
+            start = index + 1
+    return any(_rust_cfg_implies_test(part) for part in (*parts, inner[start:]))
+
+
+def _rust_is_test_attribute(body: str) -> bool:
+    """``test`` or ``<path>::test`` (arguments allowed), or ``cfg(...)`` whose
+    predicate implies a test build; ``cfg_attr`` is never one."""
+
+    path, paren, rest = re.sub(r"\s+", "", body).partition("(")
+    if path == "test" or path.endswith("::test"):
+        return True
+    return path == "cfg" and paren == "(" and rest.endswith(")") and (
+        _rust_cfg_implies_test(rest[:-1])
+    )
+
+
+def _rust_scan_end(
+    tokens: list[tuple[int, str]], start: int, *, item: bool,
+) -> tuple[int, int] | None:
+    """(last token, end index) from ``tokens[start]``. An attribute ends at the
+    closer of its ``[``; an item at its first ``;`` at its own depth 0 or the
+    ``}`` closing its first ``{``, and just before an enclosing closer."""
+
+    depth = 0
+    for index in range(start, len(tokens)):
+        position, ch = tokens[index]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if item and depth == 0:
+                return index, position
+            depth -= 1
+            if depth == 0 and (not item or ch == "}"):
+                return index, position + 1
+        elif item and ch == ";" and depth == 0:
+            return index, position + 1
+    return None
+
+
+def _rust_test_items(text: str) -> tuple[str, ...]:
+    """The exact text of every Rust test item, in source order: a run of
+    consecutive outer attributes holding a test attribute, through the item it
+    carries. Attributes are found at every depth; scanning resumes after an
+    item, so a test inside a test module counts once. An inner test attribute
+    makes the whole text one item; an unterminated attribute or item runs to
+    the end of the text."""
+
+    tokens = _rust_code_tokens(text)
+    items: list[str] = []
+    run_start: int | None = None
+    run_is_test = False
+    index = 0
+    while index < len(tokens):
+        position, ch = tokens[index]
+        inner = ch == "#" and [t[1] for t in tokens[index + 1:index + 2]] == ["!"]
+        bracket = index + (2 if inner else 1)
+        if ch != "#" or bracket >= len(tokens) or tokens[bracket][1] != "[":
+            if run_start is not None and run_is_test:
+                end = _rust_scan_end(tokens, index, item=True)
+                items.append(text[run_start:None if end is None else end[1]])
+                if end is None:
+                    return tuple(items)
+                index = end[0]
+            run_start, run_is_test = None, False
+            index += 1
+            continue
+        close = _rust_scan_end(tokens, bracket, item=False)
+        if close is None:
+            items.append(text[position if run_start is None else run_start:])
+            return tuple(items)
+        is_test = _rust_is_test_attribute(text[tokens[bracket][0] + 1:close[1] - 1])
+        if inner and is_test:
+            return (text,)
+        if not inner:
+            run_start = position if run_start is None else run_start
+            run_is_test = run_is_test or is_test
+        index = close[0] + 1
+    if run_start is not None and run_is_test:
+        items.append(text[run_start:])
+    return tuple(items)
+
+
+# Production-file suffixes whose inline test items the Defender may not
+# change, with the reader of those items. Pinned list: Rust only; other
+# languages keep their tests in separate files, which the path rule covers.
+_DEFENDER_INLINE_TEST_SUFFIXES: dict[str, Callable[[str], tuple[str, ...]]] = {
+    ".rs": _rust_test_items,
+}
+
+
+def _inline_test_items(
+    cwd: str, relative: str,
+) -> tuple[str, ...] | None | Literal["unreadable"]:
+    """One inline-suffix file's test items now: None when it is absent,
+    ``"unreadable"`` when it cannot be read or parsed as UTF-8 text."""
+
+    reader = _DEFENDER_INLINE_TEST_SUFFIXES[PurePosixPath(relative).suffix]
+    try:
+        return reader((Path(cwd) / relative).read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, RecursionError):
+        return "unreadable"
 
 
 def _rust_safety_reason(source: str, test_id: str) -> str | None:
@@ -14315,14 +14494,49 @@ def _main(
                 provider_error_out.append(observed_backend.last_result_error)
             return candidate
 
+        def _defender_test_guard(
+            directive: ImplementationDirective,
+            pre_fix_outcome: object,
+        ) -> _DefenderTestGuard:
+            """Read, right before one Defender turn, what the no-test-edit
+            rule compares after it. Writes nothing."""
+
+            try:
+                scope = tuple(dict.fromkeys(normalize_scope_path(cwd, path) for path in (
+                    *directive.files_in_scope, *directive.creates_paths,
+                )))
+                test_paths: frozenset[str] | None = frozenset(
+                    normalize_scope_path(cwd, path) for path in (
+                        *_tier_declared_test_paths(cwd=cwd, directive=directive),
+                        *executed_declared_test_paths(pre_fix_outcome),
+                        *test_files_rel,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - unclassified: refuse any change
+                scope, test_paths = (), None
+            return _DefenderTestGuard(
+                test_paths=test_paths,
+                items={
+                    path: _inline_test_items(cwd, path)
+                    for path in scope
+                    if PurePosixPath(path).suffix in _DEFENDER_INLINE_TEST_SUFFIXES
+                    and (test_paths is None or path not in test_paths)
+                },
+            )
+
         def _enforce_defender_constraints(
             impl: Implementation,
             *,
             checkpoint: MutationTransaction,
             directive: ImplementationDirective,
             round_number: int,
+            test_guard: _DefenderTestGuard | None = None,
         ) -> Implementation:
-            """Restore and reject role-local edits outside signed limits."""
+            """Restore and reject role-local edits outside signed limits.
+
+            With a ``test_guard`` and no other violation, also reject a turn
+            whose own changed scope paths (never the cumulative
+            ``files_modified``) hold a test path or a changed test item."""
 
             violations: list[str] = []
             max_files = directive.blast_radius.get("max_files")
@@ -14344,18 +14558,51 @@ def _main(
             violations.extend(
                 finding.id for finding in mutation_findings
             )
+            restore = modified
+            if not violations and test_guard is not None:
+                try:
+                    changed = checkpoint.locally_changed_scope_paths()
+                    # A directory root reports only itself: ask for the test
+                    # paths beneath it (restoring the root covers them).
+                    beneath = tuple(
+                        path for path in sorted(test_guard.test_paths or ())
+                        if any(path.startswith(f"{root}/") for root in changed)
+                    )
+                    changed_beneath = (
+                        checkpoint.locally_changed_paths(beneath) if beneath else ()
+                    )
+                except Exception:  # noqa: BLE001 - unknown: refuse and restore all
+                    violations.append("defender_test_guard_unavailable")
+                    changed = tuple(dict.fromkeys((
+                        *directive.files_in_scope, *directive.creates_paths,
+                    )))
+                    changed_beneath = ()
+                for path in () if violations else (*changed, *changed_beneath):
+                    if test_guard.test_paths is None:
+                        violations.append(f"defender_test_guard_unavailable:{path}")
+                    elif path in test_guard.test_paths:
+                        violations.append(f"defender_test_file_edit:{path}")
+                    elif PurePosixPath(path).suffix in _DEFENDER_INLINE_TEST_SUFFIXES:
+                        # Not read before the turn counts as unreadable.
+                        before = test_guard.items.get(path, "unreadable")
+                        after = _inline_test_items(cwd, path)
+                        if "unreadable" in (before, after) or (
+                            (before or ()) != (after or ())
+                        ):
+                            violations.append(f"defender_test_item_edit:{path}")
+                restore = tuple(dict.fromkeys((*modified, *changed)))
             if not violations:
                 return impl
-            if modified:
+            if restore:
                 _after_provider_quiescence(
                     checkpoint.restore_paths_from_snapshot,
-                    modified,
+                    restore,
                 )
             handle.write_event({
                 "round": round_number,
                 "status": "defender_authority_scope_rejected",
                 "violations": violations,
-                "restored_paths": list(modified),
+                "restored_paths": list(restore),
             })
             logger.warning(
                 "breach round %d: restored Defender authority-scope "
@@ -16456,6 +16703,9 @@ def _main(
                 active_defender_backend = _active_defender_backend(
                     defender_checkpoint
                 )
+                defender_test_guard = _defender_test_guard(
+                    defender_directive, pre_outcome,
+                )
                 _begin_defender_invocation()
                 defender_impl = _invoke_mutating_role_with_terminal_capture(
                     active_spec=spec,
@@ -16487,6 +16737,7 @@ def _main(
                     checkpoint=defender_checkpoint,
                     directive=defender_directive,
                     round_number=r,
+                    test_guard=defender_test_guard,
                 )
                 defender_impl = transaction.validate_implementation(
                     defender_impl
@@ -16737,6 +16988,9 @@ def _main(
                 active_defender_backend = _active_defender_backend(
                     retry_checkpoint
                 )
+                retry_test_guard = _defender_test_guard(
+                    retry_directive, pre_outcome,
+                )
                 _begin_defender_invocation()
                 retry_impl = _invoke_mutating_role_with_terminal_capture(
                     active_spec=spec,
@@ -16771,6 +17025,7 @@ def _main(
                     checkpoint=retry_checkpoint,
                     directive=retry_directive,
                     round_number=r,
+                    test_guard=retry_test_guard,
                 )
                 retry_impl = transaction.validate_implementation(retry_impl)
                 (
@@ -17168,6 +17423,9 @@ def _main(
                     active_defender_backend = _active_defender_backend(
                         progress_checkpoint
                     )
+                    progress_test_guard = _defender_test_guard(
+                        progress_directive, pre_outcome,
+                    )
                     _begin_defender_invocation()
                     progress_impl = (
                         _invoke_mutating_role_with_terminal_capture(
@@ -17206,6 +17464,7 @@ def _main(
                         checkpoint=progress_checkpoint,
                         directive=progress_directive,
                         round_number=r,
+                        test_guard=progress_test_guard,
                     )
                     progress_impl = transaction.validate_implementation(
                         progress_impl
