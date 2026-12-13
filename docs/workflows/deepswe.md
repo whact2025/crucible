@@ -225,6 +225,29 @@ absent listing (the command's own non-zero status, no listed path, a probe
 profile with a setup step or another parser, a `bun` launcher) continues
 without one.
 
+The gate settings the first check and every later gate play come from the
+visible repository only. The rule covers every setting of
+`products/deepswe/dev_verify_overrides.py`: task and repository command
+entries, Go forms (environment, build tags, skipped test names, excluded
+packages) and probe profiles (working directory, executable, setup command).
+Every entry states its visible ground in one comment line of the form
+`# Ground: <kind>: <text>` directly above its key, where `<kind>` is
+`repository-configuration` (the repository's own scripts, manifests or CI
+configuration at the task's base commit name this command or setting),
+`measured-unchanged` (a play of the gate on the unchanged repository showed
+the behaviour the setting answers, with its count and date),
+`public-description` (the public task description states it), or
+`none-stated-yet` (no visible ground is stated yet; such entries may only
+become fewer). Each selection, filter, environment setting and left-out test
+in the entry is explained by that ground. Nothing is derived from a grader's
+files, a grader's results, a solution, or where hidden tests live, and a
+comment never states such facts. An entry does not list test files; the gate
+runs the repository's own selection. Test fixtures, documents and role
+instructions are not gate settings and are outside this rule. An offline test
+checks the form only: one such line per entry, the exact number of
+`none-stated-yet` entries, no listed code file, a `cd /app` head on every
+command entry, and a closed list of words no comment of the module uses.
+
 A slice's declared JavaScript or TypeScript test file is probed on its own
 beside the full suite, except a type-test file (`*.test-d.ts` or
 `*.test-d.tsx`), which the gate output names as `status=not_selected` without
