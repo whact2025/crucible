@@ -6478,16 +6478,44 @@ _REVIEW_VIEW_FORMS = frozenset({
 })
 
 
+def _left_out_background_statement() -> str:
+    """State, after the artifact, the union text the program left out."""
+
+    return (
+        "The artifact's only diff is the section "
+        + _review_diff.tier_change_section_heading()
+        + ", which holds this tier's whole change, every added and removed "
+        "line of it. The diff text of the cumulative background was left out "
+        "for size; its digest stays printed under its heading. The left-out "
+        "lines are not evidence of delivery: an allocation with no "
+        "counterpart in that section remains a revise finding. The background "
+        "left out for size is not by itself a reason for inconclusive."
+    )
+
+
 def _own_change_review_rubric(rubric, form: str | None):
     """Carry the own-change heading into every chunk of a chunked review.
 
     The library splits an oversized artifact by characters but repeats the
-    rubric's request in every chunk, so the heading is stated there. Any
-    other form returns the rubric unchanged. The completeness artifact also
-    holds the requirements and the recorded verification, so its statement
-    names the section as the artifact's only diff.
+    rubric's request in every chunk, so the heading is stated there. The
+    completeness artifact also holds the requirements and the recorded
+    verification, so its statement names the section as the artifact's only
+    diff. A completeness review in the single-call own-change form, the form
+    recorded only when the program rendered its union text left out for
+    size, is told the same in its request, after the artifact. Any other
+    form returns the rubric unchanged.
     """
 
+    if form == REVIEW_VIEW_OWN_CHANGE and rubric.name == "tier_completeness":
+        return _replace(
+            rubric,
+            user_template=(
+                rubric.user_template.rstrip("\n")
+                + "\n\n"
+                + _left_out_background_statement()
+                + "\n"
+            ),
+        )
     if form != REVIEW_VIEW_OWN_CHANGE_CHUNKED:
         return rubric
     if rubric.name != "diff_scope":

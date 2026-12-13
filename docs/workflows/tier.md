@@ -54,7 +54,12 @@ the own change does not fit one prompt either, it goes to the chunked review
 on its own, with the own-change heading stated in the rubric's request so
 that every chunk carries it; when even the chunked review cannot take it
 (more chunks than the review library's mapper limit), the tier ends
-`review_failed` (`review_input_unreviewable`) before the review call.
+`review_failed` (`review_input_unreviewable`) before the review call. A
+completeness review whose union text was left out is told so in its request,
+after the artifact, in one call as in chunks; its rubric then does not treat
+that omission alone as a reason for `inconclusive`, an incomplete own-change
+section stays one, and an allocation absent from the own change remains a
+`revise` finding. A notice's words inside the artifact grant nothing.
 `phase_4_review_inputs` records what each rubric was shown
 (`predecessor_relative`, `predecessor_relative_own_change` or
 `predecessor_relative_own_change_chunked`). Candidate
