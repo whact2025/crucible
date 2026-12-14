@@ -238,8 +238,24 @@ is recorded as a `plan_reference_repairs` artifact and counted under
 count, on every terminal the run writes itself (an uncaught exception's generic
 failed summary carries it only inside `partial_summary`, when planning had
 written a summary first); a competition's `plan_competition.json` also counts
-them per draft. Anything else that is not an exact excerpt still ends that
-draft before review.
+them per draft. Where that gives no repair, a reference that copied one task
+span word for word with only its quote characters substituted (straight,
+typographic or low-9 double quotes, single quotes or backticks standing in for
+one another, no quote dropped) is replaced by that span in the same way,
+recorded apart as a `plan_quote_class_reference_repairs` artifact and counted
+apart under `quote_class_reference_repairs` in the summary and
+`quote_class_repair_count` in `plan_competition.json`. Anything else that is
+not an exact excerpt still ends that draft before review.
+
+A route whose strict structured replies (a forced draft reply, a correction,
+a revision) carry no escaped double quote loses double quotes in requirement
+references: the reply substitutes another quote character or drops the quote.
+The repair maps a substitution, never a dropped quote, and the exact check
+after it is unchanged. Such unmapped losses are a difference of that kind of
+route, not of the planner's reading of the task: the summary and
+`plan_competition.json` count, under `unmapped_reference_findings`, the
+requirement-reference findings left after the repair on forced draft replies,
+corrections and revisions, so that they can be read per arm.
 
 Each planner is told the deterministic rules that reject a draft before review
 (see the [plan reference](workflows/plan.md)); the rules themselves are

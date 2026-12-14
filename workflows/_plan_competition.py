@@ -957,10 +957,35 @@ def _terminal_without_ruling(
 
 
 def _repair_fields(repairs: list[dict[str, Any]]) -> dict[str, Any]:
+    # Each repair class apart: a quote-class repair is never counted as a
+    # markup-only one.
+    from .plan import _reference_repair_entries
+
+    markup, quoted, _ = _reference_repair_entries(repairs)
     return {
-        "reference_repairs": sum(entry["substitutions"] for entry in repairs),
-        "reference_repair_refs": [entry["record_ref"] for entry in repairs],
+        "reference_repairs": sum(entry["substitutions"] for entry in markup),
+        "reference_repair_refs": [entry["record_ref"] for entry in markup],
+        "quote_class_repairs": sum(entry["substitutions"] for entry in quoted),
+        "quote_class_repair_refs": [entry["record_ref"] for entry in quoted],
     }
+
+
+def _unmapped_reference_findings(verdicts: list[Any]) -> int:
+    """Requirement-reference findings left after every repair rule ran.
+
+    Assay's exact check reports a reference that is not an excerpt as a
+    ``non_root_requirement_ref`` finding. The runner repair ran before that
+    check, so each such finding is one that no repair rule mapped. Counted
+    once per reference location across the given verdicts.
+    """
+
+    return len({
+        finding.evidence[0].location
+        for verdict in verdicts
+        for finding in verdict.findings
+        if finding.evidence
+        and finding.evidence[0].kind == "non_root_requirement_ref"
+    })
 
 
 def run_plan_competition(
@@ -1002,8 +1027,15 @@ def run_plan_competition(
     Runner reference repair (see ``plan.run_plan``) applies to every draft
     and to a proposed synthesis before their gates. Each candidate row and
     the synthesis record count their substitutions and name the repair
-    records; ``reference_repair_count`` totals them, and ``reference_repairs``
-    (when given) receives every record entry.
+    records, markup-only (``reference_repairs``) and quote-class
+    (``quote_class_repairs``) apart; ``reference_repair_count`` and
+    ``quote_class_repair_count`` total them, and ``reference_repairs`` (when
+    given) receives every record entry. ``unmapped_reference_findings``
+    counts, per path (``forced``, ``correction``, ``revision``), the
+    requirement-reference findings left after the repair on a candidate whose
+    text is a forced draft reply, a correction or a revision; the sink then
+    also receives one ``unmapped_reference_findings`` entry per such
+    candidate.
 
     Only a draft whose latest Critic and latest Judge verdicts are rulings
     (complete coverage, not a review protocol, infrastructure or budget
@@ -1164,8 +1196,15 @@ def run_plan_competition(
         "status": "running",
         "selected_id": None,
         "reference_repair_count": 0,
+        "quote_class_repair_count": 0,
+        "unmapped_reference_findings": dict.fromkeys(
+            plan_workflow.UNMAPPED_REFERENCE_PATHS, 0
+        ),
         "natural_end_unwrap_count": 0,
     }
+    # Drafts whose answer is a forced reply (their adapter consulted the
+    # opt-in and kept no natural end).
+    forced_drafts: set[str] = set()
     if max_draft_corrections:
         report.update(correction_count=0, corrections_admitted=0)
     candidate_repairs: dict[str, list[dict[str, Any]]] = {}
@@ -1528,12 +1567,40 @@ def run_plan_competition(
 
             finally:
                 # A recorded repair is counted even when review raises.
-                report["reference_repair_count"] += sum(
-                    entry["substitutions"] for entry in repairs
-                )
+                repaired = _repair_fields(repairs)
+                report["reference_repair_count"] += repaired["reference_repairs"]
+                report["quote_class_repair_count"] += repaired[
+                    "quote_class_repairs"
+                ]
                 if reference_repairs is not None:
                     reference_repairs.extend(repairs)
         add_refs(outcome.spec.verdict_refs[len(spec.verdict_refs) :])
+        # The reference findings no repair rule mapped, for a candidate whose
+        # text is a strict no-tools reply: a forced draft reply, a correction
+        # or a revision. Recorded only; nothing is decided on it.
+        path = (
+            "correction"
+            if candidate_id.endswith("_corrected")
+            else "revision"
+            if candidate_id.endswith("_revised")
+            else "forced"
+            if candidate_id in forced_drafts
+            else None
+        )
+        if path is not None:
+            unmapped = _unmapped_reference_findings([
+                corpus.get_record(ref, as_type=Verdict)
+                for ref in outcome.spec.verdict_refs[len(spec.verdict_refs) :]
+            ])
+            if unmapped:
+                report["unmapped_reference_findings"][path] += unmapped
+                if reference_repairs is not None:
+                    reference_repairs.append({
+                        "kind": plan_workflow.UNMAPPED_REFERENCE_FINDINGS_ENTRY,
+                        "candidate": candidate_id,
+                        "path": path,
+                        "findings": unmapped,
+                    })
         if outcome.status == "candidate_validation_rejected":
             gates = [
                 verdict
@@ -2644,6 +2711,8 @@ def run_plan_competition(
                 )
                 if consulted:
                     row["finalization"] = record
+                    if not record.get("natural_end_kept"):
+                        forced_drafts.add(child.child_id)
                 if any(
                     call.get("kept_after_cut") is True
                     for call in record.get("forced_calls", ())

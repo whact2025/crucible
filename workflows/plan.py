@@ -66,7 +66,11 @@ from assay import (
 from assay.canonical import hash_record, serialize
 from assay.corpus.runs import RunResult
 from assay.corpus.store import ConcurrentSpecError, Corpus
-from assay.primitives.plan import markup_only_requirement_repair, plan
+from assay.primitives.plan import (
+    markup_only_requirement_repair,
+    plan,
+    quote_class_requirement_repair,
+)
 from assay.primitives.prompt_abi import PROMPT_ABI_VERSION
 from assay.primitives.validate import validate
 from assay.types.policy import PlanPolicy
@@ -335,7 +339,7 @@ def _plan_accounting_summary(
             if pricing is not None else None,
         }
     if reference_repairs is not None:
-        result["reference_repairs"] = _reference_repair_summary(reference_repairs)
+        result.update(_reference_repair_summaries(reference_repairs))
     return result
 
 
@@ -2127,6 +2131,21 @@ def _compose_plan_candidate_transform(
 # after it. Records without a version were made under the earlier rule, which
 # repaired nothing after the first fence or multi-backtick span of a source.
 _REFERENCE_REPAIR_POLICY = "runner_markup_only_reference_repair_v2"
+# The second repair class: a reference whose quote runs were substituted
+# (``quote_class_requirement_repair``). It is tried only where the markup-only
+# repair gives none, and is recorded under its own artifact kind and policy,
+# so that no reader takes it for a markup-only repair. Versioned like the
+# markup-only policy.
+_QUOTE_CLASS_REPAIR_POLICY = "runner_quote_class_reference_repair_v1"
+_QUOTE_CLASS_REPAIR_KIND = "plan_quote_class_reference_repairs"
+# The ``kind`` of a record entry handed to a ``reference_repairs`` sink. A
+# markup-only entry carries no ``kind``, as before this class existed.
+QUOTE_CLASS_REPAIR_ENTRY = "quote_class"
+# A competition's count of requirement-reference findings that no repair rule
+# mapped, for a candidate from a forced draft reply, a correction or a
+# revision. It is a count, not a repair.
+UNMAPPED_REFERENCE_FINDINGS_ENTRY = "unmapped_reference_findings"
+UNMAPPED_REFERENCE_PATHS = ("forced", "correction", "revision")
 
 
 def _compose_reference_repair(
@@ -2137,23 +2156,63 @@ def _compose_reference_repair(
     records: list[dict[str, Any]] | None,
     label: str | None,
 ) -> Callable[[TierDAG], TierDAG]:
-    """Substitute the unique root span for each markup-only reference slip.
+    """Substitute the unique root span for each reference slip of two classes.
 
     Runner policy, applied after the caller transform and language projection
     and before every Assay gate. A requirement reference that fails the exact
     source check and is, at exactly one place in the root sources, that span
     with only whole backtick pairs or whole code-span double-quote pairs lost
-    (``markup_only_requirement_repair``) is replaced by the span. Anything
-    else is left as written, so the unchanged exact check still rejects it.
-    Each repaired candidate is recorded as one artifact: the candidate label,
-    every substitution with its position, original, span, source id and
-    offsets, the bytes of the candidate as it entered the repair with their
-    digest, and the transformed candidate's digest. The label is readable
-    only; ``record_ref`` identifies the record. A candidate with nothing to
-    repair is returned as the same object and records nothing.
+    (``markup_only_requirement_repair``) is replaced by the span. Only where
+    that gives no repair, a reference that is one root span with only its
+    quote runs substituted (``quote_class_requirement_repair``: no run
+    dropped, every other character equal) is replaced by that span. Anything
+    else is left as written, so the unchanged exact check still rejects it,
+    and that check runs after the repair on every candidate.
+
+    Each class is recorded as its own artifact: markup-only repairs as a
+    ``plan_reference_repairs`` record, quote-class repairs as a
+    ``plan_quote_class_reference_repairs`` record with its own policy. A
+    record holds the candidate label, every substitution of its class with
+    its position, original, span, source id and offsets, the candidate as it
+    entered that class's repair (stored, with its digest) and the digest of
+    the candidate after it. The markup-only stage comes first, so a candidate
+    with both classes has a quote-class record whose entering candidate is
+    the markup-only stage's result. The label is readable only;
+    ``record_ref`` identifies the record. ``records`` receives one entry per
+    record; a quote-class entry carries ``kind`` ``"quote_class"``. A
+    candidate with nothing to repair is returned as the same object and
+    records nothing.
     """
 
     seen = 0
+
+    def put_record(
+        *,
+        policy: str,
+        kind: str,
+        name: str,
+        candidate_label: str,
+        before: TierDAG,
+        after: TierDAG,
+        substitutions: list[dict[str, Any]],
+        before_ref: Any,
+    ) -> Any:
+        return corpus.put_artifact(
+            json.dumps(
+                {
+                    "policy": policy,
+                    "candidate": candidate_label,
+                    "raw_candidate_ref": str(before_ref),
+                    "raw_candidate_digest": str(hash_record(before)),
+                    "transformed_candidate_digest": str(hash_record(after)),
+                    "substitutions": substitutions,
+                },
+                sort_keys=True,
+                indent=2,
+            ).encode("utf-8"),
+            kind=kind,
+            name_hint=f"{candidate_label}_{name}.json",
+        )
 
     def repair_requirement_references(candidate: TierDAG) -> TierDAG:
         nonlocal seen
@@ -2163,18 +2222,32 @@ def _compose_reference_repair(
             if candidate_transform is not None
             else candidate
         )
-        substitutions: list[dict[str, Any]] = []
-        tiers: list[Tier] = []
+        markup: list[dict[str, Any]] = []
+        quoted: list[dict[str, Any]] = []
+        # The candidate after the markup-only stage, and after both stages.
+        staged_tiers: list[Tier] = []
+        final_tiers: list[Tier] = []
         for tier_index, tier in enumerate(raw.tiers):
-            slices: list[Slice] = []
+            staged_slices: list[Slice] = []
+            final_slices: list[Slice] = []
             for slice_index, slice_ in enumerate(tier.slices):
-                refs = list(slice_.directive.requirement_refs)
-                for ref_index, ref in enumerate(refs):
+                written = slice_.directive.requirement_refs
+                staged = list(written)
+                final = list(written)
+                for ref_index, ref in enumerate(written):
                     found = markup_only_requirement_repair(ref, root_spec=spec)
+                    sink = markup
+                    if found is None:
+                        found = quote_class_requirement_repair(
+                            ref, root_spec=spec,
+                        )
+                        sink = quoted
                     if found is None:
                         continue
-                    refs[ref_index] = found.span
-                    substitutions.append({
+                    if sink is markup:
+                        staged[ref_index] = found.span
+                    final[ref_index] = found.span
+                    sink.append({
                         "tier_index": tier_index,
                         "tier_id": tier.tier_id,
                         "slice_index": slice_index,
@@ -2186,52 +2259,90 @@ def _compose_reference_repair(
                         "start": found.start,
                         "end": found.end,
                     })
-                if tuple(refs) != slice_.directive.requirement_refs:
-                    slice_ = replace(
-                        slice_,
-                        directive=replace(
-                            slice_.directive, requirement_refs=tuple(refs),
-                        ),
+                for refs, slices in ((staged, staged_slices), (final, final_slices)):
+                    slices.append(
+                        replace(
+                            slice_,
+                            directive=replace(
+                                slice_.directive, requirement_refs=tuple(refs),
+                            ),
+                        )
+                        if tuple(refs) != written
+                        else slice_
                     )
-                slices.append(slice_)
-            tiers.append(replace(tier, slices=tuple(slices)))
-        if not substitutions:
+            staged_tiers.append(replace(tier, slices=tuple(staged_slices)))
+            final_tiers.append(replace(tier, slices=tuple(final_slices)))
+        if not markup and not quoted:
             return raw
-        repaired = replace(raw, tiers=tuple(tiers))
+        staged_dag = (
+            replace(raw, tiers=tuple(staged_tiers)) if markup else raw
+        )
+        repaired = replace(raw, tiers=tuple(final_tiers))
         candidate_label = label if label is not None else f"candidate_{seen}"
         raw_ref = corpus.put_artifact(
             serialize(raw),
             kind="plan_candidates",
             name_hint=f"{candidate_label}_before_reference_repair.json",
         )
-        record_ref = corpus.put_artifact(
-            json.dumps(
-                {
-                    "policy": _REFERENCE_REPAIR_POLICY,
-                    "candidate": candidate_label,
-                    "raw_candidate_ref": str(raw_ref),
-                    "raw_candidate_digest": str(hash_record(raw)),
-                    "transformed_candidate_digest": str(hash_record(repaired)),
-                    "substitutions": substitutions,
-                },
-                sort_keys=True,
-                indent=2,
-            ).encode("utf-8"),
-            kind="plan_reference_repairs",
-            name_hint=f"{candidate_label}_reference_repairs.json",
-        )
-        logger.warning(
-            "plan: runner reference repair substituted %d markup-only "
-            "requirement reference(s) in %s",
-            len(substitutions),
-            candidate_label,
-        )
-        if records is not None:
-            records.append({
+        entries: list[dict[str, Any]] = []
+        if markup:
+            record_ref = put_record(
+                policy=_REFERENCE_REPAIR_POLICY,
+                kind="plan_reference_repairs",
+                name="reference_repairs",
+                candidate_label=candidate_label,
+                before=raw,
+                after=staged_dag,
+                substitutions=markup,
+                before_ref=raw_ref,
+            )
+            logger.warning(
+                "plan: runner reference repair substituted %d markup-only "
+                "requirement reference(s) in %s",
+                len(markup),
+                candidate_label,
+            )
+            entries.append({
                 "candidate": candidate_label,
                 "record_ref": str(record_ref),
-                "substitutions": len(substitutions),
+                "substitutions": len(markup),
             })
+        if quoted:
+            staged_ref = (
+                corpus.put_artifact(
+                    serialize(staged_dag),
+                    kind="plan_candidates",
+                    name_hint=(
+                        f"{candidate_label}_before_quote_class_reference_repair.json"
+                    ),
+                )
+                if markup
+                else raw_ref
+            )
+            record_ref = put_record(
+                policy=_QUOTE_CLASS_REPAIR_POLICY,
+                kind=_QUOTE_CLASS_REPAIR_KIND,
+                name="quote_class_reference_repairs",
+                candidate_label=candidate_label,
+                before=staged_dag,
+                after=repaired,
+                substitutions=quoted,
+                before_ref=staged_ref,
+            )
+            logger.warning(
+                "plan: runner reference repair substituted %d quote-class "
+                "requirement reference(s) in %s",
+                len(quoted),
+                candidate_label,
+            )
+            entries.append({
+                "candidate": candidate_label,
+                "record_ref": str(record_ref),
+                "substitutions": len(quoted),
+                "kind": QUOTE_CLASS_REPAIR_ENTRY,
+            })
+        if records is not None:
+            records.extend(entries)
         return repaired
 
     return repair_requirement_references
@@ -2243,6 +2354,53 @@ def _reference_repair_summary(
     return {
         "count": sum(entry["substitutions"] for entry in records),
         "records": list(records),
+    }
+
+
+def _reference_repair_entries(
+    entries: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split sink entries into markup-only, quote-class and unmapped counts."""
+
+    return (
+        [entry for entry in entries if "kind" not in entry],
+        [
+            entry for entry in entries
+            if entry.get("kind") == QUOTE_CLASS_REPAIR_ENTRY
+        ],
+        [
+            entry for entry in entries
+            if entry.get("kind") == UNMAPPED_REFERENCE_FINDINGS_ENTRY
+        ],
+    )
+
+
+def _reference_repair_summaries(
+    entries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """The run summary's repair fields: each class apart, and the unmapped.
+
+    ``reference_repairs`` counts markup-only repairs only, as before the
+    quote class existed; ``quote_class_reference_repairs`` counts the
+    quote-class ones; ``unmapped_reference_findings`` counts, per path, the
+    requirement-reference findings of forced draft replies, corrections and
+    revisions that no repair rule mapped.
+    """
+
+    markup, quoted, unmapped = _reference_repair_entries(entries)
+    return {
+        "reference_repairs": _reference_repair_summary(markup),
+        "quote_class_reference_repairs": _reference_repair_summary(quoted),
+        "unmapped_reference_findings": {
+            **{
+                path: sum(
+                    entry["findings"] for entry in unmapped
+                    if entry["path"] == path
+                )
+                for path in UNMAPPED_REFERENCE_PATHS
+            },
+            "records": list(unmapped),
+        },
     }
 
 
@@ -2379,11 +2537,15 @@ def run_plan(
     Runner reference repair then runs on every candidate, generated or
     fixed: a requirement reference that only lost whole backtick pairs or
     whole double-quote pairs inside code spans, and matches exactly one root
-    span, is replaced by that span before Assay's unchanged exact check. Each
-    repaired candidate is stored as a ``plan_reference_repairs`` artifact
-    labelled ``candidate_label`` (default ``candidate_<n>``, the n-th
-    candidate of this call); ``reference_repairs``, when given, receives one
-    ``{"candidate", "record_ref", "substitutions"}`` entry per record.
+    span, is replaced by that span before Assay's unchanged exact check; only
+    where that gives no repair, a reference whose quote runs alone were
+    substituted is replaced by its one root span. Each repaired candidate is
+    stored as a ``plan_reference_repairs`` artifact for markup-only repairs
+    and a ``plan_quote_class_reference_repairs`` artifact for quote-class
+    repairs, labelled ``candidate_label`` (default ``candidate_<n>``, the
+    n-th candidate of this call); ``reference_repairs``, when given, receives
+    one ``{"candidate", "record_ref", "substitutions"}`` entry per record, and
+    a quote-class entry also carries ``"kind": "quote_class"``.
 
     ``candidate_dag`` selects Assay's fixed-candidate path. Exactly one of
     ``planner_backend`` and ``candidate_dag`` is required. Fixed candidates

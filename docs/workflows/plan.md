@@ -496,6 +496,19 @@ overlaps an opaque span, or reaches an unclosed run, an escaped or unpaired
 backtick or any text after one, counts as a match and is not repaired; a
 backslash, a changed word or letter case, an addition, or a dropped quote
 outside a code span is never repaired.
+Only where that markup-only repair gives none, a second class is tried: a
+reference that is one root span with only its quote runs substituted. Each
+maximal run of the straight double or single quote, the backtick, the
+typographic quotes U+2018, U+2019, U+201C and U+201D, or the double low-9
+quotation mark U+201E must stand where the span has a non-empty run of those
+characters, of any length or kind, and every other character must be equal
+after whitespace collapse (Assay's `quote_class_requirement_repair`). A
+dropped quote run is never mapped, the match must be unique across all root
+sources, no single-backtick code span may be cut by the span's edges, a
+placement that touches a fence or multi-backtick span or reaches backtick
+markup the parser does not read fails closed, any backslash fails closed, and
+a reference made only of quote characters never qualifies. A reference the
+markup-only repair maps is never also given a quote-class repair.
 Assay's exact check then runs unchanged on the result, so a reference that is
 still not an excerpt fails as before. A candidate with nothing to repair is
 unchanged and records nothing. Within Assay's `plan` a replacement hint still
@@ -625,7 +638,15 @@ the candidate label, every substitution
 candidate as it entered the repair (after any caller transform, the language
 projection and, in a competition, canonical scope paths; recorded under
 `raw_candidate_ref` as a `plan_candidates` artifact with its digest), and the
-digest of the repaired candidate. A draft's text as the model wrote it is its
+digest of the repaired candidate. A quote-class repair is recorded apart, in
+one `plan_quote_class_reference_repairs` artifact per repaired candidate,
+with its own policy name (`runner_quote_class_reference_repair_v1`) and the
+same fields: every quote-class substitution with its original reference text,
+the candidate as it entered the quote-class stage (after any markup-only
+repair of the same candidate; with none, the same `raw_candidate_ref` as
+above) with its digest, and the digest of the candidate after both stages; a
+markup-only record of a candidate that has both classes holds the digest of
+the markup-only stage. A draft's text as the model wrote it is its
 row's `raw_ref`, except for an unwrapped natural end: its `raw_ref` is the
 unwrapped body, and the text as written is kept as its own `plan_candidates`
 artifact under the row's `finalization` (see below). The label is for reading only (a call without one numbers its
@@ -633,12 +654,24 @@ candidates from `candidate_1`; an Architect validation repair re-plan labels
 both its reply and its one correction `validation_repair_<n>`); the record's
 ref identifies it. Every slipped reference counts, also one whose repair
 duplicates another reference of the same slice; that duplicate is not removed
-and stays in the published plan. `summary.json` counts the substitutions
-under `reference_repairs`, also on a failure terminal;
+and stays in the published plan. `summary.json` counts the markup-only
+substitutions under `reference_repairs` and the quote-class ones under
+`quote_class_reference_repairs` (each `count` and `records`), also on a
+failure terminal;
 `plan_competition.json` counts them per candidate
-row (zero for a draft that was not reviewed, and for one whose review raised:
-its repair is then only in `reference_repair_count` and the run summary), for
-a synthesis, and in `reference_repair_count`. A draft row holds `finalization`
+row (`reference_repairs` with `reference_repair_refs`, `quote_class_repairs`
+with `quote_class_repair_refs`; zero for a draft that was not reviewed, and
+for one whose review raised: its repair is then only in the run's totals and
+the run summary), for a synthesis, and in `reference_repair_count` and
+`quote_class_repair_count`. `unmapped_reference_findings` in
+`plan_competition.json` counts, under `forced`, `correction` and `revision`,
+the requirement-reference findings of Assay's exact check that are left
+after both repair classes on a candidate whose text is a forced draft reply
+(a draft whose adapter consulted the opt-in above and kept no natural end), a
+draft or synthesis correction, or a revision, once per reference position;
+the run summary carries the same three counts under
+`unmapped_reference_findings` with one record per such candidate. They are
+counts only; no check reads them. A draft row holds `finalization`
 when its adapter consulted the opt-in above (`natural_end_kept`,
 `natural_end_unwrapped`, and per forced call `natural_slice_ids`,
 `natural_reference_ids`, `forced_slice_ids` and `lost_slice_ids`; an

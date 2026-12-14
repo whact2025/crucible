@@ -726,6 +726,317 @@ def test_run_plan_unrepaired_reference_still_fails_exact_check(
     assert [e["substitutions"] for e in repairs] == [3]
 
 
+# The quote-class repair. The intent and every reference below are written for
+# these tests; each reference reproduces one class of quote slip.
+_QUOTE_INTENT = (
+    'Save the summary to "notes.txt" before the tool exits. '
+    'Keep the `"fast"` flag as it is.'
+)
+_QUOTE_REPAIRED = {
+    # typographic quotes in place of straight ones
+    "Save the summary to “notes.txt” before":
+        'Save the summary to "notes.txt" before',
+    # a double low-9 mark opening, a typographic mark closing
+    "to „notes.txt“ before the tool exits":
+        'to "notes.txt" before the tool exits',
+}
+# Markup-only maps this one (a double-quote pair dropped inside a code span);
+# the quote class would map it too, and must not be asked.
+_QUOTE_MARKUP = ("Keep the `fast` flag", 'Keep the `"fast"` flag')
+_QUOTE_NOT_REPAIRED = (
+    "Save the summary to notes.txt before",  # a dropped quote run
+    "Save the summary to “notes.txt” after",  # a changed word
+    "Save the summary to “notes.txt”\\ before",  # a backslash
+    "“”",  # quote characters alone
+)
+
+
+def _records(corpus_dir: Path, kind: str) -> list[dict]:
+    folder = corpus_dir / "artifacts" / kind
+    return [
+        json.loads(path.read_text()) for path in sorted(folder.glob("*.bin"))
+    ] if folder.exists() else []
+
+
+def _record(corpus_dir: Path, entry: dict) -> tuple[str, dict]:
+    (path,) = corpus_dir.rglob(entry["record_ref"].split(":", 1)[1] + ".bin")
+    return path.parent.name, json.loads(path.read_text())
+
+
+def test_run_plan_records_quote_class_repairs_under_their_own_kind(
+    monkeypatch, tmp_path,
+):
+    from assay.canonical import hash_record, serialize
+
+    corpus = Corpus(tmp_path / "corpus")
+    repairs: list[dict] = []
+    transform = _captured_transform(
+        monkeypatch, _repair_spec(_QUOTE_INTENT), corpus,
+        reference_repairs=repairs,
+    )
+    refs = (_QUOTE_MARKUP[0], *_QUOTE_REPAIRED, *_QUOTE_NOT_REPAIRED)
+    candidate = _candidate_with_refs(*refs)
+
+    transformed = transform(candidate)
+
+    assert transformed.tiers[0].slices[0].directive.requirement_refs == (
+        _QUOTE_MARKUP[1], *_QUOTE_REPAIRED.values(), *_QUOTE_NOT_REPAIRED,
+    )
+    markup_entry, quote_entry = repairs
+    assert markup_entry == {
+        "candidate": "candidate_1",
+        "record_ref": markup_entry["record_ref"],
+        "substitutions": 1,
+    }
+    assert quote_entry == {
+        "candidate": "candidate_1",
+        "record_ref": quote_entry["record_ref"],
+        "substitutions": 2,
+        "kind": "quote_class",
+    }
+    markup_kind, markup = _record(corpus.spec_dir, markup_entry)
+    quote_kind, quoted = _record(corpus.spec_dir, quote_entry)
+    assert markup_kind == "plan_reference_repairs"
+    assert quote_kind == "plan_quote_class_reference_repairs"
+    assert markup["policy"] == "runner_markup_only_reference_repair_v2"
+    assert quoted["policy"] == "runner_quote_class_reference_repair_v1"
+    # The markup-mapped reference is in the markup record only.
+    assert [row["original"] for row in markup["substitutions"]] == [
+        _QUOTE_MARKUP[0]
+    ]
+    assert [row["original"] for row in quoted["substitutions"]] == list(
+        _QUOTE_REPAIRED
+    )
+    source = " ".join(_QUOTE_INTENT.split())
+    for row, index in zip(quoted["substitutions"], (1, 2)):
+        assert (row["reference_index"], row["source_id"]) == (index, "intent")
+        assert source[row["start"]:row["end"]] == row["span"]
+        assert row["span"] == _QUOTE_REPAIRED[row["original"]]
+    # Markup first: its record ends where the quote-class record begins.
+    staged = _candidate_with_refs(
+        _QUOTE_MARKUP[1], *_QUOTE_REPAIRED, *_QUOTE_NOT_REPAIRED,
+    )
+    assert markup["raw_candidate_digest"] == str(hash_record(candidate))
+    assert markup["transformed_candidate_digest"] == str(hash_record(staged))
+    assert quoted["raw_candidate_digest"] == str(hash_record(staged))
+    assert quoted["transformed_candidate_digest"] == str(
+        hash_record(transformed)
+    )
+    stored = (
+        corpus.spec_dir / "artifacts" / "plan_candidates"
+        / (quoted["raw_candidate_ref"].split(":", 1)[1] + ".bin")
+    ).read_bytes()
+    assert stored == serialize(staged)
+
+
+def test_a_quote_class_only_candidate_records_its_raw_candidate(
+    monkeypatch, tmp_path,
+):
+    from assay.canonical import serialize
+
+    corpus = Corpus(tmp_path / "corpus")
+    repairs: list[dict] = []
+    transform = _captured_transform(
+        monkeypatch, _repair_spec(_QUOTE_INTENT), corpus,
+        reference_repairs=repairs,
+    )
+    candidate = _candidate_with_refs(*_QUOTE_REPAIRED)
+
+    transform(candidate)
+
+    (entry,) = repairs
+    assert entry["kind"] == "quote_class"
+    assert _records(corpus.spec_dir, "plan_reference_repairs") == []
+    (record,) = _records(corpus.spec_dir, "plan_quote_class_reference_repairs")
+    stored = (
+        corpus.spec_dir / "artifacts" / "plan_candidates"
+        / (record["raw_candidate_ref"].split(":", 1)[1] + ".bin")
+    ).read_bytes()
+    assert stored == serialize(candidate)
+
+
+def test_a_reference_the_quote_class_refuses_is_left_as_written(monkeypatch):
+    repairs: list[dict] = []
+    # Nothing is recorded, so the corpus must not be touched.
+    transform = _captured_transform(
+        monkeypatch, _repair_spec(_QUOTE_INTENT), SimpleNamespace(),
+        reference_repairs=repairs,
+    )
+    candidate = _candidate_with_refs(*_QUOTE_NOT_REPAIRED)
+
+    assert transform(candidate) is candidate
+    assert repairs == []
+
+
+@pytest.mark.parametrize(
+    "planner,corrections", [(False, 0), (True, 0), (True, 1)],
+)
+def test_run_plan_quote_class_slip_passes_the_unchanged_gate_and_reaches_review(
+    monkeypatch, tmp_path, planner, corrections,
+):
+    outcome, repairs, reviews, backend = _review_fixed_or_planned(
+        monkeypatch, tmp_path, *_QUOTE_REPAIRED, planner=planner,
+        label="draft_q", corrections=corrections, intent=_QUOTE_INTENT,
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason)
+    assert outcome.spec.tier_dag.tiers[0].slices[0].directive.requirement_refs == (
+        tuple(_QUOTE_REPAIRED.values())
+    )
+    assert reviews == ["critic", "judge"]
+    assert [
+        (e["candidate"], e["substitutions"], e.get("kind")) for e in repairs
+    ] == [("draft_q", 2, "quote_class")]
+    if planner:
+        assert len(backend.invocations) == 1
+
+
+def _gate_excerpts(tmp_path, outcome):
+    corpus = Corpus(tmp_path / "corpus")
+    # One finding per reference, also if more than one verdict repeats it.
+    return {
+        finding.evidence[0].excerpt
+        for ref in outcome.spec.verdict_refs
+        for finding in corpus.get_record(ref, as_type=Verdict).findings
+        if finding.evidence
+        and finding.evidence[0].kind == "non_root_requirement_ref"
+    }
+
+
+@pytest.mark.parametrize("reference", _QUOTE_NOT_REPAIRED)
+def test_a_reference_no_rule_maps_reaches_the_gate_unchanged(
+    monkeypatch, tmp_path, caplog, reference,
+):
+    outcome, repairs, reviews, _ = _review_fixed_or_planned(
+        monkeypatch, tmp_path, *_QUOTE_REPAIRED, reference,
+        intent=_QUOTE_INTENT,
+    )
+
+    assert not outcome.accepted
+    assert reviews == []
+    assert "1 deterministic candidate check(s) at requirement_ref_source_gate" in (
+        caplog.text
+    )
+    (excerpt,) = _gate_excerpts(tmp_path, outcome)
+    assert excerpt.startswith(repr(reference))
+    # The other references were repaired and recorded; this one was not.
+    assert [(e["substitutions"], e.get("kind")) for e in repairs] == [
+        (2, "quote_class")
+    ]
+
+
+def test_the_exact_gate_still_refuses_a_repair_that_is_not_an_excerpt(
+    monkeypatch, tmp_path, caplog,
+):
+    """The gate runs after the repair and trusts no record."""
+
+    from assay.primitives.plan import RequirementRefRepair
+
+    monkeypatch.setattr(
+        plan_workflow,
+        "quote_class_requirement_repair",
+        lambda _ref, *, root_spec: RequirementRefRepair(
+            "intent", "a span the intent lacks", 0, 3,
+        ),
+    )
+    outcome, repairs, reviews, _ = _review_fixed_or_planned(
+        monkeypatch, tmp_path, "Save the summary to “notes.txt” before",
+        intent=_QUOTE_INTENT,
+    )
+
+    assert not outcome.accepted
+    assert reviews == []
+    assert "1 deterministic candidate check(s) at requirement_ref_source_gate" in (
+        caplog.text
+    )
+    (excerpt,) = _gate_excerpts(tmp_path, outcome)
+    assert excerpt.startswith(repr("a span the intent lacks"))
+    assert [(e["substitutions"], e.get("kind")) for e in repairs] == [
+        (1, "quote_class")
+    ]
+
+
+def test_run_summary_counts_each_repair_class_and_the_unmapped_apart():
+    entries = [
+        {"candidate": "a", "record_ref": "sha256:1", "substitutions": 2},
+        {
+            "candidate": "a", "record_ref": "sha256:2", "substitutions": 3,
+            "kind": "quote_class",
+        },
+        {
+            "kind": "unmapped_reference_findings", "candidate": "a",
+            "path": "forced", "findings": 4,
+        },
+        {
+            "kind": "unmapped_reference_findings", "candidate": "a_corrected",
+            "path": "correction", "findings": 1,
+        },
+    ]
+
+    summary = plan_workflow._reference_repair_summaries(entries)
+
+    assert summary == {
+        "reference_repairs": {"count": 2, "records": [entries[0]]},
+        "quote_class_reference_repairs": {"count": 3, "records": [entries[1]]},
+        "unmapped_reference_findings": {
+            "forced": 4, "correction": 1, "revision": 0,
+            "records": entries[2:],
+        },
+    }
+    assert plan_workflow._reference_repair_summaries([]) == {
+        "reference_repairs": {"count": 0, "records": []},
+        "quote_class_reference_repairs": {"count": 0, "records": []},
+        "unmapped_reference_findings": {
+            "forced": 0, "correction": 0, "revision": 0, "records": [],
+        },
+    }
+
+
+def test_both_repair_classes_are_bound_into_plan_reuse_identity():
+    """A plan accepted before a change to either repair class is not reused.
+
+    The plan contract and the benchmark planning recipe digest the files that
+    hold the runner's repair policy and both library predicates, so a cached
+    plan or checkpoint made under other rules no longer matches.
+    """
+
+    import hashlib
+    import importlib
+    import inspect
+
+    from crucible.workflows import _benchmark_planning, _plan_provenance
+
+    # The module, not the ``plan`` function the package re-exports.
+    assay_plan = importlib.import_module("assay.primitives.plan")
+
+    def digest(path):
+        return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+    components = _plan_provenance.plan_contract_component_digests(
+        _repair_spec(),
+        critic_rubric=load_rubric("plan_critic"),
+        judge_rubric=load_rubric("plan_judge"),
+        candidate_transform=None,
+    )
+    adapter = Path(plan_workflow.__file__)
+    assert components["planner.crucible_adapter"] == digest(adapter)
+    assert components["planner.plan_competition"] == digest(
+        adapter.with_name("_plan_competition.py")
+    )
+    library = inspect.getsourcefile(assay_plan.quote_class_requirement_repair)
+    assert library == inspect.getsourcefile(
+        assay_plan.markup_only_requirement_repair
+    )
+    assert components["planner.assay_module"] == digest(library)
+    assert {"workflows/plan.py", "workflows/_plan_competition.py"} <= set(
+        _benchmark_planning._RECIPE_PATHS
+    )
+    # The policy names live in the digested adapter.
+    text = adapter.read_text()
+    assert plan_workflow._QUOTE_CLASS_REPAIR_POLICY in text
+    assert plan_workflow._REFERENCE_REPAIR_POLICY in text
+
+
 def test_run_plan_forwards_prompt_toolset_as_metadata(monkeypatch):
     captured = {}
     toolset = object()

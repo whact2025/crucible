@@ -1729,6 +1729,260 @@ def test_reference_repair_is_counted_when_review_raises(tmp_path):
     assert report["reference_repair_count"] == 1
 
 
+# The quote-class repair on every planning path. The intent holds a quoted
+# word; the references below are written for these tests.
+_QUOTED_INTENT = 'implement the "thing"'
+_TYPOGRAPHIC_REF = "implement the “thing”"
+_LOW_NINE_REF = "implement the „thing“"
+# The fixture drafts' own reference: the quotes dropped, which no rule maps.
+_DROPPED_REF = "implement the thing"
+_NO_UNMAPPED = {"forced": 0, "correction": 0, "revision": 0}
+
+
+def _cite(*refs):
+    def edit(payload):
+        payload["tiers"][0]["slices"][0]["directive"]["requirement_refs"] = list(
+            refs
+        )
+
+    return edit
+
+
+def _quote_records(corpus, refs):
+    records = []
+    for ref in refs:
+        (path,) = corpus.spec_dir.rglob(ref.split(":", 1)[1] + ".bin")
+        assert path.parent.name == "plan_quote_class_reference_repairs"
+        records.append(json.loads(path.read_text()))
+    return records
+
+
+@pytest.mark.parametrize("synthesis", [False, True])
+def test_every_draft_route_and_a_synthesis_get_the_quote_class_repair(
+    tmp_path, synthesis,
+):
+    # plan_1 ends naturally, plan_2 is forced, plan_3's route never consults
+    # the opt-in: the same repair and the same gate on each.
+    pool, _, corpus, _, outcome, report = _run(
+        tmp_path,
+        intent=_QUOTED_INTENT,
+        synthesis=synthesis,
+        synthesized=_payload("combined", _cite(_LOW_NINE_REF)),
+        finalize={"plan_1": "keep", "plan_2": "fenced"},
+        draft_edit={
+            "plan_1": _cite(_TYPOGRAPHIC_REF),
+            "plan_2": _cite(_TYPOGRAPHIC_REF),
+            "plan_3": _cite(_LOW_NINE_REF),
+        },
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert outcome.spec.tier_dag.tiers[0].slices[0].directive.requirement_refs == (
+        _QUOTED_INTENT,
+    )
+    rows = _rows(report)
+    assert rows["plan_1"]["finalization"]["natural_end_kept"] is True
+    assert rows["plan_2"]["finalization"]["forced_calls"]
+    assert "finalization" not in rows["plan_3"]
+    reviewed = [*_DRAFTS, *(["synthesis"] if synthesis else [])]
+    for name in reviewed:
+        row = report["synthesis"] if name == "synthesis" else rows[name]
+        assert _reviewed(pool, name) == {name + "_critic", name + "_judge"}
+        assert (row["reference_repairs"], row["reference_repair_refs"]) == (0, [])
+        assert row["quote_class_repairs"] == 1
+        (record,) = _quote_records(corpus, row["quote_class_repair_refs"])
+        assert record["candidate"] == name
+        assert record["policy"] == "runner_quote_class_reference_repair_v1"
+        assert record["transformed_candidate_digest"] == row.get(
+            "digest", str(hash_record(outcome.spec.tier_dag))
+        )
+        (substitution,) = record["substitutions"]
+        assert substitution["original"] in (_TYPOGRAPHIC_REF, _LOW_NINE_REF)
+        assert (
+            substitution["span"], substitution["start"], substitution["end"]
+        ) == (_QUOTED_INTENT, 0, len(_QUOTED_INTENT))
+    assert report["quote_class_repair_count"] == len(reviewed)
+    assert report["reference_repair_count"] == 0
+    assert report["unmapped_reference_findings"] == _NO_UNMAPPED
+    assert not (corpus.spec_dir / "artifacts/plan_reference_repairs").exists()
+
+
+def test_a_correction_gets_the_quote_class_repair_and_the_forced_loss_is_counted(
+    tmp_path,
+):
+    sink: list[dict] = []
+    pool, _, corpus, _, outcome, report = _run(
+        tmp_path,
+        intent=_QUOTED_INTENT,
+        finalize={"plan_1": "fenced"},
+        draft_edit={
+            "plan_2": _cite(_QUOTED_INTENT),
+            "plan_3": _cite(_QUOTED_INTENT),
+        },
+        correct={"plan_1": _reply(_payload("plan_1", _cite(_TYPOGRAPHIC_REF)))},
+        options={"reference_repairs": sink},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    row = _rows(report)["plan_1"]
+    # The forced draft's dropped quotes reached the unchanged gate as written.
+    assert row["correction"]["status"] == "corrected", row
+    assert row["accepted"] is True
+    assert _reviewed(pool, "plan_1_corrected") == {
+        "plan_1_corrected_critic",
+        "plan_1_corrected_judge",
+    }
+    (record,) = _quote_records(corpus, row["quote_class_repair_refs"])
+    assert record["candidate"] == "plan_1_corrected"
+    assert [s["original"] for s in record["substitutions"]] == [_TYPOGRAPHIC_REF]
+    assert report["quote_class_repair_count"] == 1
+    assert report["unmapped_reference_findings"] == {**_NO_UNMAPPED, "forced": 1}
+    assert [
+        (entry["candidate"], entry["path"], entry["findings"])
+        for entry in sink
+        if entry.get("kind") == "unmapped_reference_findings"
+    ] == [("plan_1", "forced", 1)]
+    summary = plan._reference_repair_summaries(sink)
+    assert summary["quote_class_reference_repairs"]["count"] == 1
+    assert summary["reference_repairs"] == {"count": 0, "records": []}
+    assert {
+        key: value
+        for key, value in summary["unmapped_reference_findings"].items()
+        if key != "records"
+    } == report["unmapped_reference_findings"]
+
+
+def test_unmapped_reference_findings_count_forced_and_correction_replies_only(
+    tmp_path,
+):
+    sink: list[dict] = []
+    _, _, corpus, _, outcome, report = _run(
+        tmp_path,
+        intent=_QUOTED_INTENT,
+        # plan_1 is forced, plan_2 ends naturally: both drop the quotes.
+        finalize={"plan_1": "fenced", "plan_2": "keep"},
+        draft_edit={"plan_3": _cite(_QUOTED_INTENT)},
+        correct={
+            # The correction drops them again: still no rule maps it.
+            "plan_1": _reply(_payload("plan_1", _cite("implement thing"))),
+            "plan_2": _reply(_payload("plan_2", _cite(_QUOTED_INTENT))),
+        },
+        options={"reference_repairs": sink},
+    )
+
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    rows = _rows(report)
+    assert rows["plan_1"]["accepted"] is False
+    assert rows["plan_2"]["accepted"] is True
+    # The natural end of plan_2 is not a strict reply and is not counted.
+    assert report["unmapped_reference_findings"] == {
+        "forced": 1, "correction": 1, "revision": 0,
+    }
+    assert [
+        (entry["candidate"], entry["path"], entry["findings"])
+        for entry in sink
+        if entry.get("kind") == "unmapped_reference_findings"
+    ] == [("plan_1", "forced", 1), ("plan_1_corrected", "correction", 1)]
+    assert report["quote_class_repair_count"] == 0
+    assert not (
+        corpus.spec_dir / "artifacts/plan_quote_class_reference_repairs"
+    ).exists()
+
+
+@pytest.mark.parametrize("case", ["merged_plan", "drafts"])
+@pytest.mark.parametrize("reference", [_TYPOGRAPHIC_REF, _DROPPED_REF])
+def test_a_revision_gets_the_quote_class_repair_before_the_unchanged_gate(
+    tmp_path, monkeypatch, case, reference,
+):
+    target, options = _revision_case(monkeypatch, case)
+    revised = _payload(
+        "combined" if target == "synthesis" else target,
+        _add_later_slice,
+        _cite(reference),
+    )
+    for tier in revised["tiers"]:
+        tier["slices"][0]["directive"]["requirement_refs"] = [reference]
+    exact = _cite(_QUOTED_INTENT)
+    _, _, corpus, _, outcome, report = _run(
+        tmp_path,
+        intent=_QUOTED_INTENT,
+        synthesized=_payload("combined", exact),
+        draft_edit=dict.fromkeys(_DRAFTS, exact),
+        revise={target: _reply(revised)},
+        **options,
+    )
+
+    row = _owner_row(report, target)
+    assert row["revision"]["review_label"] == target + "_revised"
+    if reference == _TYPOGRAPHIC_REF:
+        assert outcome.accepted, (outcome.status, outcome.reason, report)
+        assert row["revision"]["revised_status"] == "accepted"
+        assert row["quote_class_repairs"] == 2
+        (record,) = _quote_records(corpus, row["quote_class_repair_refs"])
+        assert record["candidate"] == target + "_revised"
+        assert report["quote_class_repair_count"] == 2
+        assert report["unmapped_reference_findings"] == _NO_UNMAPPED
+    else:
+        # The unchanged gate refused the revised plan as written.
+        assert row["revision"]["revised_status"] in _GATE_STATUSES
+        assert row["quote_class_repairs"] == 0
+        assert report["unmapped_reference_findings"] == {
+            **_NO_UNMAPPED, "revision": 2,
+        }
+
+
+def _request_digests(pool, tmp_path):
+    # Every request the run sent, as (label, digest), with the run's own
+    # folder written out of it.
+    root = str(tmp_path)
+    return sorted(
+        (
+            backend.label,
+            hashlib.sha256(
+                json.dumps(
+                    [invocation.system, invocation.user],
+                    ensure_ascii=False,
+                ).replace(root, "<run>").encode("utf-8")
+            ).hexdigest(),
+        )
+        for backend in pool.backends
+        for invocation in backend.invocations
+    )
+
+
+def test_reviewer_and_correction_requests_are_the_same_with_or_without_a_repair(
+    tmp_path, monkeypatch,
+):
+    # The same commit in both runs, so the two workspaces have one identity.
+    for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+        monkeypatch.setenv(name, "2001-01-01T00:00:00+00:00")
+    digests = {}
+    for name, ref in (("exact", _QUOTED_INTENT), ("repaired", _TYPOGRAPHIC_REF)):
+        run_root = tmp_path / name
+        pool, _, _, _, outcome, report = _run(
+            run_root,
+            intent=_QUOTED_INTENT,
+            finalize={"plan_1": "fenced"},
+            # plan_2's second reference is invented: its draft is corrected.
+            draft_edit={
+                "plan_1": _cite(ref),
+                "plan_2": _cite(ref, "build it as planned"),
+                "plan_3": _cite(ref),
+            },
+            correct={"plan_2": _reply(_payload("plan_2", _cite(_QUOTED_INTENT)))},
+        )
+        assert outcome.accepted, (outcome.status, outcome.reason, report)
+        # plan_1, plan_2 and plan_3 each repair one reference when it is
+        # typographic; the correction reply is exact.
+        assert report["quote_class_repair_count"] == (
+            3 if ref == _TYPOGRAPHIC_REF else 0
+        )
+        digests[name] = _request_digests(pool, run_root)
+    labels = {label for label, _digest in digests["exact"]}
+    assert {"plan_1_critic", "plan_1_judge", "plan_2_correction"} <= labels
+    assert digests["exact"] == digests["repaired"]
+
+
 @pytest.mark.parametrize(
     "defect,expected",
     [("invalid", True), ("invalid_reference", True), ("unknown_usage", False)],

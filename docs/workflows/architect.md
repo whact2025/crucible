@@ -65,7 +65,13 @@ summary instead, without a top-level `reference_repairs`: the count is then
 inside its `partial_summary` only when planning had already written a summary,
 and otherwise only in the `plan_reference_repairs` artifacts and
 `plan_competition.json`. A competition's `plan_competition.json` also counts
-them per candidate.
+them per candidate. Where the markup-only repair gives none, a reference whose
+quote characters alone were substituted is repaired to its one root span the
+same way; such a repair is a `plan_quote_class_reference_repairs` artifact and
+is counted apart, under `quote_class_reference_repairs` beside
+`reference_repairs`, with the requirement-reference findings no rule mapped
+on forced draft replies, corrections and revisions under
+`unmapped_reference_findings` (see [Plan](plan.md)).
 With more than one planner, the planner source-call and result-byte limits
 apply to each draft in its own ledger, in any run, not only a benchmark: the
 run can dispatch up to the planner count times each limit, and each draft's
