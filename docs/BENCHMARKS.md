@@ -176,6 +176,27 @@ header is left out. It is record only: nothing books, waits, retries or
 decides on it, and a call without a 429 reply writes the same record as
 before.
 
+When the call's wall deadline ends an OpenAI-compatible tool-loop call while a
+request is in flight and the client gives up on that request's timeout, the
+request is recorded at an upper bound computed before it was sent: the
+serialized request plus the same 8,192-token allowance, every input token at
+the highest input-side rate of the route's price row (uncached, cache write or
+cache read), plus the sent `max_tokens` at the output rate. The trace gets one
+`usage` event `call_wall_bound:<input bound tokens>:<output limit tokens>`
+right before the wall's `limit` `deadline` event, and the result's usage
+carries the bound as its last cost-bound segment under the policy
+`openai-compat-call-wall-unanswered-request-upper-bound-v1`, after one exact
+segment for each served reply. It is a record only: the call still ends as a
+transport timeout with its accounting incomplete, no budget, ledger or
+workflow admits the policy, the bound is neither complete nor admitted in the
+plan competition, and the run stops on accounting as before. Nothing is
+recorded when anything else of the call is unknown (the same rule as a spent
+429 allowance above), when no reply of the call was served, when the call
+already holds a retry or a server-error bound, when the wall falls during a
+429 wait, a retry backoff or between requests, when a reply or an error
+arrives after the wall, or for a single-shot request, a final-answer request,
+a cancellation or a request's own time bound.
+
 When the call's wall deadline or a stop ends an OpenAI-compatible call while a
 request raised, the call's `sdk_<seq>_openai_compat.json` record keeps
 `result.stop_exception`: the caught exception's class, its cause's class, the
