@@ -3273,3 +3273,48 @@ def test_single_call_sends_neither_the_cascade_test_rule_nor_a_new_prompt(
         for text in (system, user):
             assert heading not in text
             assert rule not in text
+
+
+def test_single_call_does_not_send_the_out_of_scope_retry_rule(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.workflows import _outcome, deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+    from crucible.workflows.tier import _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE
+
+    sentence = _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.strip()
+    assert sentence not in DEEPSWE_SYSTEM_PROMPT
+
+    repo, corpus = _plan_less_setup(tmp_path)
+    backend = _SentPromptBackend(repo, raise_after_write=False, cost_usd=0.25)
+    _patch_backend(monkeypatch, backend)
+    monkeypatch.chdir(tmp_path)
+    parent = tmp_path / "parent-run"
+    parent.mkdir()
+    _outcome.begin_run(parent, workflow="deepswe")
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    with _outcome.child_operation(
+        parent,
+        operation_id=deepswe._single_call_operation_id("task"),
+        workflow="implement",
+    ):
+        rc = implement_workflow.run_implement(
+            _entry_args(corpus, slice_id="single-call"),
+            cwd=repo,
+            directive=_plan_less_directive(),
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+
+    assert rc == 0
+    assert len(backend.sent) == 1
+    for system, user in backend.sent:
+        assert sentence not in system
+        assert sentence not in user
