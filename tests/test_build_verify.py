@@ -5922,7 +5922,7 @@ def _evidence_call(spec, **overrides):
         "extra_parameters": {"deepswe_metadata": {"container_id": "c1"}},
         "slice_directive": None,
         "ids": _EVIDENCE_IDS,
-        "budgets": (10,),
+        "budgets": (1,),
         "writer_epoch_members": None,
     }
     kwargs.update(overrides)
@@ -5949,7 +5949,7 @@ def test_dev_verify_refuses_a_base_evidence_request_in_its_parameters(
     captured = _captured_runner(monkeypatch)
     extra = {
         "deepswe_metadata": {"container_id": "c1"},
-        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(_EVIDENCE_IDS, (10,)),
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(_EVIDENCE_IDS, (1,)),
     }
     if trusted:
         extra = trusted_runner_overrides(extra)
@@ -6031,6 +6031,8 @@ def test_base_evidence_call_refuses_a_runner_without_the_capability(
     [
         pytest.param(("a", "b", "c", "d"), (1, 1, 1, 1), id="four-ids"),
         pytest.param(("a",), (11,), id="budget-eleven"),
+        pytest.param(("a",), (0,), id="budget-zero"),
+        pytest.param(("a",), (2,), id="budget-two"),
         pytest.param(("a\x00",), (1,), id="control-character"),
     ],
 )
@@ -6089,7 +6091,7 @@ def test_base_evidence_call_payload(monkeypatch, tmp_path: Path):
     )
     ids = _EVIDENCE_IDS + ("tests/test_widget.py::test_two",)
     returned = _evidence_call(
-        spec, ids=ids, budgets=(10, 0), cwd=str(tmp_path),
+        spec, ids=ids, budgets=(1, 1), cwd=str(tmp_path),
     )
     assert returned is result
     (call,) = captured
@@ -6103,7 +6105,7 @@ def test_base_evidence_call_payload(monkeypatch, tmp_path: Path):
         "deepswe_metadata", FLAKY_BASE_EVIDENCE_REQUEST_KEY,
     }
     assert payload["parameters"][FLAKY_BASE_EVIDENCE_REQUEST_KEY] == (
-        build_request(ids, (10, 0))
+        build_request(ids, (1, 1))
     )
 
 

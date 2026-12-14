@@ -6868,8 +6868,10 @@ def _run_flaky_base_evidence(
     """Play the gate's suite command on the clean base for requested ids.
 
     Each play is preceded by the clean-base producer's probe and followed by
-    its residue removal; at most each id's budget of plays is made, and an
-    id stops at its first failure in a counted play.  A play that did not
+    its residue removal.  The protocol gives every id a budget of exactly one
+    play (``FLAKY_BASE_PLAYS_PER_CALL``), so a call plays the base once for
+    all its ids; the workflow pairs each call with a play of the candidate
+    and makes more calls for more plays.  A play that did not
     run, ended with another process status, parsed invalid or incomplete,
     or used another parser is no evidence and no failure of any id.  The
     baseline cache is never read or written, and the candidate's container

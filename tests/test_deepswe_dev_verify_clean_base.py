@@ -1478,7 +1478,7 @@ def _evidence_parameters() -> dict:
     return {
         "role": "dev_verify",
         "deepswe_metadata": _metadata("python"),
-        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request((_EVIDENCE_ID,), (10,)),
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request((_EVIDENCE_ID,), (1,)),
     }
 
 

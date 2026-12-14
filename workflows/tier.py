@@ -132,6 +132,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, replace as _replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Literal, Mapping, NoReturn, TypeVar
@@ -3512,6 +3513,38 @@ def _flaky_checkout_reader(root: str) -> Callable[[str, int], bytes]:
     return read
 
 
+@dataclass(frozen=True)
+class _ShippingDecision:
+    """What the shipping gate's replay decision gives its call site.
+
+    ``outcome`` is the green last candidate play when the red play is
+    tolerated, else None; ``admission`` is ``admitted`` or the refusal word;
+    ``gate_record`` is the gate record the decision wrote, if any.
+    """
+
+    outcome: Any
+    admission: str
+    gate_record: dict | None = None
+    earlier_play_green: bool | None = None
+    candidate_equal: bool | None = None
+
+
+def _series_clock() -> float:
+    """The clock of the shipping replay's series window."""
+
+    return time.monotonic()
+
+
+def _append_series_progress(run_dir: Path, line: dict) -> None:
+    """Append one line to the shipping replay's progress record (a record
+    only: nothing reads it to decide)."""
+
+    path = Path(run_dir) / _flaky_gate_replay.PROGRESS_FILE_NAME
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(line, sort_keys=True) + "\n")
+        handle.flush()
+
+
 def _replay_flaky_gate_failure(
     *,
     gate: str,
@@ -3543,19 +3576,25 @@ def _replay_flaky_gate_failure(
     evidence: _flaky_gate_replay.FlakyEvidenceRecord | None,
     tier_id: str,
     summary: dict,
-):
+) -> _ShippingDecision:
     """Replay a red gate whose new failures may be a flaky repository test.
 
-    Returns the green replay outcome when the red play is tolerated, else
-    ``None`` (the gate then fails exactly as it does without this step). A
-    gate record is written only once an evidence request was planned.
+    The replay is a series of pairs, each one base evidence call (one play
+    of the suite on the unchanged code for every replayed id) and one play
+    of the whole gate on the candidate, inside a window of twice the gate's
+    verify window.  Returns the green last candidate play as ``outcome``
+    when the red play is tolerated, else None (the gate then fails exactly
+    as it does without this step), with the admission's word. A gate record
+    is written only once a pair was planned; a progress line is appended to
+    the run directory after each finished pair.
     """
 
+    del tier_id  # the evidence record keeps no evidence across decisions
     replay_module = _flaky_gate_replay
     if not replay_module.FLAKY_GATE_REPLAY_ENABLED or evidence is None:
-        return None
+        return _ShippingDecision(None, "not_asked")
     if earlier_candidate is None or earlier_outcome is None:
-        return None
+        return _ShippingDecision(None, "no_earlier_play")
     earlier = replay_module.GatePlay(
         earlier_label,
         earlier_candidate,
@@ -3568,6 +3607,12 @@ def _replay_flaky_gate_failure(
         ),
         earlier_outcome,
     )
+    earlier_dev_verify = earlier_outcome.dev_verify
+    earlier_green = (
+        earlier_outcome.classification == "success"
+        and earlier_dev_verify is not None
+        and earlier_dev_verify.returncode == 0
+    )
     current_key = replay_module.play_key(
         cur_spec,
         extra_parameters_for_gate,
@@ -3575,7 +3620,7 @@ def _replay_flaky_gate_failure(
         slice_directive=slice_directive,
         gate=bv_gate,
     )
-    ids, _reason = replay_module.select_replay_ids(
+    ids, admission = replay_module.select_replay_ids(
         failing=failing_outcome,
         earlier=earlier,
         current_key=current_key,
@@ -3583,204 +3628,297 @@ def _replay_flaky_gate_failure(
         breach_paths_present=breach_paths_present,
     )
     if not ids:
-        return None
+        return _ShippingDecision(None, admission, None, earlier_green)
     base_commit = str(cur_spec.project_context.base_commit)
     try:
         failing_candidate = _capture_current_tier_candidate(
             cwd, tier, empty_base_commit=base_commit,
         )
     except Exception:  # noqa: BLE001 - no capture, no replay
-        return None
-    if (
-        failing_candidate != earlier.candidate
-        or failing_candidate != expected_candidate
-    ):
-        return None
+        return _ShippingDecision(None, "capture_failed", None, earlier_green)
+    candidate_equal = (
+        failing_candidate == earlier.candidate
+        and failing_candidate == expected_candidate
+    )
+    if not candidate_equal:
+        return _ShippingDecision(
+            None, "candidate_differs", None, earlier_green, False,
+        )
     changed = _run_changed_paths(cwd, cur_spec.project_context.base_commit)
     if changed is None:
-        return None
-    if replay_module.changed_path_reason(
+        return _ShippingDecision(
+            None, "changed_paths_unavailable", None, earlier_green, True,
+        )
+    refusal = replay_module.changed_path_reason(
         ids, (*changed, *failing_candidate[1]),
         reader=_flaky_checkout_reader(cwd),
-    ) is not None:
-        return None
-
-    budgets, assumed_key, plan_reason = replay_module.plan_request(
-        evidence, ids,
     )
+    if refusal is not None:
+        return _ShippingDecision(None, refusal, None, earlier_green, True)
 
-    def _record(
-        status: str,
-        reason: str,
-        *,
-        evidence_result=None,
-        evidence_entries=None,
-        replay=None,
-        workspace=None,
-    ) -> None:
-        summary.setdefault(
-            replay_module.GATE_RECORD_SUMMARY_KEY, [],
-        ).append(replay_module.replay_record(
+    verify_window, window = replay_module.series_window_s(
+        bv_kwargs.get("verify_timeout", _build_verify.DEFAULT_VERIFY_TIMEOUT_S)
+    )
+    pairs_max = replay_module.FLAKY_REPLAY_MAX_PAIRS
+    pairs: list = []
+    state = {"progress_faults": 0, "longest": 0.0, "word": None}
+    started = _series_clock()
+
+    def _used() -> float:
+        return max(0.0, _series_clock() - started)
+
+    def _decide(
+        status: str, reason: str, *, workspace=None, outcome=None,
+    ) -> _ShippingDecision:
+        record = replay_module.replay_record(
             gate=gate,
             status=status,
             reason=reason,
             ids=ids,
             earlier=earlier,
             failing=failing_outcome,
-            budgets=budgets or None,
-            evidence_result=evidence_result,
-            evidence_entries=(
-                evidence_entries
-                if evidence_entries is not None
-                else [
-                    {
-                        "id": test_id,
-                        "source": None,
-                        "plays_used_in_run": evidence.plays_used(test_id),
-                        "original": None,
-                    }
-                    for test_id in ids
-                ]
-            ),
-            replay=replay,
+            pairs=pairs,
+            pairs_max=pairs_max,
             workspace=workspace,
-        ))
+            window_s=window,
+            used_s=_used(),
+            longest_pair_s=state["longest"],
+            progress_faults=state["progress_faults"],
+            candidate_play_word=state["word"],
+        )
+        summary.setdefault(
+            replay_module.GATE_RECORD_SUMMARY_KEY, [],
+        ).append(record)
+        return _ShippingDecision(
+            outcome if status == "tolerated" else None,
+            "admitted", record, earlier_green, True,
+        )
 
-    if not budgets:
-        _record("no_base_evidence", plan_reason)
-        return None
-    verify_timeout = (
-        bv_kwargs.get("verify_timeout", _build_verify.DEFAULT_VERIFY_TIMEOUT_S)
-        or _build_verify.DEFAULT_VERIFY_TIMEOUT_S
-    )
-    try:
-        evidence_result = _build_verify.dev_verify_flaky_base_evidence(
-            cur_spec,
-            slice_id=slice_id,
-            cwd=cwd,
-            log_dir=run_dir,
-            timeout=verify_timeout,
-            extra_parameters=extra_parameters_for_gate,
-            slice_directive=slice_directive,
-            ids=ids,
-            budgets=budgets,
-            writer_epoch_members=writer_epoch_members(),
+    def _prove_workspace() -> tuple[dict, bool]:
+        workspace: dict = {
+            "delta_unchanged": False,
+            "candidate_unchanged": False,
+            "scope_escapes": [],
+            "integrity_error": None,
+        }
+        try:
+            journal.prepare_git_capture()
+            delta_after = capture_delta()
+            escapes = tuple(journal.detected_scope_escapes())
+            for proven in (journal, *parent_journals):
+                proven.assert_head_unchanged()
+                proven.assert_repository_metadata_unchanged()
+                proven.assert_index_unchanged()
+            candidate_after = _capture_current_tier_candidate(
+                cwd, tier, empty_base_commit=base_commit,
+            )
+            workspace.update({
+                "delta_unchanged": delta_after == delta_before,
+                "candidate_unchanged": candidate_after == expected_candidate,
+                "scope_escapes": list(escapes),
+            })
+        except Exception as exc:  # noqa: BLE001 - unproven is changed
+            workspace["integrity_error"] = f"{type(exc).__name__}: {exc}"
+        unchanged = (
+            workspace["delta_unchanged"]
+            and workspace["candidate_unchanged"]
+            and not workspace["scope_escapes"]
+            and workspace["integrity_error"] is None
         )
-    except Exception as exc:  # noqa: BLE001 - no evidence, fail as today
-        logger.warning("flaky gate replay evidence call failed: %s", exc)
+        return workspace, unchanged
+
+    workspace = None
+    while True:
+        pairs_done = len(pairs)
+        budgets, plan_reason = replay_module.plan_pair(
+            evidence, ids, pairs_done=pairs_done,
+        )
+        if not budgets:
+            return _decide("no_base_evidence", plan_reason, workspace=workspace)
+        if not replay_module.pair_may_start(
+            pairs_done=pairs_done,
+            left_s=window - _used(),
+            longest_pair_s=state["longest"],
+        ):
+            return _decide(
+                "replay_timeout", "window_exhausted", workspace=workspace,
+            )
+        pair_started = _series_clock()
+        try:
+            evidence_result = _build_verify.dev_verify_flaky_base_evidence(
+                cur_spec,
+                slice_id=slice_id,
+                cwd=cwd,
+                log_dir=run_dir,
+                timeout=replay_module.call_window_s(
+                    verify_window, window - _used(),
+                ),
+                extra_parameters=extra_parameters_for_gate,
+                slice_directive=slice_directive,
+                ids=ids,
+                budgets=budgets,
+                writer_epoch_members=writer_epoch_members(),
+            )
+        except Exception as exc:  # noqa: BLE001 - no evidence, fail as today
+            logger.warning("flaky gate replay evidence call failed: %s", exc)
+            evidence.note_base_evidence(
+                ids=ids, budgets=budgets, runner_record=None,
+            )
+            return _decide(
+                "replay_unavailable", "evidence_call_raised",
+                workspace=workspace,
+            )
+        try:
+            runner_record = replay_module.parse_evidence_result(evidence_result)
+        except (TypeError, ValueError):
+            runner_record = None
         evidence.note_base_evidence(
-            ids=ids, budgets=budgets, runner_record=None, result=None,
-            gate=gate, tier_id=tier_id,
+            ids=ids, budgets=budgets, runner_record=runner_record,
         )
-        _record("replay_unavailable", "evidence_call_raised")
-        return None
-    try:
-        runner_record = replay_module.parse_evidence_result(evidence_result)
-    except (TypeError, ValueError):
-        runner_record = None
-    evidence.note_base_evidence(
-        ids=ids, budgets=budgets, runner_record=runner_record,
-        result=evidence_result, gate=gate, tier_id=tier_id,
-    )
-    tolerated, entries, why = replay_module.judge(
-        ids=ids,
-        budgets=budgets,
-        assumed_key=assumed_key,
-        evidence_result=evidence_result,
-        evidence=evidence,
-        replay=None,
-        failing=failing_outcome,
-        earlier=earlier,
-    )
-    if why != "replay_red":
-        # The evidence did not hold: no candidate play.
-        status = (
-            "replay_timeout"
-            if evidence_result.returncode == 124 or why == "replay_timeout"
-            else "base_unavailable"
-            if evidence_result.returncode == 2 or why == "base_unavailable"
-            else "no_base_evidence"
-        )
-        _record(
-            status, why,
-            evidence_result=evidence_result, evidence_entries=entries,
-        )
-        return None
-    try:
-        replay = _build_verify.build_and_verify(
-            cur_spec,
-            slice_id=slice_id,
-            cwd=cwd,
-            log_dir=run_dir,
-            slice_directive=slice_directive,
-            verification_directives=verification_directives,
-            accepted_verification_reference=accepted_reference,
-            extra_parameters=extra_parameters_for_gate,
-            gate=bv_gate,
-            writer_epoch_members=writer_epoch_members(),
+        base = replay_module.base_call_check(ids, evidence_result)
+        pairs.append(replay_module.SeriesPair(
+            index=pairs_done + 1, base_result=evidence_result, base=base,
+        ))
+        if base.word != "complete":
+            # The base call did not hold: no candidate play for this pair.
+            status, reason = {
+                "replay_timeout": ("replay_timeout", "window_exhausted"),
+                "base_unavailable": ("base_unavailable", "base_unavailable"),
+            }.get(base.word, ("no_base_evidence", "record_invalid"))
+            return _decide(status, reason, workspace=workspace)
+        left = window - _used()
+        if left <= 0.0:
+            # Cut between the base call and its candidate play.
+            return _decide(
+                "replay_timeout", "window_exhausted", workspace=workspace,
+            )
+        play_kwargs = {
             **bv_kwargs,
+            "verify_timeout": replay_module.call_window_s(verify_window, left),
+        }
+        try:
+            replay = _build_verify.build_and_verify(
+                cur_spec,
+                slice_id=slice_id,
+                cwd=cwd,
+                log_dir=run_dir,
+                slice_directive=slice_directive,
+                verification_directives=verification_directives,
+                accepted_verification_reference=accepted_reference,
+                extra_parameters=extra_parameters_for_gate,
+                gate=bv_gate,
+                writer_epoch_members=writer_epoch_members(),
+                **play_kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001 - no replay, fail as today
+            logger.warning("flaky gate replay play failed: %s", exc)
+            return _decide(
+                "replay_unavailable", "replay_raised", workspace=workspace,
+            )
+        workspace, unchanged = _prove_workspace()
+        pair_seconds = max(0.0, _series_clock() - pair_started)
+        state["longest"] = max(state["longest"], pair_seconds)
+        every_id_found = all(
+            any(
+                pair.base.word == "complete" and test_id in pair.base.found
+                for pair in pairs
+            )
+            for test_id in ids
         )
-    except Exception as exc:  # noqa: BLE001 - no replay, fail as today
-        logger.warning("flaky gate replay play failed: %s", exc)
-        _record(
-            "replay_unavailable", "replay_raised",
-            evidence_result=evidence_result, evidence_entries=entries,
+        go_on = replay_module.series_should_continue(
+            pairs_done=len(pairs),
+            every_id_found=every_id_found,
+            pairs_max=pairs_max,
         )
-        return None
-    workspace: dict = {
-        "delta_unchanged": False,
-        "candidate_unchanged": False,
-        "scope_escapes": [],
-        "integrity_error": None,
-    }
+        check = replay_module.candidate_play_check(
+            replay, failing_outcome, earlier, ids,
+        )
+        pairs[-1] = _replace(
+            pairs[-1],
+            candidate=replay,
+            check=check,
+            seconds=pair_seconds,
+            earlier=go_on,
+        )
+        try:
+            _append_series_progress(run_dir, replay_module.progress_line(
+                ids=ids,
+                pairs=pairs,
+                pairs_max=pairs_max,
+                window_s=window,
+                used_s=_used(),
+                longest_pair_s=state["longest"],
+            ))
+        except Exception:  # noqa: BLE001 - a record only: counted, no decision
+            state["progress_faults"] += 1
+        if not unchanged:
+            return _decide(
+                "workspace_changed", "workspace_changed", workspace=workspace,
+            )
+        replay_result = replay.dev_verify
+        if replay_result is not None and replay_result.returncode == 124:
+            return _decide(
+                "replay_timeout", "window_exhausted", workspace=workspace,
+            )
+        if go_on:
+            if not check.valid:
+                state["word"] = check.word
+                return _decide(
+                    "not_tolerated", "candidate_play_invalid",
+                    workspace=workspace,
+                )
+            continue
+        status, reason = replay_module.judge_series(
+            ids=ids,
+            pairs=pairs,
+            failing=failing_outcome,
+            earlier=earlier,
+            pairs_max=pairs_max,
+        )
+        return _decide(status, reason, workspace=workspace, outcome=replay)
+
+
+def _write_shipping_stop_note(
+    summary: dict,
+    *,
+    shipping_outcome,
+    before_decision: str,
+    decision: _ShippingDecision | None,
+    raised: bool,
+    tolerated: bool,
+) -> None:
+    """Write the shipping gate's structured stop note into ``summary``.
+
+    Counts and closed words only; no product code reads it.  A fault in
+    building it writes a minimal note with ``note_fault`` set and leaves the
+    tier's outcome exactly as without the note.
+    """
+
+    replay_module = _flaky_gate_replay
     try:
-        journal.prepare_git_capture()
-        delta_after = capture_delta()
-        escapes = tuple(journal.detected_scope_escapes())
-        for proven in (journal, *parent_journals):
-            proven.assert_head_unchanged()
-            proven.assert_repository_metadata_unchanged()
-            proven.assert_index_unchanged()
-        candidate_after = _capture_current_tier_candidate(
-            cwd, tier, empty_base_commit=base_commit,
+        note = replay_module.shipping_stop_note(
+            classification=shipping_outcome.classification,
+            before_decision=before_decision,
+            admission=(
+                "decision_raised" if raised
+                else decision.admission if decision is not None
+                else "not_asked"
+            ),
+            failing=shipping_outcome,
+            earlier_play_green=(
+                decision.earlier_play_green if decision is not None else None
+            ),
+            candidate_equal_to_earlier=(
+                decision.candidate_equal if decision is not None else None
+            ),
+            gate_record=(
+                decision.gate_record if decision is not None else None
+            ),
+            tolerated=tolerated,
         )
-        workspace.update({
-            "delta_unchanged": delta_after == delta_before,
-            "candidate_unchanged": candidate_after == expected_candidate,
-            "scope_escapes": list(escapes),
-        })
-    except Exception as exc:  # noqa: BLE001 - unproven is changed
-        workspace["integrity_error"] = f"{type(exc).__name__}: {exc}"
-    unchanged = (
-        workspace["delta_unchanged"]
-        and workspace["candidate_unchanged"]
-        and not workspace["scope_escapes"]
-        and workspace["integrity_error"] is None
-    )
-    tolerated, entries, why = replay_module.judge(
-        ids=ids,
-        budgets=budgets,
-        assumed_key=assumed_key,
-        evidence_result=evidence_result,
-        evidence=evidence,
-        replay=replay,
-        failing=failing_outcome,
-        earlier=earlier,
-    )
-    if not unchanged:
-        status, reason = "workspace_changed", "workspace_changed"
-    elif tolerated:
-        status, reason = "tolerated", why
-    else:
-        status, reason = "not_tolerated", why
-    _record(
-        status, reason,
-        evidence_result=evidence_result,
-        evidence_entries=entries,
-        replay=replay,
-        workspace=workspace,
-    )
-    return replay if status == "tolerated" else None
+    except Exception:  # noqa: BLE001 - a record only: the outcome stands
+        note = replay_module.stop_note_after_fault(tolerated=tolerated)
+    summary[replay_module.STOP_NOTE_SUMMARY_KEY] = note
 
 
 def _spec_cas_guard(expected_spec, expected_digest: str):
@@ -19200,6 +19338,8 @@ def _run_tier_locked_body(
                     "success"
                 )
                 shipping_replay = None
+                shipping_decision = None
+                shipping_decision_raised = False
                 if (
                     shipping_failed
                     and _flaky_gate_replay.FLAKY_GATE_REPLAY_ENABLED
@@ -19213,7 +19353,7 @@ def _run_tier_locked_body(
                     # Any unexpected fault in that decision ends the gate
                     # as a red play does today.
                     try:
-                        shipping_replay = _replay_flaky_gate_failure(
+                        shipping_decision = _replay_flaky_gate_failure(
                             gate="shipping",
                             bv_gate=bv_gate,
                             failing_outcome=shipping_outcome,
@@ -19274,8 +19414,32 @@ def _run_tier_locked_body(
                             tier_id=tier.tier_id,
                             summary=summary,
                         )
+                        shipping_replay = shipping_decision.outcome
                     except Exception:  # noqa: BLE001 - fail as today
+                        shipping_decision = None
+                        shipping_decision_raised = True
                         shipping_replay = None
+                if (
+                    shipping_failed
+                    and _flaky_gate_replay.FLAKY_GATE_REPLAY_ENABLED
+                ):
+                    # A record only, written whenever the switch is on and
+                    # the shipping play was not green; it decides nothing.
+                    _write_shipping_stop_note(
+                        summary,
+                        shipping_outcome=shipping_outcome,
+                        before_decision=(
+                            "integrity_error"
+                            if shipping_integrity_error is not None
+                            else "scope_escape" if shipping_escapes
+                            else "delta_changed"
+                            if shipping_after != shipping_before
+                            else "unchanged"
+                        ),
+                        decision=shipping_decision,
+                        raised=shipping_decision_raised,
+                        tolerated=shipping_replay is not None,
+                    )
                 if (
                     (shipping_failed and shipping_replay is None)
                     or shipping_after != shipping_before

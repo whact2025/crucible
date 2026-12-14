@@ -14,9 +14,11 @@ import pytest
 
 from crucible.common.runners.flaky_replay import (
     FLAKY_BASE_EVIDENCE_VALUE,
+    FLAKY_BASE_PLAYS_PER_CALL,
     FLAKY_BASE_PLAYS_PER_ID,
+    FLAKY_ID_MAX_CHARS,
+    FLAKY_REPLAY_CAP,
     base_identity_key,
-    record_payload,
 )
 from crucible.products.deepswe.runners.dev_verify_outcome import (
     parse_test_outcome,
@@ -33,6 +35,7 @@ from tests._flaky_replay_fixtures import (
     green_outcome,
     identity,
     red_outcome,
+    red_values,
     runner_result,
 )
 
@@ -268,25 +271,6 @@ def test_no_earlier_play_is_ineligible():
         runner=DEV_RUNNER,
         breach_paths_present=False,
     ) == ((), "no_earlier_pass")
-
-
-def test_an_id_altered_by_bounding_is_ineligible_or_unfound():
-    """Control characters are stripped by the bound: the id then differs
-    from the parser's, and the count check or the base fails closed."""
-
-    altered = _with_payload(
-        red_outcome(), {"failing_test_ids": ["test/w.test.js::a\x07b"]},
-    )
-    ids, reason = _select(altered)
-    assert reason == "eligible" and ids == ("test/w.test.js::ab",)
-    record = evidence_record(ids, (10,), found=())
-    tolerated, _entries, why = fgr.judge(
-        ids=ids, budgets=(10,), assumed_key=None,
-        evidence_result=evidence_result(record),
-        evidence=fgr.FlakyEvidenceRecord(),
-        replay=green_outcome(), failing=altered, earlier=_earlier(),
-    )
-    assert (tolerated, why) == (False, "no_base_evidence")
 
 
 def test_selection_never_raises():
@@ -2188,446 +2172,1064 @@ def test_a_changed_file_named_only_whitespace_without_the_title_passes(
 
 
 # ----------------------------------------------------------------------
-# The run's evidence record and the request plan
+# The series: constants, the pair plan, the stopping rule and the window
 # ----------------------------------------------------------------------
 
 
-def _note(evidence, ids, budgets, record, *, result=None, tier_id="t0"):
-    evidence.note_base_evidence(
-        ids=ids, budgets=budgets, runner_record=record,
-        result=(
-            result if result is not None
-            else evidence_result(record) if record is not None
-            else None
-        ),
-        gate="shipping", tier_id=tier_id,
-    )
+def test_the_series_constants_are_the_decided_ones():
+    assert FLAKY_BASE_PLAYS_PER_ID == 20
+    assert FLAKY_BASE_PLAYS_PER_CALL == 1
+    assert fgr.FLAKY_REPLAY_MAX_PAIRS == 20
+    assert fgr.FLAKY_REPLAY_MIN_PAIRS == 15
+    assert fgr.FLAKY_EXCESS_MIN_CANDIDATE == 3
+    assert fgr.FLAKY_EXCESS_MARGIN == 3
+    assert fgr.FLAKY_SERIES_WINDOW_FACTOR == 2
+    assert fgr.FLAKY_SERIES_FALLBACK_VERIFY_S == 3600.0
+    assert fgr.FLAKY_PAIR_MARGIN_S == 30.0
+    assert FLAKY_REPLAY_CAP == 3
+    assert fgr.GATE_RECORD_SCHEMA == "crucible.tier.flaky-gate-replay.v3"
+    assert fgr.PROGRESS_SCHEMA == "crucible.tier.flaky-gate-replay-progress.v1"
+    assert fgr.STOP_NOTE_SCHEMA == "crucible.tier.shipping-stop-note.v1"
 
 
-def test_a_fresh_run_plans_ten_plays_per_id():
+def _note(evidence, ids, budgets, record):
+    evidence.note_base_evidence(ids=ids, budgets=budgets, runner_record=record)
+
+
+def test_a_fresh_record_plans_one_play_per_id_for_every_pair():
     evidence = fgr.FlakyEvidenceRecord()
-    assert fgr.plan_request(evidence, (FLAKY_ID, OTHER_ID)) == (
-        (10, 10), None, "planned",
+    assert fgr.plan_pair(evidence, (FLAKY_ID, OTHER_ID), pairs_done=0) == (
+        (1, 1), "planned",
     )
-
-
-def test_a_found_id_is_kept_once_and_not_played_again_on_that_base():
-    evidence = fgr.FlakyEvidenceRecord()
-    first = evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))
-    _note(evidence, (FLAKY_ID,), (10,), first)
-    key = base_identity_key(identity())
-    origin = evidence.lookup(key, FLAKY_ID)
-    assert origin is not None and origin.play == 1 and origin.tier_id == "t0"
+    # An id already found is played again in every pair.
+    _note(evidence, (FLAKY_ID,), (1,),
+          evidence_record((FLAKY_ID,), (1,), found=(FLAKY_ID,)))
     assert evidence.plays_used(FLAKY_ID) == 1
-    assert fgr.plan_request(evidence, (FLAKY_ID, OTHER_ID)) == (
-        (0, 10), key, "planned",
-    )
-    # A later finding never replaces the original.
-    _note(evidence, (FLAKY_ID,), (9,),
-          evidence_record((FLAKY_ID,), (9,), found=(FLAKY_ID,)), tier_id="t1")
-    assert evidence.lookup(key, FLAKY_ID).tier_id == "t0"
-
-
-def test_plays_are_counted_per_id_and_run_until_none_are_left():
-    evidence = fgr.FlakyEvidenceRecord()
-    _note(evidence, (FLAKY_ID,), (10,), evidence_record((FLAKY_ID,), (10,)))
-    assert evidence.plays_used(FLAKY_ID) == FLAKY_BASE_PLAYS_PER_ID
-    assert fgr.plan_request(evidence, (FLAKY_ID,)) == (
-        (), None, "evidence_budget_used",
+    assert fgr.plan_pair(evidence, (FLAKY_ID,), pairs_done=1) == (
+        (1,), "planned",
     )
 
 
-def test_plays_spent_under_another_base_still_count():
+def test_fewer_plays_left_than_the_minimum_of_pairs_asks_nothing():
     evidence = fgr.FlakyEvidenceRecord()
-    _note(evidence, (OTHER_ID,), (10,),
-          evidence_record((OTHER_ID,), (10,), found=(OTHER_ID,), commit="1" * 40))
-    _note(evidence, (FLAKY_ID,), (6,),
-          evidence_record((FLAKY_ID,), (6,), commit="2" * 40))
-    # Two bases are known: nothing is assumed, and every id gets only the
-    # plays it has left over all bases (4 and 9).
-    assert len(evidence.identities()) == 2
-    assert fgr.plan_request(evidence, (FLAKY_ID, OTHER_ID)) == (
-        (4, 9), None, "planned",
+    for _ in range(6):
+        _note(evidence, (FLAKY_ID,), (1,), evidence_record((FLAKY_ID,), (1,)))
+    # 14 plays left for a series that needs 15 pairs: no call at all.
+    assert fgr.plan_pair(evidence, (FLAKY_ID,), pairs_done=0) == (
+        (), "evidence_budget_used",
+    )
+    evidence = fgr.FlakyEvidenceRecord()
+    for _ in range(5):
+        _note(evidence, (FLAKY_ID,), (1,), evidence_record((FLAKY_ID,), (1,)))
+    assert fgr.plan_pair(evidence, (FLAKY_ID,), pairs_done=0) == (
+        (1,), "planned",
+    )
+    # Past the minimum, one play left is enough; none left ends it.
+    evidence = fgr.FlakyEvidenceRecord()
+    for _ in range(19):
+        _note(evidence, (FLAKY_ID,), (1,), evidence_record((FLAKY_ID,), (1,)))
+    assert fgr.plan_pair(evidence, (FLAKY_ID,), pairs_done=19)[1] == "planned"
+    _note(evidence, (FLAKY_ID,), (1,), evidence_record((FLAKY_ID,), (1,)))
+    assert fgr.plan_pair(evidence, (FLAKY_ID,), pairs_done=20) == (
+        (), "evidence_budget_used",
     )
 
 
 def test_a_call_that_raised_or_was_refused_charges_its_whole_budget():
     evidence = fgr.FlakyEvidenceRecord()
-    _note(evidence, (FLAKY_ID,), (7,), None)
-    assert evidence.plays_used(FLAKY_ID) == 7
+    _note(evidence, (FLAKY_ID,), (1,), None)
+    assert evidence.plays_used(FLAKY_ID) == 1
     refused = dataclasses.replace(
-        evidence_record((FLAKY_ID,), (3,)),
+        evidence_record((FLAKY_ID,), (1,)),
         status="refused", base_identity=None, plays=(), ids=(),
     )
-    evidence.note_base_evidence(
-        ids=(FLAKY_ID,), budgets=(3,), runner_record=refused,
-        result=None, gate="shipping", tier_id="t0",
-    )
-    assert evidence.plays_used(FLAKY_ID) == 10
+    _note(evidence, (FLAKY_ID,), (1,), refused)
+    assert evidence.plays_used(FLAKY_ID) == 2
     assert evidence.identities() == frozenset()
+    _note(evidence, (FLAKY_ID,), (1,),
+          evidence_record((OTHER_ID,), (1,), found=(OTHER_ID,)))
+    assert evidence.plays_used(FLAKY_ID) == 3
 
 
-def test_a_record_of_other_ids_or_budgets_charges_the_whole_budget():
+def test_the_evidence_record_keeps_no_evidence_for_a_later_decision():
+    """The run-record source is withdrawn: nothing but counts and bases."""
+
+    assert not hasattr(fgr.FlakyEvidenceRecord, "lookup")
+    assert not hasattr(fgr, "EvidenceOrigin")
+    assert not hasattr(fgr, "judge")
+    assert not hasattr(fgr, "plan_request")
     evidence = fgr.FlakyEvidenceRecord()
-    record = evidence_record((OTHER_ID,), (10,), found=(OTHER_ID,))
-    _note(evidence, (FLAKY_ID,), (5,), record)
-    assert evidence.plays_used(FLAKY_ID) == 5
-    assert evidence.lookup(base_identity_key(identity()), OTHER_ID) is None
-
-
-def test_nothing_is_kept_from_a_base_not_shown_clean():
-    evidence = fgr.FlakyEvidenceRecord()
-    record = evidence_record(
-        (FLAKY_ID,), (10,), status="base_unavailable", clean_after=False,
-    )
-    _note(evidence, (FLAKY_ID,), (10,), record)
-    assert evidence.plays_used(FLAKY_ID) == 1
-    assert evidence.lookup(base_identity_key(identity()), FLAKY_ID) is None
-
-
-# ----------------------------------------------------------------------
-# The judge
-# ----------------------------------------------------------------------
-
-
-def _judge(*, ids=(FLAKY_ID,), budgets=(10,), assumed_key=None, result=None,
-           evidence=None, replay=None, failing=None, earlier=None):
-    if result is None:
-        result = evidence_result(evidence_record(ids, budgets, found=ids))
-    return fgr.judge(
-        ids=ids,
-        budgets=budgets,
-        assumed_key=assumed_key,
-        evidence_result=result,
-        evidence=evidence or fgr.FlakyEvidenceRecord(),
-        replay=green_outcome() if replay is None else replay,
-        failing=failing or red_outcome(ids),
-        earlier=earlier or _earlier(),
-    )
-
-
-def test_fresh_base_evidence_and_a_green_replay_are_tolerated():
-    tolerated, entries, why = _judge()
-    assert (tolerated, why) == (True, "tolerated")
-    assert entries[0]["source"] == "fresh_base_plays"
-    assert entries[0]["original"]["play"] == 1
-
-
-def test_the_run_record_with_its_original_is_the_second_source():
-    evidence = fgr.FlakyEvidenceRecord()
-    first = evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))
-    first_result = evidence_result(first)
-    _note(evidence, (FLAKY_ID,), (10,), first, result=first_result)
-    key = base_identity_key(identity())
-    tolerated, entries, why = _judge(
-        budgets=(0,),
-        assumed_key=key,
-        evidence=evidence,
-        result=evidence_result(evidence_record((FLAKY_ID,), (0,))),
-    )
-    assert (tolerated, why) == (True, "tolerated")
-    original = entries[0]["original"]
-    assert entries[0]["source"] == "run_record"
-    assert original["play"] == 1
-    assert original["fingerprint"] == first.ids[0].evidence.fingerprint
-    assert original["output_sha256"] == first.ids[0].evidence.output_sha256
-    assert original["gate"] == "shipping" and original["tier_id"] == "t0"
-
-
-def test_the_run_record_under_another_base_is_no_evidence():
-    evidence = fgr.FlakyEvidenceRecord()
-    _note(evidence, (FLAKY_ID,), (10,),
-          evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,)))
-    tolerated, _entries, why = _judge(
-        budgets=(0,),
-        assumed_key=base_identity_key(identity()),
-        evidence=evidence,
-        result=evidence_result(
-            evidence_record((FLAKY_ID,), (0,), commit="9" * 40)
-        ),
-    )
-    assert (tolerated, why) == (False, "no_base_evidence")
-
-
-def test_a_budget_zero_without_a_kept_original_is_no_evidence():
-    tolerated, _entries, why = _judge(
-        budgets=(0,),
-        assumed_key=base_identity_key(identity()),
-        result=evidence_result(evidence_record((FLAKY_ID,), (0,))),
-    )
-    assert (tolerated, why) == (False, "no_base_evidence")
+    _note(evidence, (FLAKY_ID,), (1,),
+          evidence_record((FLAKY_ID,), (1,), found=(FLAKY_ID,)))
+    assert evidence.identities() == frozenset({base_identity_key(identity())})
 
 
 @pytest.mark.parametrize(
-    ("result", "why"),
+    ("pairs_done", "found", "expected"),
     [
-        (evidence_result(evidence_record((FLAKY_ID,), (10,))), "no_base_evidence"),
+        (1, True, True),
+        (14, True, True),
+        (15, True, False),
+        (15, False, True),
+        (16, False, True),
+        (17, True, False),
+        (19, False, True),
+        (20, False, False),
+        (20, True, False),
+        (25, False, False),
+    ],
+)
+def test_the_stopping_rule(pairs_done, found, expected):
+    """Never before 15 pairs, at max(15, first find of every id), never
+    past 20."""
+
+    assert fgr.series_should_continue(
+        pairs_done=pairs_done, every_id_found=found,
+    ) is expected
+
+
+def test_a_lower_pair_bound_stops_the_series_there():
+    assert fgr.series_should_continue(
+        pairs_done=18, every_id_found=False, pairs_max=18,
+    ) is False
+    assert fgr.series_should_continue(
+        pairs_done=20, every_id_found=False, pairs_max=40,
+    ) is False
+
+
+@pytest.mark.parametrize(
+    ("pairs_done", "left", "longest", "expected"),
+    [
+        (0, 7200.0, 0.0, True),
+        (0, 0.0, 0.0, False),
+        (1, 230.0, 100.0, True),
+        (1, 229.9, 100.0, False),
+        (14, 400.0, 185.0, True),
+        (14, 399.0, 185.0, False),
+    ],
+)
+def test_a_pair_starts_only_while_twice_the_longest_pair_and_the_margin_remain(
+    pairs_done, left, longest, expected,
+):
+    assert fgr.pair_may_start(
+        pairs_done=pairs_done, left_s=left, longest_pair_s=longest,
+    ) is expected
+
+
+@pytest.mark.parametrize(
+    ("verify_timeout", "expected"),
+    [
+        (3600.0, (3600.0, 7200.0)),
+        (1800.0, (1800.0, 3600.0)),
+        (None, (3600.0, 7200.0)),
+        (0, (3600.0, 7200.0)),
+        (float("inf"), (3600.0, 7200.0)),
+        (True, (3600.0, 7200.0)),
+    ],
+)
+def test_the_series_window_is_twice_the_verify_window(verify_timeout, expected):
+    assert fgr.series_window_s(verify_timeout) == expected
+
+
+def test_each_call_gets_the_lesser_of_its_window_and_the_time_left():
+    assert fgr.call_window_s(3600.0, 5000.0) == 3600.0
+    assert fgr.call_window_s(3600.0, 1000.0) == 1000.0
+    assert fgr.call_window_s(3600.0, -5.0) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("base", "candidate", "flagged"),
+    [
+        (0, 0, False),
+        (0, 2, False),
+        (0, 3, True),
+        (1, 3, False),
+        (1, 4, True),
+        (2, 4, False),
+        (5, 8, True),
+        (5, 7, False),
+    ],
+)
+def test_the_excess_flag_is_exactly_the_rule(base, candidate, flagged):
+    assert fgr.excess_flags((base,), (candidate,)) == (flagged,)
+
+
+# ----------------------------------------------------------------------
+# One base call of a pair
+# ----------------------------------------------------------------------
+
+
+def _base_result(ids=(FLAKY_ID,), **kwargs):
+    return evidence_result(evidence_record(ids, (1,) * len(ids), **kwargs))
+
+
+def test_a_complete_one_play_call_gives_its_finds():
+    check = fgr.base_call_check((FLAKY_ID,), _base_result(found=(FLAKY_ID,)))
+    assert check.word == "complete"
+    assert check.found == frozenset({FLAKY_ID})
+    assert check.counted is True and check.parser_kind == "jest"
+    assert check.identity == base_identity_key(identity())
+    assert check.other_ids is False
+
+
+def test_a_neighbours_failure_in_a_base_play_is_never_evidence():
+    check = fgr.base_call_check(
+        (FLAKY_ID,), _base_result(observed=(OTHER_ID,)),
+    )
+    assert check.word == "complete"
+    assert check.found == frozenset()
+    assert check.other_ids is True
+
+
+def test_an_uncounted_base_play_finds_nothing():
+    check = fgr.base_call_check((FLAKY_ID,), _base_result(counted=False))
+    assert check.word == "complete"
+    assert (check.counted, check.found, check.parser_kind) == (
+        False, frozenset(), None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "word"),
+    [
+        (None, "record_invalid"),
         (
-            evidence_result(evidence_record(
-                (FLAKY_ID,), (10,), status="base_unavailable", clean_after=False,
-            )),
-            "record_invalid",
+            evidence_result(
+                evidence_record((FLAKY_ID,), (1,)), returncode=124,
+            ),
+            "replay_timeout",
         ),
         (
             evidence_result(
                 evidence_record(
-                    (FLAKY_ID,), (10,), status="base_unavailable",
+                    (FLAKY_ID,), (1,), status="base_unavailable",
+                    clean_after=False,
+                ),
+            ),
+            "base_unavailable",
+        ),
+        (
+            evidence_result(
+                evidence_record(
+                    (FLAKY_ID,), (1,), status="base_unavailable",
                     clean_after=False,
                 ),
                 returncode=1,
             ),
             "base_unavailable",
         ),
+        (_base_result((OTHER_ID,), found=(OTHER_ID,)), "record_invalid"),
         (
-            evidence_result(evidence_record((FLAKY_ID,), (9,), found=(FLAKY_ID,))),
+            dataclasses.replace(_base_result(), raw_output=b"{"),
             "record_invalid",
         ),
         (
-            evidence_result(evidence_record((OTHER_ID,), (10,), found=(OTHER_ID,))),
-            "record_invalid",
-        ),
-        (
-            dataclasses.replace(
-                evidence_result(evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))),
-                values={"returncode": 0.0},
-            ),
-            "record_invalid",
-        ),
-        (
-            dataclasses.replace(
-                evidence_result(evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))),
-                raw_output=b"{",
-            ),
+            dataclasses.replace(_base_result(), values={"returncode": 0.0}),
             "record_invalid",
         ),
         (runner_result(0, {"returncode": 0.0}), "record_invalid"),
-        (None, "record_invalid"),
     ],
 )
-def test_evidence_that_does_not_hold_fails_closed(result, why):
-    tolerated, entries, reason = fgr.judge(
-        ids=(FLAKY_ID,),
-        budgets=(10,),
-        assumed_key=None,
-        evidence_result=result,
-        evidence=fgr.FlakyEvidenceRecord(),
-        replay=green_outcome(),
-        failing=red_outcome(),
-        earlier=_earlier(),
-    )
-    assert (tolerated, reason) == (False, why)
-    assert entries[0]["source"] is None
+def test_a_base_call_that_does_not_hold_says_why(result, word):
+    check = fgr.base_call_check((FLAKY_ID,), result)
+    assert check.word == word
+    assert check.found == frozenset()
 
 
-def test_a_forged_evidence_play_is_refused():
-    """Evidence naming a play that did not fail the id never parses."""
+def test_an_id_altered_by_bounding_is_never_found_on_the_base():
+    altered = _with_payload(
+        red_outcome(), {"failing_test_ids": ["test/w.test.js::a\x07b"]},
+    )
+    ids, reason = _select(altered)
+    assert reason == "eligible" and ids == ("test/w.test.js::ab",)
+    check = fgr.base_call_check(ids, _base_result(ids))
+    assert check.word == "complete" and check.found == frozenset()
 
-    record = evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))
-    payload = record_payload(record)
-    payload["plays"][0]["failing_ids"] = [OTHER_ID]
-    tolerated, _entries, why = _judge(
-        result=evidence_result(record, payload=payload),
+
+# ----------------------------------------------------------------------
+# The validity test of a candidate play before the last
+# ----------------------------------------------------------------------
+
+
+def _check(play, *, red=None, ids=(FLAKY_ID,), earlier=None):
+    return fgr.candidate_play_check(
+        play, red or red_outcome(ids), earlier or _earlier(), ids,
     )
-    assert (tolerated, why) == (False, "record_invalid")
-    payload = record_payload(record)
-    payload["plays"][0]["counted"] = False
-    payload["plays"][0]["reason"] = "process_status"
-    tolerated, _entries, why = _judge(
-        result=evidence_result(record, payload=payload),
+
+
+def _candidate_red(ids, *, new=None, payload=None, **overrides):
+    """A red-form candidate play failing ``ids`` (the list as given)."""
+
+    count = len(ids) if new is None else new
+    values = red_values(count, **overrides)
+    body = {"values": values}
+    if payload is not None:
+        body.update(payload)
+    else:
+        body["failing_test_ids"] = list(ids)
+    return BuildVerifyOutcome(
+        "dev_verify_failed", build=None, verify=None,
+        dev_verify=runner_result(1, values, raw_output=json.dumps(body).encode()),
     )
-    assert (tolerated, why) == (False, "record_invalid")
+
+
+def test_a_green_play_of_the_fixture_values_is_valid():
+    check = _check(green_outcome())
+    assert (check.word, check.failed, check.valid) == ("green", frozenset(), True)
+
+
+def test_a_red_play_naming_the_replayed_id_is_valid_and_counts_it():
+    check = _check(_candidate_red((FLAKY_ID,)))
+    assert check.word == "red_valid"
+    assert check.failed == frozenset({FLAKY_ID})
+    assert check.other_ids is False
+
+
+def test_a_red_play_naming_two_replayed_ids_counts_each():
+    ids = (FLAKY_ID, OTHER_ID)
+    check = _check(_candidate_red(ids), ids=ids)
+    assert check.word == "red_valid"
+    assert check.failed == frozenset(ids)
+
+
+def test_a_neighbours_failure_in_a_candidate_play_is_never_counted():
+    check = _check(_candidate_red(("test/third.test.js::third",)))
+    assert check.word == "red_valid"
+    assert check.failed == frozenset()
+    assert check.other_ids is True
+
+
+# Real values: the runner's own value builders over the real parser's
+# outcomes, on a clean base that fails one test of its own.
+_REAL_BASE_FAILURE = "tests/test_store.py::test_base_failure"
+_REAL_FLAKY = "tests/test_store.py::test_now_and_then"
+
+
+def _pytest_run(*failing: str, total: int = 6):
+    lines = [
+        "============================= test session starts "
+        "=============================",
+        f"collected {total} items",
+        "",
+    ]
+    if failing:
+        lines.append(
+            "=========================== short test summary info "
+            "==========================="
+        )
+        lines.extend(f"FAILED {node} - AssertionError: boom" for node in failing)
+        lines.append(
+            f"========================= {len(failing)} failed, "
+            f"{total - len(failing)} passed in 0.10s ========================="
+        )
+    else:
+        lines.append(
+            f"========================= {total} passed in 0.10s "
+            "========================="
+        )
+    return parse_test_outcome(
+        language="python", command="pytest",
+        actual_returncode=1 if failing else 0,
+        stdout="\n".join(lines) + "\n", stderr="", parser_hint=None,
+    )
+
+
+def _real_play(*failing: str, cache_hit: bool = True) -> BuildVerifyOutcome:
+    from crucible.products.deepswe.runners import deepswe_dev_verify as dv
+    from crucible.products.deepswe.runners.dev_verify_outcome import (
+        compare_outcomes,
+    )
+
+    candidate = _pytest_run(*failing)
+    base = _pytest_run(_REAL_BASE_FAILURE)
+    comparison = compare_outcomes(
+        candidate, base, cache_hit=cache_hit, cache_key="b" * 64,
+    )
+    values = {
+        **dv._outcome_values(candidate),
+        **dv._comparison_values(comparison, baseline_attempted=True),
+    }
+    rc = comparison.effective_returncode
+    values.update({
+        "returncode": float(rc),
+        "dev_verify_candidate_process_returncode": float(candidate.returncode),
+        "dev_verify_candidate_returncode": float(rc),
+    })
+    if comparison.mode == "preexisting_only":
+        # The runner's own step for this mode: the failures move to the
+        # candidate keys and the counts read zero.
+        for key in ("tests_failed", "tests_errored"):
+            values[f"dev_verify_candidate_{key}"] = values.get(key, 0.0)
+            values[key] = 0.0
+    body: dict = {"values": values}
+    if comparison.regressed_failure_ids:
+        body["failing_test_ids"] = list(comparison.regressed_failure_ids)
+    classification = (
+        "success" if rc == 0 and values.get("tests_failed", 0.0) == 0.0
+        else "dev_verify_failed"
+    )
+    return BuildVerifyOutcome(
+        classification, build=None, verify=None,
+        dev_verify=runner_result(rc, values, raw_output=json.dumps(body).encode()),
+    )
+
+
+def test_real_green_plays_on_a_failing_base_are_valid_in_both_modes():
+    red = _real_play(_REAL_BASE_FAILURE, _REAL_FLAKY)
+    assert red.dev_verify.values["dev_verify_preexisting_failures"] == 1.0
+    assert fgr._red_play_reason(red.dev_verify.values) is None
+    preexisting_only = _real_play(_REAL_BASE_FAILURE)
+    baseline_match = _real_play()
+    earlier = _earlier(preexisting_only)
+    for play, mode_failures in ((preexisting_only, 1.0), (baseline_match, 0.0)):
+        values = play.dev_verify.values
+        assert values["dev_verify_failure_set_complete"] == 1.0
+        assert values["dev_verify_baseline_cache_hit"] == 1.0
+        assert values["dev_verify_preexisting_failures"] == 1.0
+        assert values.get("dev_verify_candidate_tests_failed", 0.0) == (
+            mode_failures
+        )
+        check = fgr.candidate_play_check(play, red, earlier, (_REAL_FLAKY,))
+        assert check.word == "green", check
+    # The real red play itself is a valid red-form play naming the id.
+    check = fgr.candidate_play_check(red, red, earlier, (_REAL_FLAKY,))
+    assert (check.word, check.failed) == ("red_valid", frozenset({_REAL_FLAKY}))
+
+
+def test_a_real_play_that_missed_the_cache_is_refused():
+    red = _real_play(_REAL_BASE_FAILURE, _REAL_FLAKY)
+    play = _real_play(_REAL_BASE_FAILURE, cache_hit=False)
+    check = fgr.candidate_play_check(
+        play, red, _earlier(play), (_REAL_FLAKY,),
+    )
+    assert check.word == "baseline_differs"
+
+
+def _note_text(kind: str) -> str:
+    return (
+        "suite output\n[crucible dev-verify outcome]\n"
+        f"parser={kind}\nstructurally_valid=true\nstructural_error=\n"
+        "[crucible clean-base comparison]\nmode=baseline_match\n"
+    )
+
+
+def _with_note(outcome: BuildVerifyOutcome, text: str) -> BuildVerifyOutcome:
+    result = outcome.dev_verify
+    body = json.loads(result.raw_output.decode())
+    body["raw_output"] = text
+    return dataclasses.replace(
+        outcome,
+        dev_verify=dataclasses.replace(
+            result, raw_output=json.dumps(body).encode(),
+        ),
+    )
+
+
+_FIFTEEN = "test/widget.test.js::" + "w" * (FLAKY_ID_MAX_CHARS - 24) + "..."
 
 
 @pytest.mark.parametrize(
-    ("replay", "why"),
+    ("play", "word"),
     [
-        (red_outcome(), "replay_red"),
+        (BuildVerifyOutcome("success", build=None, verify=None), "evidence_value"),
+        (green_outcome(**{FLAKY_BASE_EVIDENCE_VALUE: 1.0}), "evidence_value"),
+        (BuildVerifyOutcome("partial", build=None, verify=None), "evidence_value"),
         (
-            BuildVerifyOutcome("dev_verify_unavailable", build=None, verify=None),
-            "replay_red",
+            dataclasses.replace(green_outcome(), classification="partial"),
+            "class_other",
         ),
-        (green_outcome(dev_verify_baseline_passed=0.0), "replay_red"),
-        (green_outcome(dev_verify_new_failures=1.0), "replay_red"),
-        (green_outcome(dev_verify_tests_run=31.0), "replay_test_set_differs"),
-        (green_outcome(tests_skipped=9.0), "replay_test_set_differs"),
         (
-            BuildVerifyOutcome("partial", build=None, verify=None),
-            "replay_red",
+            dataclasses.replace(
+                green_outcome(), classification="dev_verify_unavailable",
+            ),
+            "class_other",
         ),
-        # A play that carries the base evidence mode's key is an evidence
-        # play, never the gate's replay, whatever the key's value.
-        (green_outcome(**{FLAKY_BASE_EVIDENCE_VALUE: 1.0}), "replay_red"),
-        (green_outcome(**{FLAKY_BASE_EVIDENCE_VALUE: 0.0}), "replay_red"),
+        # A success play compared with a clean-base floor, not a passed base.
+        (green_outcome(dev_verify_baseline_passed=0.0), "class_other"),
+        (green_outcome(dev_verify_baseline_attempted=0.0), "class_other"),
+        (_candidate_red((FLAKY_ID,), dev_verify_candidate_incomparable=1.0),
+         "class_other"),
+        (_candidate_red((FLAKY_ID,), new=0), "class_other"),
+        (_candidate_red((FLAKY_ID,), dev_verify_new_failures=1.5), "class_other"),
+        (green_outcome(dev_verify_structurally_valid=0.0), "invalid_parse"),
+        (green_outcome(dev_verify_failure_set_complete=0.0), "invalid_parse"),
+        (green_outcome(dev_verify_baseline_cache_hit=0.0), "baseline_differs"),
+        (_candidate_red((FLAKY_ID,), dev_verify_baseline_cache_hit=0.0),
+         "baseline_differs"),
+        (green_outcome(dev_verify_build_setting_runs=1.0), "plan_build_settings"),
+        (green_outcome(dev_verify_infrastructure_unavailable=1.0),
+         "other_check_failed"),
+        (green_outcome(dev_verify_container_unavailable=1.0),
+         "other_check_failed"),
+        (_candidate_red((FLAKY_ID,), dev_verify_worsened_failures=1.0),
+         "worsened"),
+        (green_outcome(dev_verify_tests_run=39.0), "counts_differ"),
+        (green_outcome(tests_skipped=4.0), "counts_differ"),
+        (green_outcome(dev_verify_preexisting_failures=2.0), "preexisting_differs"),
+        (green_outcome(dev_verify_preexisting_failures=0.5), "preexisting_differs"),
+        (_candidate_red((FLAKY_ID,), tests_failed=3.0), "preexisting_differs"),
+        (
+            _with_note(green_outcome(), _note_text("mocha")),
+            "parser_differs",
+        ),
+        (
+            _with_note(green_outcome(), _note_text("jest") * 2),
+            "parser_differs",
+        ),
+        # Item 8: the id list, the one source of an id's candidate failures.
+        (
+            dataclasses.replace(
+                green_outcome(),
+                dev_verify=dataclasses.replace(
+                    green_outcome().dev_verify, raw_output=b"[]",
+                ),
+            ),
+            "ids_invalid",
+        ),
+        (
+            _with_payload(green_outcome(), {"failing_test_ids": [FLAKY_ID]}),
+            "ids_invalid",
+        ),
+        (
+            _with_payload(green_outcome(), {"failing_test_ids": "x"}),
+            "ids_invalid",
+        ),
+        (_candidate_red((FLAKY_ID,), payload={}), "ids_truncated"),
+        (
+            _candidate_red((FLAKY_ID,), new=2, payload={
+                "failing_test_ids": [FLAKY_ID],
+            }),
+            "ids_truncated",
+        ),
+        (
+            _candidate_red((FLAKY_ID,), payload={"failing_test_ids": FLAKY_ID}),
+            "ids_invalid",
+        ),
+        (_candidate_red((FLAKY_ID, FLAKY_ID)), "ids_invalid"),
+        (_candidate_red((FLAKY_ID, 5)), "ids_invalid"),
+        (_candidate_red(("test/w.test.js::a\x07b",)), "ids_invalid"),
+        (_candidate_red((" " + FLAKY_ID,)), "ids_invalid"),
+        (_candidate_red((_FIFTEEN,)), "id_shortened"),
     ],
 )
-def test_a_replay_that_is_not_fully_green_fails_closed(replay, why):
-    tolerated, _entries, reason = _judge(replay=replay)
-    assert (tolerated, reason) == (False, why)
+def test_the_validity_test_refuses_with_its_closed_word(play, word):
+    assert word in fgr.CANDIDATE_PLAY_WORDS
+    check = _check(play)
+    assert (check.word, check.valid, check.failed) == (word, False, frozenset())
 
 
-def test_a_replay_is_never_judged_without_one():
-    tolerated, _entries, why = fgr.judge(
-        ids=(FLAKY_ID,), budgets=(10,), assumed_key=None,
-        evidence_result=evidence_result(
-            evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))
-        ),
-        evidence=fgr.FlakyEvidenceRecord(), replay=None,
-        failing=red_outcome(), earlier=_earlier(),
+def test_an_undercounted_list_past_the_cap_is_refused():
+    """21 new failures: the runner keeps 20 ids, the replayed one past them."""
+
+    others = tuple(f"test/other.test.js::case {n:02d}" for n in range(20))
+    check = _check(_candidate_red(others, new=21))
+    assert check.word == "ids_truncated"
+    assert check.failed == frozenset()
+
+
+def test_one_note_block_on_both_sides_compares_equal_kinds():
+    red = _with_note(red_outcome(), _note_text("jest"))
+    assert fgr.note_parser_kind(red.dev_verify) == "jest"
+    play = _with_note(green_outcome(), _note_text("jest"))
+    assert _check(play, red=red).word == "green"
+    # A note on one side only differs.
+    assert _check(green_outcome(), red=red).word == "parser_differs"
+    # No note on either side: nothing to compare.
+    assert fgr.note_parser_kind(green_outcome().dev_verify) is None
+    assert _check(green_outcome()).word == "green"
+
+
+def test_the_candidate_failures_are_counted_from_the_list_by_exact_equality():
+    check = _check(_candidate_red((FLAKY_ID + " ",)))
+    assert check.word == "ids_invalid"
+    check = _check(_candidate_red((FLAKY_ID.upper(),)))
+    assert check.word == "red_valid"
+    assert check.failed == frozenset()
+
+
+# ----------------------------------------------------------------------
+# The judge of a series
+# ----------------------------------------------------------------------
+
+
+def _pair(index, *, ids=(FLAKY_ID,), found=(), play=None, earlier=True,
+          base=None, **record):
+    result = base if base is not None else _base_result(ids, found=found, **record)
+    play = green_outcome() if play is None else play
+    return fgr.SeriesPair(
+        index=index,
+        base_result=result,
+        base=fgr.base_call_check(ids, result),
+        candidate=play,
+        check=fgr.candidate_play_check(play, red_outcome(ids), _earlier(), ids),
+        seconds=100.0,
+        earlier=earlier,
     )
-    assert (tolerated, why) == (False, "replay_red")
 
 
-def test_every_id_needs_its_own_evidence():
+def _series(length=15, *, ids=(FLAKY_ID,), found=None, plays=None, **record):
+    """``found`` maps a pair to the ids its base play fails (default: every
+    id at pair 1); ``plays`` maps a pair to its candidate play."""
+
+    found = {1: ids} if found is None else found
+    plays = plays or {}
+    return [
+        _pair(
+            index, ids=ids, found=found.get(index, ()),
+            play=plays.get(index), earlier=index < length, **record,
+        )
+        for index in range(1, length + 1)
+    ]
+
+
+def _judge_series(pairs, *, ids=(FLAKY_ID,), failing=None):
+    return fgr.judge_series(
+        ids=ids, pairs=pairs, failing=failing or red_outcome(ids),
+        earlier=_earlier(),
+    )
+
+
+def test_fifteen_pairs_with_base_evidence_and_a_green_last_play_are_tolerated():
+    assert _judge_series(_series()) == ("tolerated", "tolerated")
+
+
+def test_the_red_play_itself_is_not_counted():
+    """Candidate plays never fail the id: tolerated with zero candidate
+    failures, although the red play failed it."""
+
+    pairs = _series()
+    counts = fgr.per_id_counts(
+        (FLAKY_ID,), pairs, candidate_pairs=pairs[:-1],
+    )
+    assert counts[0]["candidate_failures"] == 0
+    assert counts[0]["base_failures"] == 1
+    assert _judge_series(pairs) == ("tolerated", "tolerated")
+
+
+def test_a_base_only_series_is_never_tolerated():
+    """One more base call than candidate plays: refused as unequal."""
+
+    pairs = _series()
+    pairs.append(dataclasses.replace(
+        _pair(16, found=(FLAKY_ID,)), candidate=None, check=None,
+    ))
+    assert _judge_series(pairs) == ("not_tolerated", "pairs_unequal")
+    cut = _series(15)
+    cut[-1] = dataclasses.replace(cut[-1], candidate=None, check=None)
+    assert _judge_series(cut) == ("not_tolerated", "pairs_unequal")
+
+
+@pytest.mark.parametrize("length", [1, 9, 14])
+def test_fewer_than_fifteen_pairs_are_never_tolerated(length):
+    assert _judge_series(_series(length)) == (
+        "replay_timeout", "window_exhausted",
+    )
+
+
+def test_more_than_twenty_pairs_are_refused():
+    assert _judge_series(_series(21)) == ("no_base_evidence", "record_invalid")
+
+
+def test_a_candidate_excess_fails_closed():
+    plays = {k: _candidate_red((FLAKY_ID,)) for k in (2, 5, 8, 11)}
+    assert _judge_series(_series(plays=plays)) == (
+        "not_tolerated", "candidate_excess",
+    )
+
+
+def test_three_candidate_failures_against_one_base_failure_are_tolerated():
+    plays = {k: _candidate_red((FLAKY_ID,)) for k in (2, 5, 8)}
+    assert _judge_series(_series(plays=plays)) == ("tolerated", "tolerated")
+
+
+def test_one_flagged_id_of_two_fails_the_decision():
     ids = (FLAKY_ID, OTHER_ID)
-    record = evidence_record(ids, (10, 10), found=(FLAKY_ID,))
-    tolerated, entries, why = _judge(
-        ids=ids, budgets=(10, 10), result=evidence_result(record),
+    plays = {k: _candidate_red((OTHER_ID,)) for k in (3, 4, 6, 7)}
+    pairs = _series(ids=ids, found={1: ids}, plays=plays)
+    counts = fgr.per_id_counts(ids, pairs, candidate_pairs=pairs[:-1])
+    assert [entry["flag"] for entry in counts] == [False, True]
+    assert _judge_series(pairs, ids=ids) == ("not_tolerated", "candidate_excess")
+
+
+def test_a_neighbours_candidate_failures_never_raise_the_ids_count():
+    plays = {k: _candidate_red((OTHER_ID,)) for k in range(2, 10)}
+    pairs = _series(plays=plays)
+    counts = fgr.per_id_counts((FLAKY_ID,), pairs, candidate_pairs=pairs[:-1])
+    assert counts[0]["candidate_failures"] == 0
+    assert _judge_series(pairs) == ("tolerated", "tolerated")
+
+
+def test_base_plays_failing_only_a_neighbour_are_no_evidence():
+    pairs = _series(20, found={}, observed=(OTHER_ID,))
+    assert _judge_series(pairs) == ("no_base_evidence", "no_base_evidence")
+
+
+def test_every_id_needs_its_own_base_failure():
+    ids = (FLAKY_ID, OTHER_ID)
+    pairs = _series(20, ids=ids, found={4: (FLAKY_ID,)}, observed=())
+    assert _judge_series(pairs, ids=ids) == (
+        "no_base_evidence", "no_base_evidence",
     )
-    assert (tolerated, why) == (False, "no_base_evidence")
-    assert entries[0]["source"] == "fresh_base_plays"
-    assert entries[1]["source"] is None
+
+
+def test_an_invalid_earlier_play_fails_the_series():
+    plays = {7: green_outcome(dev_verify_baseline_cache_hit=0.0)}
+    assert _judge_series(_series(plays=plays)) == (
+        "not_tolerated", "candidate_play_invalid",
+    )
+
+
+@pytest.mark.parametrize(
+    ("last", "why"),
+    [
+        (red_outcome(), "replay_red"),
+        (BuildVerifyOutcome("dev_verify_unavailable", build=None, verify=None),
+         "replay_red"),
+        (green_outcome(dev_verify_baseline_passed=0.0), "replay_red"),
+        (green_outcome(dev_verify_new_failures=1.0), "replay_red"),
+        (green_outcome(dev_verify_worsened_failures=1.0), "replay_red"),
+        (green_outcome(dev_verify_tests_run=31.0), "replay_test_set_differs"),
+        (green_outcome(tests_skipped=9.0), "replay_test_set_differs"),
+        (BuildVerifyOutcome("partial", build=None, verify=None), "replay_red"),
+        (green_outcome(**{FLAKY_BASE_EVIDENCE_VALUE: 1.0}), "replay_red"),
+        (green_outcome(**{FLAKY_BASE_EVIDENCE_VALUE: 0.0}), "replay_red"),
+        # In addition: the last play was compared with the cached base.
+        (green_outcome(dev_verify_baseline_cache_hit=0.0), "replay_red"),
+    ],
+)
+def test_a_last_play_that_is_not_fully_green_fails_closed(last, why):
+    assert _judge_series(_series(plays={15: last})) == ("not_tolerated", why)
+
+
+def test_a_base_identity_that_changes_between_calls_is_refused():
+    pairs = _series()
+    pairs[6] = _pair(7, commit="2" * 40)
+    assert _judge_series(pairs) == ("no_base_evidence", "record_invalid")
+
+
+def test_two_calls_with_different_parser_kinds_are_refused():
+    pairs = _series()
+    pairs[6] = _pair(7, parser_kind="mocha")
+    assert _judge_series(pairs) == ("no_base_evidence", "record_invalid")
+
+
+def test_a_base_parser_kind_other_than_the_red_plays_is_refused():
+    red = _with_note(red_outcome(), _note_text("mocha"))
+    plays = {k: _with_note(green_outcome(), _note_text("mocha"))
+             for k in range(1, 16)}
+    pairs = [
+        dataclasses.replace(
+            pair,
+            check=fgr.candidate_play_check(
+                pair.candidate, red, _earlier(), (FLAKY_ID,),
+            ),
+        )
+        for pair in _series(plays=plays)
+    ]
+    assert _judge_series(pairs, failing=red) == (
+        "no_base_evidence", "record_invalid",
+    )
+    same = _with_note(red_outcome(), _note_text("jest"))
+    plays = {k: _with_note(green_outcome(), _note_text("jest"))
+             for k in range(1, 16)}
+    pairs = [
+        dataclasses.replace(
+            pair,
+            check=fgr.candidate_play_check(
+                pair.candidate, same, _earlier(), (FLAKY_ID,),
+            ),
+        )
+        for pair in _series(plays=plays)
+    ]
+    assert _judge_series(pairs, failing=same) == ("tolerated", "tolerated")
+
+
+def test_an_uncounted_base_play_is_a_pair_that_changes_no_count():
+    pairs = _series(found={1: (FLAKY_ID,)})
+    pairs[3] = _pair(4, counted=False)
+    counts = fgr.per_id_counts((FLAKY_ID,), pairs, candidate_pairs=pairs[:-1])
+    assert counts[0]["base_failures"] == 1
+    assert _judge_series(pairs) == ("tolerated", "tolerated")
+
+
+@pytest.mark.parametrize(
+    ("word", "status"),
+    [("base_unavailable", "base_unavailable"),
+     ("replay_timeout", "replay_timeout")],
+)
+def test_a_series_with_a_base_call_that_did_not_hold_is_refused(word, status):
+    pairs = _series()
+    returncode = 2 if word == "base_unavailable" else 124
+    pairs[4] = _pair(
+        5, base=evidence_result(
+            evidence_record((FLAKY_ID,), (1,)), returncode=returncode,
+        ),
+    )
+    assert _judge_series(pairs)[0] == status
 
 
 # ----------------------------------------------------------------------
-# The gate record and the play key
+# The gate record, the progress line and the stop note
 # ----------------------------------------------------------------------
+
+_WORKSPACE = {
+    "delta_unchanged": True,
+    "candidate_unchanged": True,
+    "scope_escapes": [],
+    "integrity_error": None,
+}
+
+
+def _record(pairs, *, status="tolerated", reason="tolerated", ids=(FLAKY_ID,),
+            word=None, faults=0):
+    return fgr.replay_record(
+        gate="shipping", status=status, reason=reason, ids=ids,
+        earlier=_earlier(), failing=red_outcome(ids), pairs=pairs,
+        pairs_max=20, workspace=_WORKSPACE, window_s=7200.0, used_s=1500.0,
+        longest_pair_s=110.0, progress_faults=faults,
+        candidate_play_word=word,
+    )
 
 
 def test_the_gate_record_has_its_exact_shape():
-    record = evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))
-    result = evidence_result(record)
-    _tolerated, entries, _why = _judge(result=result)
-    gate_record = fgr.replay_record(
-        gate="shipping",
-        status="tolerated",
-        reason="tolerated",
-        ids=(FLAKY_ID,),
-        earlier=_earlier(),
-        failing=red_outcome(),
-        budgets=(10,),
-        evidence_result=result,
-        evidence_entries=entries,
-        replay=green_outcome(),
-        workspace={
-            "delta_unchanged": True,
-            "candidate_unchanged": True,
-            "scope_escapes": [],
-            "integrity_error": None,
-        },
-    )
-    assert set(gate_record) == {
+    pairs = _series(found={2: (FLAKY_ID,)})
+    record = _record(pairs)
+    assert set(record) == {
         "schema_version", "gate", "status", "reason", "cap",
-        "max_base_plays_per_id", "ids", "earlier_pass", "identity",
-        "earlier_play", "failing_play", "evidence_call",
-        "baseline_clean_after", "evidence", "replay_play",
-        "workspace_after_replay",
+        "max_base_plays_per_id", "base_plays_per_call", "pairs_min",
+        "pairs_max", "excess_min_candidate", "excess_margin", "ids",
+        "earlier_pass", "identity", "earlier_play", "failing_play", "pairs",
+        "per_id", "candidate_play_word", "baseline_clean_after",
+        "last_candidate_green", "replay_play", "workspace_after_replay",
+        "window_s", "used_s", "longest_pair_s", "progress_faults",
     }
-    assert gate_record["schema_version"] == "crucible.tier.flaky-gate-replay.v2"
-    assert gate_record["cap"] == 3
-    assert gate_record["max_base_plays_per_id"] == 10
-    assert gate_record["earlier_pass"] == "derived_from_counts"
-    assert gate_record["baseline_clean_after"] is True
-    assert gate_record["evidence_call"]["record"] == record_payload(record)
-    assert gate_record["failing_play"]["failing_test_ids"] == [FLAKY_ID]
-    assert gate_record["failing_play"]["new_failures"] == 1
-    assert gate_record["earlier_play"]["gate"] == "final"
-    assert gate_record["replay_play"]["classification"] == "success"
-    # Every nested mapping has its exact key set too.
-    play_keys = {
-        "classification", "returncode", "tests_run", "log_name",
-        "stdout_sha256", "process_settlement_digest",
-    }
-    assert set(gate_record["identity"]) == {
-        "candidate_diff_sha256", "candidate_paths", "base_treeish",
-        "play_key", "tests_run",
-    }
-    assert set(gate_record["earlier_play"]) == play_keys | {"gate"}
-    assert set(gate_record["failing_play"]) == play_keys | {
-        "new_failures", "preexisting_failures", "failing_test_ids",
-    }
-    assert set(gate_record["replay_play"]) == play_keys | {
-        "new_failures", "worsened_failures", "duration_s",
-    }
-    assert set(gate_record["evidence_call"]) == {
-        "budgets", "returncode", "duration_s", "log_name", "stdout_sha256",
+    assert record["schema_version"] == "crucible.tier.flaky-gate-replay.v3"
+    assert (record["cap"], record["max_base_plays_per_id"]) == (3, 20)
+    assert (record["pairs_min"], record["pairs_max"]) == (15, 20)
+    assert record["base_plays_per_call"] == 1
+    assert (record["excess_min_candidate"], record["excess_margin"]) == (3, 3)
+    assert record["baseline_clean_after"] is True
+    assert record["last_candidate_green"] is True
+    assert len(record["pairs"]) == 15
+    first = record["pairs"][1]
+    assert set(first) == {"pair", "seconds", "evidence_call", "base", "candidate"}
+    assert set(first["evidence_call"]) == {
+        "returncode", "duration_s", "log_name", "stdout_sha256",
         "process_settlement_digest", "record",
     }
-    runner_record = gate_record["evidence_call"]["record"]
-    assert set(runner_record) == {
-        "schema_version", "status", "clean_after", "base_identity",
-        "max_plays_per_id", "plays", "ids",
+    assert first["evidence_call"]["record"]["max_plays_per_id"] == 1
+    assert set(first["base"]) == {
+        "word", "status", "clean_after", "counted", "found",
+        "failing_other_ids",
     }
-    assert set(runner_record["base_identity"]) == {
-        "image_digest", "base_commit", "command_sha256", "language", "parser",
+    assert first["base"]["found"] == [FLAKY_ID]
+    assert set(first["candidate"]) == {
+        "classification", "returncode", "tests_run", "log_name",
+        "stdout_sha256", "process_settlement_digest", "new_failures",
+        "worsened_failures", "preexisting_failures", "cache_hit",
+        "duration_s", "word", "failed", "failing_other_ids",
+        "counted_in_excess_rule",
     }
-    assert runner_record["plays"]
-    for play in runner_record["plays"]:
-        assert set(play) == {
-            "index", "process_returncode", "counted", "reason",
-            "parser_kind", "tests_run", "tests_failed", "output_sha256",
-            "wall_seconds", "failing_ids", "failing_ids_truncated",
-        }
-    (runner_id,) = runner_record["ids"]
-    assert set(runner_id) == {"id", "budget", "plays", "status", "evidence"}
-    assert set(runner_id["evidence"]) == {
-        "play", "fingerprint", "output_sha256", "parser_kind", "tests_run",
-        "wall_seconds",
+    (entry,) = record["per_id"]
+    assert set(entry) == {
+        "id", "base_failures", "candidate_failures", "first_base_failure",
+        "flag",
     }
-    (entry,) = gate_record["evidence"]
-    assert set(entry) == {"id", "source", "plays_used_in_run", "original"}
-    assert entry["source"] == "fresh_base_plays"
-    assert set(entry["original"]) == {"play", "fingerprint", "output_sha256"}
-    assert set(gate_record["workspace_after_replay"]) == {
-        "delta_unchanged", "candidate_unchanged", "scope_escapes",
-        "integrity_error",
+    assert entry["first_base_failure"]["pair"] == 2
+    assert set(entry["first_base_failure"]) == {
+        "pair", "fingerprint", "output_sha256",
     }
-    json.dumps(gate_record)
+    json.dumps(record)
     with pytest.raises(ValueError):
-        fgr.replay_record(
-            gate="shipping", status="passed", reason="", ids=(FLAKY_ID,),
-            earlier=_earlier(), failing=red_outcome(), budgets=None,
-            evidence_result=None, evidence_entries=[], replay=None,
-            workspace=None,
-        )
+        _record(pairs, status="passed")
+    with pytest.raises(ValueError):
+        _record(pairs, reason="free text")
+    with pytest.raises(ValueError):
+        _record(pairs, word="free text")
 
 
-def test_the_gate_record_of_a_run_record_source_has_its_exact_shape():
-    evidence = fgr.FlakyEvidenceRecord()
-    first = evidence_record((FLAKY_ID,), (10,), found=(FLAKY_ID,))
-    _note(evidence, (FLAKY_ID,), (10,), first, result=evidence_result(first))
-    result = evidence_result(evidence_record((FLAKY_ID,), (0,)))
-    tolerated, entries, why = _judge(
-        budgets=(0,),
-        assumed_key=base_identity_key(identity()),
-        evidence=evidence,
-        result=result,
+def test_a_progress_line_holds_counts_and_closed_words_only():
+    long_id = "test/widget.test.js::renders a deliberately long title"
+    ids = (long_id,)
+    plays = {2: _candidate_red(ids)}
+    pairs = _series(3, ids=ids, found={1: ids}, plays=plays)
+    pairs = [dataclasses.replace(pair, earlier=True) for pair in pairs]
+    line = fgr.progress_line(
+        ids=ids, pairs=pairs, pairs_max=20, window_s=7200.0, used_s=300.0,
+        longest_pair_s=100.0,
     )
-    assert (tolerated, why) == (True, "tolerated")
-    gate_record = fgr.replay_record(
-        gate="shipping",
-        status="tolerated",
-        reason="tolerated",
-        ids=(FLAKY_ID,),
-        earlier=_earlier(),
-        failing=red_outcome(),
-        budgets=(0,),
-        evidence_result=result,
-        evidence_entries=entries,
-        replay=green_outcome(),
-        workspace=None,
-    )
-    (entry,) = gate_record["evidence"]
-    assert set(entry) == {"id", "source", "plays_used_in_run", "original"}
-    assert entry["source"] == "run_record"
-    assert set(entry["original"]) == {
-        "play", "fingerprint", "output_sha256", "runner_stdout_sha256",
-        "runner_log_name", "process_settlement_digest", "gate", "tier_id",
+    assert set(line) == {
+        "schema_version", "gate", "pair", "pairs_min", "pairs_max",
+        "base_status", "base_counted", "candidate_play", "per_id",
+        "window_s", "used_s", "longest_pair_s",
     }
-    (runner_id,) = gate_record["evidence_call"]["record"]["ids"]
-    assert set(runner_id) == {"id", "budget", "plays", "status", "evidence"}
-    assert runner_id["evidence"] is None
-    assert gate_record["workspace_after_replay"] is None
-    json.dumps(gate_record)
+    assert line["pair"] == 3 and line["base_status"] == "complete"
+    assert line["per_id"] == [{
+        "base_failures": 1,
+        "candidate_failures": 1,
+        "first_base_failure_pair": 1,
+    }]
+    _assert_no_id_text(json.dumps(line), ids)
+
+
+def _assert_no_id_text(text: str, ids) -> None:
+    for test_id in ids:
+        for start in range(len(test_id) - 7):
+            assert test_id[start:start + 8] not in text, test_id[start:start + 8]
+
+
+def _stop_note(*, gate_record=None, admission="admitted", tolerated=False,
+               failing=None):
+    return fgr.shipping_stop_note(
+        classification="dev_verify_failed",
+        before_decision="unchanged",
+        admission=admission,
+        failing=failing or red_outcome(),
+        earlier_play_green=True,
+        candidate_equal_to_earlier=True,
+        gate_record=gate_record,
+        tolerated=tolerated,
+    )
+
+
+_NOTE_KEYS = {
+    "schema_version", "gate", "play", "classification", "before_decision",
+    "admission", "new_failures", "preexisting_failures", "worsened_failures",
+    "replayed_ids", "earlier_play_green", "candidate_equal_to_earlier",
+    "outcome", "reason", "candidate_play_word", "pairs", "pairs_min",
+    "pairs_max", "base_plays_counted", "candidate_plays_valid", "per_id",
+    "base_plays_failing_other_ids", "candidate_plays_failing_other_ids",
+    "last_candidate_green", "window_s", "used_s", "longest_pair_s",
+    "progress_faults", "tolerated", "note_fault",
+}
+
+
+def test_the_stop_note_of_a_series_holds_counts_and_closed_words_only():
+    long_id = "test/widget.test.js::renders a deliberately long title"
+    ids = (long_id,)
+    plays = {k: _candidate_red(ids) for k in (2, 3, 4, 5)}
+    pairs = _series(ids=ids, plays=plays, observed=(OTHER_ID,))
+    record = _record(
+        pairs, status="not_tolerated", reason="candidate_excess", ids=ids,
+    )
+    note = _stop_note(gate_record=record, failing=red_outcome(ids))
+    assert set(note) == _NOTE_KEYS
+    assert note["schema_version"] == "crucible.tier.shipping-stop-note.v1"
+    assert (note["outcome"], note["reason"]) == (
+        "not_tolerated", "candidate_excess",
+    )
+    assert note["pairs"] == 15 and note["replayed_ids"] == 1
+    assert note["per_id"] == [{
+        "base_failures": 1,
+        "candidate_failures": 4,
+        "first_base_failure_pair": 1,
+        "flag": True,
+    }]
+    assert note["base_plays_failing_other_ids"] == 15
+    assert note["tolerated"] is False and note["note_fault"] is None
+    _assert_no_id_text(json.dumps(note), ids + (OTHER_ID,))
+
+
+def test_the_stop_note_before_planning_says_not_planned():
+    note = _stop_note(admission="test_file_in_run_changes")
+    assert set(note) == _NOTE_KEYS
+    assert note["admission"] == "test_file_in_run_changes"
+    assert (note["outcome"], note["pairs"], note["per_id"]) == (
+        "not_planned", 0, [],
+    )
+
+
+def test_every_admission_word_is_listed_and_any_other_is_unlisted():
+    for word in (
+        "unsupported_runner", "not_a_comparable_regression",
+        "plan_build_settings", "other_check_failed", "no_earlier_pass",
+        "command_differs", "worsened_failure", "ids_incomplete", "over_cap",
+        "test_set_differs", "earlier_not_clean",
+        "breach_restored_existing_file", "no_earlier_play", "capture_failed",
+        "candidate_differs", "changed_paths_unavailable",
+        "test_file_in_run_changes", "content_reader_missing",
+        "decision_raised", "not_asked",
+        *fgr.CONTENT_REFUSAL_REASONS,
+    ):
+        assert word in fgr.ADMISSION_WORDS
+        assert fgr.admission_word(word) == word
+    assert fgr.admission_word("admitted") == "admitted"
+    assert fgr.admission_word(FLAKY_ID) == "unlisted"
+    assert _stop_note(admission=FLAKY_ID)["admission"] == "unlisted"
+
+
+def _literal_returns(function_name: str) -> set[str]:
+    tree = ast.parse(
+        (_REPO_ROOT / "workflows" / "_flaky_gate_replay.py").read_text(
+            encoding="utf-8",
+        )
+    )
+    (function,) = (
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == function_name
+    )
+    words: set[str] = set()
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Tuple)
+            and len(node.value.elts) == 2
+            and isinstance(node.value.elts[1], ast.Constant)
+        ):
+            words.add(node.value.elts[1].value)
+    return words
+
+
+def test_every_literal_refusal_of_the_selection_is_an_admission_word():
+    words = (
+        _literal_returns("_select_replay_ids")
+        | _literal_returns("select_replay_ids")
+    ) - {"eligible"}
+    assert words
+    assert words <= fgr.ADMISSION_WORDS
+
+
+def test_the_stop_note_after_a_fault_is_minimal():
+    assert fgr.stop_note_after_fault(tolerated=True) == {
+        "schema_version": "crucible.tier.shipping-stop-note.v1",
+        "gate": "shipping",
+        "tolerated": True,
+        "note_fault": "note_build_failed",
+    }
+
+
+def test_no_product_module_reads_the_progress_record_or_the_stop_note():
+    """The tier writes both; nothing in the product reads either."""
+
+    allowed = {
+        _REPO_ROOT / "workflows" / "_flaky_gate_replay.py",
+        _REPO_ROOT / "workflows" / "tier.py",
+    }
+    names = {
+        fgr.PROGRESS_FILE_NAME, fgr.STOP_NOTE_SUMMARY_KEY,
+        "PROGRESS_FILE_NAME", "STOP_NOTE_SUMMARY_KEY",
+    }
+    offenders: list[str] = []
+    for root in ("workflows", "tools", "products", "common"):
+        for path in sorted((_REPO_ROOT / root).rglob("*.py")):
+            if path in allowed or ".venv" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            if any(name in text for name in names):
+                offenders.append(str(path.relative_to(_REPO_ROOT)))
+    assert offenders == []
+    tier_tree = ast.parse(
+        (_REPO_ROOT / "workflows" / "tier.py").read_text(encoding="utf-8")
+    )
+    users = {
+        function.name
+        for function in ast.walk(tier_tree)
+        if isinstance(function, ast.FunctionDef)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Attribute)
+        and node.attr in {"PROGRESS_FILE_NAME", "STOP_NOTE_SUMMARY_KEY"}
+    }
+    assert users == {"_append_series_progress", "_write_shipping_stop_note"}
 
 
 def test_a_play_key_that_cannot_be_formed_is_none():

@@ -6,15 +6,17 @@
 A gate that fails on tests which passed at an earlier gate on the same
 candidate may, by a later workflow step, ask the trusted development runner
 whether those tests also fail now and then on the unchanged code.  The runner
-answers by playing the gate's own suite command on the clean-base container,
-at most ``FLAKY_BASE_PLAYS_PER_ID`` times per requested test id, stopping for
-each id at its first failure.  This module holds the request the workflow
-sends and the record the runner returns, with strict parsers for both; it
-performs no I/O.
+answers by playing the gate's own suite command on the clean-base container
+exactly once per call (``FLAKY_BASE_PLAYS_PER_CALL``): every requested id has
+a budget of exactly one play, so a workflow that wants more base plays makes
+more calls, each paired with a play of its own on the candidate.  A workflow
+step plays at most ``FLAKY_BASE_PLAYS_PER_ID`` such calls per test id and
+evidence record.  This module holds the request the workflow sends and the
+record the runner returns, with strict parsers for both; it performs no I/O.
 
 The request key is a workflow-owned runner control: no canonical Spec value,
 slice or language overlay, runtime metadata or ordinary gate can carry it.
-Nothing in the workflow sends the request yet.
+Only the tier's shipping-gate replay sends the request.
 """
 
 from __future__ import annotations
@@ -34,13 +36,17 @@ FLAKY_BASE_EVIDENCE_REQUEST_KEY = "dev_verify_flaky_base_evidence_request"
 FLAKY_BASE_EVIDENCE_OUTPUT_KEY = "flaky_base_evidence"
 # The value key (1.0) that marks a payload of this mode.
 FLAKY_BASE_EVIDENCE_VALUE = "dev_verify_flaky_base_evidence"
-REQUEST_SCHEMA = "crucible.runner-flaky-base-evidence-request.v1"
-RECORD_SCHEMA = "crucible.runner-flaky-base-evidence.v1"
+REQUEST_SCHEMA = "crucible.runner-flaky-base-evidence-request.v2"
+RECORD_SCHEMA = "crucible.runner-flaky-base-evidence.v2"
 
 # At most this many test ids per request.
 FLAKY_REPLAY_CAP = 3
-# At most this many clean-base plays per test id.
-FLAKY_BASE_PLAYS_PER_ID = 10
+# At most this many clean-base plays per test id and evidence record (one
+# tier call of the replay), one per call.
+FLAKY_BASE_PLAYS_PER_ID = 20
+# Every requested id's budget in one call, and the most plays a record holds:
+# a call never plays the base more than once.
+FLAKY_BASE_PLAYS_PER_CALL = 1
 # A play records at most this many of its failing ids, as observations only.
 FLAKY_OBSERVED_IDS_PER_PLAY = FAILING_TEST_IDS_MAX_COUNT
 FLAKY_ID_MAX_CHARS = FAILING_TEST_ID_MAX_CHARS
@@ -172,7 +178,7 @@ class BaseEvidenceRecord:
     base_identity: BaseIdentity | None
     plays: tuple[BaseEvidencePlay, ...]
     ids: tuple[BaseEvidenceId, ...]
-    max_plays_per_id: int = FLAKY_BASE_PLAYS_PER_ID
+    max_plays_per_id: int = FLAKY_BASE_PLAYS_PER_CALL
 
 
 def _is_int(value: object) -> bool:
@@ -209,12 +215,12 @@ def _validated(
     if len(set(ids)) != len(ids):
         raise ValueError("flaky base evidence test ids must be unique")
     if not all(
-        _is_int(budget) and 0 <= budget <= FLAKY_BASE_PLAYS_PER_ID
+        _is_int(budget) and budget == FLAKY_BASE_PLAYS_PER_CALL
         for budget in budgets
     ):
         raise ValueError(
-            "flaky base evidence budget must be an integer from 0 to "
-            f"{FLAKY_BASE_PLAYS_PER_ID}"
+            "flaky base evidence budget must be exactly "
+            f"{FLAKY_BASE_PLAYS_PER_CALL}"
         )
     return tuple(ids), tuple(budgets)
 
@@ -437,7 +443,7 @@ def _parse_id(
     if (
         not valid_test_id(test_id)
         or not _is_int(budget)
-        or not 0 <= budget <= FLAKY_BASE_PLAYS_PER_ID
+        or budget != FLAKY_BASE_PLAYS_PER_CALL
         or not _is_int(played)
         or not 0 <= played <= budget
         or status not in ID_STATUSES
@@ -493,7 +499,7 @@ def parse_record(raw: object) -> BaseEvidenceRecord:
         or status not in RECORD_STATUSES
         or not isinstance(clean_after, bool)
         or not _is_int(raw["max_plays_per_id"])
-        or raw["max_plays_per_id"] != FLAKY_BASE_PLAYS_PER_ID
+        or raw["max_plays_per_id"] != FLAKY_BASE_PLAYS_PER_CALL
         or not isinstance(raw["plays"], list)
         or not isinstance(raw["ids"], list)
     ):
@@ -503,7 +509,7 @@ def parse_record(raw: object) -> BaseEvidenceRecord:
     if status in {"deadline", "refused"} and clean_after:
         raise ValueError("flaky base evidence record cannot be clean after")
     identity = _parse_identity(raw["base_identity"])
-    if len(raw["plays"]) > FLAKY_BASE_PLAYS_PER_ID:
+    if len(raw["plays"]) > FLAKY_BASE_PLAYS_PER_CALL:
         raise ValueError("flaky base evidence record has too many plays")
     plays = tuple(
         _parse_play(item, index)
@@ -565,6 +571,7 @@ __all__ = [
     "FLAKY_BASE_EVIDENCE_OUTPUT_KEY",
     "FLAKY_BASE_EVIDENCE_REQUEST_KEY",
     "FLAKY_BASE_EVIDENCE_VALUE",
+    "FLAKY_BASE_PLAYS_PER_CALL",
     "FLAKY_BASE_PLAYS_PER_ID",
     "FLAKY_ID_MAX_CHARS",
     "FLAKY_OBSERVED_IDS_PER_PLAY",

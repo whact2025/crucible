@@ -40,6 +40,7 @@ from crucible.common.runners.flaky_replay import (
     FLAKY_BASE_EVIDENCE_OUTPUT_KEY,
     FLAKY_BASE_EVIDENCE_REQUEST_KEY,
     FLAKY_BASE_EVIDENCE_VALUE,
+    FLAKY_BASE_PLAYS_PER_CALL,
     build_request,
     parse_record,
 )
@@ -3657,7 +3658,7 @@ def _ev_suite(*failing: str, passed: int = 4) -> tuple[int, str, str]:
 
 def _ev_params(
     ids: tuple[str, ...] = (_EV_A,),
-    budgets: tuple[int, ...] = (10,),
+    budgets: tuple[int, ...] | None = None,
     *,
     baseline: bool = True,
     **metadata: Any,
@@ -3673,7 +3674,9 @@ def _ev_params(
     return {
         "role": "dev_verify",
         "deepswe_metadata": meta,
-        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(ids, budgets),
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(
+            ids, budgets if budgets is not None else (1,) * len(ids),
+        ),
     }
 
 
@@ -3732,31 +3735,31 @@ def test_evidence_request_only_in_a_language_overlay_is_refused(monkeypatch):
     assert box.exec_calls == [] and box.probe_calls == 0
 
 
-def test_evidence_found_at_the_third_play(monkeypatch):
+def test_evidence_found_in_the_calls_one_play(monkeypatch):
     red = _ev_suite(_EV_A)
-    box = _EvidenceBase([_ev_suite(), _ev_suite(), red])
+    box = _EvidenceBase([red, _ev_suite(), _ev_suite()])
     rc, payload, raw = _ev_run(monkeypatch, box, _ev_params())
     record = _ev_parsed(raw)
     assert rc == 0
     assert set(payload["values"]) == _EV_VALUE_KEYS
     assert payload["values"][FLAKY_BASE_EVIDENCE_VALUE] == 1.0
-    assert payload["values"][f"{FLAKY_BASE_EVIDENCE_VALUE}_plays"] == 3.0
+    assert payload["values"][f"{FLAKY_BASE_EVIDENCE_VALUE}_plays"] == 1.0
     assert payload["values"][f"{FLAKY_BASE_EVIDENCE_VALUE}_found"] == 1.0
     assert set(payload) == {
         "values", "wall_seconds", "raw_output", FLAKY_BASE_EVIDENCE_OUTPUT_KEY,
     }
     assert record.status == "complete" and record.clean_after is True
     command = dv._LANG_TO_COMMAND["python"]
-    assert box.exec_calls == [("base", command)] * 3
-    assert box.probe_calls == 4
+    assert box.exec_calls == [("base", command)]
+    assert box.probe_calls == 2
     expected = dv.parse_test_outcome(
         language="python", command=command, actual_returncode=red[0],
         stdout=red[1], stderr=red[2], parser_hint=None,
     )
     (entry,) = record.ids
-    assert entry.status == "found" and entry.plays == 3
+    assert entry.status == "found" and entry.plays == 1
     assert entry.evidence is not None
-    assert entry.evidence.play == 3
+    assert entry.evidence.play == 1
     assert entry.evidence.fingerprint == expected.failures[0][2]
     assert entry.evidence.output_sha256 == expected.output_sha256
     assert record.base_identity is not None
@@ -3764,84 +3767,57 @@ def test_evidence_found_at_the_third_play(monkeypatch):
         command.encode("utf-8")
     ).hexdigest()
     assert record.base_identity.image_digest == _EV_IMAGE
-    assert [play.counted for play in record.plays] == [True, True, True]
+    assert [play.counted for play in record.plays] == [True]
+    # The record as the runner's own one-play path builds it: its cap is
+    # the per-call cap the protocol requires.
+    assert raw["max_plays_per_id"] == FLAKY_BASE_PLAYS_PER_CALL == 1
+    assert record.max_plays_per_id == 1
 
 
-def test_evidence_not_found_in_ten_plays(monkeypatch):
-    box = _EvidenceBase([_ev_suite()] * 10)
+def test_evidence_not_found_in_the_calls_one_play(monkeypatch):
+    box = _EvidenceBase([_ev_suite()] * 3)
     rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
     record = _ev_parsed(raw)
     assert rc == 1
     assert record.status == "complete"
     assert record.ids[0].status == "not_found"
-    assert record.ids[0].plays == 10
-    assert len(record.plays) == 10
-    assert len(box.exec_calls) == 10 and box.probe_calls == 11
+    assert record.ids[0].plays == 1
+    assert len(record.plays) == 1
+    assert len(box.exec_calls) == 1 and box.probe_calls == 2
 
 
-def test_evidence_for_two_ids_stops_at_the_later_find(monkeypatch):
-    box = _EvidenceBase([
-        _ev_suite(), _ev_suite(_EV_A), _ev_suite(), _ev_suite(),
-        _ev_suite(_EV_B), _ev_suite(),
-    ])
+def test_evidence_for_two_ids_is_one_play_for_both(monkeypatch):
+    box = _EvidenceBase([_ev_suite(_EV_A), _ev_suite(_EV_B)])
     rc, _payload, raw = _ev_run(
-        monkeypatch, box, _ev_params((_EV_A, _EV_B), (10, 10)),
-    )
-    record = _ev_parsed(raw)
-    assert rc == 0
-    assert len(record.plays) == 5
-    assert [(entry.status, entry.plays) for entry in record.ids] == [
-        ("found", 2), ("found", 5),
-    ]
-
-
-def test_evidence_with_a_zero_budget_plays_only_for_the_other_id(monkeypatch):
-    box = _EvidenceBase([_ev_suite(_EV_A)] + [_ev_suite()] * 3)
-    rc, _payload, raw = _ev_run(
-        monkeypatch, box, _ev_params((_EV_A, _EV_B), (0, 4)),
+        monkeypatch, box, _ev_params((_EV_A, _EV_B)),
     )
     record = _ev_parsed(raw)
     assert rc == 1
-    assert [(entry.status, entry.budget, entry.plays) for entry in record.ids] == [
-        ("not_requested", 0, 0), ("not_found", 4, 4),
+    assert len(record.plays) == 1
+    assert [(entry.status, entry.plays) for entry in record.ids] == [
+        ("found", 1), ("not_found", 1),
     ]
-    assert len(box.exec_calls) == 4
-    # A failure of an id sent with budget zero is an observation only.
-    assert record.plays[0].failing_ids == (_EV_A,)
-    assert record.ids[0].evidence is None
 
 
-def test_evidence_with_every_budget_zero_probes_once_and_plays_nothing(
-    monkeypatch,
+@pytest.mark.parametrize("budgets", [[0], [2], [10], [0, 1]])
+def test_evidence_request_with_a_budget_other_than_one_is_refused(
+    monkeypatch, budgets,
 ):
+    parameters = _ev_params((_EV_A, _EV_B)[: len(budgets)])
+    parameters[FLAKY_BASE_EVIDENCE_REQUEST_KEY]["budgets"] = budgets
     box = _EvidenceBase([])
-    rc, _payload, raw = _ev_run(
-        monkeypatch, box, _ev_params((_EV_A, _EV_B), (0, 0)),
-    )
-    record = _ev_parsed(raw)
-    assert rc == 0
-    assert record.status == "complete" and record.clean_after is True
-    assert box.exec_calls == [] and box.probe_calls == 1
-    assert [entry.status for entry in record.ids] == [
-        "not_requested", "not_requested",
-    ]
-    dirty = _EvidenceBase([], probes=["baseline worktree is dirty"])
-    rc, payload, raw = _ev_run(
-        monkeypatch, dirty, _ev_params((_EV_A,), (0,)),
-    )
+    rc, _payload, raw = _ev_run(monkeypatch, box, parameters)
     record = _ev_parsed(raw)
     assert rc == 2
-    assert record.status == "base_unavailable"
-    assert record.clean_after is False
-    assert dirty.exec_calls == [] and dirty.probe_calls == 1
-    assert payload["values"]["dev_verify_baseline_unavailable"] == 1.0
+    assert record.status == "refused"
+    assert box.exec_calls == [] and box.probe_calls == 0
 
 
 def test_evidence_failure_of_an_unrequested_id_is_an_observation_only(
     monkeypatch,
 ):
     box = _EvidenceBase([_ev_suite(_EV_B)])
-    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params((_EV_A,), (1,)))
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params((_EV_A,)))
     record = _ev_parsed(raw)
     assert rc == 1
     assert record.ids[0].status == "not_found"
@@ -3857,20 +3833,20 @@ def test_evidence_play_with_another_process_status_is_no_evidence(
     box = _EvidenceBase([(status, output, stderr), _ev_suite(_EV_A)])
     rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
     record = _ev_parsed(raw)
-    assert rc == 0
-    first = record.plays[0]
+    assert rc == 1
+    (first,) = record.plays
     assert first.counted is False
     assert first.reason == "process_status"
     assert first.process_returncode == status
     # Its failures are recorded as observations all the same.
     assert first.failing_ids == (_EV_A,)
-    assert record.ids[0].evidence is not None
-    assert record.ids[0].evidence.play == 2
+    assert record.ids[0].status == "not_found"
+    assert record.ids[0].evidence is None
 
 
 def test_evidence_play_that_parses_invalid_is_no_evidence(monkeypatch):
     box = _EvidenceBase([(1, "collection was interrupted\n", "")])
-    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params((_EV_A,), (1,)))
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params((_EV_A,)))
     record = _ev_parsed(raw)
     assert rc == 1
     assert record.plays[0].reason == "invalid_parse"
@@ -3881,30 +3857,28 @@ def test_evidence_play_with_another_parser_is_no_evidence(monkeypatch):
     box = _EvidenceBase([_ev_suite(_EV_A)] * 2)
     rc, _payload, raw = _ev_run(
         monkeypatch, box,
-        _ev_params((_EV_A,), (2,), dev_verify_clean_parser_kind="jest"),
+        _ev_params((_EV_A,), dev_verify_clean_parser_kind="jest"),
     )
     record = _ev_parsed(raw)
     assert rc == 1
-    assert [play.reason for play in record.plays] == [
-        "parser_differs", "parser_differs",
-    ]
+    assert [play.reason for play in record.plays] == ["parser_differs"]
     assert record.ids[0].status == "not_found"
 
 
-def test_evidence_probe_error_before_a_play_ends_the_call(monkeypatch):
+def test_evidence_probe_error_after_the_play_ends_the_call(monkeypatch):
     box = _EvidenceBase(
         [_ev_suite(_EV_A)],
-        probes=["", "baseline Git HEAD differs", "baseline Git HEAD differs"],
+        probes=["", "baseline Git HEAD differs"],
     )
     rc, payload, raw = _ev_run(
-        monkeypatch, box, _ev_params((_EV_A, _EV_B), (10, 10)),
+        monkeypatch, box, _ev_params((_EV_A, _EV_B)),
     )
     record = _ev_parsed(raw)
     assert rc == 2
     assert record.status == "base_unavailable"
     assert record.clean_after is False
     assert len(box.exec_calls) == 1
-    # The finding of play 1 is kept as an observation; nothing counts.
+    # The finding of the play is kept as an observation; nothing counts.
     assert record.plays[0].failing_ids == (_EV_A,)
     assert [entry.status for entry in record.ids] == [
         "base_unavailable", "base_unavailable",
@@ -3953,20 +3927,17 @@ def test_evidence_on_a_base_left_dirty_counts_nothing(monkeypatch):
 
 
 def test_evidence_deadline_during_a_play(monkeypatch):
-    box = _EvidenceBase([
-        _ev_suite(), _ev_suite(), _ev_suite(),
-        dv._RunnerDeadlineExceeded("window closed"),
-    ])
+    box = _EvidenceBase([dv._RunnerDeadlineExceeded("window closed")])
     rc, payload, raw = _ev_run(monkeypatch, box, _ev_params())
     record = _ev_parsed(raw)
     assert rc == 124
     assert payload["values"]["returncode"] == 124.0
     assert record.status == "deadline"
     assert record.clean_after is False
-    assert len(record.plays) == 3
+    assert len(record.plays) == 0
     # The play that ended in the exception was charged.
-    assert record.ids[0].plays == 4
-    assert box.probe_calls == 4
+    assert record.ids[0].plays == 1
+    assert box.probe_calls == 1
 
 
 def test_evidence_host_error_ends_the_call(monkeypatch):
@@ -3979,19 +3950,19 @@ def test_evidence_host_error_ends_the_call(monkeypatch):
     assert box.probe_calls == 1
 
 
-def test_evidence_stops_before_a_play_the_window_cannot_hold(monkeypatch):
+def test_evidence_window_rule_never_stops_the_calls_only_play(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(dv.time, "monotonic", lambda: clock[0])
-    box = _EvidenceBase([_ev_suite()] * 10, clock=clock, play_seconds=20.0)
+    box = _EvidenceBase([_ev_suite()] * 3, clock=clock, play_seconds=40.0)
     parameters = _ev_params()
     parameters["runner_timeout_s"] = 100.0
     rc, _payload, raw = _ev_run(monkeypatch, box, parameters)
     record = _ev_parsed(raw)
     assert rc == 1
-    assert record.status == "time_exhausted"
+    assert record.status == "complete"
     assert record.clean_after is True
-    assert len(record.plays) == 2
-    assert (record.ids[0].status, record.ids[0].plays) == ("time_exhausted", 2)
+    assert len(record.plays) == 1
+    assert (record.ids[0].status, record.ids[0].plays) == ("not_found", 1)
 
 
 def test_evidence_play_with_many_failures_keeps_twenty_ids(monkeypatch):
