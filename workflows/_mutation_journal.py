@@ -28699,6 +28699,8 @@ class WorkspaceMutationJournal:
         entries: dict[str, dict] = self._manifest["entries"]
         state = entries.get(relative)
         materialized: list[tuple[str, dict[str, object]]] = []
+        # Absences recorded beneath a captured directory of this root.
+        nested_absences: list[str] = []
         restore_budget = _MutationJournalArtifactBudget()
         if state is None:
             raw_binding = self._manifest.get("raw_object_restore", {}).get(
@@ -28786,7 +28788,13 @@ class WorkspaceMutationJournal:
                             f"workspace snapshot parent is not a directory: {path!r}"
                         )
                 if kind == "missing":
-                    if path != relative or len(subtree) != 1:
+                    if path != relative:
+                        # Its parent is a captured directory (checked above);
+                        # the root is rebuilt without it.  Other listings are
+                        # checked below, before anything is removed.
+                        nested_absences.append(path)
+                        continue
+                    if len(subtree) != 1:
                         raise MutationJournalError(
                             f"workspace snapshot absence is inconsistent: {path!r}"
                         )
@@ -28853,6 +28861,32 @@ class WorkspaceMutationJournal:
                 self._manifest.get("directory_xattrs", {}),
             )
         )
+        if nested_absences:
+            # An absence beneath the root is accepted only when no other
+            # captured listing says the path existed at capture.
+            tracked_records = self._manifest.get("tracked_path_metadata")
+            raw_bindings = self._manifest.get("raw_object_restore", {})
+            for path in nested_absences:
+                tracked = (
+                    tracked_records.get(path)
+                    if isinstance(tracked_records, dict)
+                    else {}
+                )
+                if (
+                    path in captured_directory_modes
+                    or not (
+                        tracked is None
+                        or (
+                            isinstance(tracked, dict)
+                            and tracked.get("kind") == "missing"
+                        )
+                    )
+                    or not isinstance(raw_bindings, dict)
+                    or path in raw_bindings
+                ):
+                    raise MutationJournalError(
+                        f"workspace snapshot absence is inconsistent: {path!r}"
+                    )
         captured_directory_identities = (
             self._effective_workspace_directory_identities(
                 captured_directory_modes,
