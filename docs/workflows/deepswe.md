@@ -308,6 +308,61 @@ beside the full suite, except a type-test file (`*.test-d.ts` or
 probing it, as it names an in-crate Rust test module; an absent one still
 fails the gate as any absent declared test file does.
 
+Under Jest only, a declared weak-named file (no `.test`, `.spec`, `_test`
+or `_tests` before its extension) is also named `status=not_selected`, with
+its reason, when every condition holds: the file is present; its play's whole
+output is exactly Jest's no-tests message for that path (`No tests found,
+exiting with code 1` and the lines that follow it) with process status 1; a
+declared test file of the same slice passed with tests in the same gate; and
+that file imports the module by a static relative import in its header and
+calls a name the import binds, the specifier naming the module exactly or by
+its output extension (`.js` for `.ts`) while no other file of the same stem
+exists (neither the specifier's own path, the bare stem, nor a sibling with
+another JavaScript, TypeScript, JSON or native-addon extension). Such
+a file is not counted as required or executed, its play's lines are dropped,
+and the accepted reference does not bind it; a later gate plays it again and
+judges it again.
+
+The import is read only from the importer's header, its leading lines, by an
+exact grammar: blank lines, whole-line `//` comments, block comments that
+start a line and end with nothing after their `*/`, directive strings, and
+import declarations of the forms `import name from './x'`,
+`import { a, b as c } from './x'` and `import name, { a } from './x'` (the
+braces may span lines that hold only names, `as` and commas), each followed
+on its line by nothing but an optional `;` and an optional `//` comment.
+Lines are split on line feeds only, and the header ends at the first other
+line; an import anywhere else, also inside a comment, string or template, is
+never read. A bound name, other than a `type` entry, must then be called in
+the text after the header, which is masked (comments, strings, templates and
+regular expressions blanked) for that search. A call is the name not after a
+word character, `$` or `.`, not followed by a word character, then optional
+space and `(`; a name after `function` is its declaration, not a call. No
+other rule applies. No import is read from an
+importer with a byte order mark, a carriage return not followed by a line
+feed, U+2028 or U+2029 anywhere, an unclosed block comment, a hashbang or an
+HTML-like comment in its header, or an attribute clause (`with {`) after a
+header import; none counts from a type-only import or entry, a namespace or
+side-effect import, a dynamic import, `import.meta`,
+`import x = require(...)`, `import defer` or `import source`, a specifier with a
+backslash, or a declaration with anything else on its line; and none counts
+when the masked text cannot be settled or holds a module-mock call of Jest
+(`mock`, `doMock`, `unstable_mockModule`, `setMock`) whose first argument
+names the same module or cannot be read. The call is a check of the honest
+case, not a proof that the module's tests ran; it does not catch a call in
+dead code, a skipped block, a nested declaration that shadows the bound name,
+a mapping in the runner's configuration that loads another file, only one of
+several test-holding exports of the module being called, a call misread
+inside deliberately constructed text, or a name of the import also used in
+the same file as an object or class member, a type member, or a member call
+split from its dot, while the import itself is not otherwise called
+(TypeScript drops an import whose bound names are never used as values, so
+in that case the module is not loaded).
+
+In every other case the file fails as before: a strong-named file, an absent
+file, a file Jest took with no tests, a crash, a configuration error, any
+other output, and an importer without such an import. Vitest, Mocha,
+node-tap and every other runner are unchanged.
+
 A test that already fails on the clean base is forgiven at a gate only when
 it fails again with the same id, status and failure fingerprint; any other
 difference charges it as worsened. The fingerprint masks hexadecimal numbers,
