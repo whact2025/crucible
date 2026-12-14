@@ -23,24 +23,35 @@ for it:
   breakage through.  An id that names a file must also be verified from
   content: its leaf title is in the unchanged named file and in no file the
   run changed or added.
-* ``FlakyEvidenceRecord`` keeps, for one run, the base evidence plays already
-  spent per test id and the first evidence play found per clean base, so a
-  later decision on the same id consults it instead of playing again.
-* ``plan_request`` gives the per-id play budgets of one evidence call.
-* ``judge`` tolerates the red play only on base-side evidence about each id on
-  the unchanged code (a fresh evidence play, or the run's own earlier one with
-  its original record) and a fully green second play of the whole gate.
+* The replay is a series of pairs.  A pair is one base evidence call (exactly
+  one play of the gate's suite on the unchanged code, serving every replayed
+  id) followed by one whole-gate play on the candidate.  ``plan_pair`` gives
+  each pair's request (a budget of one play per id), ``series_should_continue``
+  is the stopping rule (at least ``FLAKY_REPLAY_MIN_PAIRS`` pairs, at most
+  ``FLAKY_REPLAY_MAX_PAIRS``, stopping at the first pair from the minimum on
+  in which every replayed id has failed on a base play of its own), and
+  ``pair_may_start`` and ``call_window_s`` bound the series in time.
+* ``base_call_check`` reads one evidence call; ``candidate_play_check`` is the
+  exact validity test of a candidate play before the last, whose untruncated
+  new-failure id list is the only source of an id's candidate failures.
+* ``judge_series`` tolerates the red play only on base-side evidence about
+  each id from the series' own pairs, equal numbers of base calls and
+  candidate plays (at least the minimum), no candidate excess
+  (``excess_flags``), every earlier candidate play valid, and a fully green
+  last candidate play compared with the cached clean-base outcome.
 
 Everything else fails as the gate fails today.  The tier owns the runner calls,
-the workspace re-proof and the gate record; ``replay_record`` builds that
-record.  The switch ``FLAKY_GATE_REPLAY_ENABLED`` ships on; the tier consults
-it only at its shipping gate.
+the workspace re-proof, the progress record (``progress_line``), the gate
+record (``replay_record``) and the stop note (``shipping_stop_note``).  The
+switch ``FLAKY_GATE_REPLAY_ENABLED`` ships on; the tier consults it only at its
+shipping gate.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import posixpath
 import re
 from collections.abc import Callable
@@ -55,9 +66,11 @@ from crucible.common.runners.capabilities import (
 from crucible.common.runners.flaky_replay import (
     FLAKY_BASE_EVIDENCE_OUTPUT_KEY,
     FLAKY_BASE_EVIDENCE_VALUE,
+    FLAKY_BASE_PLAYS_PER_CALL,
     FLAKY_BASE_PLAYS_PER_ID,
     FLAKY_ID_MAX_CHARS,
     FLAKY_REPLAY_CAP,
+    RECORD_STATUSES,
     BaseEvidenceRecord,
     base_identity_key,
     parse_record,
@@ -76,7 +89,7 @@ from ._build_verify import BuildVerifyOutcome, RunnerResult
 # before this module existed (no record, no runner call, no git read).
 FLAKY_GATE_REPLAY_ENABLED = True
 
-GATE_RECORD_SCHEMA = "crucible.tier.flaky-gate-replay.v2"
+GATE_RECORD_SCHEMA = "crucible.tier.flaky-gate-replay.v3"
 GATE_RECORD_SUMMARY_KEY = "phase_5_flaky_gate_replay"
 GATE_RECORD_STATUSES = frozenset({
     "tolerated",
@@ -86,6 +99,72 @@ GATE_RECORD_STATUSES = frozenset({
     "replay_unavailable",
     "replay_timeout",
     "base_unavailable",
+})
+
+# The series: a pair is one base evidence call and the candidate play after
+# it.  At least the minimum and at most the maximum of pairs per replayed id
+# and evidence record (one tier call).
+FLAKY_REPLAY_MIN_PAIRS = 15
+FLAKY_REPLAY_MAX_PAIRS = FLAKY_BASE_PLAYS_PER_ID
+# The no-excess rule, evaluated once at the end of a series: an id whose
+# candidate failures are at least the minimum and at least its base failures
+# plus the margin fails the decision closed.
+FLAKY_EXCESS_MIN_CANDIDATE = 3
+FLAKY_EXCESS_MARGIN = 3
+# The whole series runs inside this many verify windows; an unbounded verify
+# window counts as the fallback.  A pair after the first starts only while
+# twice the longest pair so far plus the margin remain.
+FLAKY_SERIES_WINDOW_FACTOR = 2
+FLAKY_SERIES_FALLBACK_VERIFY_S = _build_verify.DEFAULT_VERIFY_TIMEOUT_S
+FLAKY_PAIR_MARGIN_S = 30.0
+
+# Why the judge of a series decided as it did (the gate record's ``reason``).
+SERIES_REASONS = frozenset({
+    "tolerated",
+    "record_invalid",
+    "base_unavailable",
+    "no_base_evidence",
+    "evidence_budget_used",
+    "evidence_call_raised",
+    "replay_raised",
+    "replay_red",
+    "replay_test_set_differs",
+    "workspace_changed",
+    "window_exhausted",
+    "pairs_unequal",
+    "candidate_play_invalid",
+    "candidate_excess",
+})
+# The validity test's closed words for a candidate play before the last.
+CANDIDATE_PLAY_WORDS = frozenset({
+    "evidence_value",
+    "class_other",
+    "invalid_parse",
+    "baseline_differs",
+    "plan_build_settings",
+    "other_check_failed",
+    "worsened",
+    "counts_differ",
+    "preexisting_differs",
+    "parser_differs",
+    "ids_truncated",
+    "ids_invalid",
+    "id_shortened",
+})
+# The two words of a valid candidate play (its form).
+CANDIDATE_PLAY_FORMS = frozenset({"green", "red_valid"})
+
+# The progress record: one JSON line per finished pair, in the tier's run
+# directory.  A record only: no product code reads it.
+PROGRESS_SCHEMA = "crucible.tier.flaky-gate-replay-progress.v1"
+PROGRESS_FILE_NAME = "flaky_gate_replay_progress.jsonl"
+
+# The shipping gate's structured stop note: counts, booleans, seconds and
+# closed words only.  A record only: no product code reads it.
+STOP_NOTE_SCHEMA = "crucible.tier.shipping-stop-note.v1"
+STOP_NOTE_SUMMARY_KEY = "phase_5_shipping_stop_note"
+STOP_NOTE_BEFORE_DECISION = frozenset({
+    "unchanged", "delta_changed", "scope_escape", "integrity_error",
 })
 
 IdentityKey = tuple[str, str, str, str, str]
@@ -149,38 +228,20 @@ class GatePlay:
     outcome: BuildVerifyOutcome
 
 
-@dataclass(frozen=True)
-class EvidenceOrigin:
-    """The first evidence play of one id on one clean base in this run."""
-
-    play: int
-    fingerprint: str
-    output_sha256: str
-    parser_kind: str
-    tests_run: int
-    wall_seconds: float
-    runner_stdout_sha256: str
-    runner_log_name: str | None
-    process_settlement_digest: str | None
-    gate: str
-    tier_id: str
-
-
 @dataclass
 class FlakyEvidenceRecord:
-    """Base evidence of one run, kept in memory only.
+    """Base evidence plays of one evidence record, kept in memory only.
 
     Fed only by base evidence calls (``note_base_evidence``, the one writer);
-    read only by ``plan_request`` and ``judge`` (through ``lookup`` and
-    ``plays_used``).  No candidate play writes it; it is never persisted and
-    starts empty in every process.
+    read only by ``plan_pair`` (through ``plays_used``).  It counts the plays
+    charged per id and the clean bases the calls reported; it keeps no
+    evidence for a later decision (each decision counts only the base
+    failures of its own pairs).  No candidate play writes it; it is never
+    persisted and starts empty in every process.
     """
 
     _plays_used: dict[str, int] = field(default_factory=dict)
     _identities: set[IdentityKey] = field(default_factory=set)
-    _origins: dict[IdentityKey, dict[str, EvidenceOrigin]] = field(
-        default_factory=dict,
-    )
 
     def note_base_evidence(
         self,
@@ -188,16 +249,11 @@ class FlakyEvidenceRecord:
         ids: tuple[str, ...],
         budgets: tuple[int, ...],
         runner_record: BaseEvidenceRecord | None,
-        result: RunnerResult | None,
-        gate: str,
-        tier_id: str,
     ) -> None:
         """Book one base evidence call (also one that raised or was refused).
 
         Every requested id is charged the plays the call reports for it, or
         its full requested budget when the call has no record of its plays.
-        An id's first evidence play on a clean base shown clean afterwards is
-        kept as its original; it is never replaced.
         """
 
         entries = (
@@ -216,57 +272,21 @@ class FlakyEvidenceRecord:
                 self._plays_used.get(test_id, 0) + charged
             )
         if (
-            not matched
-            or runner_record is None
-            or runner_record.base_identity is None
+            matched
+            and runner_record is not None
+            and runner_record.base_identity is not None
         ):
-            return
-        key = base_identity_key(runner_record.base_identity)
-        self._identities.add(key)
-        if (
-            runner_record.status not in {"complete", "time_exhausted"}
-            or runner_record.clean_after is not True
-            or result is None
-        ):
-            return
-        origins = self._origins.setdefault(key, {})
-        stdout_sha256 = hashlib.sha256(result.raw_output).hexdigest()
-        for test_id in ids:
-            entry = entries[test_id]
-            if (
-                entry.status != "found"
-                or entry.evidence is None
-                or test_id in origins
-            ):
-                continue
-            origins[test_id] = EvidenceOrigin(
-                play=entry.evidence.play,
-                fingerprint=entry.evidence.fingerprint,
-                output_sha256=entry.evidence.output_sha256,
-                parser_kind=entry.evidence.parser_kind,
-                tests_run=entry.evidence.tests_run,
-                wall_seconds=entry.evidence.wall_seconds,
-                runner_stdout_sha256=stdout_sha256,
-                runner_log_name=result.log_name,
-                process_settlement_digest=result.process_settlement_digest,
-                gate=gate,
-                tier_id=tier_id,
-            )
+            self._identities.add(base_identity_key(runner_record.base_identity))
 
     def plays_used(self, test_id: str) -> int:
-        """Base evidence plays spent on ``test_id`` in this run, any base."""
+        """Base evidence plays spent on ``test_id`` in this record, any base."""
 
         return self._plays_used.get(test_id, 0)
 
     def identities(self) -> frozenset[IdentityKey]:
-        """The clean bases evidence calls of this run reported."""
+        """The clean bases the evidence calls of this record reported."""
 
         return frozenset(self._identities)
-
-    def lookup(self, key: IdentityKey, test_id: str) -> EvidenceOrigin | None:
-        """The original evidence play of ``test_id`` on base ``key``."""
-
-        return self._origins.get(key, {}).get(test_id)
 
 
 def play_key(
@@ -318,6 +338,14 @@ def _red_play_reason(values: dict) -> str | None:
     for key, expected in _RED_PLAY_EXACT:
         if values.get(key) != expected:
             return "not_a_comparable_regression"
+    return _other_check_reason(values)
+
+
+def _other_check_reason(values: dict) -> str | None:
+    """The other-check part of a comparable play, shared by the red play's
+    admission and the validity test of candidate plays (no plan build
+    settings, no other check of the gate failed)."""
+
     if "dev_verify_build_setting_runs" in values:
         return "plan_build_settings"
     for key in _OTHER_CHECKS:
@@ -1035,31 +1063,140 @@ def changed_path_reason(
     return _content_reason(targets, changed_paths, reader)
 
 
-def plan_request(
+# Every word the shipping gate's admission can give for a red play it did not
+# replay: the literal refusals of ``select_replay_ids``, the tier's own
+# refusals before and around it, and the content rule's reasons.  The stop
+# note writes a word outside the set as ``unlisted``, never as free text.
+ADMISSION_WORDS = frozenset({
+    "unsupported_runner",
+    "not_a_comparable_regression",
+    "plan_build_settings",
+    "other_check_failed",
+    "no_earlier_pass",
+    "command_differs",
+    "worsened_failure",
+    "ids_incomplete",
+    "over_cap",
+    "test_set_differs",
+    "earlier_not_clean",
+    "breach_restored_existing_file",
+    "no_earlier_play",
+    "capture_failed",
+    "candidate_differs",
+    "changed_paths_unavailable",
+    "test_file_in_run_changes",
+    "content_reader_missing",
+    "decision_raised",
+    "not_asked",
+}) | CONTENT_REFUSAL_REASONS
+
+
+def admission_word(word: object) -> str:
+    """``admitted``, a member of ``ADMISSION_WORDS``, or ``unlisted``."""
+
+    if word == "admitted" or word in ADMISSION_WORDS:
+        return str(word)
+    return "unlisted"
+
+
+def plan_pair(
     evidence: FlakyEvidenceRecord,
     ids: tuple[str, ...],
-) -> tuple[tuple[int, ...], IdentityKey | None, str]:
-    """Per-id play budgets of one evidence call, the assumed base, and why.
+    *,
+    pairs_done: int,
+) -> tuple[tuple[int, ...], str]:
+    """The request budgets of the next pair, and ``"planned"`` or why not.
 
-    With exactly one clean base known in the run, an id already found on it
-    gets budget 0 (the runner then reports the base afresh and the judge
-    accepts the kept original only under that same base).  Every other id
-    gets the plays the run has left for it, counted over every base; an id
-    with none left ends the decision (``evidence_budget_used``).
+    Every replayed id gets exactly one play (``FLAKY_BASE_PLAYS_PER_CALL``)
+    in every pair, also an id already found, so that its base count is known
+    over every pair.  Every id must have left, in the evidence record, at
+    least the plays the series still needs to reach the minimum of pairs
+    (and at least one); otherwise the decision ends ``evidence_budget_used``
+    with no call.
     """
 
-    identities = evidence.identities()
-    assumed = next(iter(identities)) if len(identities) == 1 else None
-    budgets: list[int] = []
+    needed = max(1, FLAKY_REPLAY_MIN_PAIRS - pairs_done)
     for test_id in ids:
-        if assumed is not None and evidence.lookup(assumed, test_id) is not None:
-            budgets.append(0)
-            continue
-        left = FLAKY_BASE_PLAYS_PER_ID - evidence.plays_used(test_id)
-        if left <= 0:
-            return (), None, "evidence_budget_used"
-        budgets.append(left)
-    return tuple(budgets), assumed, "planned"
+        if FLAKY_BASE_PLAYS_PER_ID - evidence.plays_used(test_id) < needed:
+            return (), "evidence_budget_used"
+    return (FLAKY_BASE_PLAYS_PER_CALL,) * len(ids), "planned"
+
+
+def series_window_s(verify_timeout: object) -> tuple[float, float]:
+    """``(verify window of one call, the whole series' window)``.
+
+    An unbounded or unusable verify window counts as the fallback, so every
+    call of a series is bounded.
+    """
+
+    if (
+        isinstance(verify_timeout, (int, float))
+        and not isinstance(verify_timeout, bool)
+        and math.isfinite(float(verify_timeout))
+        and float(verify_timeout) > 0.0
+    ):
+        window = float(verify_timeout)
+    else:
+        window = float(FLAKY_SERIES_FALLBACK_VERIFY_S)
+    return window, FLAKY_SERIES_WINDOW_FACTOR * window
+
+
+def call_window_s(verify_window_s: float, left_s: float) -> float:
+    """One base call's or candidate play's own window inside the series."""
+
+    return max(0.0, min(verify_window_s, left_s))
+
+
+def pair_may_start(
+    *, pairs_done: int, left_s: float, longest_pair_s: float,
+) -> bool:
+    """Whether the next pair may start with ``left_s`` of the window left.
+
+    After the first pair, only while twice the longest pair so far plus
+    ``FLAKY_PAIR_MARGIN_S`` remain (the runner's own next-play rule, per
+    pair).
+    """
+
+    if left_s <= 0.0:
+        return False
+    if pairs_done == 0:
+        return True
+    return left_s >= 2.0 * longest_pair_s + FLAKY_PAIR_MARGIN_S
+
+
+def series_should_continue(
+    *,
+    pairs_done: int,
+    every_id_found: bool,
+    pairs_max: int = FLAKY_REPLAY_MAX_PAIRS,
+) -> bool:
+    """The stopping rule, asked after each finished pair.
+
+    The series stops after the first pair from ``FLAKY_REPLAY_MIN_PAIRS`` on
+    in which every replayed id has had a counted base failure of itself, and
+    at ``pairs_max`` pairs (never more than ``FLAKY_REPLAY_MAX_PAIRS``).
+    """
+
+    if pairs_done >= min(pairs_max, FLAKY_REPLAY_MAX_PAIRS):
+        return False
+    return not (pairs_done >= FLAKY_REPLAY_MIN_PAIRS and every_id_found)
+
+
+def excess_flags(
+    base_failures: tuple[int, ...],
+    candidate_failures: tuple[int, ...],
+) -> tuple[bool, ...]:
+    """Per id: set when its candidate failures are at least
+    ``FLAKY_EXCESS_MIN_CANDIDATE`` and at least its base failures plus
+    ``FLAKY_EXCESS_MARGIN``.  Evaluated once, at the end of a series."""
+
+    return tuple(
+        candidate >= FLAKY_EXCESS_MIN_CANDIDATE
+        and candidate >= base + FLAKY_EXCESS_MARGIN
+        for base, candidate in zip(
+            base_failures, candidate_failures, strict=True,
+        )
+    )
 
 
 def parse_evidence_result(result: RunnerResult) -> BaseEvidenceRecord:
@@ -1075,99 +1212,395 @@ def parse_evidence_result(result: RunnerResult) -> BaseEvidenceRecord:
     return parse_record(payload.get(FLAKY_BASE_EVIDENCE_OUTPUT_KEY))
 
 
-def judge(
-    *,
+@dataclass(frozen=True)
+class BaseCallCheck:
+    """What one base evidence call of a pair gives the series.
+
+    ``word`` is ``complete`` (a valid one-play record of exactly the
+    requested ids, on a base shown clean afterwards), ``record_invalid``,
+    ``base_unavailable`` or ``replay_timeout``.  ``found`` holds the replayed
+    ids the call's one counted play failed (each the evidence of that id
+    only); ``other_ids`` says whether the play failed any other id.
+    """
+
+    word: str
+    record_status: str | None = None
+    clean_after: bool | None = None
+    counted: bool = False
+    parser_kind: str | None = None
+    identity: IdentityKey | None = None
+    found: frozenset[str] = frozenset()
+    other_ids: bool = False
+    first: tuple[tuple[str, str, str], ...] = ()
+
+
+def base_call_check(
     ids: tuple[str, ...],
-    budgets: tuple[int, ...],
-    assumed_key: IdentityKey | None,
-    evidence_result: RunnerResult | None,
-    evidence: FlakyEvidenceRecord,
+    result: RunnerResult | None,
+) -> BaseCallCheck:
+    """Read one base evidence call of a pair (see ``BaseCallCheck``)."""
+
+    if not isinstance(result, RunnerResult):
+        return BaseCallCheck("record_invalid")
+    if result.returncode == 124:
+        return BaseCallCheck("replay_timeout")
+    if result.returncode == 2:
+        return BaseCallCheck("base_unavailable")
+    try:
+        record = parse_evidence_result(result)
+    except (TypeError, ValueError):
+        return BaseCallCheck("record_invalid")
+    status = record.status
+    if status == "refused" or (
+        tuple(entry.id for entry in record.ids) != tuple(ids)
+        or tuple(entry.budget for entry in record.ids)
+        != (FLAKY_BASE_PLAYS_PER_CALL,) * len(ids)
+    ):
+        return BaseCallCheck(
+            "record_invalid", record_status=status,
+            clean_after=record.clean_after,
+        )
+    if status in {"deadline", "time_exhausted"}:
+        return BaseCallCheck(
+            "replay_timeout", record_status=status,
+            clean_after=record.clean_after,
+        )
+    if record.clean_after is not True or status != "complete":
+        return BaseCallCheck(
+            "base_unavailable", record_status=status,
+            clean_after=record.clean_after,
+        )
+    if len(record.plays) != 1 or record.base_identity is None:
+        return BaseCallCheck(
+            "record_invalid", record_status=status, clean_after=True,
+        )
+    (play,) = record.plays
+    found = frozenset(
+        entry.id for entry in record.ids
+        if entry.status == "found" and entry.evidence is not None
+    )
+    first = tuple(
+        (entry.id, entry.evidence.fingerprint, entry.evidence.output_sha256)
+        for entry in record.ids
+        if entry.status == "found" and entry.evidence is not None
+    )
+    return BaseCallCheck(
+        "complete",
+        record_status=status,
+        clean_after=True,
+        counted=play.counted,
+        parser_kind=play.parser_kind if play.counted else None,
+        identity=base_identity_key(record.base_identity),
+        found=found if play.counted else frozenset(),
+        other_ids=play.counted and (
+            play.failing_ids_truncated
+            or any(test_id not in ids for test_id in play.failing_ids)
+        ),
+        first=first if play.counted else (),
+    )
+
+
+# The runner's diagnostic note of a whole-gate play ends its output text:
+# this marker line, then the parser kind, the structural flags and the
+# comparison block.  The note follows the suite's own output in the same
+# text, so the suite can print the same lines; a note is read only when the
+# text holds exactly one well-formed block, and two or more blocks are read
+# as a kind that equals no other (``parser_differs``), never as either.
+_NOTE_MARKER = "[crucible dev-verify outcome]"
+_NOTE_AMBIGUOUS = "\x00ambiguous"
+
+
+def note_parser_kind(result: RunnerResult | None) -> str | None:
+    """The parser kind a whole-gate play's own diagnostic note names.
+
+    None when the play carries no note block (no payload key carries a
+    parser kind on an ordinary whole-gate play); a value that equals no
+    parser kind when the text holds more than one block.
+    """
+
+    payload = _payload(result)
+    text = payload.get("raw_output") if payload is not None else None
+    if not isinstance(text, str):
+        return None
+    lines = text.split("\n")
+    kinds = [
+        lines[index + 1][len("parser="):]
+        for index in range(len(lines) - 3)
+        if lines[index] == _NOTE_MARKER
+        and lines[index + 1].startswith("parser=")
+        and lines[index + 2].startswith("structurally_valid=")
+        and lines[index + 3].startswith("structural_error=")
+    ]
+    if not kinds:
+        return None
+    if len(kinds) > 1:
+        return _NOTE_AMBIGUOUS
+    return kinds[0]
+
+
+def _parser_kinds_equal(left: str | None, right: str | None) -> bool:
+    if left is None and right is None:
+        return True
+    return (
+        left is not None
+        and left == right
+        and left != _NOTE_AMBIGUOUS
+    )
+
+
+@dataclass(frozen=True)
+class CandidatePlayCheck:
+    """The validity test's answer for one candidate play.
+
+    ``word`` is ``green`` or ``red_valid`` for a valid play (its form), or
+    one of ``CANDIDATE_PLAY_WORDS``.  ``failed`` holds the replayed ids the
+    play's untruncated new-failure id list names; ``other_ids`` says whether
+    it names any other id (counted as a play that failed other ids, never
+    in any id's counts).
+    """
+
+    word: str
+    failed: frozenset[str] = frozenset()
+    other_ids: bool = False
+
+    @property
+    def valid(self) -> bool:
+        return self.word in CANDIDATE_PLAY_FORMS
+
+
+def candidate_play_check(
+    play: BuildVerifyOutcome | None,
+    red: BuildVerifyOutcome,
+    earlier: GatePlay,
+    ids: tuple[str, ...],
+) -> CandidatePlayCheck:
+    """The exact validity test of a candidate play before the last.
+
+    The items in order, each with its closed word: (1) a development-gate
+    result without the base evidence mode's value (``evidence_value``);
+    (2) exactly the green form (``success``, rc 0, baseline attempted and
+    passed, zero new failures) or the red form (``dev_verify_failed``, rc 1,
+    the red play's exact runner values, an integral count of at least one
+    new failure), else ``class_other``; (3) structurally valid with a
+    complete failure set (``invalid_parse``); (3b) compared with the cached
+    clean-base outcome, not a fresh base play (``baseline_differs``); (4) no
+    plan build settings and no other check failed (``plan_build_settings``,
+    ``other_check_failed``); (5) no worsened failure (``worsened``); (6) tests
+    run and neutral counts equal to the red and the earlier play's
+    (``counts_differ``); (7) preexisting failures integral and equal to the
+    red play's, and in the red form failed plus errored equal to new plus
+    preexisting (``preexisting_differs``); (7b) the parser kind of its note
+    equal to the red play's, both absent included (``parser_differs``);
+    (8) the new-failure id list: a JSON object payload (``ids_invalid``),
+    absent or empty at zero (``ids_invalid``), present at one or more
+    (``ids_truncated``), a list (``ids_invalid``) whose length equals the
+    count (``ids_truncated``), unique strings kept exactly as the bounding
+    function keeps them (``ids_invalid``), none shortened (``id_shortened``);
+    (9) the replayed ids it fails are those the list names, by exact
+    equality.  Every word stops the series and leaves the red play standing.
+    """
+
+    result = play.dev_verify if play is not None else None
+    if play is None or result is None:
+        return CandidatePlayCheck("evidence_value")
+    values = result.values
+    if FLAKY_BASE_EVIDENCE_VALUE in values:
+        return CandidatePlayCheck("evidence_value")
+    new = _integral(values.get("dev_verify_new_failures", 0.0))
+    green = (
+        play.classification == "success"
+        and result.returncode == 0
+        and values.get("dev_verify_baseline_attempted") == 1.0
+        and values.get("dev_verify_baseline_passed") == 1.0
+        and values.get("dev_verify_new_failures", 0.0) == 0.0
+    )
+    red_form = (
+        play.classification == "dev_verify_failed"
+        and result.returncode == 1
+        and all(values.get(key) == expected for key, expected in _RED_PLAY_EXACT)
+        and new is not None
+        and new >= 1
+    )
+    if not (green or red_form):
+        return CandidatePlayCheck("class_other")
+    if (
+        values.get("dev_verify_structurally_valid") != 1.0
+        or values.get("dev_verify_failure_set_complete") != 1.0
+    ):
+        return CandidatePlayCheck("invalid_parse")
+    if values.get("dev_verify_baseline_cache_hit") != 1.0:
+        return CandidatePlayCheck("baseline_differs")
+    other = _other_check_reason(values)
+    if other is not None:
+        return CandidatePlayCheck(other)
+    if values.get("dev_verify_worsened_failures", 0.0) != 0.0:
+        return CandidatePlayCheck("worsened")
+    red_values = red.dev_verify.values if red.dev_verify is not None else {}
+    earlier_values = (
+        earlier.outcome.dev_verify.values
+        if earlier.outcome.dev_verify is not None else {}
+    )
+    tests_run = values.get("dev_verify_tests_run")
+    if (
+        _integral(tests_run) is None
+        or tests_run <= 0
+        or tests_run != red_values.get("dev_verify_tests_run")
+        or tests_run != earlier_values.get("dev_verify_tests_run")
+        or not _counts_equal(values, red_values)
+        or not _counts_equal(values, earlier_values)
+    ):
+        return CandidatePlayCheck("counts_differ")
+    preexisting = _integral(values.get("dev_verify_preexisting_failures", 0.0))
+    red_preexisting = _integral(
+        red_values.get("dev_verify_preexisting_failures", 0.0)
+    )
+    if preexisting is None or red_preexisting is None or (
+        preexisting != red_preexisting
+    ):
+        return CandidatePlayCheck("preexisting_differs")
+    if red_form:
+        failed = _integral(values.get("tests_failed", 0.0))
+        errored = _integral(values.get("tests_errored", 0.0))
+        if (
+            failed is None
+            or errored is None
+            or new is None
+            or failed + errored != new + preexisting
+        ):
+            return CandidatePlayCheck("preexisting_differs")
+    if not _parser_kinds_equal(
+        note_parser_kind(result), note_parser_kind(red.dev_verify),
+    ):
+        return CandidatePlayCheck("parser_differs")
+    # Item 8: the id list, the one source of an id's candidate failures.
+    if new is None:
+        return CandidatePlayCheck("class_other")
+    payload = _payload(result)
+    if payload is None:
+        return CandidatePlayCheck("ids_invalid")
+    present = FAILING_TEST_IDS_OUTPUT_KEY in payload
+    raw = payload.get(FAILING_TEST_IDS_OUTPUT_KEY)
+    if new == 0:
+        if present and (not isinstance(raw, list) or raw):
+            return CandidatePlayCheck("ids_invalid")
+        listed: list[str] = []
+    else:
+        if not present:
+            return CandidatePlayCheck("ids_truncated")
+        if not isinstance(raw, list):
+            return CandidatePlayCheck("ids_invalid")
+        if len(raw) != new:
+            return CandidatePlayCheck("ids_truncated")
+        if not all(isinstance(entry, str) for entry in raw):
+            return CandidatePlayCheck("ids_invalid")
+        if len(set(raw)) != len(raw) or raw != bounded_failing_test_ids(raw):
+            return CandidatePlayCheck("ids_invalid")
+        if any(
+            len(entry) >= FLAKY_ID_MAX_CHARS and entry.endswith("...")
+            for entry in raw
+        ):
+            return CandidatePlayCheck("id_shortened")
+        listed = list(raw)
+    return CandidatePlayCheck(
+        "green" if green else "red_valid",
+        failed=frozenset(test_id for test_id in ids if test_id in listed),
+        other_ids=any(entry not in ids for entry in listed),
+    )
+
+
+@dataclass(frozen=True)
+class SeriesPair:
+    """One pair of a series: its base call and, once played, its candidate
+    play.  ``earlier`` marks a candidate play judged as one before the last
+    (its failures count towards the no-excess rule)."""
+
+    index: int
+    base_result: RunnerResult | None
+    base: BaseCallCheck
+    candidate: BuildVerifyOutcome | None = None
+    check: CandidatePlayCheck | None = None
+    seconds: float = 0.0
+    earlier: bool = False
+
+
+def per_id_counts(
+    ids: tuple[str, ...],
+    pairs: tuple[SeriesPair, ...] | list[SeriesPair],
+    *,
+    candidate_pairs: tuple[SeriesPair, ...] | list[SeriesPair],
+) -> list[dict[str, Any]]:
+    """Per replayed id, never pooled: its base failures over every pair, its
+    candidate failures over ``candidate_pairs`` (from their id lists only),
+    the pair of its first base failure and its flag."""
+
+    base = tuple(
+        sum(
+            1 for pair in pairs
+            if pair.base.word == "complete" and test_id in pair.base.found
+        )
+        for test_id in ids
+    )
+    candidate = tuple(
+        sum(
+            1 for pair in candidate_pairs
+            if pair.check is not None
+            and pair.check.valid
+            and test_id in pair.check.failed
+        )
+        for test_id in ids
+    )
+    flags = excess_flags(base, candidate)
+    entries: list[dict[str, Any]] = []
+    for position, test_id in enumerate(ids):
+        first_pair = next(
+            (
+                pair for pair in pairs
+                if pair.base.word == "complete" and test_id in pair.base.found
+            ),
+            None,
+        )
+        first = None
+        if first_pair is not None:
+            fingerprint, output_sha256 = next(
+                (entry[1], entry[2])
+                for entry in first_pair.base.first
+                if entry[0] == test_id
+            )
+            first = {
+                "pair": first_pair.index,
+                "fingerprint": fingerprint,
+                "output_sha256": output_sha256,
+            }
+        entries.append({
+            "id": test_id,
+            "base_failures": base[position],
+            "candidate_failures": candidate[position],
+            "first_base_failure": first,
+            "flag": flags[position],
+        })
+    return entries
+
+
+def _last_play_reason(
     replay: BuildVerifyOutcome | None,
     failing: BuildVerifyOutcome,
     earlier: GatePlay,
-) -> tuple[bool, list[dict[str, Any]], str]:
-    """Whether the red play is tolerated, the per-id evidence, and why.
+) -> str | None:
+    """The green requirements of the series' last candidate play.
 
-    Tolerated only when the evidence call is a valid, complete record of the
-    requested ids and budgets on a base shown clean afterwards; every id has
-    exactly one of two sources of base-side evidence (a fresh evidence play
-    of this call, or the run's kept original under the same base the call
-    reports); and the second play of the whole gate is green with the same
-    test counts as the red play and the earlier green play.
+    The requirements of the single replay play before the series, kept
+    word for word, and in addition a comparison with the cached clean-base
+    outcome (a fresh base play could class a failure of a replayed id as
+    preexisting).
     """
 
-    entries: list[dict[str, Any]] = [
-        {
-            "id": test_id,
-            "source": None,
-            "plays_used_in_run": evidence.plays_used(test_id),
-            "original": None,
-        }
-        for test_id in ids
-    ]
-    if evidence_result is None:
-        return False, entries, "record_invalid"
-    try:
-        runner_record = parse_evidence_result(evidence_result)
-    except (TypeError, ValueError):
-        return False, entries, "record_invalid"
-    if runner_record.status == "refused" or (
-        tuple(entry.id for entry in runner_record.ids) != tuple(ids)
-        or tuple(entry.budget for entry in runner_record.ids) != tuple(budgets)
-    ):
-        return False, entries, "record_invalid"
-    if runner_record.clean_after is not True:
-        return False, entries, "base_unavailable"
-    if runner_record.status != "complete":
-        return False, entries, (
-            "replay_timeout"
-            if runner_record.status in {"deadline", "time_exhausted"}
-            else "base_unavailable"
-        )
-    reported_key = (
-        base_identity_key(runner_record.base_identity)
-        if runner_record.base_identity is not None
-        else None
-    )
-    for slot, entry in zip(entries, runner_record.ids, strict=True):
-        if entry.status == "found" and entry.evidence is not None:
-            slot["source"] = "fresh_base_plays"
-            slot["original"] = {
-                "play": entry.evidence.play,
-                "fingerprint": entry.evidence.fingerprint,
-                "output_sha256": entry.evidence.output_sha256,
-            }
-            continue
-        if (
-            entry.status == "not_requested"
-            and entry.budget == 0
-            and assumed_key is not None
-            and reported_key == assumed_key
-        ):
-            origin = evidence.lookup(assumed_key, entry.id)
-            if origin is not None:
-                slot["source"] = "run_record"
-                slot["original"] = {
-                    "play": origin.play,
-                    "fingerprint": origin.fingerprint,
-                    "output_sha256": origin.output_sha256,
-                    "runner_stdout_sha256": origin.runner_stdout_sha256,
-                    "runner_log_name": origin.runner_log_name,
-                    "process_settlement_digest": (
-                        origin.process_settlement_digest
-                    ),
-                    "gate": origin.gate,
-                    "tier_id": origin.tier_id,
-                }
-                continue
-        return False, entries, "no_base_evidence"
     if (
         replay is None
         or replay.classification != "success"
         or replay.dev_verify is None
         or replay.dev_verify.returncode != 0
     ):
-        return False, entries, "replay_red"
+        return "replay_red"
     replay_values = replay.dev_verify.values
     if (
         FLAKY_BASE_EVIDENCE_VALUE in replay_values
@@ -1176,7 +1609,9 @@ def judge(
         or replay_values.get("dev_verify_new_failures", 0.0) != 0.0
         or replay_values.get("dev_verify_worsened_failures", 0.0) != 0.0
     ):
-        return False, entries, "replay_red"
+        return "replay_red"
+    if replay_values.get("dev_verify_baseline_cache_hit") != 1.0:
+        return "replay_red"
     red_values = failing.dev_verify.values if failing.dev_verify else {}
     earlier_values = (
         earlier.outcome.dev_verify.values if earlier.outcome.dev_verify else {}
@@ -1189,8 +1624,68 @@ def judge(
         or not _counts_equal(replay_values, red_values)
         or not _counts_equal(replay_values, earlier_values)
     ):
-        return False, entries, "replay_test_set_differs"
-    return True, entries, "tolerated"
+        return "replay_test_set_differs"
+    return None
+
+
+def judge_series(
+    *,
+    ids: tuple[str, ...],
+    pairs: tuple[SeriesPair, ...] | list[SeriesPair],
+    failing: BuildVerifyOutcome,
+    earlier: GatePlay,
+    pairs_max: int = FLAKY_REPLAY_MAX_PAIRS,
+) -> tuple[str, str]:
+    """``(status, reason)`` of a finished series; ``tolerated`` only when all
+    of the following hold.
+
+    Base calls equal candidate plays (``pairs_unequal``), and number from
+    ``FLAKY_REPLAY_MIN_PAIRS`` to the maximum; every base call is complete
+    on one and the same clean base, with one parser kind across its counted
+    plays, equal to the red play's when its note carries one; every
+    replayed id has a base failure of itself in the series' own pairs; every
+    candidate play before the last passed the validity test; no id's excess
+    flag is set; and the last candidate play is fully green, as before, and
+    was compared with the cached clean-base outcome.
+    """
+
+    pairs = tuple(pairs)
+    candidate_plays = sum(1 for pair in pairs if pair.candidate is not None)
+    if len(pairs) != candidate_plays:
+        return "not_tolerated", "pairs_unequal"
+    if len(pairs) < FLAKY_REPLAY_MIN_PAIRS:
+        return "replay_timeout", "window_exhausted"
+    if len(pairs) > min(pairs_max, FLAKY_REPLAY_MAX_PAIRS):
+        return "no_base_evidence", "record_invalid"
+    for pair in pairs:
+        if pair.base.word == "replay_timeout":
+            return "replay_timeout", "window_exhausted"
+        if pair.base.word == "base_unavailable":
+            return "base_unavailable", "base_unavailable"
+        if pair.base.word != "complete":
+            return "no_base_evidence", "record_invalid"
+    identities = {pair.base.identity for pair in pairs}
+    if len(identities) != 1 or None in identities:
+        return "no_base_evidence", "record_invalid"
+    kinds = {pair.base.parser_kind for pair in pairs if pair.base.counted}
+    if len(kinds) > 1:
+        return "no_base_evidence", "record_invalid"
+    red_kind = note_parser_kind(failing.dev_verify)
+    if red_kind is not None and kinds and kinds != {red_kind}:
+        return "no_base_evidence", "record_invalid"
+    counts = per_id_counts(ids, pairs, candidate_pairs=pairs[:-1])
+    if any(entry["base_failures"] < 1 for entry in counts):
+        return "no_base_evidence", "no_base_evidence"
+    if any(
+        pair.check is None or not pair.check.valid for pair in pairs[:-1]
+    ):
+        return "not_tolerated", "candidate_play_invalid"
+    if any(entry["flag"] for entry in counts):
+        return "not_tolerated", "candidate_excess"
+    reason = _last_play_reason(pairs[-1].candidate, failing, earlier)
+    if reason is not None:
+        return "not_tolerated", reason
+    return "tolerated", "tolerated"
 
 
 def _sha256(data: bytes | None) -> str | None:
@@ -1227,6 +1722,70 @@ def _play_summary(outcome: BuildVerifyOutcome | None) -> dict[str, Any]:
     }
 
 
+def _pair_entry(pair: SeriesPair) -> dict[str, Any]:
+    call = pair.base_result
+    runner_record: dict[str, Any] | None = None
+    if call is not None:
+        try:
+            runner_record = record_payload(parse_evidence_result(call))
+        except (TypeError, ValueError):
+            runner_record = None
+    candidate = pair.candidate
+    candidate_result = candidate.dev_verify if candidate is not None else None
+    values = candidate_result.values if candidate_result is not None else {}
+    return {
+        "pair": pair.index,
+        "seconds": pair.seconds,
+        "evidence_call": {
+            "returncode": call.returncode if call is not None else None,
+            "duration_s": (
+                _float_or_none(call.duration_s) if call is not None else None
+            ),
+            "log_name": call.log_name if call is not None else None,
+            "stdout_sha256": (
+                _sha256(call.raw_output) if call is not None else None
+            ),
+            "process_settlement_digest": (
+                call.process_settlement_digest if call is not None else None
+            ),
+            "record": runner_record,
+        },
+        "base": {
+            "word": pair.base.word,
+            "status": pair.base.record_status,
+            "clean_after": pair.base.clean_after,
+            "counted": pair.base.counted,
+            "found": sorted(pair.base.found),
+            "failing_other_ids": pair.base.other_ids,
+        },
+        "candidate": None if candidate is None else {
+            **_play_summary(candidate),
+            "new_failures": _int_or_none(values.get("dev_verify_new_failures")),
+            "worsened_failures": _int_or_none(
+                values.get("dev_verify_worsened_failures")
+            ),
+            "preexisting_failures": _int_or_none(
+                values.get("dev_verify_preexisting_failures")
+            ),
+            "cache_hit": _float_or_none(
+                values.get("dev_verify_baseline_cache_hit")
+            ),
+            "duration_s": (
+                _float_or_none(candidate_result.duration_s)
+                if candidate_result is not None else None
+            ),
+            "word": pair.check.word if pair.check is not None else None,
+            "failed": (
+                sorted(pair.check.failed) if pair.check is not None else []
+            ),
+            "failing_other_ids": (
+                pair.check.other_ids if pair.check is not None else None
+            ),
+            "counted_in_excess_rule": pair.earlier,
+        },
+    }
+
+
 def replay_record(
     *,
     gate: str,
@@ -1235,33 +1794,35 @@ def replay_record(
     ids: tuple[str, ...],
     earlier: GatePlay,
     failing: BuildVerifyOutcome,
-    budgets: tuple[int, ...] | None,
-    evidence_result: RunnerResult | None,
-    evidence_entries: list[dict[str, Any]],
-    replay: BuildVerifyOutcome | None,
+    pairs: tuple[SeriesPair, ...] | list[SeriesPair],
+    pairs_max: int,
     workspace: dict[str, Any] | None,
+    window_s: float,
+    used_s: float,
+    longest_pair_s: float,
+    progress_faults: int,
+    candidate_play_word: str | None,
 ) -> dict[str, Any]:
     """The tier's gate record of one taken replay decision."""
 
     if status not in GATE_RECORD_STATUSES:
         raise ValueError(f"unknown flaky gate replay status {status!r}")
+    if reason not in SERIES_REASONS:
+        raise ValueError(f"unknown flaky gate replay reason {reason!r}")
+    if candidate_play_word is not None and (
+        candidate_play_word not in CANDIDATE_PLAY_WORDS
+    ):
+        raise ValueError("unknown candidate play word")
+    pairs = tuple(pairs)
     red = failing.dev_verify
     red_values = red.values if red is not None else {}
     red_payload = _payload(red) or {}
-    runner_record: dict[str, Any] | None = None
-    if evidence_result is not None:
-        try:
-            runner_record = record_payload(
-                parse_evidence_result(evidence_result)
-            )
-        except (TypeError, ValueError):
-            runner_record = None
-    replay_result = replay.dev_verify if replay is not None else None
-    replay_values = replay_result.values if replay_result is not None else {}
+    last = pairs[-1].candidate if pairs else None
+    last_result = last.dev_verify if last is not None else None
+    last_values = last_result.values if last_result is not None else {}
     candidate_diff, candidate_paths, base_treeish = earlier.candidate
     earlier_summary = _play_summary(earlier.outcome)
     failing_summary = _play_summary(failing)
-    replay_summary = _play_summary(replay)
     return {
         "schema_version": GATE_RECORD_SCHEMA,
         "gate": gate,
@@ -1269,6 +1830,11 @@ def replay_record(
         "reason": reason,
         "cap": FLAKY_REPLAY_CAP,
         "max_base_plays_per_id": FLAKY_BASE_PLAYS_PER_ID,
+        "base_plays_per_call": FLAKY_BASE_PLAYS_PER_CALL,
+        "pairs_min": FLAKY_REPLAY_MIN_PAIRS,
+        "pairs_max": pairs_max,
+        "excess_min_candidate": FLAKY_EXCESS_MIN_CANDIDATE,
+        "excess_margin": FLAKY_EXCESS_MARGIN,
         "ids": list(ids),
         "earlier_pass": "derived_from_counts",
         "identity": {
@@ -1291,69 +1857,271 @@ def replay_record(
                 red_payload.get(FAILING_TEST_IDS_OUTPUT_KEY)
             ),
         },
-        "evidence_call": {
-            "budgets": list(budgets) if budgets is not None else [],
-            "returncode": (
-                evidence_result.returncode
-                if evidence_result is not None else None
-            ),
-            "duration_s": (
-                _float_or_none(evidence_result.duration_s)
-                if evidence_result is not None else None
-            ),
-            "log_name": (
-                evidence_result.log_name
-                if evidence_result is not None else None
-            ),
-            "stdout_sha256": (
-                _sha256(evidence_result.raw_output)
-                if evidence_result is not None else None
-            ),
-            "process_settlement_digest": (
-                evidence_result.process_settlement_digest
-                if evidence_result is not None else None
-            ),
-            "record": runner_record,
-        },
-        "baseline_clean_after": (
-            runner_record.get("clean_after")
-            if runner_record is not None else None
+        "pairs": [_pair_entry(pair) for pair in pairs],
+        "per_id": per_id_counts(
+            ids, pairs,
+            candidate_pairs=[pair for pair in pairs if pair.earlier],
         ),
-        "evidence": [dict(entry) for entry in evidence_entries],
+        "candidate_play_word": candidate_play_word,
+        "baseline_clean_after": (
+            all(pair.base.clean_after is True for pair in pairs)
+            if pairs else None
+        ),
+        "last_candidate_green": (
+            _last_play_reason(last, failing, earlier) is None
+            if last is not None else None
+        ),
         "replay_play": {
-            **replay_summary,
+            **_play_summary(last),
             "new_failures": _int_or_none(
-                replay_values.get("dev_verify_new_failures")
+                last_values.get("dev_verify_new_failures")
             ),
             "worsened_failures": _int_or_none(
-                replay_values.get("dev_verify_worsened_failures")
+                last_values.get("dev_verify_worsened_failures")
             ),
             "duration_s": (
-                _float_or_none(replay_result.duration_s)
-                if replay_result is not None else None
+                _float_or_none(last_result.duration_s)
+                if last_result is not None else None
             ),
         },
         "workspace_after_replay": (
             dict(workspace) if workspace is not None else None
         ),
+        "window_s": float(window_s),
+        "used_s": float(used_s),
+        "longest_pair_s": float(longest_pair_s),
+        "progress_faults": int(progress_faults),
+    }
+
+
+def progress_line(
+    *,
+    ids: tuple[str, ...],
+    pairs: tuple[SeriesPair, ...] | list[SeriesPair],
+    pairs_max: int,
+    window_s: float,
+    used_s: float,
+    longest_pair_s: float,
+) -> dict[str, Any]:
+    """One line of the progress record, after the last pair of ``pairs``.
+
+    Counts, seconds and closed words only: per position (no id text) the
+    base failures, the candidate failures counted so far and the pair of
+    the first base failure.
+    """
+
+    pairs = tuple(pairs)
+    last = pairs[-1]
+    counts = per_id_counts(
+        ids, pairs, candidate_pairs=[pair for pair in pairs if pair.earlier],
+    )
+    record_status = last.base.record_status
+    return {
+        "schema_version": PROGRESS_SCHEMA,
+        "gate": "shipping",
+        "pair": last.index,
+        "pairs_min": FLAKY_REPLAY_MIN_PAIRS,
+        "pairs_max": pairs_max,
+        "base_status": (
+            record_status if record_status in RECORD_STATUSES else None
+        ),
+        "base_counted": last.base.counted,
+        "candidate_play": (
+            last.check.word
+            if last.check is not None
+            and (
+                last.check.word in CANDIDATE_PLAY_FORMS
+                or last.check.word in CANDIDATE_PLAY_WORDS
+            )
+            else None
+        ),
+        "per_id": [
+            {
+                "base_failures": entry["base_failures"],
+                "candidate_failures": entry["candidate_failures"],
+                "first_base_failure_pair": (
+                    entry["first_base_failure"]["pair"]
+                    if entry["first_base_failure"] is not None else None
+                ),
+            }
+            for entry in counts
+        ],
+        "window_s": float(window_s),
+        "used_s": float(used_s),
+        "longest_pair_s": float(longest_pair_s),
+    }
+
+
+def _note_count(values: dict, key: str, default: float | None) -> int | None:
+    return _integral(values.get(key, default))
+
+
+def shipping_stop_note(
+    *,
+    classification: str,
+    before_decision: str,
+    admission: str,
+    failing: BuildVerifyOutcome,
+    earlier_play_green: bool | None,
+    candidate_equal_to_earlier: bool | None,
+    gate_record: dict[str, Any] | None,
+    tolerated: bool,
+) -> dict[str, Any]:
+    """The shipping gate's structured stop note (counts and closed words).
+
+    Built from the gate's own outcome and, when a replay decision was
+    planned, its gate record; it copies counts, booleans, seconds and
+    closed words only, never an id, a digest of one, a path or output text.
+    ``tolerated`` is copied from the decision; nothing is decided here.
+    """
+
+    if before_decision not in STOP_NOTE_BEFORE_DECISION:
+        raise ValueError("unknown state before the decision")
+    result = failing.dev_verify
+    values = result.values if result is not None else {}
+    note: dict[str, Any] = {
+        "schema_version": STOP_NOTE_SCHEMA,
+        "gate": "shipping",
+        "play": "red" if classification == "dev_verify_failed" else "unusable",
+        "classification": classification,
+        "before_decision": before_decision,
+        "admission": admission_word(admission),
+        "new_failures": _note_count(values, "dev_verify_new_failures", None),
+        "preexisting_failures": _note_count(
+            values, "dev_verify_preexisting_failures", None,
+        ),
+        "worsened_failures": _note_count(
+            values, "dev_verify_worsened_failures", None,
+        ),
+        "replayed_ids": 0,
+        "earlier_play_green": earlier_play_green,
+        "candidate_equal_to_earlier": candidate_equal_to_earlier,
+        "outcome": "not_planned",
+        "reason": None,
+        "candidate_play_word": None,
+        "pairs": 0,
+        "pairs_min": FLAKY_REPLAY_MIN_PAIRS,
+        "pairs_max": FLAKY_REPLAY_MAX_PAIRS,
+        "base_plays_counted": 0,
+        "candidate_plays_valid": 0,
+        "per_id": [],
+        "base_plays_failing_other_ids": 0,
+        "candidate_plays_failing_other_ids": 0,
+        "last_candidate_green": None,
+        "window_s": None,
+        "used_s": None,
+        "longest_pair_s": None,
+        "progress_faults": 0,
+        "tolerated": bool(tolerated),
+        "note_fault": None,
+    }
+    if gate_record is None:
+        return note
+    status = gate_record["status"]
+    reason = gate_record["reason"]
+    word = gate_record["candidate_play_word"]
+    pairs = gate_record["pairs"]
+    note.update({
+        "replayed_ids": len(gate_record["ids"]),
+        "outcome": status if status in GATE_RECORD_STATUSES else None,
+        "reason": reason if reason in SERIES_REASONS else None,
+        "candidate_play_word": word if word in CANDIDATE_PLAY_WORDS else None,
+        "pairs": len(pairs),
+        "pairs_min": int(gate_record["pairs_min"]),
+        "pairs_max": int(gate_record["pairs_max"]),
+        "base_plays_counted": sum(
+            1 for pair in pairs if pair["base"]["counted"] is True
+        ),
+        "candidate_plays_valid": sum(
+            1 for pair in pairs
+            if pair["candidate"] is not None
+            and pair["candidate"]["word"] in CANDIDATE_PLAY_FORMS
+        ),
+        "per_id": [
+            {
+                "base_failures": int(entry["base_failures"]),
+                "candidate_failures": int(entry["candidate_failures"]),
+                "first_base_failure_pair": (
+                    int(entry["first_base_failure"]["pair"])
+                    if entry["first_base_failure"] is not None else None
+                ),
+                "flag": bool(entry["flag"]),
+            }
+            for entry in gate_record["per_id"]
+        ],
+        "base_plays_failing_other_ids": sum(
+            1 for pair in pairs if pair["base"]["failing_other_ids"] is True
+        ),
+        "candidate_plays_failing_other_ids": sum(
+            1 for pair in pairs
+            if pair["candidate"] is not None
+            and pair["candidate"]["failing_other_ids"] is True
+        ),
+        "last_candidate_green": gate_record["last_candidate_green"],
+        "window_s": float(gate_record["window_s"]),
+        "used_s": float(gate_record["used_s"]),
+        "longest_pair_s": float(gate_record["longest_pair_s"]),
+        "progress_faults": int(gate_record["progress_faults"]),
+    })
+    return note
+
+
+def stop_note_after_fault(*, tolerated: bool) -> dict[str, Any]:
+    """The minimal stop note written when building the note failed."""
+
+    return {
+        "schema_version": STOP_NOTE_SCHEMA,
+        "gate": "shipping",
+        "tolerated": bool(tolerated),
+        "note_fault": "note_build_failed",
     }
 
 
 __all__ = [
+    "ADMISSION_WORDS",
+    "BaseCallCheck",
+    "CANDIDATE_PLAY_FORMS",
+    "CANDIDATE_PLAY_WORDS",
     "CONTENT_REFUSAL_REASONS",
+    "CandidatePlayCheck",
     "CheckoutReadError",
-    "EvidenceOrigin",
+    "FLAKY_EXCESS_MARGIN",
+    "FLAKY_EXCESS_MIN_CANDIDATE",
     "FLAKY_GATE_REPLAY_ENABLED",
+    "FLAKY_PAIR_MARGIN_S",
+    "FLAKY_REPLAY_MAX_PAIRS",
+    "FLAKY_REPLAY_MIN_PAIRS",
+    "FLAKY_SERIES_FALLBACK_VERIFY_S",
+    "FLAKY_SERIES_WINDOW_FACTOR",
     "FlakyEvidenceRecord",
     "GATE_RECORD_SCHEMA",
     "GATE_RECORD_STATUSES",
     "GATE_RECORD_SUMMARY_KEY",
     "GatePlay",
+    "PROGRESS_FILE_NAME",
+    "PROGRESS_SCHEMA",
+    "SERIES_REASONS",
+    "STOP_NOTE_SCHEMA",
+    "STOP_NOTE_SUMMARY_KEY",
+    "SeriesPair",
+    "admission_word",
+    "base_call_check",
+    "call_window_s",
+    "candidate_play_check",
     "changed_path_reason",
-    "judge",
+    "excess_flags",
+    "judge_series",
+    "note_parser_kind",
+    "pair_may_start",
     "parse_evidence_result",
-    "plan_request",
+    "per_id_counts",
+    "plan_pair",
     "play_key",
+    "progress_line",
     "replay_record",
     "select_replay_ids",
+    "series_should_continue",
+    "series_window_s",
+    "shipping_stop_note",
+    "stop_note_after_fault",
 ]

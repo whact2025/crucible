@@ -50,6 +50,7 @@ GREEN_VALUES = {
     "dev_verify_baseline_passed": 1.0,
     "dev_verify_candidate_incomparable": 0.0,
     "dev_verify_baseline_unavailable": 0.0,
+    "dev_verify_baseline_cache_hit": 1.0,
     "dev_verify_new_failures": 0.0,
     "dev_verify_worsened_failures": 0.0,
     "dev_verify_preexisting_failures": 0.0,
@@ -121,13 +122,19 @@ def red_outcome(
     )
 
 
-def _play(index: int, failing: tuple[str, ...]) -> BaseEvidencePlay:
+def _play(
+    index: int,
+    failing: tuple[str, ...],
+    *,
+    parser_kind: str = "jest",
+    counted: bool = True,
+) -> BaseEvidencePlay:
     return BaseEvidencePlay(
         index=index,
         process_returncode=1 if failing else 0,
-        counted=True,
-        reason="counted",
-        parser_kind="jest",
+        counted=counted,
+        reason="counted" if counted else "parser_differs",
+        parser_kind=parser_kind,
         tests_run=int(TESTS_RUN),
         tests_failed=len(failing),
         output_sha256=digest(f"play {index} {failing}"),
@@ -145,8 +152,16 @@ def evidence_record(
     status: str = "complete",
     clean_after: bool = True,
     commit: str = "1" * 40,
+    observed: tuple[str, ...] = (),
+    parser_kind: str = "jest",
+    counted: bool = True,
 ) -> BaseEvidenceRecord:
-    """A record in which every id of ``found`` fails at the call's last play."""
+    """A record in which every id of ``found`` fails at the call's last play.
+
+    ``observed`` are further ids that play fails (observations only, never
+    requested); ``counted=False`` makes every play one that does not count
+    (then nothing may be found).
+    """
 
     requested = tuple(
         test_id for test_id, budget in zip(ids, budgets, strict=True) if budget > 0
@@ -158,7 +173,12 @@ def evidence_record(
     if status == "base_unavailable":
         played = min(1, max(budgets))
     plays = tuple(
-        _play(index, found if index == played else ())
+        _play(
+            index,
+            (found + observed) if index == played else (),
+            parser_kind=parser_kind,
+            counted=counted,
+        )
         for index in range(1, played + 1)
     )
     entries = []
