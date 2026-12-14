@@ -89,9 +89,21 @@ from crucible.tools._dispatch_budget import (
 from ._classify import ClassifiedError, RETRIABLE_HTTP_STATUSES
 from ._sdk_debug import SdkDebugSink
 from .capabilities import toolset_write_names
-from .cost_bounds import EXACT_COST_BOUND_POLICY, SERVER_ERROR_BOUND_POLICY
+from .call_wall_bound import (
+    PendingCallWallBound,
+    call_wall_bounds_replay_refusal,
+    call_wall_bounds_shape_refusal,
+    call_wall_event_name,
+    pending_call_wall_bound,
+)
+from .cost_bounds import (
+    CALL_WALL_BOUND_POLICY,
+    EXACT_COST_BOUND_POLICY,
+    SERVER_ERROR_BOUND_POLICY,
+)
 from .pricing import compute_cost
 from .server_error_bound import (
+    SERVER_ERROR_BOUND_EVENT_PREFIX,
     SERVER_ERROR_BOUND_STATUSES,
     PendingServerErrorBound,
     pending_bound,
@@ -814,6 +826,27 @@ def _reported_error_usage(exc: BaseException) -> tuple[int, int, bool] | None:
     )
 
 
+def _nothing_unknown_in_call(
+    *,
+    all_usage_complete: bool,
+    served_usage_complete: bool,
+    control: _InvocationControl,
+) -> bool:
+    """Whether nothing of a tool-loop call is unknown.
+
+    Every served reply reported its usage, no attempt was discarded, and the
+    call holds no discarded attempt, server-error bound or error-reply usage.
+    The one rule a request booked without a reply is held to: the request a
+    spent 429 allowance ended, and the request in flight at the call's wall.
+    """
+
+    return (
+        all_usage_complete
+        and served_usage_complete
+        and control.nothing_unknown()
+    )
+
+
 class _InvocationControl:
     """One absolute wall deadline plus backend-lifetime cancellation.
 
@@ -876,6 +909,16 @@ class _InvocationControl:
         # Set by the forced finalization when its 429 allowance is spent
         # with no other fault: the number of 429 replies its request got.
         self.finalization_unserved_refusals = 0
+        # Record only (see ``backends/call_wall_bound.py``): the call-wall
+        # bound of the request whose ``request`` event was recorded last,
+        # armed with its server-error bound before the send; the bound
+        # recorded when the wall ended the call with that request in flight;
+        # whether ``invoke()`` settles this call (only such a call records
+        # one); and, when the wall ended the call without a record, why.
+        self.pending_call_wall_bound: PendingCallWallBound | None = None
+        self.call_wall_bound: PendingCallWallBound | None = None
+        self.call_wall_booking = False
+        self.call_wall_refusal: str | None = None
 
     def nothing_unknown(self) -> bool:
         """No discarded attempt, server-error bound or error-reply usage.
@@ -919,6 +962,43 @@ class _InvocationControl:
             max_tokens,
             request_sequence=len(self.events) - 1,
         )
+        self.pending_call_wall_bound = pending_call_wall_bound(
+            model, self.pending_server_error_bound,
+        )
+
+    def book_call_wall_bound(self, refusal: str | None) -> str | None:
+        """Record the request in flight at the wall at its pre-send bound.
+
+        ``refusal`` is the tool loop's reason not to, or ``None``. Returns why
+        nothing was recorded, or ``None`` when the bound was recorded: one
+        ``usage`` event, before the wall's stop event. Both pending records
+        are taken either way.
+        """
+
+        wall = self.pending_call_wall_bound
+        self.pending_call_wall_bound = None
+        server = self.take_server_error_bound()
+        if refusal is not None:
+            return refusal
+        if not self.call_wall_booking:
+            return "not_invoke_settled"
+        if server is None or wall is None:
+            return "no_pending_bound"
+        if wall.request_sequence != server.request_sequence:
+            return "pending_mismatch"
+        if not self.nothing_unknown():
+            return "unknown_in_call"
+        if any(event.kind == "retry" for event in self.events):
+            return "retry_in_trace"
+        if any(
+            isinstance(event.name, str)
+            and event.name.startswith(SERVER_ERROR_BOUND_EVENT_PREFIX)
+            for event in self.events
+        ):
+            return "server_error_bound_in_trace"
+        self.call_wall_bound = wall
+        self.record("usage", name=call_wall_event_name(wall))
+        return None
 
     def take_server_error_bound(self) -> PendingServerErrorBound | None:
         """Take the pending bound if it belongs to the last request sent."""
@@ -1522,8 +1602,12 @@ class OpenAIBackend:
             timeout_seconds=policy.timeout_seconds,
             close_event=self._close_event,
         )
-        return self._settle_server_errors(
-            self._invoke_attempts(invocation, policy, control),
+        control.call_wall_booking = True
+        return self._settle_call_wall_bound(
+            self._settle_server_errors(
+                self._invoke_attempts(invocation, policy, control),
+                control,
+            ),
             control,
         )
 
@@ -2379,6 +2463,85 @@ class OpenAIBackend:
             return result
         return _replace(result, usage=usage)
 
+    def _settle_call_wall_bound(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        """Attach the call-wall bound recorded at the wall, as a record only.
+
+        The bound travels as a typed ``UsageCostBounds`` under
+        ``CALL_WALL_BOUND_POLICY``: the served replies as exact segments, then
+        the unanswered request. Nothing else of the result changes: the call
+        stays a non-retriable transport timeout with incomplete accounting,
+        and no reader admits the policy. Every other result is returned
+        unchanged.
+        """
+
+        wall = control.call_wall_bound
+        if wall is None:
+            return result
+        completeness = result.completeness
+        evidence = result.pricing_evidence
+        error = result.error
+        if (
+            result.stop_reason != "timeout"
+            or type(error) is not TransportError
+            or error.retriable is not False
+            or error.http_status is not None
+            or completeness.terminal_complete is not True
+            or completeness.trace_complete is not True
+            or completeness.token_usage_complete is not False
+            or completeness.cost_complete is not False
+            or evidence is None
+            or evidence.complete is not False
+            or result.usage.cost_bounds is not None
+            or not control.nothing_unknown()
+            or not UsagePricingEvidence(
+                segments=evidence.segments, complete=True,
+            ).reconciles(result.usage)
+        ):
+            logger.error(
+                "OpenAIBackend: the call-wall bound does not fit the call's "
+                "terminal; it is not attached",
+            )
+            return result
+        segments = tuple(
+            UsageCostBoundSegment(
+                input_tokens=served.input_tokens,
+                output_tokens=served.output_tokens,
+                cache_creation_tokens=served.cache_creation_tokens,
+                cache_read_tokens=served.cache_read_tokens,
+                lower_bound_usd=served.cost_usd,
+                upper_bound_usd=served.cost_usd,
+                policy=EXACT_COST_BOUND_POLICY,
+            )
+            for served in evidence.segments
+        ) + (
+            UsageCostBoundSegment(
+                input_tokens=0,
+                output_tokens=0,
+                cache_creation_tokens=0,
+                cache_read_tokens=0,
+                lower_bound_usd=0.0,
+                upper_bound_usd=wall.upper_bound_usd,
+                policy=CALL_WALL_BOUND_POLICY,
+            ),
+        )
+        bounds = UsageCostBounds(segments=segments, coverage_complete=True)
+        usage = _replace(result.usage, cost_bounds=bounds)
+        refusal = call_wall_bounds_shape_refusal(
+            usage, bounds,
+        ) or call_wall_bounds_replay_refusal(result.execution_trace, bounds)
+        if refusal is not None:
+            logger.error(
+                "OpenAIBackend: the call-wall bound does not replay against "
+                "the call's usage or trace (%s); it is not attached",
+                refusal,
+            )
+            return result
+        return _replace(result, usage=usage)
+
     def _control_result(
         self,
         stopped: str,
@@ -2393,10 +2556,24 @@ class OpenAIBackend:
         provider_request_id: str | None = None,
         tool_authority_digest: str | None = None,
         control: _InvocationControl | None = None,
+        call_wall_refusal: str | None = "not_in_flight",
     ) -> InvocationResult:
-        """Normalize one deadline/cancellation terminal at a safe boundary."""
+        """Normalize one deadline/cancellation terminal at a safe boundary.
+
+        At the wall, the tool loop's request in flight is recorded at its
+        pre-send bound (record only) unless ``call_wall_refusal`` names why
+        not; every other caller leaves it at its default.
+        """
 
         error, stop_reason = self._control_error(stopped, policy, message=message)
+        if control is not None and stopped == "deadline":
+            # Re-read: the single-shot request's own bound and cancellation
+            # are not the wall.
+            control.call_wall_refusal = (
+                control.book_call_wall_bound(call_wall_refusal)
+                if control.stopped() == "deadline"
+                else "not_at_wall"
+            )
         if control is not None:
             control.record_stop(stopped)
         return self._result_with_evidence(
@@ -2657,7 +2834,11 @@ class OpenAIBackend:
             all_usage_complete = False
             served_usage_complete = False
 
-        def stopped_result(stopped: str) -> InvocationResult:
+        def stopped_result(
+            stopped: str,
+            *,
+            call_wall_refusal: str | None = "not_in_flight",
+        ) -> InvocationResult:
             return self._control_result(
                 stopped,
                 policy,
@@ -2673,7 +2854,29 @@ class OpenAIBackend:
                 provider_request_id=provider_request_id,
                 tool_authority_digest=tool_authority_digest,
                 control=control,
+                call_wall_refusal=call_wall_refusal,
             )
+
+        def in_flight_at_wall_refusal(exc: BaseException) -> str | None:
+            """Why the request in flight at the wall is not recorded, or None.
+
+            Only the client giving up on its timeout leaves the request
+            unanswered; at least one reply was served; and nothing else of
+            the call is unknown, by the rule a spent 429 allowance is booked
+            on.
+            """
+
+            if not _is_client_timeout(exc):
+                return "not_a_client_timeout"
+            if not saw_response:
+                return "no_served_reply"
+            if not _nothing_unknown_in_call(
+                all_usage_complete=all_usage_complete,
+                served_usage_complete=served_usage_complete,
+                control=control,
+            ):
+                return "unknown_in_call"
+            return None
 
         def read_limit_result(
             denial: ToolDispatchBudgetExceeded,
@@ -2787,9 +2990,11 @@ class OpenAIBackend:
                 control.finalization_unserved_refusals
                 if outcome is None
                 and error is not None
-                and all_usage_complete
-                and served_usage_complete
-                and control.nothing_unknown()
+                and _nothing_unknown_in_call(
+                    all_usage_complete=all_usage_complete,
+                    served_usage_complete=served_usage_complete,
+                    control=control,
+                )
                 else 0
             )
 
@@ -2926,7 +3131,11 @@ class OpenAIBackend:
                 except BaseException as exc:  # noqa: BLE001
                     stopped = control.stopped()
                     if stopped is not None:
-                        return stopped_result(stopped)
+                        # The only exit with a request in flight.
+                        return stopped_result(
+                            stopped,
+                            call_wall_refusal=in_flight_at_wall_refusal(exc),
+                        )
                     err = self._classify(exc)
                     if err is None:
                         raise
@@ -2993,11 +3202,10 @@ class OpenAIBackend:
                         continue
                     # A spent 429 allowance books the refused request as a
                     # typed zero when nothing else of the call is unknown.
-                    unserved = (
-                        refused
-                        and all_usage_complete
-                        and served_usage_complete
-                        and control.nothing_unknown()
+                    unserved = refused and _nothing_unknown_in_call(
+                        all_usage_complete=all_usage_complete,
+                        served_usage_complete=served_usage_complete,
+                        control=control,
                     )
                     if unserved:
                         control.book_unserved_refusal(rate_limits.refusals)
