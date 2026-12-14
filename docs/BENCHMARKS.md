@@ -131,7 +131,8 @@ case only, because such a reply to a stateless request whose output limit was
 sent has a grounded upper bound, which other unknown attempts do not. A 408
 request-timeout reply is bounded like a 504 gateway time-out: both are the
 route's reply to a sent request. Every other unknown still stops the run on
-accounting: a 409 reply, a connection or timeout error, a server-error or 408
+accounting: a 409 reply, a connection or timeout error (save the call-wall
+bound of a cascade implementer call, below), a server-error or 408
 reply that carries usage (that
 usage is booked as reported), an unrecovered or mixed retry chain, a served
 retry larger than the bound, and a missing price row or output limit. A 429
@@ -186,16 +187,40 @@ cache read), plus the sent `max_tokens` at the output rate. The trace gets one
 right before the wall's `limit` `deadline` event, and the result's usage
 carries the bound as its last cost-bound segment under the policy
 `openai-compat-call-wall-unanswered-request-upper-bound-v1`, after one exact
-segment for each served reply. It is a record only: the call still ends as a
-transport timeout with its accounting incomplete, no budget, ledger or
-workflow admits the policy, the bound is neither complete nor admitted in the
-plan competition, and the run stops on accounting as before. Nothing is
+segment for each served reply. The call still ends as a transport timeout
+with its accounting incomplete: the bound is never made exact and never
+counted as known usage. Nothing is
 recorded when anything else of the call is unknown (the same rule as a spent
 429 allowance above), when no reply of the call was served, when the call
 already holds a retry or a server-error bound, when the wall falls during a
 429 wait, a retry backoff or between requests, when a reply or an error
 arrives after the wall, or for a single-shot request, a final-answer request,
 a cancellation or a request's own time bound.
+
+Only a cascade implementer call admits that bound. The cascade's task budget
+ledger replays the recorded bound against the call's trace and price row when
+the call settles, and the tier's, the Architect's and the sweep's cost
+accounts admit it only while that ledger does (its authority not revoked). An
+admitted bound is debited from the task and aggregate budgets at its upper end
+(the served replies plus the bound) and reported apart from the observed cost
+and from recovered server-error bounds, as `call_wall_cost_bound` and
+`call_wall_bounds_by_call` in the cost summary; the run goes on, and if the
+bound exceeds what is left, the run ends on budget. That changes, for this one
+case only, the rule above that a timeout error stops the run on accounting.
+Every other role, the single call (`--single-call`) and planning keep the
+recorded bound as unknown usage and stop on accounting as before; the bound is
+neither complete nor admitted in the plan competition. A recorded bound that
+does not replay at the ledger revokes the ledger and stops the run on
+accounting as before; under `--backend-limit-mode` it does not replay, since
+that mode adds its own trace event before the terminal. A call with nothing
+recorded (every case listed above, a wall during a 429 wait among them) stays
+incomplete and stops on accounting as before. After an admitted wall the
+existing transport policy applies: a main implementer call gets the tier's one
+recovery call, and a build-feedback retry is not kept: the whole step, its
+gated first version included, is restored and the slice is a transport
+failure (`all_slices_transport_failed`, or `incomplete_transport_failed` when
+another step of the tier landed), as a build retry whose 429 allowance is spent
+already ends.
 
 When the call's wall deadline or a stop ends an OpenAI-compatible call while a
 request raised, the call's `sdk_<seq>_openai_compat.json` record keeps
@@ -207,7 +232,8 @@ timeout cannot). It is there to show where an unanswered request was when the
 call ended, for example whether it ever connected. It is diagnostic only:
 nothing books, decides or retries on it, the call still ends as a transport
 timeout or a cancellation with its usage unknown, and the run stops on
-accounting as before. It does not show whether the provider generated or
+accounting as before unless the call-wall bound of its in-flight request was
+admitted (above). It does not show whether the provider generated or
 billed anything. Every other call writes the same record as before.
 
 A request sent without tools as one completion (the judging and review
@@ -340,6 +366,17 @@ count beside the headline. `summary.json` reports the sweep's range the same way
 beside `cost_total_usd`. Both arms, `--single-call` included, book it alike. On
 resume such a row is reused like any graded row, and its upper bound is
 restored into the aggregate budget.
+
+A task whose accounting gaps include an admitted call-wall bound (see above)
+is graded the same way, keeps `cost_incomplete: false`, and reports
+`cost_upper_bound_usd` (observed spend plus every admitted bound),
+`call_wall_bound_policy` and `call_wall_unanswered_requests`; the
+server-error fields appear beside them only when such a bound is there too.
+The row is `rankable: false`, its hidden-verifier measurement carries
+`rankable` 0, and `summary.json` reports `call_wall_unanswered_requests` beside
+the sweep's range. Such a row is valid only with its Architect cost summary,
+from which the range is recomputed; on resume it is reused and its bound is
+restored into the aggregate budget. The single call never books this bound.
 
 ### Single-call comparison (`--single-call`)
 

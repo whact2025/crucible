@@ -40,12 +40,18 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from assay import Usage, UsageCostBoundSegment, UsageCostBounds, UsagePricingEvidence, UsagePricingSegment, combine_cost_bounds
 
+from crucible.backends.call_wall_bound import (
+    call_wall_bounds_shape_valid,
+    call_wall_segments,
+)
 from crucible.backends.cost_bounds import (
+    CALL_WALL_BOUND_POLICY,
     DIAGNOSTIC_COST_POLICY,
     EXACT_COST_BOUND_POLICY,
     SERVER_ERROR_BOUND_POLICY,
@@ -190,6 +196,19 @@ class CostAccumulator:
     _server_error_excess_usd: float = 0.0
     _server_error_unexplained_gap: bool = False
     _server_error_calls: list[dict[str, Any]] = field(default_factory=list)
+    # Call-wall bounds of implementer calls (backends/call_wall_bound.py):
+    # a request a tool-loop call's own wall left unanswered, at its pre-send
+    # upper bound. Admitted only when the run's budget ledger admits it (the
+    # ledger replays the bound against the call's trace and price row), only
+    # for the implementer, and never as known usage: the bound is charged in
+    # full and reported apart from known cost. A callable is read at each use,
+    # so an admission that the run's ledger withdraws (its authority revoked)
+    # is withdrawn here too.
+    call_wall_admission: bool | Callable[[], bool] = False
+    _call_wall_seen: bool = False
+    _call_wall_unanswered_requests: int = 0
+    _call_wall_excess_usd: float = 0.0
+    _call_wall_calls: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.diagnostic_cost_policy not in {None, DIAGNOSTIC_COST_POLICY}:
@@ -438,6 +457,33 @@ class CostAccumulator:
             accounting_debt = tuple(sorted(set(accounting_debt) | {
                 "token_usage_complete", "cost_complete",
             }))
+        wall_segments = call_wall_segments(cost_bounds)
+        wall_bounded = bool(
+            wall_segments
+            and not srv_segments
+            and self.call_wall_admitted
+            and role == "implementer"
+            and self.diagnostic_cost_policy is None
+            and call_wall_bounds_shape_valid(normalized_usage, cost_bounds)
+            and pricing_evidence is not None
+            and list(pricing_evidence.segments) == [
+                UsagePricingSegment(
+                    input_tokens=segment.input_tokens,
+                    output_tokens=segment.output_tokens,
+                    cache_creation_tokens=segment.cache_creation_tokens,
+                    cache_read_tokens=segment.cache_read_tokens or 0,
+                    cost_usd=segment.lower_bound_usd,
+                )
+                for segment in cost_bounds.segments
+                if segment.policy != CALL_WALL_BOUND_POLICY
+            ]
+        )
+        if wall_segments and not wall_bounded:
+            # A call-wall bound that is malformed, beside another bound, of
+            # another role or not admitted in this run is unbounded debt.
+            accounting_debt = tuple(sorted(set(accounting_debt) | {
+                "token_usage_complete", "cost_complete",
+            }))
 
         with self._lock:
             slot = self._by_role.setdefault(role, _RoleSlot())
@@ -464,7 +510,10 @@ class CostAccumulator:
             self._diagnostic_bounds_seen |= bounded
             self._diagnostic_coverage_complete &= bounded or exact
             self._unbounded_accounting_debt |= (
-                bool(accounting_debt) and not bounded and not srv_bounded
+                bool(accounting_debt)
+                and not bounded
+                and not srv_bounded
+                and not wall_bounded
             )
             if srv_bounded:
                 self._server_error_seen = True
@@ -473,6 +522,19 @@ class CostAccumulator:
                     segment.upper_bound_usd for segment in srv_segments
                 )
                 self._server_error_calls.append({
+                    "call_index": len(self._pricing_calls),
+                    "role": role,
+                    "backend": backend_name,
+                    "model": model,
+                    "cost_bounds": cost_bounds.to_record(),
+                })
+            elif wall_bounded:
+                self._call_wall_seen = True
+                self._call_wall_unanswered_requests += len(wall_segments)
+                self._call_wall_excess_usd += math.fsum(
+                    segment.upper_bound_usd for segment in wall_segments
+                )
+                self._call_wall_calls.append({
                     "call_index": len(self._pricing_calls),
                     "role": role,
                     "backend": backend_name,
@@ -518,10 +580,7 @@ class CostAccumulator:
                     set(),
                 ).update(accounting_debt)
 
-            total = self._budget_debit_usd if self.diagnostic_cost_policy else (
-                self._total_cost_usd + self._server_error_excess_usd
-                if self._server_error_seen else self._total_cost_usd
-            )
+            total = self._budget_total_locked()
             cap = self.max_cost_usd
 
         if cap is not None and total > cap:
@@ -590,13 +649,32 @@ class CostAccumulator:
         with self._lock:
             return self._total_cost_usd
 
+    def _budget_total_locked(self) -> float:
+        """Spend charged against the cap: known cost plus every admitted bound.
+
+        Without an admitted bound this is the known cost exactly; each kind of
+        bound adds its upper ends only when that kind was admitted.
+        """
+
+        if self.diagnostic_cost_policy:
+            return self._budget_debit_usd
+        total = self._total_cost_usd
+        if self._server_error_seen:
+            total = total + self._server_error_excess_usd
+        if self._call_wall_seen:
+            total = total + self._call_wall_excess_usd
+        return total
+
+    def _bound_excess_locked(self) -> float:
+        return (
+            (self._server_error_excess_usd if self._server_error_seen else 0.0)
+            + (self._call_wall_excess_usd if self._call_wall_seen else 0.0)
+        )
+
     @property
     def budget_cost_usd(self) -> float:
         with self._lock:
-            return self._budget_debit_usd if self.diagnostic_cost_policy else (
-                self._total_cost_usd + self._server_error_excess_usd
-                if self._server_error_seen else self._total_cost_usd
-            )
+            return self._budget_total_locked()
 
     def _server_error_budget_covered_locked(self) -> bool:
         return (
@@ -621,6 +699,56 @@ class CostAccumulator:
 
         with self._lock:
             return self._server_error_excess_usd
+
+    @property
+    def call_wall_admitted(self) -> bool:
+        """Whether this accumulator admits a call-wall bound right now."""
+
+        value = self.call_wall_admission
+        if callable(value):
+            return value() is True
+        return value is True
+
+    def _request_bound_budget_covered_locked(self) -> bool:
+        if not self._call_wall_seen:
+            return self._server_error_budget_covered_locked()
+        return (
+            self.diagnostic_cost_policy is None
+            and self.call_wall_admitted
+            and (not self._server_error_seen or self.server_error_admission)
+            and not self._unbounded_accounting_debt
+            and not self._server_error_unexplained_gap
+            and not self._unloaded_refs
+        )
+
+    @property
+    def request_bound_budget_covered(self) -> bool:
+        """Every incomplete call is an admitted server-error or call-wall bound.
+
+        Exactly ``server_error_budget_covered`` while no call-wall bound was
+        admitted.
+        """
+
+        with self._lock:
+            return self._request_bound_budget_covered_locked()
+
+    @property
+    def call_wall_only_covered(self) -> bool:
+        """Every incomplete call is an admitted call-wall bound, and one exists."""
+
+        with self._lock:
+            return (
+                self._call_wall_seen
+                and not self._server_error_seen
+                and self._request_bound_budget_covered_locked()
+            )
+
+    @property
+    def call_wall_excess_usd(self) -> float:
+        """Sum of the admitted call-wall segments' upper bounds."""
+
+        with self._lock:
+            return self._call_wall_excess_usd
 
     def _diagnostic_budget_covered_locked(self) -> bool:
         return (
@@ -654,16 +782,13 @@ class CostAccumulator:
             self._accounting_debt_by_role
             and not (
                 self._diagnostic_budget_covered_locked()
-                or self._server_error_budget_covered_locked()
+                or self._request_bound_budget_covered_locked()
             )
         ):
             return 0.0
         if self.max_cost_usd is None:
             return 0.0 if self.diagnostic_cost_policy else None
-        debit = self._budget_debit_usd if self.diagnostic_cost_policy else (
-            self._total_cost_usd + self._server_error_excess_usd
-            if self._server_error_seen else self._total_cost_usd
-        )
+        debit = self._budget_total_locked()
         return max(0.0, self.max_cost_usd - debit)
 
     @property
@@ -863,6 +988,22 @@ class CostAccumulator:
                 }
                 result["server_error_bounds_by_call"] = [
                     dict(call) for call in self._server_error_calls
+                ]
+            if self._call_wall_seen:
+                # Apart from known cost and from the server-error block: the
+                # upper end counts every admitted bound.
+                result["call_wall_cost_bound"] = {
+                    "policy": CALL_WALL_BOUND_POLICY,
+                    "unanswered_requests": self._call_wall_unanswered_requests,
+                    "call_wall_excess_usd": self._call_wall_excess_usd,
+                    "cost_lower_usd": self._total_cost_usd,
+                    "cost_upper_usd": (
+                        self._total_cost_usd + self._bound_excess_locked()
+                    ),
+                    "covered": self._request_bound_budget_covered_locked(),
+                }
+                result["call_wall_bounds_by_call"] = [
+                    dict(call) for call in self._call_wall_calls
                 ]
             if extended_pricing:
                 result["pricing_evidence_schema"] = PRICING_EVIDENCE_SCHEMA
