@@ -150,7 +150,7 @@ from .plan import (
     _diagnostic_candidate_dag,
     _format_validation_findings,
     _has_read_only_sources,
-    _reference_repair_summary,
+    _reference_repair_summaries,
     _validate_blocked_event_factory,
     _with_validation_guidance,
     run_plan,
@@ -4016,7 +4016,7 @@ def run_architect(
                 **_development_budget_summary_fields(development_budget_ledger),
                 **({"planning_policy": planning_policy.identity()}
                    if planning_policy is not None else {}),
-                "reference_repairs": _reference_repair_summary(reference_repairs),
+                **_reference_repair_summaries(reference_repairs),
             }
 
         def _finalize_planner_tool_budget(reason: str) -> None:
@@ -5133,7 +5133,7 @@ def run_architect(
                     corpus=corpus, cwd=args.cwd, checkpoints=checkpoints,
                 ),
                 "costs": planning_usage.to_dict(),
-                "reference_repairs": _reference_repair_summary(reference_repairs),
+                **_reference_repair_summaries(reference_repairs),
             })
             handle.finalize_elapsed(RunResult(
                 status="diagnostic_plan_shape_unsupported",
@@ -5175,7 +5175,7 @@ def run_architect(
                     costs, budget_usd=args.budget_usd,
                     spent_usd=authoritative_spent_usd, planning_usage=planning_usage,
                 ),
-                "reference_repairs": _reference_repair_summary(reference_repairs),
+                **_reference_repair_summaries(reference_repairs),
             })
             handle.finalize_elapsed(RunResult(status="validate_blocked", cost_usd=authoritative_spent_usd))
             return 2
