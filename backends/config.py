@@ -125,7 +125,9 @@ _CLAUDE_SESSION_MODELS = frozenset({
     "claude-opus-5-5",
 })
 _CODEX_CREDENTIAL_SOURCES = frozenset({"environment", "chatgpt_session"})
-_CODEX_CHATGPT_MODELS = frozenset({"gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra"})
+_CODEX_CHATGPT_MODELS = frozenset(
+    {"gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"}
+)
 _KIMI_DIAGNOSTIC_WRITE_OPTION = "diagnostic_workspace_write"
 _KIMI_DIAGNOSTIC_MODELS = frozenset({"kimi-k3.1-pro"})
 _KIMI_DIAGNOSTIC_ENDPOINT = "https://api.moonshot.ai/v1"
