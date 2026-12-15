@@ -395,7 +395,9 @@ def test_status_attribute_without_the_reply_is_not_bounded(clock):
         pytest.param(StatusError(409), id="409"),
     ],
 )
-def test_other_retried_faults_then_served_stay_unbounded(clock, first):
+def test_faults_that_are_not_the_sdk_send_failure_then_served_stay_unbounded(
+    clock, first,
+):
     result, _ = _play(clock, [first, _response("answer")])
 
     _assert_unbounded(result)

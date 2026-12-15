@@ -496,7 +496,7 @@ def test_the_outcome_is_the_same_as_on_the_main_line(monkeypatch, tmp_path, site
     assert ("retry", "transport") in _events(now.result)
     assert now.result.completeness.token_usage_complete is False
     assert now.result.completeness.cost_complete is False
-    assert not call_accounting_covered(now.result, policy=None)
+    assert call_accounting_covered(now.result, policy=None)
     assert all(
         "retry_exceptions" not in record["result"]
         for record in _records(tmp_path / "main")

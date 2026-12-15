@@ -126,13 +126,15 @@ tokens at the route's uncached input rate, plus the sent `max_tokens` at its
 output rate. That worst case is debited from the task and aggregate budgets
 before the run goes on; if it exceeds what is left, the run ends on budget.
 Before this, any discarded attempt that may have been billed made the call's
-accounting incomplete and stopped the run; that rule is changed for this one
-case only, because such a reply to a stateless request whose output limit was
-sent has a grounded upper bound, which other unknown attempts do not. A 408
+accounting incomplete and stopped the run; that rule is changed for this case,
+because such a reply to a stateless request whose output limit was sent has a
+grounded upper bound, which other unknown attempts do not, save the one kind
+of attempt lost with no HTTP status that is bounded below. A 408
 request-timeout reply is bounded like a 504 gateway time-out: both are the
 route's reply to a sent request. Every other unknown still stops the run on
 accounting: a 409 reply, a connection or timeout error (save the call-wall
-bound of a cascade implementer call, below), a server-error or 408
+bound of a cascade implementer call and an attempt lost on the SDK's own send
+failure whose retry is served, both below), a server-error or 408
 reply that carries usage (that
 usage is booked as reported), an unrecovered or mixed retry chain, a served
 retry larger than the bound, and a missing price row or output limit. A 429
@@ -205,10 +207,12 @@ admitted bound is debited from the task and aggregate budgets at its upper end
 (the served replies plus the bound) and reported apart from the observed cost
 and from recovered server-error bounds, as `call_wall_cost_bound` and
 `call_wall_bounds_by_call` in the cost summary; the run goes on, and if the
-bound exceeds what is left, the run ends on budget. That changes, for this one
-case only, the rule above that a timeout error stops the run on accounting.
-Every other role, the single call (`--single-call`) and planning keep the
-recorded bound as unknown usage and stop on accounting as before; the bound is
+bound exceeds what is left, the run ends on budget. That changes, for this
+case, the rule above that a timeout error stops the run on accounting (an
+attempt lost on the SDK's own send failure whose retry is served is the other
+exception, below). Every other role, the single call (`--single-call`) and
+planning keep the recorded bound as unknown usage and stop on accounting as
+before; the bound is
 neither complete nor admitted in the plan competition. A recorded bound that
 does not replay at the ledger revokes the ledger and stops the run on
 accounting as before; under `--backend-limit-mode` it does not replay, since
@@ -261,9 +265,44 @@ text, and the entry holds no text of an error. It is there to show where a
 lost attempt failed, for example whether it ever connected. It is record
 only: nothing books, budgets, retries or decides on it, the lost attempt's
 usage stays unknown, the call stays incomplete, and the run stops on
-accounting as before. `result.stop_exception` stays present only when a
+accounting as before, save for the one kind of lost attempt that the next
+paragraph books at a bound without reading this record.
+`result.stop_exception` stays present only when a
 deadline or a stop ends the call. A 429 or server-error reply adds no entry,
 and a call without such a retry writes the same record as before.
+
+One kind of request lost with no HTTP status is now booked at the same worst
+case as a recovered server error instead of stopping the run: an attempt that
+ended on the SDK's own send failure (its connection error, or the time-out
+error derived from it) in a request without tools, a tool-loop round or a
+final-answer request, when the adapter's own retry of that request is served
+and fits the bound, and nothing else of the call is unknown. The client is
+built with no retries of its own and the request does not stream, so the
+lost attempt was one request that generated at most once, within the same
+pre-send bound whether it failed before it was sent, while it was written or
+while the reply was read. The trace gets one `usage` event
+`transport_loss_bound:<input bound tokens>:<output limit tokens>` right
+before the attempt's `retry` event, and the bound travels under the same
+policy as a server error, so the run's summaries, its row and its range
+count such an attempt among the lost attempts with no field to tell the two
+kinds apart (the trace event and `result.retry_exceptions` do). The run is
+graded, its cost is shown as a range, and it is not rankable. The record
+above is unchanged and nothing reads it for this. Everything else still stops
+the run on accounting: a second lost attempt of any kind in the same call
+(429 waits are not lost attempts), a retry that is not served or does not
+fit, a missing price row or output limit, a served reply without usage, a
+built-in connection, timeout or operating-system error that is not the SDK's
+send failure, a status-less error that escapes a tool loop, an empty-reply
+retry, a stop at the wall or at a request's own bound, and any other
+adapter (the OpenAI-compatible backend and the `local` backend, which builds
+the same adapter, both get the bound). The bound assumes one dropped
+connection hides at most one billed request and that routes on this adapter
+do not bill cache writes. It rests on the adapter's client sending one request
+per attempt, its own retries being off; the HTTP client it uses by default
+follows redirects and honours proxy settings from the environment, so a proxy
+or a redirect that sends a request again is outside what the code can see.
+An attack phase that would otherwise be marked not attacked still halts when
+its attack role lost such an attempt: the bound does not widen that mark.
 
 Both suites default to three independent complete plans per task. Drafts run
 concurrently, then each proposal receives deterministic checks and adversarial

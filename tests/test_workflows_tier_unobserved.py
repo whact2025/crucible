@@ -977,3 +977,139 @@ def test_review_retry_after_the_exit_settles_with_real_journals(
     ):
         assert not list(root.rglob("manifest.json")), root
     assert set(_mutation_journal._LIVE_JOURNAL_OBJECTS) <= live_before
+
+
+# ----------------------------------------------------------------------
+# A lost attempt of the attack role, booked at its bound, does not widen
+# the not-attacked mark: the exit still halts
+# ----------------------------------------------------------------------
+
+_ATTACK_MODEL = "example-attack-model"
+
+
+def _bounded_reask_costs() -> dict:
+    """The attack child's costs when its cut re-ask lost one attempt.
+
+    The re-ask's first attempt ended on the SDK's own connection error with
+    no status and its retry was served at the full output limit; the adapter
+    booked the lost attempt at its bound and the child's accumulator admits
+    it. The raw debt of the role stays in the child's costs. (The cut and its
+    missing text are the fake child's summary below; the play gives only the
+    accounting.)
+    """
+
+    from crucible.common.cost import CostAccumulator
+
+    from .transport_loss_play import transport_loss_play
+
+    play = transport_loss_play(
+        model=_ATTACK_MODEL, rates=(0.0, 0.0), input_bound=None,
+        output_limit=32768, served=(100, 32768), text="partial",
+    )
+    assert play.usage.cost_bounds is not None
+    # The child books the role's Verdict, which carries the call's raw debt.
+    from types import SimpleNamespace
+
+    verdict = SimpleNamespace(
+        cost_usd=play.usage.cost_usd,
+        input_tokens=play.usage.input_tokens,
+        output_tokens=play.usage.output_tokens,
+        cache_creation_tokens=0,
+        cache_read_tokens=0,
+        cost_bounds=play.usage.cost_bounds,
+        pricing_evidence=play.pricing_evidence,
+        accounting_debt=("cost_complete", "token_usage_complete"),
+    )
+    costs = CostAccumulator(max_cost_usd=10.0, server_error_admission=True)
+    costs.record(
+        role="impl_breaker", usage=verdict, backend_name="openai_compat",
+        model=_ATTACK_MODEL,
+    )
+    assert costs.server_error_budget_covered
+    summary = costs.to_dict()
+    assert sorted(summary["accounting_debt_by_role"]["impl_breaker"]) == [
+        "cost_complete", "token_usage_complete",
+    ]
+    return summary
+
+
+def test_a_bounded_lost_attack_attempt_in_the_not_attacked_shape_still_halts(
+    tmp_path, monkeypatch,
+):
+    # The same two cuts with nothing lost complete the tier marked not
+    # attacked (test_breaker_cut_without_text_completes_the_tier_not_attacked).
+    rc, summary, events, gates = _cut_tier_run(
+        tmp_path, monkeypatch,
+        summary=_cut_summary(costs=_bounded_reask_costs()),
+    )
+
+    _assert_halted(rc, summary, events, gates, status="breach_inconclusive")
+    assert "not_attacked" not in summary["phase_3_breach"]
+
+
+def _not_attacked_arguments(**changes) -> dict:
+    from types import SimpleNamespace
+
+    from crucible.workflows import _outcome
+
+    arguments = {
+        "breach_error": None,
+        "breach_rc": 3,
+        "typed_breach": SimpleNamespace(
+            terminal_class=_outcome.TerminalClass.INCONCLUSIVE,
+            detail_status="inconclusive_breaker",
+        ),
+        "child_status": "inconclusive_breaker",
+        "breach_summary": _cut_summary(),
+        "admitted_breach_attack_ids": (),
+        "breach_accounting_debt": set(),
+        "owed_attacks": (),
+        "deferred_to_breach": False,
+        "attack_deferral_accepted": False,
+    }
+    arguments.update(changes)
+    return arguments
+
+
+def test_the_not_attacked_predicate_refuses_any_attack_phase_debt():
+    assert _tier_mod._breach_not_attacked_record(
+        **_not_attacked_arguments(),
+    ) == _NOT_ATTACKED_RECORD
+    for debt in (
+        {"cost_complete", "token_usage_complete"},
+        {"cost_complete"},
+        {"token_usage_complete"},
+    ):
+        assert _tier_mod._breach_not_attacked_record(
+            **_not_attacked_arguments(breach_accounting_debt=debt),
+        ) is None
+
+
+# The source of the not-attacked predicate and of the block that builds the
+# attack phase's debt from the child's raw debt. Any edit of either changes
+# what keeps a lost attempt inside a not-attacked attack phase a halt, and is
+# made openly by changing these digests.
+_NOT_ATTACKED_PREDICATE_SHA256 = (
+    "4919cfa670e354428405a4090d761d8f16648cfb7972f1608acdcd6c6eabbc16"
+)
+_ATTACK_PHASE_DEBT_BLOCK_SHA256 = (
+    "8dd9b4b40efaf7a60ce4f40025637c110a41fbee1c425f6d60b7e2889c176a57"
+)
+
+
+def test_the_not_attacked_predicate_and_its_debt_block_are_pinned():
+    import inspect
+
+    predicate = inspect.getsource(_tier_mod._breach_not_attacked_record)
+    assert hashlib.sha256(predicate.encode("utf-8")).hexdigest() == (
+        _NOT_ATTACKED_PREDICATE_SHA256
+    )
+    source = inspect.getsource(_tier_mod)
+    start_line = "            raw_breach_accounting_debt = breach_child_costs.get(\n"
+    end_line = "            breach_accounting_debt.update(record_accounting_debt)\n"
+    assert source.count(start_line) == 1 and source.count(end_line) == 1
+    start = source.index(start_line)
+    end = source.index(end_line, start) + len(end_line)
+    assert hashlib.sha256(source[start:end].encode("utf-8")).hexdigest() == (
+        _ATTACK_PHASE_DEBT_BLOCK_SHA256
+    )
