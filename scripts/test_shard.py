@@ -101,6 +101,13 @@ _RUNTIME_WEIGHT_SECONDS = {
     'tests/test_workflows_tier_unobserved.py': 570,
     'tests/test_workflows_writer_scheduler.py': 1380,
     'tests/test_writer_epoch_rollover.py': 90,
+    # Estimates, not measured times: each of these files collects every test
+    # of an existing suite again and runs it with a lost attempt in place of
+    # a server error, so it takes that suite's measured hint above. Replace them with measured times from the
+    # next hosted run. Files that re-run a suite with no hint here (it took
+    # less than a minute) keep the default.
+    'tests/test_transport_loss_bound_competition.py': 120,
+    'tests/test_transport_loss_bound_tier_breach.py': 750,
 }
 
 

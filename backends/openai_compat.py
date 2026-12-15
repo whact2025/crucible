@@ -110,6 +110,7 @@ from .server_error_bound import (
     server_error_bounds_replay,
     server_error_bounds_shape_valid,
     server_error_event_name,
+    transport_loss_event_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -670,9 +671,13 @@ def _draft_keeps_after_reask(
 
 @dataclass
 class _ServerErrorAttempt:
-    """One discarded attempt booked at its pre-send bound."""
+    """One discarded attempt booked at its pre-send bound.
 
-    status: int
+    ``status`` is the server-error reply's status, or ``None`` for an attempt
+    lost on the SDK's own send failure with no status.
+    """
+
+    status: int | None
     bound: PendingServerErrorBound
     request_key: str
     served_segments_before: int
@@ -878,6 +883,38 @@ def _server_error_status(
     if type(status) is not int or status != error.http_status:
         return None
     return status
+
+
+def _transport_loss_eligible(
+    exc: BaseException,
+    error: ClassifiedError | None,
+    pending: PendingServerErrorBound | None,
+    control: _InvocationControl,
+) -> bool:
+    """Whether a lost attempt with no status may be booked at its bound.
+
+    Only the SDK's own send failure (its connection error, or the time-out
+    error derived from it) of a request whose bound was armed before the
+    send, when nothing else of the call that ``control`` holds is unknown: no
+    other bounded attempt, no unbounded one, no usage a status reply carried.
+    A tool loop keeps an earlier round's unbounded loss and a status reply's
+    usage in its own state, which this cannot see; such a call is refused
+    when the bound is attached and when it is replayed.
+    """
+
+    if not isinstance(error, TransportError) or error.http_status is not None:
+        return False
+    try:
+        from openai import APIConnectionError
+    except ImportError:  # pragma: no cover - the SDK is the client
+        return False
+    return (
+        isinstance(exc, APIConnectionError)
+        and pending is not None
+        and not control.server_error_bounds
+        and control.unbounded_unknowns == 0
+        and not control.reported_error_usage
+    )
 
 
 def _reported_error_usage(exc: BaseException) -> tuple[int, int, bool] | None:
@@ -1125,6 +1162,23 @@ class _InvocationControl:
         ))
         self.record("usage", name=server_error_event_name(status, bound))
 
+    def record_transport_loss(
+        self,
+        bound: PendingServerErrorBound,
+        *,
+        request_key: str,
+        served_segments_before: int,
+    ) -> None:
+        """Book one attempt lost with no status; a ``retry`` event follows."""
+
+        self.server_error_bounds.append(_ServerErrorAttempt(
+            status=None,
+            bound=bound,
+            request_key=request_key,
+            served_segments_before=served_segments_before,
+        ))
+        self.record("usage", name=transport_loss_event_name(bound))
+
     def check_served(self, request_key: str, response: Any) -> None:
         """Check each bound of this request against its served retry."""
 
@@ -1143,6 +1197,14 @@ class _InvocationControl:
                 attempt.recovered = True
                 continue
             self.unbounded_unknowns += 1
+            if attempt.status is None:
+                logger.warning(
+                    "OpenAIBackend: the served retry after a transport loss "
+                    "does not fit the attempt's bound (%s); the attempt stays "
+                    "unbounded",
+                    exceeded,
+                )
+                continue
             logger.warning(
                 "OpenAIBackend: the served retry after a %d reply does not "
                 "fit the attempt's bound (%s); the attempt stays unbounded",
@@ -1895,6 +1957,15 @@ class OpenAIBackend:
                         request_key="single_shot",
                         served_segments_before=0,
                     )
+                elif self._toolset is None and _transport_loss_eligible(
+                    exc, err, pending, control,
+                ):
+                    # Never a status-less error that escaped a tool loop.
+                    control.record_transport_loss(
+                        pending,
+                        request_key="single_shot",
+                        served_segments_before=0,
+                    )
                 else:
                     control.unbounded_unknowns += 1
                 control.record(
@@ -2436,8 +2507,9 @@ class OpenAIBackend:
         Usage a reply carried is booked as it is, and the call stays
         incomplete. Attempts discarded after a server-error reply without
         usage are attached as a typed bound only when the call has no other
-        gap; their completeness flags stay false. Every other result is
-        returned unchanged.
+        gap, and so is the one attempt of a call lost on the SDK's own send
+        failure with no status; their completeness flags stay false. Every
+        other result is returned unchanged.
         """
 
         if control.reported_error_usage:
@@ -2513,6 +2585,10 @@ class OpenAIBackend:
             or evidence.complete is not False
             or result.usage.cost_bounds is not None
         ):
+            return result
+        if any(attempt.status is None for attempt in attempts) and len(attempts) != 1:
+            # An attempt lost with no status is bounded only as the one lost
+            # attempt of its call.
             return result
         if completeness.token_usage_complete or completeness.cost_complete:
             logger.error(
@@ -3281,6 +3357,12 @@ class OpenAIBackend:
                         ):
                             control.record_server_error(
                                 server_error_status,
+                                pending,
+                                request_key=request_key,
+                                served_segments_before=len(pricing_segments),
+                            )
+                        elif _transport_loss_eligible(exc, err, pending, control):
+                            control.record_transport_loss(
                                 pending,
                                 request_key=request_key,
                                 served_segments_before=len(pricing_segments),
@@ -4424,6 +4506,12 @@ class OpenAIBackend:
                     ):
                         control.record_server_error(
                             server_error_status,
+                            pending,
+                            request_key=request_key,
+                            served_segments_before=served_segments_before,
+                        )
+                    elif _transport_loss_eligible(exc, err, pending, control):
+                        control.record_transport_loss(
                             pending,
                             request_key=request_key,
                             served_segments_before=served_segments_before,

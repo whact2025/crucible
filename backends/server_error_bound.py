@@ -14,6 +14,21 @@ against the route's price row. It never grants exact accounting: the
 completeness flags of the call stay false and the bound travels as a typed
 ``UsageCostBounds`` segment under :data:`SERVER_ERROR_BOUND_POLICY`, admitted
 only by exact match.
+
+The same bound covers one attempt that ended on the SDK's own send failure
+with no HTTP status (its connection error, or the time-out error derived from
+it), when its retry is served. The client is built with no retries of its own
+and the request does not stream, so such an attempt is one request that
+generated at most once, within the same input bound and the sent output
+limit, whether it failed before it was sent, while it was written or while
+the reply was read. It is marked by its own trace event,
+``transport_loss_bound:<input bound>:<output limit>``, never by a status, so
+:data:`SERVER_ERROR_BOUND_STATUSES` is unchanged; and it is admitted only as
+the one lost attempt of its call: the replay refuses it beside any other
+bound event or any retry other than a 429 wait. The input is priced at the
+uncached input rate, the adapter's own price basis for every served reply.
+The policy's name says 5xx; it covers 408 replies and these lost attempts
+too.
 """
 
 from __future__ import annotations
@@ -37,7 +52,9 @@ from .pricing import ModelPricing, pricing_for_model
 # bound holds for it. Left out: 429, a refusal before service that the
 # adapter waits on instead; 409, a conflict that says nothing of how much of
 # the request was served; and status-less connection and timeout errors,
-# which carry no reply from the route to read a status from.
+# which carry no reply from the route to read a status from. The SDK's own
+# send failure among those is bounded through its own event below, never
+# through this set.
 SERVER_ERROR_BOUND_STATUSES = frozenset({408, 500, 502, 503, 504, 529})
 # Stated allowance for chat-template and tool-preamble tokens a server adds
 # that are not bytes of the request body.
@@ -46,6 +63,15 @@ SERVER_ERROR_BOUND_EVENT_PREFIX = "server_error_bound:"
 _EVENT_NAME = re.compile(
     r"server_error_bound:(408|500|502|503|504|529):([1-9][0-9]{0,11}):([1-9][0-9]{0,11})"
 )
+# An attempt lost on the SDK's own send failure, with no status.
+TRANSPORT_LOSS_BOUND_EVENT_PREFIX = "transport_loss_bound:"
+_TRANSPORT_EVENT_NAME = re.compile(
+    r"transport_loss_bound:([1-9][0-9]{0,11}):([1-9][0-9]{0,11})"
+)
+# The name of the ``retry`` event of a 429 wait, which the adapter records
+# for a refusal before service; such a wait is not a lost attempt. Kept here
+# as well as in the adapter so this module imports nothing of it.
+_RATE_LIMIT_RETRY_NAME = "http_429"
 _BACKEND_NAME = "openai_compat"
 
 
@@ -154,6 +180,13 @@ def server_error_event_name(status: int, bound: PendingServerErrorBound) -> str:
     )
 
 
+def transport_loss_event_name(bound: PendingServerErrorBound) -> str:
+    return (
+        f"{TRANSPORT_LOSS_BOUND_EVENT_PREFIX}"
+        f"{bound.input_bound_tokens}:{bound.output_limit_tokens}"
+    )
+
+
 def _is_server_error_segment(segment: Any) -> bool:
     return getattr(segment, "policy", None) == SERVER_ERROR_BOUND_POLICY
 
@@ -192,7 +225,12 @@ def server_error_bounds_shape_valid(usage: Any, bounds: Any) -> bool:
 
 
 def server_error_bounds_replay(trace: Any, bounds: UsageCostBounds) -> bool:
-    """Replay each new-policy segment against its trace event and price row."""
+    """Replay each new-policy segment against its trace event and price row.
+
+    A status-less lost attempt replays only as the one lost attempt of its
+    call: its trace holds exactly one bound event and exactly one ``retry``
+    event that is not a 429 wait.
+    """
 
     try:
         if getattr(trace, "backend", None) != _BACKEND_NAME:
@@ -200,8 +238,18 @@ def server_error_bounds_replay(trace: Any, bounds: UsageCostBounds) -> bool:
         events = tuple(trace.events)
         pricing = pricing_for_model(trace.requested_model)
         bases = []
+        transport_losses = 0
         for index, event in enumerate(events):
             name = getattr(event, "name", None)
+            if isinstance(name, str) and name.startswith(TRANSPORT_LOSS_BOUND_EVENT_PREFIX):
+                transport = _TRANSPORT_EVENT_NAME.fullmatch(name)
+                if event.kind != "usage" or transport is None:
+                    return False
+                if index + 1 >= len(events) or events[index + 1].kind != "retry":
+                    return False
+                bases.append((int(transport.group(1)), int(transport.group(2))))
+                transport_losses += 1
+                continue
             if not (isinstance(name, str) and name.startswith(SERVER_ERROR_BOUND_EVENT_PREFIX)):
                 continue
             match = _EVENT_NAME.fullmatch(name)
@@ -210,6 +258,15 @@ def server_error_bounds_replay(trace: Any, bounds: UsageCostBounds) -> bool:
             if index + 1 >= len(events) or events[index + 1].kind != "retry":
                 return False
             bases.append((int(match.group(2)), int(match.group(3))))
+        if transport_losses and (
+            len(bases) != 1
+            or sum(
+                1 for event in events
+                if event.kind == "retry"
+                and getattr(event, "name", None) != _RATE_LIMIT_RETRY_NAME
+            ) != 1
+        ):
+            return False
         segments = [s for s in bounds.segments if _is_server_error_segment(s)]
         if not segments or len(segments) != len(bases):
             return False
@@ -282,6 +339,7 @@ __all__ = [
     "SERVER_ERROR_BOUND_EVENT_PREFIX",
     "SERVER_ERROR_BOUND_STATUSES",
     "SERVER_ERROR_TEMPLATE_ALLOWANCE_TOKENS",
+    "TRANSPORT_LOSS_BOUND_EVENT_PREFIX",
     "pending_bound",
     "request_input_bound_tokens",
     "request_upper_bound_usd",
@@ -291,4 +349,5 @@ __all__ = [
     "server_error_bounds_shape_valid",
     "server_error_event_name",
     "server_error_segments",
+    "transport_loss_event_name",
 ]
