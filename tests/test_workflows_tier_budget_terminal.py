@@ -2397,3 +2397,313 @@ def test_tier_run_on_the_gateway_adapter_reconciles_only_reported_usage(
         assert costs["pricing_evidence"]["complete"] is False
         assert len(costs["pricing_evidence"]["segments"]) == 1
         assert not projection.valid
+
+
+def test_the_budget_terminal_restoration_records_are_unchanged(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """The fully priced budget terminal's evidence, record, event and seed.
+
+    Every value a keep of a typed limit could change is pinned here exactly
+    (content references masked once their shape and agreement are checked).
+    """
+
+    repo, spec_dir, _ = _setup(tmp_path, monkeypatch)
+    backend = _FullyPricedFinalBSequenceImplementer(repo)
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda role, *args, **kwargs: backend,
+    )
+    from crucible.workflows import tier as tier_workflow
+
+    def _failed_gate(*args, **kwargs):  # noqa: ARG001
+        tier_workflow._build_verify._settle_no_process_writer_epoch(
+            kwargs.get("writer_epoch_members"),
+            phase="test_budget_terminal_control_gate_stub",
+            succeeded=False,
+        )
+        return BuildVerifyOutcome(
+            "verify_failed",
+            build=None,
+            verify=RunnerResult(
+                role="verify",
+                runner="tests.budget_terminal_control_gate",
+                returncode=1,
+                values={"tests_failed": 1.0},
+                raw_output=b'{"raw_output": "repairable failure"}',
+                stderr=b"repairable failure",
+                duration_s=0.01,
+            ),
+        )
+
+    monkeypatch.setattr(tier_workflow._build_verify, "build_and_verify", _failed_gate)
+    seeds: list[bytes] = []
+
+    def _observe_breach_seed(argv, **kwargs):  # noqa: ARG001
+        seeds.append((repo / "file_0.py").read_bytes())
+        from crucible.workflows import _mutation_journal
+
+        parent = _mutation_journal._require_live_parent_transaction(  # noqa: SLF001
+            argv[argv.index("--parent-mutation-transaction-id") + 1]
+        )
+        tier_workflow._build_verify._settle_no_process_writer_epoch(
+            _mutation_journal.live_writer_epoch_family(parent),
+            phase="test_budget_terminal_control_breach_observation",
+            succeeded=False,
+        )
+        raise RuntimeError("stop after observing the restored seed")
+
+    monkeypatch.setattr(tier_workflow.breach_workflow, "main", _observe_breach_seed)
+
+    assert _run_tier(
+        repo,
+        spec_dir,
+        budget_usd=11.04060975,
+        skip_build_verify=False,
+        build_retries=2,
+        extra_parameters={"deepswe_metadata": {}},
+    ) == 1
+    assert seeds == [b"# implementation 2\n"]
+
+    summary, result = _tier_documents(spec_dir)
+    assert result["status"] == "breach_exception"
+    assert "build_retry_limit_terminal_restorations" not in summary
+    corpus = Corpus(spec_dir)
+    implementation = corpus.get_record(
+        corpus.latest_spec().implementation_refs[-1],
+        as_type=Implementation,
+    )
+    assert "build_retry_limit_terminal_restoration" not in implementation.artifacts
+    evidence_ref = str(
+        implementation.artifacts["build_retry_budget_terminal_restoration"]
+    )
+    raw = corpus.get_artifact(ContentHash(evidence_ref))
+    evidence = json.loads(raw)
+    assert raw == json.dumps(
+        evidence, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+
+    def _masked(value: str) -> str:
+        assert isinstance(value, str) and value
+        return "<ref>"
+
+    terminal_diff_ref = evidence["terminal"]["diff_ref"]
+    assert evidence["prior"]["diff_ref"] == str(implementation.diff_ref)
+    for part in ("prior", "terminal"):
+        evidence[part]["implementation_digest"] = _masked(
+            evidence[part]["implementation_digest"]
+        )
+        evidence[part]["diff_ref"] = _masked(evidence[part]["diff_ref"])
+    evidence["terminal"]["transcript_ref"] = _masked(
+        evidence["terminal"]["transcript_ref"]
+    )
+    assert evidence == {
+        "schema_version": (
+            "crucible.tier.build-retry-budget-terminal-restoration.v1"
+        ),
+        "tier_id": "t0",
+        "slice_id": "s0",
+        "retry_label": "s0__build_retry_2",
+        "restored_to_prior_checkpoint": True,
+        "terminal_bytes_authorized": False,
+        "prior": {
+            "implementation_digest": "<ref>",
+            "diff_ref": "<ref>",
+            "classification": "success",
+            "files_modified": ["file_0.py"],
+            "stop_reason": None,
+        },
+        "terminal": {
+            "implementation_digest": "<ref>",
+            "classification": "hard_fail_budget_exhausted",
+            "diff_ref": "<ref>",
+            "transcript_ref": "<ref>",
+            "stop_reason": "budget_exhausted",
+            "cost_usd": 0.14497975,
+            "input_tokens": 39_335,
+            "output_tokens": 1_730,
+            "cache_creation_tokens": 14_267,
+            "cache_read_tokens": 25_062,
+            "execution_complete": True,
+            "pricing_evidence_complete": True,
+            "accounting_debt": [],
+            "scope_escapes": [],
+        },
+    }
+    assert summary["build_retry_budget_terminal_restorations"] == [{
+        "slice_id": "s0",
+        "retry_attempt": 2,
+        "gate_classification": "verify_failed",
+        "prior_diff_ref": str(implementation.diff_ref),
+        "terminal_diff_ref": terminal_diff_ref,
+        "terminal_classification": "hard_fail_budget_exhausted",
+        "evidence_ref": evidence_ref,
+        "restored_to_prior_checkpoint": True,
+        "terminal_bytes_authorized": False,
+    }]
+    events = [
+        json.loads(line)
+        for line in (_tier_run_dir(spec_dir) / "events.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    assert [
+        event for event in events
+        if str(event.get("status", "")).startswith("build_retry_")
+    ] == [{
+        "phase": 1,
+        "slice_id": "s0",
+        "status": "build_retry_budget_terminal_restored",
+        "retry_attempt": 2,
+        "evidence_ref": evidence_ref,
+    }]
+
+
+def _limit_record(
+    tmp_path: Path,
+    *,
+    classification: str,
+    stop_reason: str,
+    terminal_complete: bool = True,
+    accounting_complete: bool = True,
+) -> Implementation:
+    corpus = Corpus(tmp_path)
+    return Implementation(
+        slice_id="s0",
+        base_commit="a" * 40,
+        result_commit=None,
+        diff_ref=corpus.put_artifact(b"", kind="diffs", name_hint="s0.diff"),
+        transcript_ref=corpus.put_artifact(
+            b"[]", kind="transcripts", name_hint="s0.json",
+        ),
+        files_modified=("file_0.py",),
+        scope_escapes=(),
+        classification=classification,
+        execution=ExecutionContext(
+            timestamp="2026-08-29T00:00:00Z",
+            machine="test",
+            cwd=str(tmp_path),
+            toolchain={},
+            backend="stub",
+            model=None,
+            recipe="implement",
+            recipe_commit=None,
+            gpu_model=None,
+            run_id=None,
+        ),
+        cost_usd=0.001,
+        input_tokens=10,
+        output_tokens=2,
+        cache_creation_tokens=0,
+        cache_read_tokens=0,
+        stop_reason=stop_reason,
+        execution_completeness=ExecutionCompleteness(
+            token_usage_complete=accounting_complete,
+            cost_complete=accounting_complete,
+            terminal_complete=terminal_complete,
+            trace_complete=True,
+        ),
+        pricing_evidence=UsagePricingEvidence(
+            segments=(UsagePricingSegment(10, 2, 0, 0, 0.001),),
+            complete=accounting_complete,
+        ),
+    )
+
+
+# How each backend's own record ends a build retry on a limit, and the cause
+# a keep of the gated prior names for it (``None``: the step is restored
+# whole as before). A wall ending is typed only when the backend's record has
+# its terminal and complete accounting.
+_LIMIT_ENDINGS = {
+    "openai_compat-turn-limit": (
+        {"classification": "hard_fail_max_turns", "stop_reason": "max_turns"},
+        "turn_limit",
+    ),
+    "openai_compat-read-limit": (
+        {"classification": "hard_fail_max_turns",
+         "stop_reason": "tool_budget_exhausted"},
+        "read_limit",
+    ),
+    "openai_compat-wall-between-requests": (
+        {"classification": "hard_fail_transport", "stop_reason": "timeout"},
+        "call_wall",
+    ),
+    "openai_compat-spent-rate-limit-allowance": (
+        {"classification": "hard_fail_transport", "stop_reason": "error"},
+        None,
+    ),
+    "kimi-wall-every-step-settled": (
+        {"classification": "hard_fail_transport", "stop_reason": "timeout"},
+        "call_wall",
+    ),
+    "kimi-wall-terminal-not-seen": (
+        {"classification": "hard_fail_transport", "stop_reason": "timeout",
+         "terminal_complete": False},
+        None,
+    ),
+    "kimi-turn-limit": (
+        {"classification": "hard_fail_max_turns", "stop_reason": "max_turns"},
+        "turn_limit",
+    ),
+    "outer-deadline-overshoot": (
+        {"classification": "hard_fail_transport", "stop_reason": "timeout"},
+        "call_wall",
+    ),
+    "claude-wall": (
+        {"classification": "hard_fail_transport", "stop_reason": "timeout",
+         "terminal_complete": False},
+        None,
+    ),
+    "codex-wall": (
+        {"classification": "hard_fail_transport", "stop_reason": "timeout",
+         "terminal_complete": False},
+        None,
+    ),
+    "claude-turn-limit": (
+        {"classification": "hard_fail_max_turns", "stop_reason": "max_turns"},
+        "turn_limit",
+    ),
+    "codex-turn-limit": (
+        {"classification": "hard_fail_max_turns", "stop_reason": "max_turns"},
+        "turn_limit",
+    ),
+    "turn-limit-with-incomplete-accounting": (
+        {"classification": "hard_fail_max_turns", "stop_reason": "max_turns",
+         "accounting_complete": False},
+        None,
+    ),
+    "budget-terminal": (
+        {"classification": "hard_fail_budget_exhausted",
+         "stop_reason": "budget_exhausted"},
+        None,
+    ),
+    "provider-timeout": (
+        {"classification": "hard_fail_timeout", "stop_reason": "timeout"},
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("shape", "cause"),
+    list(_LIMIT_ENDINGS.values()),
+    ids=list(_LIMIT_ENDINGS),
+)
+def test_which_limit_endings_of_each_backend_are_typed(tmp_path: Path, shape, cause):
+    from crucible.common.cost import CostAccumulator
+    from crucible.workflows.tier import _build_retry_limit_cause
+
+    record = _limit_record(tmp_path, **shape)
+    costs = CostAccumulator(max_cost_usd=1.0)
+    costs.record(
+        role="implementer",
+        usage=Usage(input_tokens=10, output_tokens=2, cost_usd=0.001),
+        backend_name="stub",
+        model="stub-model",
+        pricing_evidence=UsagePricingEvidence(
+            segments=(UsagePricingSegment(10, 2, 0, 0, 0.001),), complete=True,
+        ),
+    )
+    assert _build_retry_limit_cause(record, costs, ledger=None) == cause

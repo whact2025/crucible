@@ -969,6 +969,28 @@ def _nothing_unknown_in_call(
     )
 
 
+def _last_request_served_complete(
+    events: list[BackendExecutionEvent],
+) -> bool:
+    """Whether the call's last request was served with its usage.
+
+    True when the first ``usage`` event after the trace's last ``request``
+    event is named ``complete``; False when no request was sent or the last
+    one has no served usage after it (a stop during its wait or its send).
+    """
+
+    last = None
+    for index, event in enumerate(events):
+        if event.kind == "request":
+            last = index
+    if last is None:
+        return False
+    for event in events[last + 1:]:
+        if event.kind == "usage":
+            return event.name == "complete"
+    return False
+
+
 class _InvocationControl:
     """One absolute wall deadline plus backend-lifetime cancellation.
 
@@ -2729,21 +2751,32 @@ class OpenAIBackend:
         tool_authority_digest: str | None = None,
         control: _InvocationControl | None = None,
         call_wall_refusal: str | None = "not_in_flight",
+        complete_between_requests: bool = False,
     ) -> InvocationResult:
         """Normalize one deadline/cancellation terminal at a safe boundary.
 
         At the wall, the tool loop's request in flight is recorded at its
         pre-send bound (record only) unless ``call_wall_refusal`` names why
         not; every other caller leaves it at its default.
+
+        ``complete_between_requests`` is passed only by the tool loop, true
+        when no request is in flight and nothing of the call is unknown. The
+        call is then booked complete, but only at the wall itself; every other
+        stop, and every other caller, books it incomplete.
         """
 
         error, stop_reason = self._control_error(stopped, policy, message=message)
+        at_wall = (
+            control is not None
+            and stopped == "deadline"
+            and control.stopped() == "deadline"
+        )
         if control is not None and stopped == "deadline":
             # Re-read: the single-shot request's own bound and cancellation
             # are not the wall.
             control.call_wall_refusal = (
                 control.book_call_wall_bound(call_wall_refusal)
-                if control.stopped() == "deadline"
+                if at_wall
                 else "not_at_wall"
             )
         if control is not None:
@@ -2754,7 +2787,7 @@ class OpenAIBackend:
             usage=usage,
             stop_reason=stop_reason,
             error=error,
-            usage_complete=False,
+            usage_complete=bool(complete_between_requests and at_wall),
             pricing_segments=pricing_segments,
             served_model=served_model,
             provider_request_id=provider_request_id,
@@ -3010,7 +3043,24 @@ class OpenAIBackend:
             stopped: str,
             *,
             call_wall_refusal: str | None = "not_in_flight",
+            request_in_flight: bool = False,
         ) -> InvocationResult:
+            # No request in flight, at least one reply served, nothing of the
+            # call unknown by the rule a spent 429 allowance is booked on, and
+            # the last request served with its usage (not a stop during its
+            # 429 wait or its backoff): the served replies are the call's
+            # whole cost. Only a call ``invoke()`` settles is booked so.
+            complete_between_requests = bool(
+                not request_in_flight
+                and control.call_wall_booking
+                and saw_response
+                and _nothing_unknown_in_call(
+                    all_usage_complete=all_usage_complete,
+                    served_usage_complete=served_usage_complete,
+                    control=control,
+                )
+                and _last_request_served_complete(control.events)
+            )
             return self._control_result(
                 stopped,
                 policy,
@@ -3027,6 +3077,7 @@ class OpenAIBackend:
                 tool_authority_digest=tool_authority_digest,
                 control=control,
                 call_wall_refusal=call_wall_refusal,
+                complete_between_requests=complete_between_requests,
             )
 
         def in_flight_at_wall_refusal(exc: BaseException) -> str | None:
@@ -3307,6 +3358,7 @@ class OpenAIBackend:
                         return stopped_result(
                             stopped,
                             call_wall_refusal=in_flight_at_wall_refusal(exc),
+                            request_in_flight=True,
                         )
                     err = self._classify(exc)
                     if err is None:

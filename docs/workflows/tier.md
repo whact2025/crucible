@@ -140,6 +140,35 @@ implementer calls never exceed the limit. The summary's
 name the empty retry and the extra call's attempt number; the extra call is
 booked like every implementer call.
 
+Policy change: in a single-slice benchmark tier, a build-feedback retry whose
+prior version went through its gate, and is the exact, fully priced prior a
+fully priced budget terminal of the retry already keeps, also keeps that prior
+when the retry ends on a typed limit: its turn limit (`hard_fail_max_turns`,
+stop `max_turns`), its limit of consecutive reads (stop
+`tool_budget_exhausted`) or the call's cumulative time limit
+(`hard_fail_transport`, stop `timeout`). The retry needs a clear completion
+disposition and no scope escape; its accounting complete and exactly priced,
+or, for the time limit only, its one gap the recorded and admitted bound of
+the request left unanswered; no other gap in the tier's accounting; and, when
+the run has a budget ledger, a ledger that is not revoked and has booked no
+recovered server error and no lost request anywhere in the run. The retry's
+own writes are restored and authorize nothing. The kept version keeps its red
+gate class, is never reported passing and is set aside for the attack phase
+as the budget terminal's prior is; the remaining retry is not run. The
+summary's `build_retry_limit_terminal_restorations` (with `limit_cause`
+`turn_limit`, `read_limit` or `call_wall`) and the
+`build_retry_limit_terminal_restored` event name it, and its evidence record
+carries the admitted bound, never as known usage. A bound larger than the
+budget left still ends the tier on budget before the step is set aside. The
+cause is read from the retry's record, not from its backend: a turn-limit or
+read-limit ending with complete accounting is kept on any backend, a
+time-limit ending only where the record has its terminal and complete
+accounting or exactly the admitted bound. Every other ending (a spent
+rate-limit allowance, any other transport stop, cancellation, content
+rejection, a limit with any other gap), a run under the diagnostic cost
+policy, a multi-step tier and a tier outside benchmark mode restore the whole
+step as before.
+
 A review-feedback retry does not always re-implement every slice. It
 re-implements, in declaration order, the writable slices whose
 `files_in_scope` or `creates_paths` hold a path the gating findings name in

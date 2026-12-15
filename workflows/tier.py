@@ -4288,6 +4288,9 @@ _NONAUTHORIZING_TERMINAL_MUTATION_CLASSES = frozenset({
 _BUILD_RETRY_BUDGET_TERMINAL_RESTORATION_ARTIFACT = (
     "build_retry_budget_terminal_restoration"
 )
+_BUILD_RETRY_LIMIT_TERMINAL_RESTORATION_ARTIFACT = (
+    "build_retry_limit_terminal_restoration"
+)
 # The two classes the nested retry checkpoint certifies for a build-feedback
 # retry that changed nothing in its scope.  Such a retry, with a retry left and
 # the workspace still the gated candidate, gets the next retry once without a
@@ -4735,6 +4738,102 @@ def _has_complete_priced_execution(impl: Implementation) -> bool:
             else impl.cache_read_tokens
         ),
     ))
+
+
+def _build_retry_limit_cause(
+    impl: Implementation,
+    costs: CostAccumulator,
+    *,
+    ledger: Any,
+) -> str | None:
+    """Name the limit a build-feedback retry ended on, when nothing is unknown.
+
+    ``"turn_limit"`` and ``"read_limit"`` are the tool loop's turn limit and
+    its limit of consecutive reads; ``"call_wall"`` is the call's cumulative
+    time limit. Each needs the call's accounting complete and exactly priced,
+    or, for the wall only, its one gap the recorded and admitted bound of the
+    request left unanswered; no other gap in the tier's accounting; and a
+    run budget ledger, when there is one, that is not revoked and has booked
+    no recovered server error or lost request anywhere in the run. A run
+    under the diagnostic cost policy never qualifies: that policy covers
+    debt without revoking or counting it. Every other ending, and any other
+    gap, gives ``None``.
+    """
+
+    if accounting_blocks_paid_work(costs):
+        return None
+    if costs.diagnostic_cost_policy is not None:
+        return None
+    if ledger is not None and (
+        ledger.authority_revoked is not False
+        or getattr(ledger, "diagnostic_cost_policy", None) is not None
+        or ledger.to_summary().get("server_error_lost_attempts")
+    ):
+        return None
+    if impl.classification == "hard_fail_max_turns":
+        cause = {
+            "max_turns": "turn_limit",
+            "tool_budget_exhausted": "read_limit",
+        }.get(impl.stop_reason or "")
+    elif (
+        impl.classification == "hard_fail_transport"
+        and impl.stop_reason == "timeout"
+    ):
+        cause = "call_wall"
+    else:
+        return None
+    if cause is None:
+        return None
+    if _has_complete_priced_execution(impl):
+        if (
+            _costs_have_complete_pricing(costs)
+            or costs.call_wall_only_covered
+        ):
+            return cause
+        return None
+    if cause != "call_wall":
+        return None
+    # The wall with the request in flight: its one gap is that request's
+    # bound, recorded before the send and admitted by the run's ledger.
+    completeness = impl.execution_completeness
+    pricing = impl.pricing_evidence
+    bounds = impl.cost_bounds
+    if (
+        completeness is None
+        or completeness.terminal_complete is not True
+        or completeness.trace_complete is not True
+        or completeness.token_usage_complete is not False
+        or completeness.cost_complete is not False
+        or set(impl.accounting_debt) != {"token_usage_complete", "cost_complete"}
+        or costs.call_wall_admitted is not True
+        or not call_wall_bound_call_covered(impl, require_replay=False)
+        or pricing is None
+        or pricing.complete is not False
+        or bounds is None
+        or tuple(
+            (
+                segment.input_tokens,
+                segment.output_tokens,
+                segment.cache_creation_tokens,
+                segment.cache_read_tokens,
+                segment.cost_usd,
+            )
+            for segment in pricing.segments
+        )
+        != tuple(
+            (
+                segment.input_tokens,
+                segment.output_tokens,
+                segment.cache_creation_tokens,
+                segment.cache_read_tokens,
+                segment.upper_bound_usd,
+            )
+            for segment in bounds.segments[:-1]
+        )
+        or not costs.call_wall_only_covered
+    ):
+        return None
+    return cause
 
 
 def _needs_empty_implementation_retry(impl: Implementation, directive) -> bool:
@@ -11394,7 +11493,10 @@ def _run_tier_locked_body(
             may then restore this nested checkpoint. The returned terminal
             remains diagnostic evidence; the caller must independently prove
             the restored workspace still matches the nominated prior record
-            before using that prior record as a Breach seed.
+            before using that prior record as a Breach seed. A result that
+            ended on a typed limit (``_build_retry_limit_cause``) with a clear
+            disposition and no scope escape restores the checkpoint the same
+            way.
             """
 
             prior_write_scope = ctx.write_scope
@@ -11514,6 +11616,26 @@ def _run_tier_locked_body(
                 and not accounting_blocks_paid_work(costs)
                 and _costs_have_complete_pricing(costs)
             )
+            limit_cause = (
+                None
+                if (
+                    restore_priced_budget_terminal
+                    or narrowed_scope_rejected
+                    or checkpoint is None
+                    or restore_budget_terminal_to is None
+                    or completion_disposition != _IMPLEMENTER_COMPLETION_CLEAR
+                    or retry_impl.scope_escapes
+                )
+                else _build_retry_limit_cause(
+                    retry_impl,
+                    costs,
+                    ledger=getattr(args, "development_budget_ledger", None),
+                )
+            )
+            restore_limit_terminal = limit_cause is not None
+            keep_prior_terminal = (
+                restore_priced_budget_terminal or restore_limit_terminal
+            )
             if narrowed_scope_rejected:
                 # The exact-path checkpoint snapshots pre-retry ambient dirt,
                 # including the already-applied partial implementation.  A
@@ -11609,17 +11731,110 @@ def _run_tier_locked_body(
                         ),
                     },
                 )
+            elif restore_limit_terminal:
+                # As for the budget terminal: the call's postimage is never
+                # authorizing; only its own writes are restored, to the exact
+                # pre-call snapshot, and the enclosing slice transaction keeps
+                # the prior candidate.
+                if not _after_provider_quiescence(checkpoint.restore):
+                    raise _mutation_journal.MutationJournalError(
+                        "failed to restore build-retry limit terminal "
+                        f"checkpoint {checkpoint.slice_id}"
+                    )
+                limit_evidence: dict[str, Any] = {
+                    "schema_version": (
+                        "crucible.tier.build-retry-limit-terminal-"
+                        "restoration.v1"
+                    ),
+                    "tier_id": tier.tier_id,
+                    "slice_id": s.id,
+                    "retry_label": label,
+                    "limit_cause": limit_cause,
+                    "restored_to_prior_checkpoint": True,
+                    "terminal_bytes_authorized": False,
+                    "prior": {
+                        "implementation_digest": str(
+                            hash_record(restore_budget_terminal_to)
+                        ),
+                        "diff_ref": str(
+                            restore_budget_terminal_to.diff_ref
+                        ),
+                        "classification": (
+                            restore_budget_terminal_to.classification
+                        ),
+                        "files_modified": list(
+                            restore_budget_terminal_to.files_modified
+                        ),
+                        "stop_reason": (
+                            restore_budget_terminal_to.stop_reason
+                        ),
+                    },
+                    "terminal": {
+                        "implementation_digest": str(hash_record(retry_impl)),
+                        "classification": retry_impl.classification,
+                        "diff_ref": str(retry_impl.diff_ref),
+                        "transcript_ref": str(retry_impl.transcript_ref),
+                        "stop_reason": retry_impl.stop_reason,
+                        "cost_usd": retry_impl.cost_usd,
+                        "input_tokens": retry_impl.input_tokens,
+                        "output_tokens": retry_impl.output_tokens,
+                        "cache_creation_tokens": (
+                            retry_impl.cache_creation_tokens
+                        ),
+                        "cache_read_tokens": retry_impl.cache_read_tokens,
+                        "execution_complete": bool(
+                            retry_impl.execution_completeness is not None
+                            and retry_impl.execution_completeness.complete
+                        ),
+                        "pricing_evidence_complete": bool(
+                            retry_impl.pricing_evidence is not None
+                            and retry_impl.pricing_evidence.complete
+                        ),
+                        "accounting_debt": list(
+                            retry_impl.accounting_debt
+                        ),
+                        "scope_escapes": list(retry_impl.scope_escapes),
+                    },
+                }
+                if retry_impl.cost_bounds is not None:
+                    # The admitted bound of the request left unanswered at
+                    # the wall: its upper end, never known usage.
+                    limit_evidence["cost_bounds"] = (
+                        retry_impl.cost_bounds.to_record()
+                    )
+                    limit_evidence["call_wall_bound_usd"] = (
+                        retry_impl.cost_bounds.segments[-1].upper_bound_usd
+                    )
+                limit_evidence_ref = corpus.put_artifact(
+                    json.dumps(
+                        limit_evidence,
+                        ensure_ascii=True,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8"),
+                    kind="build_retry_evidence",
+                    name_hint=f"{label}_limit_terminal_restoration.json",
+                )
+                retry_impl = _replace(
+                    retry_impl,
+                    artifacts={
+                        **(retry_impl.artifacts or {}),
+                        _BUILD_RETRY_LIMIT_TERMINAL_RESTORATION_ARTIFACT: (
+                            limit_evidence_ref
+                        ),
+                    },
+                )
             parent = phase1_journals.get(s.id)
             if (
                 parent is not None
                 and not narrowed_scope_rejected
-                and not restore_priced_budget_terminal
+                and not keep_prior_terminal
             ):
                 parent.record_implementation(retry_impl)
             if (
                 checkpoint is not None
                 and not narrowed_scope_rejected
-                and not restore_priced_budget_terminal
+                and not keep_prior_terminal
             ):
                 # The retry's writes now belong to the still-active parent.
                 _after_provider_quiescence(checkpoint.commit)
@@ -13656,6 +13871,68 @@ def _run_tier_locked_body(
                             args.tier_id,
                             s.id,
                             build_attempt,
+                        )
+                        break
+                    limit_ref = retry_impl.artifacts.get(
+                        _BUILD_RETRY_LIMIT_TERMINAL_RESTORATION_ARTIFACT
+                    )
+                    if limit_ref is not None:
+                        if (
+                            restorable_prior is None
+                            or not _workspace_matches_impl(restorable_prior)
+                        ):
+                            raise _mutation_journal.MutationJournalError(
+                                "build-retry limit-terminal restoration did "
+                                "not reproduce its exact prior Implementation"
+                            )
+                        kept_limit_cause = json.loads(
+                            corpus.get_artifact(limit_ref)
+                        )["limit_cause"]
+                        # As for the budget terminal: only the prior gated
+                        # candidate keeps source authority; the remaining
+                        # retry is not run.
+                        impl = _replace(
+                            restorable_prior,
+                            artifacts={
+                                **(restorable_prior.artifacts or {}),
+                                _BUILD_RETRY_LIMIT_TERMINAL_RESTORATION_ARTIFACT: (
+                                    limit_ref
+                                ),
+                            },
+                        )
+                        summary.setdefault(
+                            "build_retry_limit_terminal_restorations",
+                            [],
+                        ).append({
+                            "slice_id": s.id,
+                            "retry_attempt": build_attempt,
+                            "gate_classification": bv_outcome.classification,
+                            "prior_diff_ref": str(restorable_prior.diff_ref),
+                            "terminal_diff_ref": str(retry_impl.diff_ref),
+                            "terminal_classification": (
+                                retry_impl.classification
+                            ),
+                            "limit_cause": kept_limit_cause,
+                            "evidence_ref": str(limit_ref),
+                            "restored_to_prior_checkpoint": True,
+                            "terminal_bytes_authorized": False,
+                        })
+                        handle.write_event({
+                            "phase": 1,
+                            "slice_id": s.id,
+                            "status": "build_retry_limit_terminal_restored",
+                            "retry_attempt": build_attempt,
+                            "limit_cause": kept_limit_cause,
+                            "evidence_ref": str(limit_ref),
+                        })
+                        logger.warning(
+                            "tier %s: slice %s build retry %d ended on its "
+                            "%s with nothing else unknown; restored the "
+                            "exact prior candidate",
+                            args.tier_id,
+                            s.id,
+                            build_attempt,
+                            kept_limit_cause,
                         )
                         break
                     if s.id in terminal_implementer_dispositions:

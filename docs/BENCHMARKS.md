@@ -199,6 +199,21 @@ already holds a retry or a server-error bound, when the wall falls during a
 arrives after the wall, or for a single-shot request, a final-answer request,
 a cancellation or a request's own time bound.
 
+Policy change: when the wall falls between requests of such a call, with no
+request in flight, at least one reply served, the last request served with
+its usage and nothing else of the call unknown (the same rule), no bound is
+recorded and the call is booked complete: its served replies are its whole
+cost, its trace is unchanged, and it ends as a non-retriable transport
+timeout, classed as the transport stop it is rather than as incomplete
+evidence. This includes a wall that falls just after a final-answer or
+re-ask reply was served. Before this change such a call stayed incomplete and
+stopped the run on accounting. Any stop after a request was sent and before
+its reply (a request in flight, its 429 wait or retry backoff, a final-answer
+or re-ask request that faulted or was not yet sent), a wall before any reply,
+a call holding a discarded attempt, a served reply without usage, a
+server-error bound or a lost request, a single-shot request and the direct
+tool loop stay incomplete as before.
+
 Only a cascade implementer call admits that bound. The cascade's task budget
 ledger replays the recorded bound against the call's trace and price row when
 the call settles, and the tier's, the Architect's and the sweep's cost
@@ -218,13 +233,28 @@ does not replay at the ledger revokes the ledger and stops the run on
 accounting as before; under `--backend-limit-mode` it does not replay, since
 that mode adds its own trace event before the terminal. A call with nothing
 recorded (every case listed above, a wall during a 429 wait among them) stays
-incomplete and stops on accounting as before. After an admitted wall the
-existing transport policy applies: a main implementer call gets the tier's one
-recovery call, and a build-feedback retry is not kept: the whole step, its
-gated first version included, is restored and the slice is a transport
-failure (`all_slices_transport_failed`, or `incomplete_transport_failed` when
-another step of the tier landed), as a build retry whose 429 allowance is spent
+incomplete and stops on accounting as before, save the wall between requests
+booked complete above. After an admitted wall the existing transport policy
+applies: a main implementer call gets the tier's one recovery call. A
+build-feedback retry ended by an admitted wall keeps the step's gated prior
+where the tier keeps a retry ended by a typed limit (a single-slice benchmark
+tier; see the tier workflow); otherwise the whole step, its gated first
+version included, is restored and the slice is a transport failure
+(`all_slices_transport_failed`, or `incomplete_transport_failed` when another
+step of the tier landed), as a build retry whose 429 allowance is spent
 already ends.
+
+Policy change, for the cascade: a tool-loop call whose wall falls between
+requests with nothing unknown is booked complete (above), so the paths that
+already exist for a transport stop with complete accounting take it where the
+run stopped on accounting before: a main implementer call gets the tier's one
+recovery call, a build-feedback retry keeps the gated prior where the tier
+keeps a typed limit, a Test Author or Defender call is restored and takes its
+one re-ask, and a planner call ends that planning attempt as a protocol
+failure, never a draft. With `--single-call` the call still restores its
+workspace and leaves no candidate; its `single_call_classification` reads
+`hard_fail_transport` instead of `hard_fail_incomplete_evidence`, and its row
+reads `cost_incomplete: false`.
 
 When the call's wall deadline or a stop ends an OpenAI-compatible call while a
 request raised, the call's `sdk_<seq>_openai_compat.json` record keeps

@@ -11,13 +11,15 @@ admission from that ledger's own flag, and only for the implementer. An
 admitted bound is charged against the budget at its upper end and reported
 apart from known cost; it is never known usage. Every other case stays
 incomplete accounting and stops as before: a bound whose replay refuses, a
-wall during a rate-limit wait, a wall between requests, an error after the
-wall, a call with another unknown, a call of another role, the single call's
-ledger, planning.
+wall during a rate-limit wait, an error after the wall, a call with another
+unknown, a call of another role, the single call's ledger, planning. A wall
+between requests with nothing unknown records no bound: the call is booked
+complete, so it needs no admission.
 
-A build-feedback retry ended by an admitted wall is not kept: the step is
-restored whole and the slice takes the transport path a build retry that
-spent its rate-limit allowance already takes.
+A build-feedback retry ended by an admitted wall, in a single-slice
+benchmark tier whose prior version went through its gate, keeps that prior:
+the retry's writes are restored and the prior is set aside for the attack
+phase with its red gate class.
 """
 
 from __future__ import annotations
@@ -589,11 +591,16 @@ def test_only_the_request_in_flight_is_admitted_every_other_wall_stops(
 ):
     outcomes = {}
     for name, result in _adapter_endings(clock, controls):
-        assert result.completeness.token_usage_complete is False
+        # A wall between requests with nothing unknown is booked complete;
+        # every other ending is incomplete.
+        assert result.completeness.token_usage_complete is (name == "between-requests")
         ledger = _ledger(True)
         settled = _settle(ledger, result)
         costs = _admitting(max_cost_usd=1.0)
-        _record(costs, result)
+        record = _record_of(result)
+        if name == "between-requests":
+            record.accounting_debt = ()
+        _record(costs, result, record=record)
         outcomes[name] = (
             settled["authority_revoked"],
             costs.remaining() == 0.0,
@@ -601,6 +608,8 @@ def test_only_the_request_in_flight_is_admitted_every_other_wall_stops(
             "call_wall_cost_bound" in costs.to_dict(),
         )
     assert outcomes.pop("in-flight") == (False, False, False, True)
+    # Complete accounting: nothing to admit, nothing revoked, nothing blocked.
+    assert outcomes.pop("between-requests") == (False, False, False, False)
     for name, outcome in outcomes.items():
         assert outcome == (True, True, True, False), name
 
@@ -804,7 +813,9 @@ def _gate_red_once(monkeypatch):
     return calls
 
 
-def _run_build_retry(tmp_path, monkeypatch, *, slice_count, admission, wall=None):
+def _run_build_retry(
+    tmp_path, monkeypatch, *, slice_count, admission, wall=None, breach=None,
+):
     from tests.test_workflows_tier_budget_terminal import _setup, _tier_documents
 
     repo, spec_dir, _ = _setup(tmp_path, monkeypatch, slice_count=slice_count)
@@ -817,7 +828,9 @@ def _run_build_retry(tmp_path, monkeypatch, *, slice_count, admission, wall=None
     monkeypatch.setattr(
         tier_workflow.breach_workflow,
         "main",
-        lambda argv, **kwargs: pytest.fail("no attack phase: nothing was kept"),
+        breach if breach is not None else (
+            lambda argv, **kwargs: pytest.fail("no attack phase: nothing was kept")
+        ),
     )
     from crucible.workflows.tier import run_tier
 
@@ -840,30 +853,43 @@ def _run_build_retry(tmp_path, monkeypatch, *, slice_count, admission, wall=None
     return rc, summary, result, backend, gate, repo
 
 
-def test_a_build_retry_on_an_admitted_wall_takes_the_transport_path(tmp_path, monkeypatch):
+def test_a_build_retry_on_an_admitted_wall_keeps_the_gated_prior(tmp_path, monkeypatch):
+    seeds = []
+
+    def _observe_seed(argv, **kwargs):  # noqa: ARG001
+        seeds.append(repo_dir.joinpath("file_0.py").read_text())
+        from crucible.workflows import _mutation_journal
+
+        parent = _mutation_journal._require_live_parent_transaction(  # noqa: SLF001
+            argv[argv.index("--parent-mutation-transaction-id") + 1]
+        )
+        tier_workflow._build_verify._settle_no_process_writer_epoch(
+            _mutation_journal.live_writer_epoch_family(parent),
+            phase="test_call_wall_keep_breach_observation",
+            succeeded=False,
+        )
+        raise RuntimeError("stop after observing the kept seed")
+
+    repo_dir = tmp_path / "repo"
     rc, summary, result, backend, gate, repo = _run_build_retry(
-        tmp_path, monkeypatch, slice_count=1, admission=True,
+        tmp_path, monkeypatch, slice_count=1, admission=True, breach=_observe_seed,
     )
 
     assert rc != 0
     assert backend.calls == 2
     assert gate["n"] == 1
-    # Nothing is kept: the whole step, its gated first version included, is restored.
-    assert not repo.joinpath("file_0.py").exists()
+    # The gated first version is kept and set aside for the attack phase; the
+    # retry's own writes are restored; the remaining retry is not run.
+    assert seeds == ["# implementation 1\n"]
     assert "build_retry_budget_terminal_restorations" not in summary
-    assert result["status"] == summary["status"] == "all_slices_transport_failed"
+    (record,) = summary["build_retry_limit_terminal_restorations"]
+    assert record["limit_cause"] == "call_wall"
+    assert record["terminal_classification"] == "hard_fail_transport"
+    assert summary["phase_1_slices"][0]["classification"] == "verify_failed"
+    assert result["status"] == summary["status"] == "breach_exception"
     costs = summary["costs"]
     assert costs["call_wall_cost_bound"]["covered"] is True
     assert costs["accounting_debt"] is True
-    from crucible.workflows import _outcome
-
-    assert _outcome.classify_terminal_status(summary["status"]).value == (
-        _outcome.TerminalClass.RETRYABLE_FAILURE.value
-    )
-    assert arch._terminal_status(
-        failed_tiers=[{"terminal_class": _outcome.TerminalClass.RETRYABLE_FAILURE.value}],
-        accounting_incomplete=False, budget_exhausted=False, stopped_early=False,
-    ) == "retryable_tier_failure"
 
 
 def test_without_the_flag_the_same_build_retry_stops_on_accounting(tmp_path, monkeypatch):
