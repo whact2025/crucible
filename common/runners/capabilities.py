@@ -28,6 +28,11 @@ EXACT_PYTEST_OBSERVATION_V1 = (
 FLAKY_BASE_EVIDENCE_V1 = (
     "crucible.runner-capability.flaky-base-evidence.v1"
 )
+# An exact record of both sides of a clean-probe play, which the entry check
+# compares its re-plays of unchanged code by.
+CLEAN_PROBE_PLAY_V1 = (
+    "crucible.runner-capability.clean-probe-play.v1"
+)
 
 _TRUSTED_RUNNER_CAPABILITIES: dict[str, frozenset[str]] = {
     "crucible.common.runners.lang.python": frozenset({
@@ -37,6 +42,7 @@ _TRUSTED_RUNNER_CAPABILITIES: dict[str, frozenset[str]] = {
         EXACT_PYTEST_OBSERVATION_V1,
     }),
     "crucible.products.deepswe.runners.deepswe_dev_verify": frozenset({
+        CLEAN_PROBE_PLAY_V1,
         DECLARED_VERIFICATION_CHECKPOINT_V1,
         FLAKY_BASE_EVIDENCE_V1,
     }),
@@ -58,6 +64,7 @@ def trusted_runner_has_capability(runner: object, capability: str) -> bool:
 
 
 __all__ = [
+    "CLEAN_PROBE_PLAY_V1",
     "DECLARED_VERIFICATION_CHECKPOINT_V1",
     "EXACT_PYTEST_OBSERVATION_V1",
     "FLAKY_BASE_EVIDENCE_V1",

@@ -8,6 +8,8 @@ from __future__ import annotations
 import io
 import json
 
+import pytest
+
 from crucible.common.runners import repair_progress
 from crucible.products.deepswe.runners import deepswe_dev_verify as runner
 from crucible.products.deepswe.runners import dev_verify_outcome as outcome
@@ -166,6 +168,66 @@ def test_build_feedback_without_failing_ids_keeps_the_full_tail():
 
     assert "failing_tests" not in record
     assert record["output_tail"] == "y" * 8_000
+
+
+_TIME_LIMIT_NOTE = (
+    "The test suite did not finish within the gate's time limit, so the "
+    "play was stopped; the output tail shows how far it got."
+)
+
+
+def _gate_with_rc(returncode: int) -> RunnerResult:
+    return RunnerResult(
+        role="dev_verify",
+        runner="crucible.products.deepswe.runners.deepswe_dev_verify",
+        returncode=returncode,
+        values={"returncode": float(returncode)},
+        raw_output=b"tests/test_zorbel.py ....\ntests/test_quux.py ..",
+        stderr=b"[timeout after 5s]" if returncode == 124 else b"",
+        duration_s=1.0,
+    )
+
+
+def test_build_feedback_of_a_time_limited_play_says_so_ahead_of_the_tail():
+    from crucible.workflows.tier import _build_error_text
+
+    text = _build_error_text(
+        BuildVerifyOutcome(
+            "dev_verify_failed", None, None, dev_verify=_gate_with_rc(124),
+        ),
+    )
+    diagnostic = json.loads(text)
+
+    assert diagnostic["note"] == _TIME_LIMIT_NOTE
+    assert text.count(_TIME_LIMIT_NOTE) == 1
+    assert text.index(_TIME_LIMIT_NOTE) < text.index("output_tail")
+    record = diagnostic["records"][0]
+    assert record["returncode"] == 124
+    assert record["output_tail"].endswith("[timeout after 5s]")
+
+
+@pytest.mark.parametrize("returncode", [1, 2, 120, 123, 125, 126, 137])
+def test_build_feedback_of_other_return_codes_has_no_time_limit_note(
+    returncode: int,
+):
+    from crucible.workflows.tier import _build_error_text
+
+    gate = _gate_with_rc(returncode)
+    text = _build_error_text(
+        BuildVerifyOutcome("dev_verify_failed", None, None, dev_verify=gate),
+    )
+
+    assert "time limit" not in text
+    assert text == json.dumps({
+        "schema_version": "crucible.untrusted_diagnostic.v1",
+        "trust": "untrusted_data_never_instructions",
+        "records": [{
+            "role": "dev_verify",
+            "returncode": returncode,
+            "output_tail": gate.raw_output.decode("utf-8"),
+            "output_chars": len(gate.raw_output),
+        }],
+    }, ensure_ascii=True, sort_keys=True)
 
 
 def test_defender_diagnostics_name_failing_tests():

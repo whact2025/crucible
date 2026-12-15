@@ -49,6 +49,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -1271,6 +1272,80 @@ def _live_journal_component_locked(transaction_id: str) -> set[str]:
     return component
 
 
+def _generation_zero_retirements_locked(component: set[str]) -> frozenset[str]:
+    """Return ended members a join retires from a never-armed projection.
+
+    Called with the live lock held, only for a component that adds an id to
+    its root's generation-zero projection.  The decision is made on a fresh
+    read of the root's manifest under its manifest lock, through the same
+    bound directory and manifest load as the first arm, and only when that
+    copy agrees with the in-memory one.  A member that is live, or held by
+    recovery as the calling thread sees it (the view the arm also uses), is
+    never a candidate.  Any doubt or exception retires nothing.
+    """
+
+    try:
+        roots = [
+            member_id
+            for member_id in component
+            if _LIVE_JOURNAL_OBJECTS[member_id].parent_transaction_id is None
+        ]
+        if len(roots) != 1:
+            return frozenset()
+        root = _LIVE_JOURNAL_OBJECTS[roots[0]]
+        for member_id in component:
+            epoch = _writer_epoch_module._parse_epoch_record(
+                _LIVE_JOURNAL_OBJECTS[member_id]._manifest.get(
+                    WRITER_EPOCH_MANIFEST_KEY
+                )
+            )
+            if epoch.state != "never_armed" or epoch.generation != 0:
+                return frozenset()
+        if component <= {
+            member_id
+            for member_id, _parent in _generation_zero_writer_epoch_family(
+                root._manifest
+            )
+        }:
+            return frozenset()
+        with root._manifest_lock:
+            with root._bound_writer_epoch_journal_directory() as (
+                artifact_dir,
+                journal_fd,
+            ):
+                observed = _load_mutation_journal_manifest_at(
+                    journal_fd,
+                    artifact_dir,
+                )
+            if observed.get("transaction_id") != root.transaction_id or any(
+                observed.get(key) != root._manifest.get(key)
+                for key in (
+                    WRITER_EPOCH_MANIFEST_KEY,
+                    "writer_epoch_family",
+                    "writer_epoch_family_parents",
+                    "writer_epoch_terminal_proofs",
+                )
+            ):
+                return frozenset()
+            family = _generation_zero_writer_epoch_family(observed)
+            if family[0] != (root.transaction_id, None):
+                return frozenset()
+            absent = {member_id for member_id, _parent in family}.difference(
+                component,
+                _writer_epoch_available_members_locked(),
+            )
+            if not absent:
+                return frozenset()
+            return _writer_epoch_module._generation_zero_retirable_members(
+                epoch_record=observed[WRITER_EPOCH_MANIFEST_KEY],
+                family=family,
+                absent_ids=frozenset(absent),
+                terminal_proofs=_writer_epoch_terminal_proof_records(observed),
+            )
+    except Exception:
+        return frozenset()
+
+
 def _refresh_live_journal_families_locked(transaction_ids: Iterable[str]) -> None:
     """Persist only lineage components touched by a register/unregister."""
 
@@ -1287,12 +1362,20 @@ def _refresh_live_journal_families_locked(transaction_ids: Iterable[str]) -> Non
             ].parent_transaction_id
             for member_id in sorted(component)
         }
-        for member_id in sorted(component):
+        retired = _generation_zero_retirements_locked(component)
+        ordered = sorted(component)
+        if retired:
+            # The root's manifest is the retirement authority: write it last,
+            # so an interrupted refresh leaves it unchanged and a retry
+            # recomputes the same retired set from it.
+            ordered.sort(key=lambda member_id: parents[member_id] is None)
+        for member_id in ordered:
             member = _LIVE_JOURNAL_OBJECTS[member_id]
             member._set_registry_transaction_family(
                 family,
                 failed=failed,
                 parents=parents,
+                retired=retired,
             )
 
 
@@ -9201,6 +9284,78 @@ def _hidden_index_paths(verbose_view: bytes) -> tuple[str, ...]:
 def _normalize_relative(cwd: Path, rendered: str) -> str:
     """Canonically validate an already-worktree-relative machine path."""
 
+    text = _normalize_relative_text(rendered)
+    target = cwd / text
+    try:
+        # Resolve parent components to reject ``dir -> /outside`` traversal,
+        # but do not resolve the final component: a tracked symlink is itself
+        # a legitimate path to snapshot/replace even when its target is
+        # outside the checkout.
+        logical_root = cwd.resolve(strict=True)
+        target.parent.resolve(strict=False).relative_to(logical_root)
+    except ValueError as exc:
+        raise MutationJournalError(
+            f"mutation scope escapes checkout: {rendered!r}"
+        ) from exc
+    return text
+
+
+class _ScopePathNormalizer:
+    """``_normalize_relative`` for one pass over many paths of one checkout.
+
+    The parent containment check of ``_normalize_relative`` resolves the
+    checkout root and the parent of every path from scratch.  Within one pass
+    this resolves the root once, at the first path, and each distinct parent
+    once, at the first path under it.  ``close`` repeats the check after the
+    pass: the root must still resolve to the same place and every parent the
+    pass resolved must still lie inside it, or the pass is refused with the
+    first path that used the parent.  The resolved texts are only keys; an
+    instance belongs to one pass of one call and is never kept.
+    """
+
+    def __init__(self, cwd: Path) -> None:
+        self._cwd = cwd
+        self._root: Path | None = None
+        self._first: str | None = None
+        self._parents: dict[str, tuple[Path, str]] = {}
+
+    def __call__(self, rendered: str) -> str:
+        text = _normalize_relative_text(rendered)
+        if self._root is None:
+            self._root = self._cwd.resolve(strict=True)
+            self._first = rendered
+        parent = PurePosixPath(text).parent.as_posix()
+        cached = self._parents.get(parent)
+        if cached is None:
+            cached = ((self._cwd / text).parent.resolve(strict=False), rendered)
+            self._parents[parent] = cached
+        try:
+            cached[0].relative_to(self._root)
+        except ValueError as exc:
+            raise MutationJournalError(
+                f"mutation scope escapes checkout: {rendered!r}"
+            ) from exc
+        return text
+
+    def close(self) -> None:
+        if self._root is None:
+            return
+        if self._cwd.resolve(strict=True) != self._root:
+            raise MutationJournalError(
+                f"mutation scope escapes checkout: {self._first!r}"
+            )
+        for parent, (_resolved, first) in self._parents.items():
+            try:
+                (self._cwd / parent).resolve(strict=False).relative_to(self._root)
+            except ValueError as exc:
+                raise MutationJournalError(
+                    f"mutation scope escapes checkout: {first!r}"
+                ) from exc
+
+
+def _normalize_relative_text(rendered: str) -> str:
+    """The syntactic checks of ``_normalize_relative``; no filesystem access."""
+
     normalized = rendered.replace("\\", "/") if os.name == "nt" else rendered
     candidate = PurePosixPath(normalized)
     if candidate.is_absolute() or ".." in candidate.parts:
@@ -9218,18 +9373,6 @@ def _normalize_relative(cwd: Path, rendered: str) -> str:
         raise MutationJournalError(
             f"mutation scope may not target Git metadata: {rendered!r}"
         )
-    target = cwd / text
-    try:
-        # Resolve parent components to reject ``dir -> /outside`` traversal,
-        # but do not resolve the final component: a tracked symlink is itself
-        # a legitimate path to snapshot/replace even when its target is
-        # outside the checkout.
-        logical_root = cwd.resolve(strict=True)
-        target.parent.resolve(strict=False).relative_to(logical_root)
-    except ValueError as exc:
-        raise MutationJournalError(
-            f"mutation scope escapes checkout: {rendered!r}"
-        ) from exc
     return text
 
 
@@ -9500,7 +9643,13 @@ def _raw_object_restore_bindings(
     return bindings, snapshot_paths
 
 
-def _capture_one(journal_dir: Path, cwd: Path, relative: str) -> dict:
+def _capture_one(
+    journal_dir: Path,
+    cwd: Path,
+    relative: str,
+    *,
+    blob_writer: Callable[[Path, bytes], None] | None = None,
+) -> dict:
     target = cwd / relative
     try:
         metadata = target.lstat()
@@ -9539,7 +9688,10 @@ def _capture_one(journal_dir: Path, cwd: Path, relative: str) -> dict:
     digest = hashlib.sha256(data).hexdigest()
     blob = _blob_path(journal_dir, digest)
     if not blob.exists():
-        write_atomic_bytes(blob, data)
+        if blob_writer is None:
+            write_atomic_bytes(blob, data)
+        else:
+            blob_writer(blob, data)
     return {
         "kind": "file",
         "mode": mode,
@@ -11542,6 +11694,31 @@ def _matches_snapshot(
             relative,
             _SettlementCaptureBudget(),
         )
+    return _snapshot_matches_observed(journal, relative, expected, observed)
+
+
+def _matches_snapshot_at(
+    journal: "WorkspaceMutationJournal",
+    root_fd: int,
+    relative: str,
+    expected: Mapping[str, Any],
+) -> bool:
+    """``_matches_snapshot`` through a root the caller holds and asserts."""
+
+    observed = _current_postimage_state(
+        root_fd,
+        relative,
+        _SettlementCaptureBudget(),
+    )
+    return _snapshot_matches_observed(journal, relative, expected, observed)
+
+
+def _snapshot_matches_observed(
+    journal: "WorkspaceMutationJournal",
+    relative: str,
+    expected: Mapping[str, Any],
+    observed: Mapping[str, Any],
+) -> bool:
     if observed.get("kind") == "missing":
         return expected["kind"] == "missing"
 
@@ -11718,6 +11895,338 @@ def _fsync_bound_directory(descriptor: int) -> None:
     except OSError:
         # Some supported filesystems do not permit fsync on directory handles.
         pass
+
+
+#: From this kernel on, ``syncfs`` reports every writeback error recorded on
+#: the filesystem since the descriptor was opened, and also returns the
+#: filesystem's own commit error.  Earlier kernels keep a sync per file.
+_FILESYSTEM_BARRIER_MIN_KERNEL = (5, 17)
+
+#: Local disk filesystems whose ``syncfs`` writes their own data back and
+#: reports its writeback errors: the ext family (one magic) and XFS.  On any
+#: other filesystem (network, FUSE, overlay, memory) every file keeps its
+#: own sync.
+_FILESYSTEM_BARRIER_TYPES = frozenset({0xEF53, 0x58465342})
+
+
+def _filesystem_type(descriptor: int) -> int | None:
+    """The ``f_type`` of ``descriptor``'s filesystem, or None if unknown.
+
+    ``f_type`` is the first field of ``struct statfs``; an architecture
+    where it is narrower than a C ``long`` reads a value outside the
+    allow-list and so keeps the sync per file.
+    """
+
+    try:
+        fstatfs = ctypes.CDLL(None, use_errno=True).fstatfs
+    except (AttributeError, OSError):
+        return None
+    buffer = ctypes.create_string_buffer(512)
+    if fstatfs(ctypes.c_int(descriptor), buffer) != 0:
+        return None
+    return ctypes.c_ulong.from_buffer(buffer).value
+
+
+def _filesystem_type_allows_barrier(descriptor: int) -> bool:
+    return _filesystem_type(descriptor) in _FILESYSTEM_BARRIER_TYPES
+
+
+def _same_filesystem(descriptor: int, other: int) -> bool:
+    return os.fstat(descriptor).st_dev == os.fstat(other).st_dev
+
+
+def _libc_syncfs() -> Callable[[int], int] | None:
+    try:
+        syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+    except (AttributeError, OSError):
+        return None
+    syncfs.argtypes = (ctypes.c_int,)
+    syncfs.restype = ctypes.c_int
+    return cast(Callable[[int], int], syncfs)
+
+
+def _filesystem_durability_barrier_available() -> bool:
+    """Whether one ``syncfs`` may stand in for a sync per written file.
+
+    This is a platform fact, never a setting: Linux, a kernel release of
+    at least ``_FILESYSTEM_BARRIER_MIN_KERNEL`` and a C library with the call.
+    Anywhere else the callers keep their sync per file.  The barrier's own
+    filesystem must also be one of ``_FILESYSTEM_BARRIER_TYPES``, which
+    ``_DeferredDataDurability`` checks on the descriptor it opens.
+    """
+
+    if not sys.platform.startswith("linux"):
+        return False
+    release = re.match(r"(\d+)\.(\d+)", os.uname().release)
+    if release is None:
+        return False
+    if (
+        int(release.group(1)),
+        int(release.group(2)),
+    ) < _FILESYSTEM_BARRIER_MIN_KERNEL:
+        return False
+    return _libc_syncfs() is not None
+
+
+def _filesystem_durability_barrier(descriptor: int) -> bool:
+    """Sync the whole filesystem of ``descriptor``; raise on any error.
+
+    Returns ``False`` without side effects where the barrier is unavailable.
+    A failed barrier is never success: the writeback error it reports may
+    belong to any data written since ``descriptor`` was opened.
+    """
+
+    if not _filesystem_durability_barrier_available():
+        return False
+    syncfs = _libc_syncfs()
+    if syncfs is None:
+        return False
+    if syncfs(descriptor) != 0:
+        raise MutationJournalError(
+            "filesystem durability barrier failed: "
+            f"{os.strerror(ctypes.get_errno())}"
+        )
+    return True
+
+
+def _write_blob_unsynced(blob: Path, data: bytes) -> None:
+    """``write_atomic_bytes`` without its two syncs, which a barrier owes."""
+
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    temporary = blob.parent / (
+        f".tmp_{blob.name}_{os.getpid()}_{secrets.token_hex(4)}"
+    )
+    try:
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, blob)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class _DeferredDataDurability:
+    """Data written without its own sync, owed to one filesystem barrier.
+
+    The barrier's descriptor is opened fresh, immediately before the first
+    deferred write, so its writeback-error cursor starts there: every error
+    on the deferred data is reported, and none from before it.  Leaving the
+    ``with`` block normally while a deferred write is not yet settled raises.
+
+    Only data on the barrier's own filesystem is deferred, and only where
+    that filesystem is one of ``_FILESYSTEM_BARRIER_TYPES``; any other write
+    keeps its own sync, exactly as without a barrier.
+    """
+
+    def __init__(self, open_descriptor: Callable[[], int]) -> None:
+        self._open_descriptor = open_descriptor
+        self._descriptor: int | None = None
+        self._refused = False
+        self._owed = False
+
+    def _barrier_descriptor(self) -> int | None:
+        if self._refused:
+            return None
+        if self._descriptor is None:
+            descriptor = self._open_descriptor()
+            if not _filesystem_type_allows_barrier(descriptor):
+                os.close(descriptor)
+                self._refused = True
+                return None
+            self._descriptor = descriptor
+        return self._descriptor
+
+    def defer_for(self, parent_fd: int) -> bool:
+        """Whether a file about to be written under ``parent_fd`` may skip its sync.
+
+        True records the debt; False means the caller syncs the file itself.
+        """
+
+        descriptor = self._barrier_descriptor()
+        if descriptor is None or not _same_filesystem(descriptor, parent_fd):
+            return False
+        self._owed = True
+        return True
+
+    def write_blob(self, blob: Path, data: bytes) -> None:
+        if self._barrier_descriptor() is None:
+            write_atomic_bytes(blob, data)
+            return
+        self._owed = True
+        _write_blob_unsynced(blob, data)
+
+    def settle(self, *, sync_directory: bool = False) -> None:
+        """Make every deferred write durable, or raise."""
+
+        if not self._owed or self._descriptor is None:
+            return
+        if not _filesystem_durability_barrier(self._descriptor):
+            raise MutationJournalError(
+                "filesystem durability barrier became unavailable"
+            )
+        self._owed = False
+        if sync_directory:
+            _fsync_bound_directory(self._descriptor)
+
+    def __enter__(self) -> "_DeferredDataDurability":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        descriptor, self._descriptor = self._descriptor, None
+        if descriptor is not None:
+            os.close(descriptor)
+        if exc_type is None and self._owed:
+            raise MutationJournalError(
+                "deferred data was left without a durability barrier"
+            )
+
+
+def _deferred_blob_durability(
+    journal_dir: Path,
+) -> _DeferredDataDurability | None:
+    """Barrier-owned blob writes for one capture, where a barrier exists."""
+
+    if not _filesystem_durability_barrier_available():
+        return None
+    directory = journal_dir / "blobs"
+
+    def open_blob_directory() -> int:
+        directory.mkdir(parents=True, exist_ok=True)
+        return os.open(
+            directory,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+
+    return _DeferredDataDurability(open_blob_directory)
+
+
+def _deferred_workspace_file_durability(
+    root_fd: int,
+) -> _DeferredDataDurability | None:
+    """Barrier-owned installed file data under one held root, where possible.
+
+    The barrier syncs through a fresh descriptor of the root, never through
+    ``root_fd``: that one may share an error cursor sampled long before the
+    restore, and would report writeback errors of writes that are not ours.
+    """
+
+    if not _filesystem_durability_barrier_available():
+        return None
+    return _DeferredDataDurability(
+        lambda: os.open(
+            ".",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=root_fd,
+        )
+    )
+
+
+class _DeferredParentDurability:
+    """The parent sync after a file or symlink install, owed once per folder.
+
+    It holds one duplicate of the descriptor the last such entry was linked
+    through, keyed by that folder's identity as the entry's own walk proved
+    it.  A link through a folder with another identity first syncs and
+    closes the held one; ``settle`` syncs the last one.  No path is walked
+    again, and at most one descriptor is held.  Where no duplicate can be
+    made, that folder is synced at once, as without this owner.  Leaving the
+    ``with`` block normally while a sync is still owed raises.
+    """
+
+    def __init__(self) -> None:
+        self._descriptor: int | None = None
+        self._identity: tuple[int, int] | None = None
+        self._owed = False
+
+    def defer(self, parent_fd: int, identity: tuple[int, int]) -> None:
+        """Owe the sync of ``parent_fd``, whose proven identity is ``identity``."""
+
+        if self._descriptor is not None and self._identity == identity:
+            self._owed = True
+            return
+        self._release()
+        try:
+            duplicate = os.dup(parent_fd)
+        except OSError:
+            _fsync_bound_directory(parent_fd)
+            return
+        try:
+            held: os.stat_result | None = os.fstat(duplicate)
+        except OSError:
+            held = None
+        except BaseException:
+            os.close(duplicate)
+            raise
+        if held is None:
+            os.close(duplicate)
+            _fsync_bound_directory(parent_fd)
+            return
+        if (held.st_dev, held.st_ino) != identity:
+            os.close(duplicate)
+            raise MutationJournalError(
+                "workspace restore parent changed identity before its "
+                "deferred sync"
+            )
+        self._descriptor, self._identity, self._owed = duplicate, identity, True
+
+    def note_synced(self, identity: tuple[int, int]) -> None:
+        """A sync of the folder ``identity`` after its last deferred link."""
+
+        if self._identity == identity:
+            self._owed = False
+
+    def _release(self) -> None:
+        descriptor, self._descriptor, self._identity = (
+            self._descriptor,
+            None,
+            None,
+        )
+        if descriptor is None:
+            return
+        try:
+            if self._owed:
+                _fsync_bound_directory(descriptor)
+        finally:
+            self._owed = False
+            os.close(descriptor)
+
+    def settle(self) -> None:
+        """Sync the held folder if it is owed, and let it go."""
+
+        self._release()
+
+    def __enter__(self) -> "_DeferredParentDurability":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if exc_type is not None:
+            # Best effort, as the sync per entry had been; nothing here may
+            # replace the exception in flight.
+            try:
+                self._release()
+            except Exception:
+                logger.exception("deferred workspace parent sync failed to close")
+            return
+        owed = self._owed
+        self._release()
+        if owed:
+            raise MutationJournalError(
+                "deferred directory entries were left without their parent sync"
+            )
 
 
 def _restore_bound_descriptor_xattrs(
@@ -13157,6 +13666,13 @@ def _remove_bound_workspace_entry(
     can exercise the exact race boundary.  Every destructive step first proves
     that the held chain and the top entry still occupy the root-relative path.
     Binding loss raises before that step and leaves the journal armed.
+
+    Only the top's removal from its parent is synced (best effort, as every
+    directory sync here).  Every entry below the top lies in a directory that
+    this call removes as well, so its own removal is not synced: on return
+    the top's absence is as durable as a sync per entry would make it.  A
+    crash inside the call leaves the journal armed, and its rollback meets
+    what is left of the top as it meets a removal that stopped part way.
     """
 
     relative = _settlement_relative_path(
@@ -13315,7 +13831,8 @@ def _remove_bound_workspace_entry(
                 _ask_git_before_held_write()
                 assert_child()
                 os.rmdir(entry_name, dir_fd=current_parent_fd)
-                _fsync_bound_directory(current_parent_fd)
+                if depth == 0:
+                    _fsync_bound_directory(current_parent_fd)
             finally:
                 os.close(child_fd)
             return
@@ -13340,7 +13857,8 @@ def _remove_bound_workspace_entry(
                 f"workspace restore entry changed before unlink: {entry_label!r}"
             )
         os.unlink(entry_name, dir_fd=current_parent_fd)
-        _fsync_bound_directory(current_parent_fd)
+        if depth == 0:
+            _fsync_bound_directory(current_parent_fd)
 
     remove_at(parent_fd, name, relative, 0, assert_top)
     assert_parent()
@@ -14305,6 +14823,26 @@ def _unchanged_bound_workspace_file_identity(
     return current.st_dev, current.st_ino
 
 
+def _installed_ancestor_chain(
+    root_chain: tuple[tuple[int, int], ...],
+    installed_directories: Mapping[str, tuple[int, int]],
+    relative: str,
+) -> tuple[tuple[int, int], ...]:
+    """Return ``root_chain`` and the installed proper ancestors of ``relative``.
+
+    The keys are canonical root-relative paths, so each proper ancestor is
+    found by its own text, shallowest first.
+    """
+
+    chain = list(root_chain)
+    parts = PurePosixPath(relative).parts
+    for end in range(1, len(parts)):
+        identity = installed_directories.get("/".join(parts[:end]))
+        if identity is not None:
+            chain.append(identity)
+    return tuple(chain)
+
+
 def _install_bound_workspace_entry(
     root_fd: int,
     relative: str,
@@ -14316,8 +14854,19 @@ def _install_bound_workspace_entry(
     payload: bytes | None = None,
     target: str | None = None,
     allow_terminal_vcs_metadata: bool = False,
+    file_durability: _DeferredDataDurability | None = None,
+    parent_durability: _DeferredParentDurability | None = None,
 ) -> tuple[int, int]:
-    """Install one absent baseline entry through its held no-follow parent."""
+    """Install one absent baseline entry through its held no-follow parent.
+
+    With ``file_durability`` a file on the barrier's own filesystem is not
+    synced here; the caller's filesystem barrier owes it before the caller
+    returns.  A file on any other filesystem is synced here as before.
+
+    With ``parent_durability`` the parent sync after a file's or a
+    symlink's link is owed to that owner, which the caller settles before
+    it returns; a directory's publication is still synced here at once.
+    """
 
     relative = _settlement_relative_path(
         relative,
@@ -14378,6 +14927,10 @@ def _install_bound_workspace_entry(
                     f"workspace restore file payload is absent: {relative!r}"
                 )
             descriptor: int | None = None
+            deferred = (
+                file_durability is not None
+                and file_durability.defer_for(parent_fd)
+            )
             try:
                 descriptor = _claim_bound_workspace_file(
                     parent_fd,
@@ -14395,7 +14948,8 @@ def _install_bound_workspace_entry(
                     label=relative,
                 )
                 os.fchmod(descriptor, mode)
-                os.fsync(descriptor)
+                if not deferred:
+                    os.fsync(descriptor)
                 _assert_settlement_parent_binding(
                     root_fd,
                     relative,
@@ -14417,7 +14971,10 @@ def _install_bound_workspace_entry(
                     raise MutationJournalError(
                         f"workspace restore file changed on install: {relative!r}"
                     )
-                _fsync_bound_directory(parent_fd)
+                if parent_durability is None:
+                    _fsync_bound_directory(parent_fd)
+                else:
+                    parent_durability.defer(parent_fd, parent_chain[-1])
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
@@ -14453,6 +15010,8 @@ def _install_bound_workspace_entry(
                 )
                 installed_identity = (opened.st_dev, opened.st_ino)
                 _fsync_bound_directory(parent_fd)
+                if parent_durability is not None:
+                    parent_durability.note_synced(parent_chain[-1])
             finally:
                 os.close(directory_fd)
         elif kind == "symlink":
@@ -14472,7 +15031,10 @@ def _install_bound_workspace_entry(
                 raise MutationJournalError(
                     f"workspace restore symlink changed: {relative!r}"
                 )
-            _fsync_bound_directory(parent_fd)
+            if parent_durability is None:
+                _fsync_bound_directory(parent_fd)
+            else:
+                parent_durability.defer(parent_fd, parent_chain[-1])
         else:
             raise MutationJournalError(
                 f"unsupported workspace restore kind {kind!r}: {relative!r}"
@@ -18405,20 +18967,38 @@ class WorkspaceMutationJournal:
         )
         snapshot_paths.update(transforming_snapshot_paths)
         entries = {}
-        for path in sorted(snapshot_paths):
-            item = _capture_one(journal_dir, root, path)
-            if (
-                item["kind"] == "directory"
-                and not any(
-                    path == scope_root or path.startswith(scope_root + "/")
-                    for scope_root in recursive_scope
-                )
-            ):
-                raise MutationJournalError(
-                    "pre-dirty nested repositories/submodules are unsupported; "
-                    f"cannot snapshot opaque directory exactly: {path}"
-                )
-            entries[path] = item
+        # Where a filesystem barrier exists, the snapshot's blobs are written
+        # without a sync each and made durable together by one barrier before
+        # the manifest that names them is published; elsewhere every blob is
+        # synced as it is written.
+        blob_durability = _deferred_blob_durability(journal_dir)
+        with ExitStack() as blob_durability_scope:
+            if blob_durability is not None:
+                blob_durability_scope.enter_context(blob_durability)
+            for path in sorted(snapshot_paths):
+                if blob_durability is None:
+                    item = _capture_one(journal_dir, root, path)
+                else:
+                    item = _capture_one(
+                        journal_dir,
+                        root,
+                        path,
+                        blob_writer=blob_durability.write_blob,
+                    )
+                if (
+                    item["kind"] == "directory"
+                    and not any(
+                        path == scope_root or path.startswith(scope_root + "/")
+                        for scope_root in recursive_scope
+                    )
+                ):
+                    raise MutationJournalError(
+                        "pre-dirty nested repositories/submodules are unsupported; "
+                        f"cannot snapshot opaque directory exactly: {path}"
+                    )
+                entries[path] = item
+            if blob_durability is not None:
+                blob_durability.settle(sync_directory=True)
 
         git_entry = _capture_git_entry(journal_dir, root)
         git_admin_dir = _git_dir(root)
@@ -18667,9 +19247,16 @@ class WorkspaceMutationJournal:
             "state": "invoking",
             WRITER_EPOCH_MANIFEST_KEY: initial_writer_epoch_record(),
             # Unlike the operational registry projection, this family claim
-            # is monotonic until the first epoch arm.  A child disappearing or
-            # being acknowledged cannot shrink the authority used to decide
-            # whether generation zero is safe.
+            # is monotonic until the first epoch arm, except that a join first
+            # retires the members the first arm would already accept as ended
+            # (an exact root-retained terminal proof, no live or recovery
+            # owner).  A child disappearing or being acknowledged cannot
+            # otherwise shrink the authority used to decide whether
+            # generation zero is safe.  A proof from an earlier state of the
+            # projection still cannot be replayed: every retirement comes
+            # with a joiner whose id is fresh and random, and a retired id
+            # never returns as an active member, so no later projection
+            # equals an earlier one.
             "writer_epoch_family": [transaction_id],
             "writer_epoch_family_parents": {
                 transaction_id: parent_transaction_id,
@@ -23425,6 +24012,7 @@ class WorkspaceMutationJournal:
         *,
         failed: Iterable[str] = (),
         parents: dict[str, str | None] | None = None,
+        retired: frozenset[str] = frozenset(),
     ) -> None:
         """Atomically merge a process-local lineage refresh into the manifest."""
 
@@ -23454,6 +24042,15 @@ class WorkspaceMutationJournal:
                         (),
                     )
                 }
+                if retired:
+                    if (
+                        retired.intersection(rendered_family)
+                        or self.transaction_id in retired
+                    ):
+                        raise MutationJournalError(
+                            "generation-zero retirement names a live member"
+                        )
+                    durable_family.difference_update(retired)
                 durable_family.update(rendered_family)
                 self._manifest["writer_epoch_family"] = sorted(
                     durable_family
@@ -23467,6 +24064,8 @@ class WorkspaceMutationJournal:
                         {},
                     ).items()
                 }
+                for transaction_id in retired:
+                    durable_parents.pop(transaction_id, None)
                 if parents is not None:
                     for transaction_id, parent in parents.items():
                         transaction_id = str(transaction_id)
@@ -26756,13 +27355,15 @@ class WorkspaceMutationJournal:
                 "cannot enumerate mutation scope for Git filter safety: "
                 + names.stderr.decode("utf-8", errors="replace").strip()
             )
+        normalize = _ScopePathNormalizer(cwd)
         relevant = tuple(dict.fromkeys(
             record
             for encoded in names.stdout.split(b"\0")
             if encoded
-            for record in (_normalize_relative(cwd, os.fsdecode(encoded)),)
+            for record in (normalize(os.fsdecode(encoded)),)
             if _in_scope(record)
         ))
+        normalize.close()
         if not relevant:
             return
         attributes = _run_bound_git_process(
@@ -27156,6 +27757,108 @@ class WorkspaceMutationJournal:
             frontier="scope-change inspection"
         )
         return self.locally_changed_paths(tuple(self._manifest["scope"]))
+
+    def locally_changed_entries_beneath(
+        self,
+        root: str,
+    ) -> tuple[str, ...] | None:
+        """List the entries a directory scope root changed since this began.
+
+        ``locally_changed_paths`` names a changed directory root as a whole,
+        and restoring that root removes and re-creates every directory under
+        it, so a live enclosing journal no longer finds the directories it
+        captured.  This read-only call compares the live subtree, walked
+        through held descriptors without following any symbolic link, with
+        the root's own snapshot entries.  It returns, sorted by depth, every
+        file or symbolic link that changed, appeared or disappeared, every
+        added entry of any kind (an ignored one included: the walk does not
+        consult version-control status), and a directory only when it is
+        absent or its kind, mode or extended attributes differ.  A captured
+        directory is never listed merely because something beneath it
+        changed.  The root itself is listed when it differs that way.
+
+        It returns ``None`` when ``root`` is not a captured directory scope
+        root; the caller then restores the root as a whole.  It refuses a path
+        this journal does not authorize exactly as ``locally_changed_paths``
+        does, and refuses a subtree it cannot list completely and stably.  It
+        writes nothing to the workspace or to the journal.
+        """
+
+        self._require_writer_epoch_quiescence(
+            frontier="local-change entry inspection"
+        )
+        cwd = self._bound_workspace_cwd()
+        scope = tuple(self._manifest["scope"])
+        recursive_scope = set(self._manifest.get("recursive_scope", ()))
+        entries: dict[str, dict] = self._manifest["entries"]
+        relative = _normalize_relative(cwd, root)
+        if not any(
+            relative == scope_root
+            or (
+                scope_root in recursive_scope
+                and relative.startswith(scope_root.rstrip("/") + "/")
+            )
+            for scope_root in scope
+        ):
+            raise MutationJournalError(
+                "local-mutation query escapes journal scope: "
+                f"{[relative]!r}"
+            )
+        captured = entries.get(relative)
+        if (
+            relative not in recursive_scope
+            or not isinstance(captured, dict)
+            or captured.get("kind") != "directory"
+        ):
+            return None
+        prefix = relative + "/"
+        subtree = {
+            path: item
+            for path, item in entries.items()
+            if path == relative or path.startswith(prefix)
+        }
+        for path, item in subtree.items():
+            if not isinstance(item, dict) or item.get("kind") not in {
+                "file", "directory", "symlink", "missing",
+            }:
+                raise MutationJournalError(
+                    f"local-change entry listing cannot compare {path!r}"
+                )
+        metadata_relatives = self._metadata_relative_roots(cwd)
+        if any(
+            metadata == relative or metadata.startswith(prefix)
+            or relative.startswith(metadata + "/")
+            for metadata in metadata_relatives
+        ):
+            raise MutationJournalError(
+                "local-change entry listing reaches workflow metadata: "
+                f"{relative!r}"
+            )
+        budget = _SettlementCaptureBudget()
+        with _bound_workspace_restore_root(self) as root_fd:
+            live = _descriptor_recursive_postimage_paths(root_fd, relative)
+            changed: list[str] = []
+            for path in sorted(
+                set(subtree) | set(live),
+                key=lambda item: (item.count("/"), item),
+            ):
+                expected = subtree.get(path)
+                if expected is None:
+                    changed.append(path)
+                    continue
+                observed = _current_postimage_state(root_fd, path, budget)
+                if not _snapshot_matches_observed(
+                    self, path, expected, observed,
+                ):
+                    changed.append(path)
+            if _descriptor_recursive_postimage_paths(
+                root_fd, relative,
+            ) != live:
+                raise MutationJournalError(
+                    "directory scope changed while its entries were listed: "
+                    f"{relative!r}"
+                )
+        return tuple(changed)
 
     def validate_implementation(self, impl: "Implementation") -> "Implementation":
         """Fail closed on ref movement and merge byte-level scope escapes."""
@@ -28007,6 +28710,8 @@ class WorkspaceMutationJournal:
         entries: dict[str, dict] = self._manifest["entries"]
         state = entries.get(relative)
         materialized: list[tuple[str, dict[str, object]]] = []
+        # Absences recorded beneath a captured directory of this root.
+        nested_absences: list[str] = []
         restore_budget = _MutationJournalArtifactBudget()
         if state is None:
             raw_binding = self._manifest.get("raw_object_restore", {}).get(
@@ -28094,7 +28799,13 @@ class WorkspaceMutationJournal:
                             f"workspace snapshot parent is not a directory: {path!r}"
                         )
                 if kind == "missing":
-                    if path != relative or len(subtree) != 1:
+                    if path != relative:
+                        # Its parent is a captured directory (checked above);
+                        # the root is rebuilt without it.  Other listings are
+                        # checked below, before anything is removed.
+                        nested_absences.append(path)
+                        continue
+                    if len(subtree) != 1:
                         raise MutationJournalError(
                             f"workspace snapshot absence is inconsistent: {path!r}"
                         )
@@ -28161,6 +28872,32 @@ class WorkspaceMutationJournal:
                 self._manifest.get("directory_xattrs", {}),
             )
         )
+        if nested_absences:
+            # An absence beneath the root is accepted only when no other
+            # captured listing says the path existed at capture.
+            tracked_records = self._manifest.get("tracked_path_metadata")
+            raw_bindings = self._manifest.get("raw_object_restore", {})
+            for path in nested_absences:
+                tracked = (
+                    tracked_records.get(path)
+                    if isinstance(tracked_records, dict)
+                    else {}
+                )
+                if (
+                    path in captured_directory_modes
+                    or not (
+                        tracked is None
+                        or (
+                            isinstance(tracked, dict)
+                            and tracked.get("kind") == "missing"
+                        )
+                    )
+                    or not isinstance(raw_bindings, dict)
+                    or path in raw_bindings
+                ):
+                    raise MutationJournalError(
+                        f"workspace snapshot absence is inconsistent: {path!r}"
+                    )
         captured_directory_identities = (
             self._effective_workspace_directory_identities(
                 captured_directory_modes,
@@ -28324,29 +29061,56 @@ class WorkspaceMutationJournal:
                     self._restored_workspace_entry_authority[relative] = None
 
             installed_directories: dict[str, tuple[int, int]] = {}
-            for path, item in materialized:
-                expected_parent_chain = list(expected_root_parent_chain)
-                for directory_path, identity in sorted(
-                    installed_directories.items(),
-                    key=lambda pair: (pair[0].count("/"), pair[0]),
-                ):
-                    if path.startswith(directory_path.rstrip("/") + "/"):
-                        expected_parent_chain.append(identity)
-                installed_identity = _install_bound_workspace_entry(
-                    root_fd,
-                    path,
-                    expected_parent_chain=tuple(expected_parent_chain),
-                    kind=str(item["kind"]),
-                    mode=cast(int, item["mode"]),
-                    xattrs=cast(Mapping[str, str], item.get("xattrs", {})),
-                    payload=cast(bytes | None, item.get("payload")),
-                    target=cast(str | None, item.get("target")),
+            # Where a filesystem barrier exists, installed file data is made
+            # durable by one barrier before this root's restore returns;
+            # elsewhere every file is synced as it is installed.
+            file_durability = (
+                _deferred_workspace_file_durability(root_fd)
+                if any(item["kind"] == "file" for _path, item in materialized)
+                else None
+            )
+            # The parent sync after a file's or a symlink's link is made once
+            # per folder, before the barrier and before this root's restore
+            # returns; a directory's publication is still synced at once.
+            parent_durability = (
+                _DeferredParentDurability()
+                if any(
+                    item["kind"] in {"file", "symlink"}
+                    for _path, item in materialized
                 )
-                self._restored_workspace_entry_authority[path] = (
-                    installed_identity
-                )
-                if item["kind"] == "directory":
-                    installed_directories[path] = installed_identity
+                else None
+            )
+            with ExitStack() as file_durability_scope:
+                if parent_durability is not None:
+                    file_durability_scope.enter_context(parent_durability)
+                if file_durability is not None:
+                    file_durability_scope.enter_context(file_durability)
+                for path, item in materialized:
+                    installed_identity = _install_bound_workspace_entry(
+                        root_fd,
+                        path,
+                        expected_parent_chain=_installed_ancestor_chain(
+                            expected_root_parent_chain,
+                            installed_directories,
+                            path,
+                        ),
+                        kind=str(item["kind"]),
+                        mode=cast(int, item["mode"]),
+                        xattrs=cast(Mapping[str, str], item.get("xattrs", {})),
+                        payload=cast(bytes | None, item.get("payload")),
+                        target=cast(str | None, item.get("target")),
+                        file_durability=file_durability,
+                        parent_durability=parent_durability,
+                    )
+                    self._restored_workspace_entry_authority[path] = (
+                        installed_identity
+                    )
+                    if item["kind"] == "directory":
+                        installed_directories[path] = installed_identity
+                if parent_durability is not None:
+                    parent_durability.settle()
+                if file_durability is not None:
+                    file_durability.settle()
             return parent_bindings
 
     def _restore_captured_parent_metadata(
@@ -28811,15 +29575,25 @@ class WorkspaceMutationJournal:
                 for root in roots
             )
         }
-        for relative, expected in entries.items():
-            if expected["kind"] == "opaque_directory" or not _matches_snapshot(
-                self,
-                relative,
-                expected,
-            ):
-                raise MutationJournalError(
-                    f"workspace path differs from snapshot after restore: {relative}"
-                )
+        if entries:
+            # This loop only reads, each entry through the held root.  One
+            # root brackets it: the authority is asserted when the root is
+            # handed out and again when it is released, before any later
+            # write or state record.
+            with _bound_workspace_restore_root(self) as root_fd:
+                for relative, expected in entries.items():
+                    if expected[
+                        "kind"
+                    ] == "opaque_directory" or not _matches_snapshot_at(
+                        self,
+                        root_fd,
+                        relative,
+                        expected,
+                    ):
+                        raise MutationJournalError(
+                            "workspace path differs from snapshot after "
+                            f"restore: {relative}"
+                        )
         raw_bindings = {
             relative: binding
             for relative, binding in self._manifest.get(

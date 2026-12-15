@@ -43,6 +43,12 @@ accepted terminal, DAG, count, budget share, execution identity, and source
 recipe. A matching stamp permits normal plan reuse without planning calls;
 a mismatch requires fresh planning. Typed benchmark policy rejects exact digest
 reacceptance, and `replan=True` requests a fresh benchmark plan.
+A competition published under an admitted recovered server error (its report's
+`server_error_publication` block names the policy, the counts and the worst
+case) is stamped like a complete one only after the binder decodes every
+stored call record again and finds each complete or covered by that exact
+policy with its trace replayed against the price row, with the block's counts
+and worst case equal to that recount; any other incomplete report is refused.
 Planning applies the runner reference repair described in [Plan](plan.md) to
 every candidate, single-track or competing: a requirement reference that only
 lost whole backtick pairs or whole code-span double-quote pairs, at one unique
@@ -59,7 +65,13 @@ summary instead, without a top-level `reference_repairs`: the count is then
 inside its `partial_summary` only when planning had already written a summary,
 and otherwise only in the `plan_reference_repairs` artifacts and
 `plan_competition.json`. A competition's `plan_competition.json` also counts
-them per candidate.
+them per candidate. Where the markup-only repair gives none, a reference whose
+quote characters alone were substituted is repaired to its one root span the
+same way; such a repair is a `plan_quote_class_reference_repairs` artifact and
+is counted apart, under `quote_class_reference_repairs` beside
+`reference_repairs`, with the requirement-reference findings no rule mapped
+on forced draft replies, corrections and revisions under
+`unmapped_reference_findings` (see [Plan](plan.md)).
 With more than one planner, the planner source-call and result-byte limits
 apply to each draft in its own ledger, in any run, not only a benchmark: the
 run can dispatch up to the planner count times each limit, and each draft's
@@ -136,7 +148,7 @@ files; events, traces, and domain artifacts are conditional. Source:
 | Code | Meaning |
 |---|---|
 | `0` | All tiers completed, or a requested `--stop-after-tier` checkpoint produced explicit `partial_stopped` status. |
-| `1` | A tier failed, the single cumulative budget was exhausted during planning, validation repair, or tier execution, corpus-backed cost accounting became incomplete, or a deferred attack was not observed passing (`pending_attack_unobserved`). |
+| `1` | A tier failed, the single cumulative budget was exhausted during planning, validation repair, or tier execution, corpus-backed cost accounting became incomplete, a deferred attack was not observed passing (`pending_attack_unobserved`), or a tier completed without an attack phase (`tiers_not_attacked`). |
 | `2` | Planning returned a non-budget rejected/inconclusive outcome, or the pre-implementation validation gate failed for a non-budget reason. |
 
 An exit-1 summary may report `retryable_tier_failure` when every failed child
@@ -170,12 +182,30 @@ failure keeps its own status. The summary lists `attack_deferrals` (ids,
 tiers, status, reason kinds and the bound requirements by sha256) only when
 there are any.
 
+A tier whose summary records `attack_phase: not_attacked` (its attack phase
+had no ruling only because the Breaker reply and its re-ask were cut at the
+output limit with no visible text; see [tier.md](tier.md)) gets
+`attack_phase: not_attacked` in its tier result whatever its own outcome. The
+run summary then lists `unattacked_tiers` (tier ids in walk order) and
+`unattacked_tier_count`, the exit code is `1` (also under
+`--stop-after-tier`), and a walk that would otherwise complete ends
+`tiers_not_attacked` (class `permanent_failure`), never `complete`; every
+status listed above keeps precedence. Such a run is never a pass and is its
+own class of result, never pooled with attacked runs. A run without such a
+tier writes none of these keys. A tier skipped as already landed on a resumed
+walk carries no child summary, so its mark is not read.
+
 A call whose only accounting gap is a recovered server error, booked at its
 pre-send upper bound when a development budget ledger replays the call (see
 the [benchmark guide](../BENCHMARKS.md)), does not end the walk as incomplete
 accounting: its worst case is charged against the remaining budget and the walk
 goes on. The summary keeps raw `accounting_debt` true beside a
 `server_error_cost_bound` block with the range and the count of lost attempts.
+A tier's implementer call ended by its wall with one request in flight, whose
+call-wall bound the run's development budget ledger admitted (only the
+cascade's ledger admits it, and planning never does), is explained the same
+way and reported apart, in a `call_wall_cost_bound` block whose upper end
+counts every admitted bound, with the count of unanswered requests.
 The run-wide record rollup skips verdicts that made no model call (deterministic
 validation verdicts with no backend, tokens, cost or pricing evidence), so they
 are neither attributed nor taken for an unexplained gap.

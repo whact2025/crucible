@@ -2997,6 +2997,622 @@ def test_missing_declared_creates_exhaustion_rolls_back_before_breach(
     )
 
 
+class _DeclaredCreateCompletionEndingBackend:
+    """A main call that omits its declared creates, then scripted completions.
+
+    Each completion call writes the declared file named for it (or nothing),
+    optionally a file outside its exact path, and ends with a scripted ending.
+    """
+
+    name = "stub-declared-create-completion-ending"
+    model = "stub-model"
+
+    def __init__(
+        self,
+        *,
+        completions: tuple[tuple[str | None, str], ...],
+        main_stop_reason: str = "end_turn",
+        main_writes: tuple[str, ...] = (),
+        escape_path: str | None = None,
+        escape_calls: tuple[int, ...] | None = None,
+        accounting_complete: bool = True,
+        completion_report: str | None = None,
+    ):
+        self.completions = completions
+        self.completion_report = completion_report
+        self.main_stop_reason = main_stop_reason
+        self.main_writes = main_writes
+        self.escape_path = escape_path
+        # None: every completion writes ``escape_path``; otherwise only the
+        # calls named here (the main call is call 1).
+        self.escape_calls = escape_calls
+        self.accounting_complete = accounting_complete
+        self.repo = None
+        self.invocations = []
+
+    def attach_toolset(self, toolset, *, context_budget=None) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def invoke(self, invocation):
+        from assay.types.invocation import TransportError
+
+        self.invocations.append(invocation)
+        assert self.repo is not None
+        call = len(self.invocations)
+        if call == 1 or self.main_stop_reason != "end_turn":
+            # The main call (and, when it ends on its limit, its recovery).
+            self.repo.joinpath("target.py").write_text(
+                "value = partial\n",
+                encoding="utf-8",
+            )
+            for path in self.main_writes:
+                self.repo.joinpath(path).write_text(
+                    "MAIN = True\n",
+                    encoding="utf-8",
+                )
+            return InvocationResult(
+                final_message="still working",
+                transcript=(),
+                usage=Usage(input_tokens=9, output_tokens=2, cost_usd=0.0),
+                stop_reason=self.main_stop_reason,
+                completeness=_COMPLETE_EXECUTION,
+                execution_trace=_COMPLETE_TRACE,
+            )
+        written, ending = self.completions[min(
+            call - 2,
+            len(self.completions) - 1,
+        )]
+        if written is not None:
+            self.repo.joinpath(written).write_text(
+                f"CREATED_{call} = True\n",
+                encoding="utf-8",
+            )
+        if self.escape_path is not None and (
+            self.escape_calls is None or call in self.escape_calls
+        ):
+            self.repo.joinpath(self.escape_path).write_text(
+                "value = outside_exact_path\n",
+                encoding="utf-8",
+            )
+        error = None
+        stop_reason = ending
+        if ending in {"transport", "tool_mutation_indeterminate"}:
+            error = TransportError(message="worker stopped")
+            stop_reason = (
+                ending if ending == "tool_mutation_indeterminate" else "error"
+            )
+        elif ending not in {"end_turn", "max_turns"}:
+            error = SimpleNamespace(
+                kind=ending,
+                message=f"{ending} terminal",
+                retriable=False,
+            )
+            stop_reason = "error"
+        return InvocationResult(
+            final_message=self.completion_report or "still working",
+            transcript=(
+                (Message(role="assistant", content=self.completion_report),)
+                if self.completion_report is not None
+                else ()
+            ),
+            usage=Usage(input_tokens=5, output_tokens=2, cost_usd=0.0),
+            stop_reason=stop_reason,
+            error=error,
+            completeness=(
+                _COMPLETE_EXECUTION
+                if self.accounting_complete
+                else _ACCOUNTING_DEBT_EXECUTION
+            ),
+            execution_trace=_COMPLETE_TRACE,
+        )
+
+
+def _record_gate_plays(monkeypatch, outcome=None) -> list[str]:
+    from crucible.workflows import tier as tier_workflow
+
+    gate_calls: list[str] = []
+
+    def gate(*args, **kwargs):
+        gate_calls.append(kwargs["slice_id"])
+        return outcome if outcome is not None else _successful_gate_outcome()
+
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(gate),
+    )
+    return gate_calls
+
+
+def _latest_slice_implementation(tmp_path: Path) -> Implementation:
+    corpus = Corpus(tmp_path / "corpus")
+    spec = corpus.latest_spec()
+    assert spec is not None
+    return corpus.get_record(
+        spec.implementation_refs[-1],
+        as_type=Implementation,
+    )
+
+
+def _limit_ending(path: str, attempt: int, *, present: bool = True):
+    return {
+        "path": path,
+        "attempt": attempt,
+        "classification": "hard_fail_max_turns",
+        "stop_reason": "max_turns",
+        "path_present_after_call": present,
+    }
+
+
+def test_declared_create_met_on_turn_limit_goes_on_to_its_gate_once(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 0
+    assert len(backend.invocations) == 2
+    assert "EXACT DECLARED-CREATE RECOVERY" in backend.invocations[1].user
+    assert backend.invocations[1].max_turns == 8
+    assert tier_workflow._DECLARED_CREATE_RETRY_MAX_TURNS == 8
+    assert gate_calls == ["s0"]
+    phase = summary["phase_1_slices"][0]
+    # The gate's own classification replaced the kept success class: the
+    # gate overwrite skips only non-authorizing classes.
+    assert phase["classification"] == "success"
+    assert phase["build_verify"] == "success"
+    assert phase["missing_create_paths"] == []
+    assert phase["implementer_terminal_disposition"] is None
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1),
+    ]
+    assert summary["status"] == "complete"
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = partial\n"
+    )
+    assert repo.joinpath("generated_one.py").read_text(encoding="utf-8") == (
+        "CREATED_2 = True\n"
+    )
+    implementation = _latest_slice_implementation(tmp_path)
+    assert implementation.classification == "success"
+    # The completion's real ending stays on the record, beside the class.
+    assert implementation.stop_reason == "max_turns"
+    assert "hard_fail_max_turns" in (
+        tier_workflow._NONAUTHORIZING_TERMINAL_MUTATION_CLASSES
+    )
+
+
+def test_declared_create_met_on_turn_limit_is_a_breach_seed_after_its_gate(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows import _mutation_journal
+    from crucible.workflows import tier as tier_workflow
+
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+    )
+    gate_calls = _record_gate_plays(
+        monkeypatch,
+        _failed_gate_outcome("verify_failed"),
+    )
+    seeds: list[tuple[str, str]] = []
+
+    def breach_main(argv, *, fresh_lineage, development_budget_ledger):
+        repo = tmp_path / "repo"
+        seeds.append((
+            repo.joinpath("target.py").read_text(encoding="utf-8"),
+            repo.joinpath("generated_one.py").read_text(encoding="utf-8"),
+        ))
+        parent = _mutation_journal._require_live_parent_transaction(  # noqa: SLF001
+            argv[argv.index("--parent-mutation-transaction-id") + 1]
+        )
+        tier_workflow._build_verify._settle_no_process_writer_epoch(
+            _mutation_journal.live_writer_epoch_family(parent),
+            phase="test_declared_create_breach_seed_observation",
+            succeeded=False,
+        )
+        raise RuntimeError("stop after observing the Breach seed")
+
+    monkeypatch.setattr(
+        tier_workflow.breach_workflow,
+        "validate_breach_observation_runner",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(tier_workflow.breach_workflow, "main", breach_main)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+        build_retries=0,
+        extra_parameters={"swebench_metadata": {}},
+        breach_policy=BreachPolicy(enabled=True),
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert gate_calls == ["s0"]
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "verify_failed"
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1),
+    ]
+    # The attack-seed test refuses non-authorizing classes; this slice is
+    # handed over with the completion's file in place.
+    assert seeds == [("value = partial\n", "CREATED_2 = True\n")]
+    assert summary["status"] == "breach_exception"
+
+
+def test_declared_create_missing_on_turn_limit_fails_as_missing_create(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=((None, "max_turns"),),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_missing_create_paths"
+    assert phase["missing_create_paths"] == ["generated_one.py"]
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1, present=False),
+        _limit_ending("generated_one.py", 2, present=False),
+    ]
+    assert summary["status"] == "slice_failed"
+    assert summary["rollback_applied"] is True
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ending", "expected_classification", "expected_status"),
+    [
+        # A transport ending skips the slice as it does today.
+        ("transport", "hard_fail_transport", "all_slices_transport_failed"),
+        ("timeout", "hard_fail_timeout", "slice_failed"),
+        ("budget_exhausted", "hard_fail_budget_exhausted", "slice_failed"),
+        ("cancellation", "hard_fail_cancellation", "cancelled"),
+        ("content_rejected", "hard_fail_content_rejected", "slice_failed"),
+        ("stale_conversation", "hard_fail_stale_conversation", "slice_failed"),
+        (
+            "tool_mutation_indeterminate",
+            "hard_fail_tool_mutation_indeterminate",
+            "hard_fail_tool_mutation_indeterminate",
+        ),
+    ],
+)
+def test_declared_create_met_with_another_ending_fails_as_before(
+    tmp_path,
+    monkeypatch,
+    ending,
+    expected_classification,
+    expected_status,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", ending),),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == expected_classification
+    # An indeterminate tool mutation is recorded by its own early halt path,
+    # which this change does not touch.
+    assert phase.get("declared_create_turn_limit_endings", []) == []
+    assert summary["status"] == expected_status
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_declared_create_met_on_turn_limit_with_scope_escape_fails(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+        escape_path="target.py",
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    # Each escaping completion is restored with its write, so the obligation
+    # is not met and the slice fails as today.
+    assert phase["classification"] == "hard_fail_missing_create_paths"
+    assert phase["missing_create_paths"] == ["generated_one.py"]
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_earlier_completion_scope_escape_on_its_limit_fails_a_later_limit(
+    tmp_path,
+    monkeypatch,
+):
+    # The first completion writes its path and a file outside its exact path
+    # and ends on its turn limit: it is restored with its write.  The second
+    # writes the path alone and ends on its limit.  A scope escape of any
+    # completion of the slice still fails it, as an excluded ending does.
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(
+            ("generated_one.py", "max_turns"),
+            ("generated_one.py", "max_turns"),
+        ),
+        escape_path="target.py",
+        escape_calls=(2,),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1, present=False),
+        _limit_ending("generated_one.py", 2),
+    ]
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_declared_create_met_on_turn_limit_with_accounting_debt_fails(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+        accounting_complete=False,
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1),
+    ]
+    assert summary["costs"]["accounting_debt"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+@pytest.mark.parametrize("second_ending", ["end_turn", "max_turns"])
+def test_two_declared_creates_completed_in_order_after_a_turn_limit(
+    tmp_path,
+    monkeypatch,
+    second_ending,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(
+            ("generated_one.py", "max_turns"),
+            ("generated_two.py", second_ending),
+        ),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py", "generated_two.py"),
+        skip_build_verify=False,
+    )
+
+    assert rc == 0
+    assert len(backend.invocations) == 3
+    assert "- generated_one.py" in backend.invocations[1].user
+    assert "- generated_two.py" in backend.invocations[2].user
+    assert gate_calls == ["s0"]
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "success"
+    assert phase["missing_create_paths"] == []
+    expected_endings = [_limit_ending("generated_one.py", 1)]
+    if second_ending == "max_turns":
+        expected_endings.append(_limit_ending("generated_two.py", 1))
+    assert phase["declared_create_turn_limit_endings"] == expected_endings
+    assert repo.joinpath("generated_one.py").read_text(encoding="utf-8") == (
+        "CREATED_2 = True\n"
+    )
+    assert repo.joinpath("generated_two.py").read_text(encoding="utf-8") == (
+        "CREATED_3 = True\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "first_ending",
+    ["timeout", "content_rejected", "stale_conversation"],
+)
+def test_earlier_excluded_completion_ending_fails_despite_a_later_limit(
+    tmp_path,
+    monkeypatch,
+    first_ending,
+):
+    # The first completion writes its path and ends with an excluded ending;
+    # the second writes the other path and ends on its turn limit.  The
+    # excluded ending still fails the slice.
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(
+            ("generated_one.py", first_ending),
+            ("generated_two.py", "max_turns"),
+        ),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py", "generated_two.py"),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 3
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_two.py", 1),
+    ]
+    assert summary["status"] == "slice_failed"
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert not repo.joinpath("generated_two.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_declared_create_met_on_turn_limit_with_blocked_disposition_fails(
+    tmp_path,
+    monkeypatch,
+):
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(("generated_one.py", "max_turns"),),
+        completion_report="BLOCKED: no safe edit is available",
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert not phase["classification"].startswith("success")
+    assert phase["implementer_terminal_disposition"] is not None
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_main_call_ending_on_its_turn_limit_still_fails_the_slice(
+    tmp_path,
+    monkeypatch,
+):
+    # The main call writes the declared file itself and ends on its limit;
+    # its recovery ends there too. No declared-create completion runs, and
+    # the slice fails as before even though nothing declared is missing.
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(),
+        main_stop_reason="max_turns",
+        main_writes=("generated_one.py",),
+    )
+    gate_calls = _record_gate_plays(monkeypatch)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=("generated_one.py",),
+        skip_build_verify=False,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert "INCOMPLETE-TERMINAL RECOVERY" in backend.invocations[1].user
+    assert gate_calls == []
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "hard_fail_max_turns"
+    assert phase["missing_create_paths"] == []
+    assert phase["declared_create_turn_limit_endings"] == []
+    assert summary["rollback_applied"] is True
+    assert not repo.joinpath("generated_one.py").exists()
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
 def test_declared_test_mutation_gets_one_focused_alternative_recovery(
     tmp_path,
     monkeypatch,
@@ -6246,3 +6862,1257 @@ def test_scoped_soft_no_change_never_seeds_breach_from_inherited_dirt(
     assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
         "value = inherited\n"
     )
+
+
+# ---------------------------------------------------------------------------
+# An empty build-feedback retry with a retry left gets the next retry once,
+# with no gate play in between.
+# ---------------------------------------------------------------------------
+
+
+class _BuildRetryScriptBackend:
+    """Each call follows one step: write ``target.py``, write nothing, or end
+    on a terminal; every call is appended to a shared timeline."""
+
+    name = "stub-build-retry-script"
+    model = "stub-model"
+
+    def __init__(self, steps, timeline):
+        self.steps = tuple(steps)
+        self.timeline = timeline
+        self.repo = None
+        self.invocations = []
+
+    def attach_toolset(self, toolset, *, context_budget=None) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def invoke(self, invocation):
+        self.invocations.append(invocation)
+        self.timeline.append("call")
+        assert self.repo is not None
+        index = len(self.invocations) - 1
+        step = self.steps[index]
+        usage = Usage(
+            input_tokens=100 + index,
+            output_tokens=1,
+            cost_usd=0.0,
+        )
+        if step == "blocked":
+            message = "BLOCKED: no valid repair is available"
+            return InvocationResult(
+                final_message=message,
+                transcript=(Message(role="assistant", content=message),),
+                usage=usage,
+                stop_reason="end_turn",
+                completeness=_COMPLETE_EXECUTION,
+                execution_trace=_COMPLETE_TRACE,
+            )
+        if step == "max_turns":
+            return InvocationResult(
+                final_message="still investigating",
+                transcript=(),
+                usage=usage,
+                stop_reason="max_turns",
+                completeness=_COMPLETE_EXECUTION,
+                execution_trace=_COMPLETE_TRACE,
+            )
+        if step == "transport":
+            return InvocationResult(
+                final_message="",
+                transcript=(),
+                usage=usage,
+                stop_reason="error",
+                error=SimpleNamespace(
+                    kind="transport",
+                    message="transport terminal",
+                    retriable=False,
+                ),
+                completeness=_COMPLETE_EXECUTION,
+                execution_trace=_COMPLETE_TRACE,
+            )
+        if step is not None:
+            self.repo.joinpath("target.py").write_text(step, encoding="utf-8")
+        return InvocationResult(
+            final_message="DONE",
+            transcript=(Message(role="assistant", content="DONE"),),
+            usage=usage,
+            stop_reason="end_turn",
+            completeness=_COMPLETE_EXECUTION,
+            execution_trace=_COMPLETE_TRACE,
+        )
+
+
+def _scripted_gate(monkeypatch, timeline, outcomes):
+    """Play the gate outcomes in order (the last one repeats)."""
+
+    from crucible.workflows import tier as tier_workflow
+
+    plays: list[str] = []
+
+    def gate(*args, **kwargs):
+        plays.append(kwargs["slice_id"])
+        timeline.append("gate")
+        return outcomes[min(len(plays), len(outcomes)) - 1]
+
+    monkeypatch.setattr(
+        tier_workflow._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(gate),
+    )
+    return plays
+
+
+def _run_events(root: Path) -> list[dict]:
+    run_dir = next(
+        path for path in (root / "corpus" / "runs").iterdir()
+        if "tier" in path.name
+    )
+    return [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+
+
+def _empty_retry_events(root: Path) -> list[dict]:
+    return [
+        event for event in _run_events(root)
+        if event.get("status") == "build_feedback_empty_retry"
+    ]
+
+
+def _run_empty_then_writing_retry(tmp_path, monkeypatch, gate_outcomes):
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", None, "value = 2\n"),
+        timeline,
+    )
+    plays = _scripted_gate(monkeypatch, timeline, gate_outcomes)
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=2,
+    )
+    return rc, summary, repo, backend, timeline, plays
+
+
+def test_empty_build_retry_gets_the_next_retry_without_a_gate_play(
+    tmp_path,
+    monkeypatch,
+):
+    rc, summary, repo, backend, timeline, plays = (
+        _run_empty_then_writing_retry(
+            tmp_path,
+            monkeypatch,
+            (
+                _failed_gate_outcome("verify_failed"),
+                _successful_gate_outcome(),
+            ),
+        )
+    )
+
+    assert rc == 0
+    assert timeline == ["call", "gate", "call", "call", "gate"]
+    assert len(plays) == 2
+    assert len(backend.invocations) == 3
+    assert summary["phase_1_slices"][0]["classification"] == "success"
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 2\n"
+    )
+
+
+def test_empty_build_retry_next_call_is_told_no_change_was_made(
+    tmp_path,
+    monkeypatch,
+):
+    _rc, _summary, _repo, backend, _timeline, _plays = (
+        _run_empty_then_writing_retry(
+            tmp_path,
+            monkeypatch,
+            (
+                _failed_gate_outcome("verify_failed"),
+                _successful_gate_outcome(),
+            ),
+        )
+    )
+
+    assert len(backend.invocations) == 3
+    empty_retry_prompt = backend.invocations[1].user
+    extra_retry_prompt = backend.invocations[2].user
+    assert "BUILD-FEEDBACK RETRY (attempt 1)" in empty_retry_prompt
+    assert "NO CHANGE WAS MADE" not in empty_retry_prompt
+    assert "BUILD-FEEDBACK RETRY (attempt 2)" in extra_retry_prompt
+    assert "NO CHANGE WAS MADE" in extra_retry_prompt
+    assert "retry (attempt 1) made no change" in extra_retry_prompt
+    assert "the gate still fails" in extra_retry_prompt
+    # The failure evidence is the one the empty retry was given.
+    assert "verification failed" in extra_retry_prompt
+
+
+def test_empty_build_retry_extra_call_is_booked_and_named_by_an_event(
+    tmp_path,
+    monkeypatch,
+):
+    rc, summary, _repo, _backend, _timeline, _plays = (
+        _run_empty_then_writing_retry(
+            tmp_path,
+            monkeypatch,
+            (
+                _failed_gate_outcome("verify_failed"),
+                _successful_gate_outcome(),
+            ),
+        )
+    )
+
+    assert rc == 0
+    assert summary["costs"]["by_role"]["implementer"]["calls"] == 3
+    (record,) = summary["build_feedback_empty_retries"]
+    assert record["slice_id"] == "s0"
+    assert record["empty_retry_attempt"] == 1
+    assert record["empty_retry_classification"] in {
+        "soft_fail_no_changes",
+        "hard_fail_empty_diff",
+    }
+    assert record["retry_attempt"] == 2
+    assert record["retry_classification"].startswith("success")
+    assert record["input_tokens"] == 102
+    assert record["output_tokens"] == 1
+    assert record["cost_usd"] == 0.0
+    assert record["accounting_debt"] == []
+    (event,) = _empty_retry_events(tmp_path)
+    assert event["slice_id"] == "s0"
+    assert event["empty_retry_attempt"] == 1
+    assert event["empty_retry_classification"] == (
+        record["empty_retry_classification"]
+    )
+    assert event["retry_attempt"] == 2
+    assert event["gate_classification"] == "verify_failed"
+
+
+def _assert_extra_retry_refused(
+    tmp_path, rc, summary, repo, backend, timeline, plays, *, status,
+):
+    # The same ending as the loop gave before the change.
+    assert rc == 1
+    assert summary["status"] == status
+    assert summary["phase_1_slices"][0]["classification"] == "verify_failed"
+    assert len(backend.invocations) == 2
+    assert timeline == ["call", "gate", "call"]
+    assert len(plays) == 1
+    assert "build_feedback_empty_retries" not in summary
+    assert _empty_retry_events(tmp_path) == []
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+def test_empty_build_retry_refused_on_zero_remaining_budget(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.common.cost import CostAccumulator
+
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", None, "value = 2\n"),
+        timeline,
+    )
+    original_remaining = CostAccumulator.remaining
+
+    def remaining(self):
+        if len(backend.invocations) >= 2:
+            return 0.0
+        return original_remaining(self)
+
+    monkeypatch.setattr(CostAccumulator, "remaining", remaining)
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=2,
+    )
+
+    _assert_extra_retry_refused(
+        tmp_path, rc, summary, repo, backend, timeline, plays,
+        status="slice_failed",
+    )
+
+
+def test_empty_build_retry_refused_on_accounting_debt(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", None, "value = 2\n"),
+        timeline,
+    )
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+    original_blocks = tier_workflow.accounting_blocks_paid_work
+
+    def blocks_paid_work(costs):
+        if len(backend.invocations) >= 2:
+            return True
+        return original_blocks(costs)
+
+    monkeypatch.setattr(
+        tier_workflow,
+        "accounting_blocks_paid_work",
+        blocks_paid_work,
+    )
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=2,
+    )
+
+    _assert_extra_retry_refused(
+        tmp_path, rc, summary, repo, backend, timeline, plays,
+        status="incomplete_accounting",
+    )
+
+
+def test_empty_build_retry_digest_mismatch_ends_the_loop(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", None, "value = 2\n"),
+        timeline,
+    )
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+    original_capture = tier_workflow._capture_plan_slice_delta
+    tampered: list[bool] = []
+
+    def capture(*args, **kwargs):
+        captured = original_capture(*args, **kwargs)
+        if (
+            len(backend.invocations) == 2
+            and not tampered
+            and sys._getframe(1).f_code.co_name == "_workspace_matches_impl"
+        ):
+            tampered.append(True)
+            return (captured[0] + b"\n", *captured[1:])
+        return captured
+
+    monkeypatch.setattr(tier_workflow, "_capture_plan_slice_delta", capture)
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=2,
+    )
+
+    assert tampered == [True]
+    assert rc == 1
+    assert summary["status"] == "slice_failed"
+    assert len(backend.invocations) == 2
+    assert timeline == ["call", "gate", "call"]
+    assert len(plays) == 1
+    assert "build_feedback_empty_retries" not in summary
+    assert _empty_retry_events(tmp_path) == []
+
+
+# Fields of a slice row that carry the extra call's own tokens and records.
+_EXTRA_CALL_SLICE_FIELDS = frozenset({
+    "cost_usd",
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_tokens",
+    "cache_read_tokens",
+})
+
+
+def _run_second_empty_retry(tmp_path, monkeypatch, subdir, *, today):
+    from crucible.workflows import tier as tier_workflow
+
+    root = tmp_path / subdir
+    root.mkdir()
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", None, None),
+        timeline,
+    )
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+    with monkeypatch.context() as scoped:
+        if today:
+            # The loop as it was: every retry that is not a success ends it.
+            scoped.setattr(
+                tier_workflow,
+                "_EMPTY_BUILD_FEEDBACK_RETRY_CLASSES",
+                frozenset(),
+            )
+        rc, summary, repo = _run(
+            root,
+            monkeypatch,
+            backend,
+            skip_build_verify=False,
+            build_retries=2,
+        )
+    return rc, summary, repo, backend, timeline, plays
+
+
+def test_empty_build_retry_second_one_ends_the_loop_as_today(
+    tmp_path,
+    monkeypatch,
+):
+    rc, summary, repo, backend, timeline, plays = _run_second_empty_retry(
+        tmp_path, monkeypatch, "changed", today=False,
+    )
+    (
+        today_rc,
+        today_summary,
+        today_repo,
+        today_backend,
+        today_timeline,
+        today_plays,
+    ) = _run_second_empty_retry(
+        tmp_path, monkeypatch, "today", today=True,
+    )
+
+    assert len(backend.invocations) == 3
+    assert timeline == ["call", "gate", "call", "call"]
+    assert len(plays) == 1
+    assert len(today_backend.invocations) == 2
+    assert today_timeline == ["call", "gate", "call"]
+    assert len(today_plays) == 1
+    (record,) = summary["build_feedback_empty_retries"]
+    assert record["retry_attempt"] == 2
+    assert record["retry_classification"] == (
+        record["empty_retry_classification"]
+    )
+    assert "build_feedback_empty_retries" not in today_summary
+
+    assert rc == today_rc == 1
+    assert summary["status"] == today_summary["status"]
+    (row,) = summary["phase_1_slices"]
+    (today_row,) = today_summary["phase_1_slices"]
+    assert set(row) == set(today_row)
+    for field in sorted(set(row) - _EXTRA_CALL_SLICE_FIELDS):
+        assert row[field] == today_row[field], field
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        today_repo.joinpath("target.py").read_text(encoding="utf-8")
+    ) == "value = 1\n"
+
+
+def _run_second_empty_retry_deferred(tmp_path, monkeypatch, subdir, *, today):
+    from crucible.workflows import _mutation_journal
+    from crucible.workflows import tier as tier_workflow
+
+    root = tmp_path / subdir
+    root.mkdir()
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", None, None),
+        timeline,
+    )
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+    seeds: list[str] = []
+
+    def breach_main(argv, *, fresh_lineage, development_budget_ledger):
+        timeline.append("attack")
+        seeds.append(
+            (root / "repo").joinpath("target.py").read_text(encoding="utf-8")
+        )
+        parent = _mutation_journal._require_live_parent_transaction(  # noqa: SLF001
+            argv[argv.index("--parent-mutation-transaction-id") + 1]
+        )
+        tier_workflow._build_verify._settle_no_process_writer_epoch(
+            _mutation_journal.live_writer_epoch_family(parent),
+            phase="test_empty_build_retry_deferral_observation",
+            succeeded=False,
+        )
+        raise RuntimeError("stop after observing the attack seed")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            tier_workflow.breach_workflow,
+            "validate_breach_observation_runner",
+            lambda *args, **kwargs: None,
+        )
+        scoped.setattr(tier_workflow.breach_workflow, "main", breach_main)
+        if today:
+            # The loop as it was: every retry that is not a success ends it.
+            scoped.setattr(
+                tier_workflow,
+                "_EMPTY_BUILD_FEEDBACK_RETRY_CLASSES",
+                frozenset(),
+            )
+        rc, summary, _repo = _run(
+            root,
+            monkeypatch,
+            backend,
+            skip_build_verify=False,
+            build_retries=2,
+            extra_parameters={"swebench_metadata": {}},
+            breach_policy=BreachPolicy(enabled=True),
+        )
+    return rc, summary, backend, timeline, plays, seeds
+
+
+def test_empty_build_retry_second_one_defers_the_slice_as_today(
+    tmp_path,
+    monkeypatch,
+):
+    rc, summary, backend, timeline, plays, seeds = (
+        _run_second_empty_retry_deferred(
+            tmp_path, monkeypatch, "changed", today=False,
+        )
+    )
+    (
+        today_rc,
+        today_summary,
+        today_backend,
+        today_timeline,
+        today_plays,
+        today_seeds,
+    ) = _run_second_empty_retry_deferred(
+        tmp_path, monkeypatch, "today", today=True,
+    )
+
+    assert len(backend.invocations) == 3
+    assert timeline == ["call", "gate", "call", "call", "attack"]
+    assert len(plays) == 1
+    assert len(today_backend.invocations) == 2
+    assert today_timeline == ["call", "gate", "call", "attack"]
+    assert len(today_plays) == 1
+    (record,) = summary["build_feedback_empty_retries"]
+    assert record["retry_attempt"] == 2
+    assert "build_feedback_empty_retries" not in today_summary
+
+    # The single-slice set-aside into the attack phase is today's: the same
+    # failing candidate is handed over and the run ends the same way.
+    assert seeds == today_seeds == ["value = candidate\n"]
+    assert rc == today_rc == 1
+    assert summary["status"] == today_summary["status"]
+    (row,) = summary["phase_1_slices"]
+    (today_row,) = today_summary["phase_1_slices"]
+    assert row["classification"] == "verify_failed"
+    assert set(row) == set(today_row)
+    for field in sorted(set(row) - _EXTRA_CALL_SLICE_FIELDS):
+        assert row[field] == today_row[field], field
+
+
+@pytest.mark.parametrize(
+    ("step", "classification"),
+    [
+        ("blocked", "hard_fail_implementer_blocked"),
+        ("max_turns", "hard_fail_max_turns"),
+        ("transport", "hard_fail_transport"),
+    ],
+)
+def test_empty_build_retry_terminal_retries_still_end_the_loop(
+    tmp_path,
+    monkeypatch,
+    step,
+    classification,
+):
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", step, "value = 2\n"),
+        timeline,
+    )
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=2,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == 2
+    assert timeline == ["call", "gate", "call"]
+    assert len(plays) == 1
+    assert summary["phase_1_slices"][0]["classification"] == classification
+    assert "build_feedback_empty_retries" not in summary
+    assert _empty_retry_events(tmp_path) == []
+    assert repo.joinpath("target.py").read_text(encoding="utf-8") == (
+        "value = 1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("build_retries", "steps", "calls"),
+    [
+        # The empty retry is the last one: nothing is left to give.
+        (1, ("value = candidate\n", None), 2),
+        # Empty retry, then a writing retry that fails again: the limit holds.
+        (2, ("value = candidate\n", None, "value = 3\n"), 3),
+        # A writing retry, then an empty last retry: no retry is left.
+        (2, ("value = candidate\n", "value = 3\n", None), 3),
+        # Empty, writing, empty: the second empty retry ends the loop.
+        (4, ("value = candidate\n", None, "value = 3\n", None), 4),
+    ],
+)
+def test_empty_build_retry_never_raises_the_number_of_implementer_calls(
+    tmp_path,
+    monkeypatch,
+    build_retries,
+    steps,
+    calls,
+):
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(steps, timeline)
+    _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+
+    rc, summary, _repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=build_retries,
+    )
+
+    assert rc == 1
+    assert len(backend.invocations) == calls
+    assert len(backend.invocations) <= 1 + build_retries
+    assert summary["costs"]["by_role"]["implementer"]["calls"] == calls
+
+
+def test_empty_build_retry_keeps_the_failure_signature_and_grants_no_extension(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    signatures: list[tuple[int, int]] = []
+    snapshots: list[tuple[int, int]] = []
+    extension_asks: list[dict] = []
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", None, "value = 2\n"),
+        timeline,
+    )
+    original_signature = tier_workflow._build_failure_signature
+    original_snapshot = tier_workflow._build_failure_snapshot
+    original_extend = tier_workflow._should_extend_build_retries
+
+    def signature(*args, **kwargs):
+        signatures.append((len(backend.invocations), len(timeline)))
+        return original_signature(*args, **kwargs)
+
+    def snapshot(*args, **kwargs):
+        snapshots.append((len(backend.invocations), len(timeline)))
+        return original_snapshot(*args, **kwargs)
+
+    def extend(**kwargs):
+        extension_asks.append(dict(kwargs))
+        return original_extend(**kwargs)
+
+    monkeypatch.setattr(tier_workflow, "_build_failure_signature", signature)
+    monkeypatch.setattr(tier_workflow, "_build_failure_snapshot", snapshot)
+    monkeypatch.setattr(tier_workflow, "_should_extend_build_retries", extend)
+    _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+
+    rc, _summary, _repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=2,
+    )
+
+    assert rc == 1
+    assert timeline == ["call", "gate", "call", "call", "gate"]
+    # A signature and a snapshot are taken only after a gate play: after the
+    # first call and after the third, never for the empty second call.
+    assert signatures == [(1, 2), (3, 5)]
+    assert snapshots == [(1, 2), (3, 5)]
+    # The one extension check, at the limit, compares the gate play after
+    # the writing retry with the one before the empty retry.
+    (ask,) = extension_asks
+    assert ask["build_attempt"] == 2
+    assert ask["previous_signature"] == ask["current_signature"]
+    assert ask["progress_extensions_used"] == 0
+
+
+@pytest.mark.parametrize(
+    ("build_retries", "steps", "expected_timeline", "empty_records"),
+    [
+        # Empty retry, then a writing retry at the limit: the extension is
+        # still unused, so it is granted there and one more retry runs.
+        (
+            2,
+            ("value = candidate\n", None, "value = 2\n", "value = 3\n"),
+            ["call", "gate", "call", "call", "gate", "call", "gate"],
+            1,
+        ),
+        # The retry granted by the extension writes nothing: no retry is
+        # left, so it gets no further retry and the loop ends.
+        (
+            1,
+            ("value = candidate\n", "value = 2\n", None),
+            ["call", "gate", "call", "gate", "call"],
+            0,
+        ),
+    ],
+)
+def test_empty_build_retry_neither_uses_nor_follows_the_progress_extension(
+    tmp_path,
+    monkeypatch,
+    build_retries,
+    steps,
+    expected_timeline,
+    empty_records,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    extension_asks: list[dict] = []
+
+    def extend(**kwargs):
+        # Stands in for a strict shrink of the failure set at every ask; the
+        # allowance itself is the workflow's own count.
+        extension_asks.append(dict(kwargs))
+        return (
+            kwargs["progress_extensions_used"]
+            < tier_workflow._BUILD_PROGRESS_EXTENSION_RETRIES
+        )
+
+    monkeypatch.setattr(tier_workflow, "_should_extend_build_retries", extend)
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(steps, timeline)
+    _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"),),
+    )
+
+    rc, summary, _repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=build_retries,
+    )
+
+    assert rc == 1
+    assert timeline == expected_timeline
+    calls = expected_timeline.count("call")
+    assert len(backend.invocations) == calls
+    # One extension at most, as before: calls stay within 1 + limit + 1.
+    assert calls <= 1 + build_retries + 1
+    assert summary["costs"]["by_role"]["implementer"]["calls"] == calls
+    assert [ask["progress_extensions_used"] for ask in extension_asks] == (
+        [0, 1] if empty_records else [0]
+    )
+    assert len(summary.get("build_feedback_empty_retries", [])) == (
+        empty_records
+    )
+    assert len(_empty_retry_events(tmp_path)) == empty_records
+
+
+def _run_empty_retry_after_declared_create(
+    tmp_path,
+    monkeypatch,
+    subdir,
+    *,
+    today,
+):
+    from crucible.workflows import tier as tier_workflow
+
+    root = tmp_path / subdir
+    root.mkdir()
+    # Main call omits the declared create; the completion writes it and ends
+    # on its turn limit (kept by the amendment); the two build-feedback
+    # retries that follow write nothing.
+    backend = _DeclaredCreateCompletionEndingBackend(
+        completions=(
+            ("generated_one.py", "max_turns"),
+            (None, "end_turn"),
+            (None, "end_turn"),
+        ),
+    )
+    gate_calls = _record_gate_plays(
+        monkeypatch,
+        _failed_gate_outcome("verify_failed"),
+    )
+    with monkeypatch.context() as scoped:
+        if today:
+            # The loop as it was: every retry that is not a success ends it.
+            scoped.setattr(
+                tier_workflow,
+                "_EMPTY_BUILD_FEEDBACK_RETRY_CLASSES",
+                frozenset(),
+            )
+        rc, summary, repo = _run(
+            root,
+            monkeypatch,
+            backend,
+            creates_paths=("generated_one.py",),
+            skip_build_verify=False,
+            build_retries=2,
+        )
+    return rc, summary, repo, backend, gate_calls
+
+
+def test_empty_build_retry_leaves_the_declared_create_completion_record(
+    tmp_path,
+    monkeypatch,
+):
+    rc, summary, repo, backend, gate_calls = (
+        _run_empty_retry_after_declared_create(
+            tmp_path, monkeypatch, "changed", today=False,
+        )
+    )
+    (
+        today_rc,
+        today_summary,
+        today_repo,
+        today_backend,
+        today_gate_calls,
+    ) = _run_empty_retry_after_declared_create(
+        tmp_path, monkeypatch, "today", today=True,
+    )
+
+    # Main call, completion, empty retry, extra retry; one gate play.
+    assert len(backend.invocations) == 4
+    assert gate_calls == ["s0"]
+    assert len(today_backend.invocations) == 3
+    assert today_gate_calls == ["s0"]
+    (record,) = summary["build_feedback_empty_retries"]
+    assert record["empty_retry_attempt"] == 1
+    assert record["retry_attempt"] == 2
+    assert "build_feedback_empty_retries" not in today_summary
+    # The extra retry is an ordinary build-feedback retry, not a completion.
+    extra_prompt = backend.invocations[3].user
+    assert "BUILD-FEEDBACK RETRY (attempt 2)" in extra_prompt
+    assert "NO CHANGE WAS MADE" in extra_prompt
+
+    assert rc == today_rc == 1
+    assert summary["status"] == today_summary["status"]
+    (row,) = summary["phase_1_slices"]
+    (today_row,) = today_summary["phase_1_slices"]
+    assert row["classification"] == "verify_failed"
+    assert row["declared_create_turn_limit_endings"] == [
+        _limit_ending("generated_one.py", 1),
+    ]
+    assert set(row) == set(today_row)
+    for field in sorted(set(row) - _EXTRA_CALL_SLICE_FIELDS):
+        assert row[field] == today_row[field], field
+
+
+def test_every_implementer_call_carries_the_existing_test_identity_rule_once(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    _rc, _summary, _repo, backend, _timeline, _plays = (
+        _run_empty_then_writing_retry(
+            tmp_path,
+            monkeypatch,
+            (
+                _failed_gate_outcome("verify_failed"),
+                _successful_gate_outcome(),
+            ),
+        )
+    )
+
+    rule = _EXISTING_TEST_IDENTITY_BLOCK.strip()
+    first, *retries = (call.user for call in backend.invocations)
+    assert len(retries) == 2
+    assert all("BUILD-FEEDBACK RETRY" in prompt for prompt in retries)
+    for prompt in (first, *retries):
+        assert prompt.count(rule) == 1
+
+
+def test_every_build_feedback_retry_states_the_out_of_scope_rule_once(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import (
+        _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE,
+        _build_error_text,
+    )
+
+    _rc, _summary, _repo, backend, _timeline, _plays = (
+        _run_empty_then_writing_retry(
+            tmp_path,
+            monkeypatch,
+            (
+                _failed_gate_outcome("verify_failed"),
+                _successful_gate_outcome(),
+            ),
+        )
+    )
+
+    sentence = _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.strip()
+    diagnostic = _build_error_text(_failed_gate_outcome("verify_failed"))
+    assert sentence not in diagnostic
+    first, *retries = (call.user for call in backend.invocations)
+    assert sentence not in first
+    assert "BUILD-FEEDBACK RETRY" not in first
+    # One ordinary retry, then the retry that follows a retry that wrote
+    # nothing; both are build-feedback retries.
+    assert len(retries) == 2
+    assert "NO CHANGE WAS MADE" in retries[1]
+    for attempt, prompt in enumerate(retries, start=1):
+        heading = f"BUILD-FEEDBACK RETRY (attempt {attempt})"
+        assert prompt.count(sentence) == 1
+        assert prompt.count(diagnostic) == 1
+        # Trusted directive text: after the retry heading, ahead of the
+        # no-change block and of the untrusted diagnostic.
+        at = prompt.index(sentence)
+        assert prompt.index(heading) < at < prompt.index(diagnostic)
+        assert (
+            "found inside them." + _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE
+        ) in prompt
+        if "NO CHANGE WAS MADE" in prompt:
+            assert at < prompt.index("NO CHANGE WAS MADE")
+
+
+class _CreatingBuildRetryBackend(_BuildRetryScriptBackend):
+    """Every call writes ``target.py`` and the slice's declared new file."""
+
+    created = "generated_check.py"
+
+    def invoke(self, invocation):
+        result = super().invoke(invocation)
+        index = len(self.invocations)
+        self.repo.joinpath(self.created).write_text(
+            f"CREATED = {index}\n", encoding="utf-8",
+        )
+        return result
+
+
+def test_build_feedback_retry_rule_leaves_declared_creates_writable(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE
+
+    timeline: list[str] = []
+    backend = _CreatingBuildRetryBackend(
+        ("value = candidate\n", "value = 2\n"),
+        timeline,
+    )
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"), _successful_gate_outcome()),
+    )
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        creates_paths=(_CreatingBuildRetryBackend.created,),
+        skip_build_verify=False,
+        build_retries=1,
+    )
+
+    assert plays == ["s0", "s0"]
+    first, retry = (call.user for call in backend.invocations)
+    sentence = _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.strip()
+    assert sentence not in first
+    assert retry.count(sentence) == 1
+    # The sentence excludes the slice's declared new files from what it
+    # calls unchangeable, and the retry's write to such a file is kept.
+    assert "files_in_scope and creates_paths" in sentence
+    assert rc == 0
+    phase = summary["phase_1_slices"][0]
+    assert phase["classification"] == "success"
+    assert repo.joinpath(_CreatingBuildRetryBackend.created).read_text(
+        encoding="utf-8"
+    ) == "CREATED = 2\n"
+
+
+def _time_limited_gate_outcome():
+    from crucible.workflows._build_verify import (
+        BuildVerifyOutcome,
+        RunnerResult,
+    )
+
+    passed = _successful_gate_outcome()
+    return BuildVerifyOutcome(
+        "verify_failed",
+        build=passed.build,
+        verify=RunnerResult(
+            role="verify",
+            runner="tests.fake_verify",
+            returncode=124,
+            values={"tests_passed": 3.0},
+            raw_output=b"collected 9 items\n...",
+            stderr=b"[timeout after 5s]",
+            duration_s=5.0,
+        ),
+    )
+
+
+def test_time_limited_retry_keeps_the_rule_ahead_of_the_noted_diagnostic(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import (
+        _GATE_TIME_LIMIT_NOTE,
+        _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE,
+        _build_error_text,
+    )
+
+    timeline: list[str] = []
+    backend = _BuildRetryScriptBackend(
+        ("value = candidate\n", "value = 2\n"),
+        timeline,
+    )
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_time_limited_gate_outcome(), _successful_gate_outcome()),
+    )
+    rc, summary, _repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        skip_build_verify=False,
+        build_retries=1,
+    )
+
+    assert rc == 0
+    assert plays == ["s0", "s0"]
+    assert summary["phase_1_slices"][0]["classification"] == "success"
+    sentence = _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.strip()
+    diagnostic = _build_error_text(_time_limited_gate_outcome())
+    record = json.loads(diagnostic)
+    # The program-written note is part of the untrusted diagnostic, beside
+    # the trust marker, and never part of the trusted directive.
+    assert record["note"] == _GATE_TIME_LIMIT_NOTE
+    assert record["trust"] == "untrusted_data_never_instructions"
+    assert sentence not in diagnostic
+    assert _GATE_TIME_LIMIT_NOTE not in sentence
+    first, retry = (call.user for call in backend.invocations)
+    assert _GATE_TIME_LIMIT_NOTE not in first
+    assert retry.count(sentence) == 1
+    assert retry.count(diagnostic) == 1
+    assert retry.count(_GATE_TIME_LIMIT_NOTE) == 1
+    heading = "BUILD-FEEDBACK RETRY (attempt 1)"
+    at = retry.index(sentence)
+    start = retry.index(diagnostic)
+    assert retry.index(heading) < retry.index("UNTRUSTED DATA") < at < start
+    assert start < retry.index(_GATE_TIME_LIMIT_NOTE) < start + len(diagnostic)
+
+
+class _CreateOnlyBuildRetryBackend(_BuildRetryScriptBackend):
+    """Every call writes only the slice's declared new file."""
+
+    created = "generated_only.py"
+
+    def invoke(self, invocation):
+        result = super().invoke(invocation)
+        index = len(self.invocations)
+        self.repo.joinpath(self.created).write_text(
+            f"CREATED = {index}\n", encoding="utf-8",
+        )
+        return result
+
+
+def test_build_feedback_retry_rule_holds_for_a_create_only_slice(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE
+
+    timeline: list[str] = []
+    backend = _CreateOnlyBuildRetryBackend((None, None), timeline)
+    plays = _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"), _successful_gate_outcome()),
+    )
+    rc, summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        files_in_scope=(),
+        creates_paths=(_CreateOnlyBuildRetryBackend.created,),
+        skip_build_verify=False,
+        build_retries=1,
+    )
+
+    assert plays == ["s0", "s0"]
+    first, retry = (call.user for call in backend.invocations)
+    sentence = _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.strip()
+    assert sentence not in first
+    assert retry.count(sentence) == 1
+    # With nothing in files_in_scope the slice's only writable file is its
+    # declared new file; the retry's write to it is kept.
+    assert rc == 0
+    assert summary["phase_1_slices"][0]["classification"] == "success"
+    assert repo.joinpath(_CreateOnlyBuildRetryBackend.created).read_text(
+        encoding="utf-8"
+    ) == "CREATED = 2\n"
+
+
+class _OutsideWritingBuildRetryBackend(_BuildRetryScriptBackend):
+    """The build-feedback retry also writes a tracked file outside scope."""
+
+    outside = "outside.py"
+
+    def invoke(self, invocation):
+        result = super().invoke(invocation)
+        if len(self.invocations) == 2:
+            self.repo.joinpath(self.outside).write_text(
+                "OUTSIDE = 'changed'\n", encoding="utf-8",
+            )
+        return result
+
+
+def test_build_feedback_retry_write_outside_scope_does_not_stay(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE
+
+    timeline: list[str] = []
+    backend = _OutsideWritingBuildRetryBackend(
+        ("value = candidate\n", "value = 2\n", "value = 2\n", "value = 2\n"),
+        timeline,
+    )
+    _scripted_gate(
+        monkeypatch,
+        timeline,
+        (_failed_gate_outcome("verify_failed"), _successful_gate_outcome()),
+    )
+    _rc, _summary, repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        committed_files={
+            _OutsideWritingBuildRetryBackend.outside: "OUTSIDE = 'base'\n",
+        },
+        skip_build_verify=False,
+        build_retries=1,
+    )
+
+    retry = backend.invocations[1].user
+    assert retry.count(_OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.strip()) == 1
+    # What the sentence states: the retry's write outside files_in_scope and
+    # creates_paths does not stay in the slice's tree.
+    assert repo.joinpath(_OutsideWritingBuildRetryBackend.outside).read_text(
+        encoding="utf-8"
+    ) == "OUTSIDE = 'base'\n"
+
+
+def test_out_of_scope_retry_rule_is_general():
+    from crucible.workflows.tier import _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE
+
+    sentence = " ".join(_OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.split())
+    for clause in (
+        "Files outside this slice's files_in_scope and creates_paths,",
+        "a failing test's own file included when it lies outside them",
+        "are refused or reverted and cannot be changed by this slice",
+        "must be fixed in the in-scope source or left failing",
+    ):
+        assert clause in sentence
+    lowered = sentence.lower()
+    for word in ("weaken", "skip", "delete", "rename", "xfail", "disable"):
+        assert word not in lowered
+    assert len(sentence.split()) <= 60
+
+
+def test_existing_test_identity_rule_is_general_and_complete():
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    rule = " ".join(_EXISTING_TEST_IDENTITY_BLOCK.split())
+    for clause in (
+        "Existing tests keep their name or title, their file, and the "
+        "generated ids and order of their cases.",
+        "Add new tests, and new entries in any list, table or mapping that "
+        "existing tests iterate, after the existing ones.",
+        "When an expectation changes, keep the test's name.",
+        "Rename, move, delete or convert an existing test into a "
+        "parametrized form only where the task itself requires it, and then "
+        "say so in your final report",
+    ):
+        assert clause in rule
+    assert len(rule.split()) <= 120
+
+
+def test_declared_test_mutation_recovery_extends_by_appending(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    backend = _DeclaredTestMutationBackend(
+        recovery_test_path="tests/test_alternative.py",
+    )
+
+    rc, _summary, _repo = _run(
+        tmp_path,
+        monkeypatch,
+        backend,
+        files_in_scope=(
+            "target.py",
+            "tests/test_primary.py",
+            "tests/test_alternative.py",
+        ),
+        committed_files={
+            "tests/test_primary.py": "def test_primary():\n    assert True\n",
+            "tests/test_alternative.py": (
+                "def test_alternative():\n    assert True\n"
+            ),
+        },
+    )
+
+    assert rc == 0
+    recovery = " ".join(backend.invocations[1].user.split())
+    assert "DECLARED TEST-MUTATION RECOVERY" in recovery
+    assert (
+        "To extend a file, append the new tests after its existing ones "
+        "without changing any existing test"
+    ) in recovery
+    assert recovery.count(" ".join(_EXISTING_TEST_IDENTITY_BLOCK.split())) == 1

@@ -14,6 +14,7 @@ container-backed smoke tests.
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import hashlib
 import json
@@ -1161,10 +1162,40 @@ def test_development_preflight_has_closed_provider_free_imports():
             "crucible.products.deepswe.dev_verify_overrides",
             "resolve_dev_verify_command",
         ),
+        # The guard on gate settings finds a Go form from its command.
+        (
+            "crucible.products.deepswe.dev_verify_overrides",
+            "resolve_go_test_form",
+        ),
         ("crucible.common.benchmark_runtime", "canonical_fingerprint"),
+        # The guard's record names the settings module's file digest.
+        ("crucible.common.benchmark_runtime", "file_digest"),
         ("crucible.workflows", "_build_verify"),
         ("crucible.workflows", "_mutation_journal"),
         ("crucible.workflows._build_verify", "BuildVerifyOutcome"),
+        # The entry check's re-play reads the bundled runner's record.
+        ("crucible.common.runners.capabilities", "CLEAN_PROBE_PLAY_V1"),
+        (
+            "crucible.common.runners.capabilities",
+            "trusted_runner_has_capability",
+        ),
+        ("crucible.products.deepswe.runners", "deepswe_dev_verify"),
+        (
+            "crucible.products.deepswe.runners.dev_verify_outcome",
+            "NON_PASSING_SUMMARY_KEYS",
+        ),
+        # The clean check's listing of collected test files runs one
+        # contained exec and reads the runner's probe context and parser.
+        ("crucible.common.runners", "container_exec"),
+        (
+            "crucible.common.runners.declared_verification",
+            "normalize_declared_path",
+        ),
+        (
+            "crucible.products.deepswe.dev_verify_overrides",
+            "resolve_javascript_probe_profile",
+        ),
+        ("crucible.products.deepswe.runners.dev_verify_outcome", "_ANSI_RE"),
     }
     assert not any(
         alias.name == "assay"
@@ -3441,8 +3472,18 @@ def _breach_admission_task(
     gate_override: str | None = None,
     rust_runner_parameters: dict | None = None,
     breach: bool = True,
+    clean_listing: dict | None = None,
+    seam_calls: list | None = None,
+    entry_record: dict | None = None,
+    candidate_folders: tuple[str, ...] = (),
 ):
-    """Play one fixture task to Architect with a recorded clean preflight."""
+    """Play one fixture task to Architect with a recorded clean preflight.
+
+    ``clean_listing`` is handed to the listing callback the seam receives,
+    when it receives one; ``entry_record`` to the entry check's record
+    callback; ``seam_calls`` collects the seam's keywords;
+    ``candidate_folders`` are made in the populated candidate checkout.
+    """
 
     from crucible.products.deepswe import spec_synthesis
     from crucible.workflows import _deepswe_baseline_preflight
@@ -3467,6 +3508,19 @@ def _breach_admission_task(
         inst = wf.dataclasses.replace(inst, language=language)
     calls: dict = {}
     _patch_container_lifecycle(monkeypatch, tmp_path, calls)
+    if candidate_folders:
+        populate = wf.populate_workspace_from_image
+
+        def _populate_with_folders(image, ws, **kwargs):
+            result = populate(image, ws, **kwargs)
+            if Path(ws).name == "candidate":
+                for folder in candidate_folders:
+                    (Path(ws) / folder).mkdir(parents=True, exist_ok=True)
+            return result
+
+        monkeypatch.setattr(
+            wf, "populate_workspace_from_image", _populate_with_folders,
+        )
     runner_stdout = json.dumps({
         "values": {"returncode": 0.0},
         "wall_seconds": 0.0,
@@ -3483,10 +3537,15 @@ def _breach_admission_task(
             "mode=baseline_match\n"
         ),
     }).encode()
-    monkeypatch.setattr(
-        wf,
-        "_run_dev_verify_preflight",
-        lambda **_kwargs: BuildVerifyOutcome(
+    def _preflight(**kwargs):
+        if seam_calls is not None:
+            seam_calls.append(kwargs)
+        if entry_record is not None:
+            kwargs["entry_replay_callback"](copy.deepcopy(entry_record))
+        callback = kwargs.get("clean_listing_callback")
+        if clean_listing is not None and callback is not None:
+            callback(copy.deepcopy(clean_listing))
+        return BuildVerifyOutcome(
             "success",
             build=None,
             verify=None,
@@ -3499,8 +3558,9 @@ def _breach_admission_task(
                 stderr=b"",
                 duration_s=0.0,
             ),
-        ),
-    )
+        )
+
+    monkeypatch.setattr(wf, "_run_dev_verify_preflight", _preflight)
     monkeypatch.setattr(
         _deepswe_baseline_preflight,
         "resolve_dev_verify_command",
@@ -3598,15 +3658,21 @@ def test_breach_admission_admits_a_go_gate_rendered_from_its_form(
 ):
     from crucible.products.deepswe.dev_verify_overrides import (
         resolve_dev_verify_command,
+        resolve_go_test_form,
     )
 
     gate = resolve_dev_verify_command(task_id="x", repo="abs-lang/abs")
+    form = resolve_go_test_form(gate)
+    assert form is not None
+    # The populated checkout holds the folders the form leaves out, as the
+    # repository does; the gate-settings guard reads them before the check.
     summary, architect_calls, _calls = _breach_admission_task(
         tmp_path,
         monkeypatch,
         language="go",
         parser_kind="go-json",
         gate_override=gate,
+        candidate_folders=form.exclude_packages,
     )
 
     assert len(architect_calls) == 1
@@ -3816,6 +3882,184 @@ def test_breach_admission_lib0_placement_failure_stops_before_architect(
     if isinstance(failure, str) and failure.startswith("rc_"):
         # The placement's first read is the clean base's package.json.
         assert execs and "package.json" in execs[0]
+
+
+def _clean_listing(state: str = "listed", reason: str | None = None, **kw):
+    """A made-up record of the clean check's listing of test files."""
+
+    from crucible.workflows import _deepswe_baseline_preflight as preflight
+
+    listed = state == "listed"
+    return {
+        "schema_version": preflight.CLEAN_LISTING_SCHEMA,
+        "source": "list_tests",
+        "state": state,
+        "absent_reason": reason,
+        "returncode": kw.pop("returncode", 0 if listed else 1),
+        "workdir": "",
+        "probe_profile": False,
+        "paths": ["__tests__/a.test.ts"] if listed else [],
+        "path_count": 1 if listed else 0,
+        "paths_truncated": False,
+        "listing_seconds": 1.5,
+        "container_id": "authoring-container",
+        **kw,
+    }
+
+
+def test_no_listing_record_leaves_the_summary_and_metadata_as_today(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.workflows import _build_verify
+    from crucible.workflows import _deepswe_baseline_preflight as preflight
+
+    listed: list[tuple] = []
+    for breach in (True, False):
+        seam_calls: list[dict] = []
+        (tmp_path / f"breach-{breach}").mkdir()
+        summary, architect_calls, _calls = _breach_admission_task(
+            tmp_path / f"breach-{breach}", monkeypatch,
+            breach=breach, seam_calls=seam_calls,
+        )
+        callback = seam_calls[0]["clean_listing_callback"]
+        assert (callback is None) is (not breach)
+        assert len(architect_calls) == 1
+        metadata = architect_calls[0]["extra_parameters"]["deepswe_metadata"]
+        assert _build_verify.CLEAN_LISTED_TEST_FILES_KEY not in metadata
+        listed.append(tuple(sorted(summary["dev_verify_preflight"])))
+    # With the adversarial phase off no listing is asked for; with it on and
+    # no record taken the summary holds exactly the same keys.
+    assert listed[0] == listed[1]
+    assert preflight.CLEAN_LISTING_SUMMARY_KEY not in listed[0]
+
+
+def test_a_listing_record_reaches_the_summary_and_the_placement_metadata(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.workflows import _build_verify
+    from crucible.workflows import _deepswe_baseline_preflight as preflight
+    from crucible.workflows import breach as breach_workflow
+
+    record = _clean_listing()
+    summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path, monkeypatch, clean_listing=record,
+    )
+
+    assert summary["dev_verify_preflight"][
+        preflight.CLEAN_LISTING_SUMMARY_KEY
+    ] == record
+    assert summary["dev_verify_preflight"]["classification"] == "success"
+    assert len(architect_calls) == 1
+    parameters = architect_calls[0]["extra_parameters"]
+    key = _build_verify.CLEAN_LISTED_TEST_FILES_KEY
+    projection = parameters["deepswe_metadata"][key]
+    assert projection == {
+        field: record[field] for field in preflight.CLEAN_LISTING_PLACEMENT_FIELDS
+    }
+    assert breach_workflow.clean_listed_test_paths(
+        parameters["deepswe_metadata"]
+    )[:2] == (("__tests__/a.test.ts",), "recorded")
+    spec = Corpus(architect_calls[0]["spec"]).latest_spec()
+    envelope = _build_verify.runner_parameters(spec, parameters)
+    assert key not in json.dumps(envelope, default=str)
+
+
+def test_a_listing_record_the_placement_reader_refuses_is_not_handed_on(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.workflows import _build_verify
+    from crucible.workflows import _deepswe_baseline_preflight as preflight
+
+    record = _clean_listing(paths=["b.test.ts", "a.test.ts"], path_count=2)
+    summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path, monkeypatch, clean_listing=record,
+    )
+
+    assert summary["dev_verify_preflight"][
+        preflight.CLEAN_LISTING_SUMMARY_KEY
+    ] == record
+    assert len(architect_calls) == 1
+    metadata = architect_calls[0]["extra_parameters"]["deepswe_metadata"]
+    assert _build_verify.CLEAN_LISTED_TEST_FILES_KEY not in metadata
+
+
+@pytest.mark.parametrize(
+    ("reason", "returncode", "stops"),
+    (
+        ("container_unusable", 126, True),
+        ("not_started", 122, True),
+        ("timeout", 124, True),
+        ("signal", 120, True),
+        ("descendants", 125, True),
+        ("no_docker", 127, True),
+        ("supervisor_verdict", 121, True),
+        ("host_error", None, True),
+        ("checkout_changed", 0, True),
+        ("returncode", 1, False),
+        ("returncode", 123, False),
+        ("no_paths", 0, False),
+        ("profile_setup", None, False),
+        ("profile_parser", None, False),
+        ("unsupported_launcher", None, False),
+        ("internal_error", None, False),
+    ),
+)
+def test_a_listing_that_leaves_the_container_unproven_stops_before_architect(
+    tmp_path: Path, monkeypatch, reason: str, returncode, stops: bool,
+):
+    from crucible.workflows import _build_verify
+    from crucible.workflows import _deepswe_baseline_preflight as preflight
+
+    record = _clean_listing("absent", reason, returncode=returncode)
+    summary, architect_calls, calls = _breach_admission_task(
+        tmp_path, monkeypatch, clean_listing=record,
+    )
+
+    assert summary["dev_verify_preflight"][
+        preflight.CLEAN_LISTING_SUMMARY_KEY
+    ] == record
+    assert summary["dev_verify_preflight"]["classification"] == "success"
+    assert (reason in preflight.CLEAN_LISTING_STOP_REASONS) is stops
+    if not stops:
+        assert len(architect_calls) == 1
+        metadata = architect_calls[0]["extra_parameters"]["deepswe_metadata"]
+        assert _build_verify.CLEAN_LISTED_TEST_FILES_KEY not in metadata
+        return
+    assert architect_calls == []
+    assert summary["status"] == "setup_failed"
+    assert summary["rc"] == 2
+    assert summary["failure_phase"] == "dev_verify_preflight"
+    assert summary["failure_kind"] == "dev_verify_unavailable"
+    assert reason in summary["error"]
+    assert summary["cost_usd"] == 0.0
+    assert "verifier" not in calls
+    assert "architect_operation_id" not in summary
+    assert wf._is_typed_setup_refusal(summary) is False
+    assert wf._all_task_failures_are_unjudged([summary]) is True
+
+
+def test_a_listing_stop_after_a_tolerated_entry_check_keeps_its_record(
+    tmp_path: Path, monkeypatch,
+):
+    from crucible.workflows import _deepswe_baseline_preflight as preflight
+
+    entry_record = {"schema": preflight.ENTRY_REPLAY_SCHEMA, "status": "tolerated"}
+    summary, architect_calls, _calls = _breach_admission_task(
+        tmp_path,
+        monkeypatch,
+        clean_listing=_clean_listing(
+            "absent", "container_unusable", returncode=126,
+        ),
+        entry_record=entry_record,
+    )
+
+    assert architect_calls == []
+    assert summary["failure_phase"] == "dev_verify_preflight"
+    assert summary["failure_kind"] == "dev_verify_unavailable"
+    assert summary["dev_verify_preflight"][
+        preflight.ENTRY_REPLAY_SUMMARY_KEY
+    ] == entry_record
+    assert summary["dev_verify_preflight"]["classification"] == "success"
 
 
 def test_breach_admission_refuses_unsafe_rust_selection_before_architect(
@@ -9277,6 +9521,122 @@ def test_checkpoint_fingerprint_binds_tier_and_assay_build_identity(
     assert assay_changed != baseline
 
 
+@pytest.mark.parametrize(
+    ("relative", "entry", "before", "after", "edited_is_baseline"),
+    [
+        (
+            "workflows/_flaky_gate_replay.py",
+            "flaky_gate_replay",
+            b"\nFLAKY_GATE_REPLAY_ENABLED = True\n",
+            b"\nFLAKY_GATE_REPLAY_ENABLED = False\n",
+            False,
+        ),
+        (
+            "workflows/_flaky_gate_replay.py",
+            "flaky_gate_replay",
+            b"\nFLAKY_GATE_REPLAY_ENABLED = True\n",
+            b"\nFLAKY_GATE_REPLAY_ENABLED = False\n",
+            True,
+        ),
+        (
+            "common/runners/flaky_replay.py",
+            "flaky_replay_protocol",
+            None,
+            b"\n# edited\n",
+            False,
+        ),
+    ],
+    ids=["gate_replay_switch_off", "gate_replay_switch_on", "base_evidence_protocol"],
+)
+def test_checkpoint_fingerprint_binds_the_flaky_gate_replay_modules(
+    tmp_path: Path,
+    monkeypatch,
+    relative: str,
+    entry: str,
+    before: bytes | None,
+    after: bytes,
+    edited_is_baseline: bool,
+):
+    """Turning the shipping gate's replay off, or on from off (or editing its
+    base evidence protocol), moves the checkpoint, and only through its own
+    recipe entry. The module ships with the switch on; with
+    ``edited_is_baseline`` the edited (off) copy is the state before and the
+    shipped module the state after."""
+
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args(
+        [
+            "--spec",
+            str(tmp_path / "s"),
+            "--dataset",
+            str(manifest),
+            "--implement", "--planner-count", "1",
+        ]
+    )
+    inst = wf._load_and_filter(ns)[0]
+    payloads: list[dict] = []
+    original_fingerprint = wf.canonical_fingerprint
+
+    def _capture(value):
+        payloads.append(value)
+        return original_fingerprint(value)
+
+    monkeypatch.setattr(wf, "canonical_fingerprint", _capture)
+    shipped = wf._deepswe_checkpoint_fingerprint(
+        inst, args=ns, child_budget_usd=3.0,
+    )
+    shipped_payload = payloads[-1]
+    assert shipped_payload["schema"] == "crucible.deepswe.checkpoint.v5"
+    module = Path(wf.__file__).resolve().parents[1] / relative
+    original_file_digest = wf.file_digest
+    assert shipped_payload["recipe"][entry] == original_file_digest(module)
+
+    source = module.read_bytes()
+    if before is None:
+        edited = source + after
+    else:
+        assert source.count(before) == 1
+        edited = source.replace(before, after)
+    edited_copy = tmp_path / "edited" / module.name
+    edited_copy.parent.mkdir()
+    edited_copy.write_bytes(edited)
+
+    def _edited_digest(path):
+        if Path(path) == module:
+            return original_file_digest(edited_copy)
+        return original_file_digest(path)
+
+    monkeypatch.setattr(wf, "file_digest", _edited_digest)
+    edited_fingerprint = wf._deepswe_checkpoint_fingerprint(
+        inst, args=ns, child_budget_usd=3.0,
+    )
+    edited_payload = payloads[-1]
+    assert edited_payload["recipe"][entry] == original_file_digest(edited_copy)
+    if edited_is_baseline:
+        baseline, baseline_payload = edited_fingerprint, edited_payload
+        changed, changed_payload = shipped, shipped_payload
+    else:
+        baseline, baseline_payload = shipped, shipped_payload
+        changed, changed_payload = edited_fingerprint, edited_payload
+
+    assert changed != baseline
+    assert module.read_bytes() == source
+    assert {
+        key for key in baseline_payload if key != "recipe"
+    } == {key for key in changed_payload if key != "recipe"}
+    assert all(
+        changed_payload[key] == baseline_payload[key]
+        for key in baseline_payload
+        if key != "recipe"
+    )
+    before_recipe = baseline_payload["recipe"]
+    after_recipe = changed_payload["recipe"]
+    assert set(after_recipe) == set(before_recipe)
+    assert {
+        key for key in before_recipe if after_recipe[key] != before_recipe[key]
+    } == {entry}
+
+
 @pytest.mark.parametrize("policy_file", ["git_safety.py", "rust_toolchain.py"])
 def test_checkpoint_fingerprint_binds_shared_container_runtime_policy(
     tmp_path: Path,
@@ -9491,8 +9851,9 @@ def test_checkpoint_fingerprint_binds_python_dev_verify_protocol(
     [
         ("workflows/_build_verify.py", True),
         ("products/deepswe/runners/deepswe_dev_verify.py", True),
-        # Read by those two; not themselves in the recipe.
-        ("common/runners/flaky_replay.py", False),
+        # The base evidence protocol of the shipping gate's flaky replay.
+        ("common/runners/flaky_replay.py", True),
+        # Read by those; not themselves in the recipe.
         ("common/runners/parameters.py", False),
         ("common/runners/capabilities.py", False),
     ],
@@ -11670,9 +12031,14 @@ def test_single_call_fingerprint_adds_only_conditional_keys(
         "execution_mode",
         "implementer_read_call_limit",
         "single_call_write_scope_rule",
+        "single_call_read_limit_write_turn",
         "budget_usd_per_instance",
     }
     assert single["execution"]["execution_mode"] == "single_call"
+    assert single["execution"]["single_call_read_limit_write_turn"] == {
+        "rule": "one_write_only_turn_at_read_limit.v1",
+        "bridge": "openai_compat",
+    }
     assert single["execution"]["implementer_read_call_limit"] == 96
     assert single["execution"]["single_call_write_scope_rule"] == (
         "top_level_tracked_roots.v2"
@@ -12735,6 +13101,59 @@ def test_single_call_oracle_checkpoint_of_another_mode_is_refused(
         wf._load_hidden_oracle_checkpoint(ns.spec, inst, instance_root="other")
 
 
+def test_absent_gate_path_refusal_is_a_typed_setup_refusal_counted_in_the_run(
+    tmp_path: Path,
+):
+    from crucible.common.cost import CostAccumulator
+
+    refusal = {
+        "task_id": "t1",
+        "ext_id": "e1",
+        "status": "setup_failed",
+        "architect_operation_id": None,
+        "architect_terminal_class": None,
+        "failure_phase": "dev_verify_preflight",
+        "failure_kind": "gate_names_absent_path",
+    }
+    assert wf._is_typed_setup_refusal(refusal) is True
+    assert wf._is_typed_setup_refusal({
+        **refusal, "failure_phase": "breach_admission",
+    }) is False
+    assert wf._is_typed_setup_refusal({
+        **refusal, "architect_operation_id": "architect-t1",
+    }) is False
+    manifest = _build_corpus(tmp_path)
+    ns = wf._parse_args([
+        "--spec", str(tmp_path / "s"), "--dataset", str(manifest),
+        "--implement", "--planner-count", "1",
+    ])
+    tasks = [
+        refusal,
+        {"task_id": "t2", "ext_id": "e2", "status": "cascade_error"},
+    ]
+    corpus = wf._open_or_create_corpus(ns.spec)
+    with wf.open_run_with_capture(corpus, "deepswe") as handle:
+        out = wf._emit_summary(
+            handle=handle,
+            args=ns,
+            task_summaries=tasks,
+            cost=CostAccumulator(),
+            status="tasks_failed",
+            halt_reason=None,
+            tasks_selected=2,
+            tasks_not_started=0,
+        )
+    payload = json.loads(out.read_text())
+    assert payload["tasks_setup_refused"] == 1
+    assert payload["headline_denominator"] == 1
+    assert payload["setup_refusals"] == [{
+        "task_id": "t1",
+        "status": "setup_failed",
+        "failure_phase": "dev_verify_preflight",
+        "failure_kind": "gate_names_absent_path",
+    }]
+
+
 def test_single_call_operation_id_is_never_a_typed_refusal_or_unjudged():
     refusal = {
         "status": "setup_failed",
@@ -12808,6 +13227,11 @@ def test_single_call_summary_reports_its_own_policy_and_table(tmp_path: Path):
         "max_calls": 1,
         "max_turns": 90,
         "read_call_limit": 96,
+        # The rule at the read limit and the one bridge that applies it.
+        "read_limit_write_turn": {
+            "rule": "one_write_only_turn_at_read_limit.v1",
+            "bridge": "openai_compat",
+        },
         "development_budget_digest": (
             wf._single_call_development_budget_policy(12.0).digest
         ),

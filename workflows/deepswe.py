@@ -98,6 +98,7 @@ from crucible.backends.config import (
     routing_source_fingerprint,
 )
 from crucible.backends.cost_bounds import (
+    CALL_WALL_BOUND_POLICY,
     EXACT_COST_BOUND_POLICY,
     SERVER_ERROR_BOUND_POLICY,
 )
@@ -160,8 +161,15 @@ from crucible.products.deepswe.mutation_settlement import (
     DeepSWEArchitectCheckpointHook,
 )
 from crucible.workflows._deepswe_baseline_preflight import (
+    CLEAN_LISTING_PLACEMENT_FIELDS,
+    CLEAN_LISTING_STOP_REASONS,
+    CLEAN_LISTING_SUMMARY_KEY,
+    ENTRY_REPLAY_SUMMARY_KEY,
+    GATE_NAMES_ABSENT_PATH,
+    GATE_SETTING_PATHS_SUMMARY_KEY,
     DevelopmentPreflightRestorationReceipt,
     build_development_preflight_parameters,
+    judge_gate_setting_paths,
     run_development_verifier_preflight,
 )
 from crucible.products.deepswe.spec_synthesis import (
@@ -218,8 +226,9 @@ from crucible.workflows._development_budget import (
     RoleAllocation,
 )
 from crucible.workflows._diagnostic_cost import (
+    request_bound_excess_usd,
+    request_bound_summary_covered,
     server_error_excess_usd,
-    server_error_summary_covered,
 )
 from crucible.workflows._plan_competition import (
     DEFAULT_PLANNER_COUNT,
@@ -317,6 +326,12 @@ SINGLE_CALL_READ_CALL_LIMIT = 96
 SINGLE_CALL_INSTANCE_ROOT = "single_call_instances"
 CASCADE_INSTANCE_ROOT = "instances"
 SINGLE_CALL_WRITE_SCOPE_RULE = "top_level_tracked_roots.v2"
+# The single call's rule at the consecutive-read limit and the one bridge that
+# applies it. Every other backend keeps the stop at that limit.
+SINGLE_CALL_READ_LIMIT_WRITE_TURN = {
+    "rule": "one_write_only_turn_at_read_limit.v1",
+    "bridge": "openai_compat",
+}
 SINGLE_CALL_SETTLEMENT_SCHEMA = "crucible.deepswe.single-call-settlement.v1"
 _SINGLE_CALL_ATTESTATION_TIER_ID = "__deepswe_single_call__"
 _SINGLE_CALL_FAILURE_PHASE = "single_call"
@@ -422,16 +437,44 @@ def _deepswe_development_role_limits(
     return limits
 
 
+def _configured_planner_response_max_tokens(
+    args: argparse.Namespace,
+) -> int | None:
+    """Return the planner route's stated per-reply output limit, if any.
+
+    OpenAI-compatible routes state it as ``extra.max_tokens``; Kimi and
+    DeepSeek routes as ``extra.max_response_tokens``.
+    """
+
+    extra = load_routing(
+        config_path=args.backend_config, spec_dir=args.spec,
+    ).for_role("architect_planner").extra
+    for key in ("max_tokens", "max_response_tokens"):
+        value = extra.get(key)
+        if type(value) is int and value > 0:
+            return value
+    return None
+
+
 def _deepswe_development_budget_policy(
     task_budget_usd: float,
     *,
     planner_count: int = DEFAULT_PLANNER_COUNT,
+    planner_response_max_tokens: int | None = None,
 ) -> DevelopmentBudgetPolicy:
-    """Freeze DeepSWE's shared 40/50/10 role authority for one task."""
+    """Freeze DeepSWE's shared 40/50/10 role authority for one task.
+
+    ``planner_response_max_tokens`` is the planner route's configured
+    per-reply output limit; a limit above 16,384 raises only the planner's
+    cumulative output allowance to that limit times its calls.
+    """
 
     validate_competition_admission(planner_count, task_budget_usd)
     planner_calls = (
         _PLANNER_PHYSICAL_CALL_LIMIT if planner_count == 1 else 3 * planner_count + 1
+    )
+    planner_reply_tokens = max(
+        _KIMI_PLANNER_RESPONSE_MAX_TOKENS, planner_response_max_tokens or 0,
     )
     critic_calls = (
         _REVIEW_PHYSICAL_CALL_LIMIT
@@ -455,7 +498,7 @@ def _deepswe_development_budget_policy(
             planner_calls,
             max(
                 _PLANNER_CUMULATIVE_OUTPUT_TOKENS,
-                planner_calls * _KIMI_PLANNER_RESPONSE_MAX_TOKENS,
+                planner_calls * planner_reply_tokens,
             ),
             3_600.0,
         ),
@@ -1027,6 +1070,9 @@ def _build_run_architect_kwargs(
         development_budget_policy=(
             _deepswe_development_budget_policy(
                 effective_task_budget, planner_count=args.planner_count,
+                planner_response_max_tokens=(
+                    _configured_planner_response_max_tokens(args)
+                ),
             )
             if effective_task_budget is not None
             and effective_task_budget > 0
@@ -1111,6 +1157,8 @@ def _run_dev_verify_preflight(
     restoration_callback: (
         Callable[[DevelopmentPreflightRestorationReceipt], None] | None
     ) = None,
+    entry_replay_callback: Callable[[dict[str, Any]], None] | None = None,
+    clean_listing_callback: Callable[[dict[str, Any]], None] | None = None,
 ):
     """Compatibility seam for the extracted provider-free preflight."""
 
@@ -1122,6 +1170,8 @@ def _run_dev_verify_preflight(
         journal_root=journal_root,
         extra_parameters=extra_parameters,
         restoration_callback=restoration_callback,
+        entry_replay_callback=entry_replay_callback,
+        clean_listing_callback=clean_listing_callback,
     )
 
 
@@ -1934,7 +1984,10 @@ def _persist_dataset_outcome(
         # Measurement freezes its values at construction; persist the same
         # restriction beside the real oracle reward, not only in a report.
         measurement = dataclasses.replace(measurement, values=values)
-    elif checkpoint.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY:
+    elif (
+        checkpoint.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY
+        or checkpoint.get("call_wall_bound_policy") == CALL_WALL_BOUND_POLICY
+    ):
         # A graded task whose cost is a range is not rankable.
         values["rankable"] = 0.0
         measurement = dataclasses.replace(measurement, values=values)
@@ -2203,7 +2256,52 @@ def _architect_outcome_fields(
     # The adversarial phase's transport re-asks: carried only when a tier's
     # breach rounds record one.
     fields.update(_breach_transport_reask_fields(tier_results))
+    fields.update(_unattacked_tier_fields(architect_summary, tiers))
     return fields
+
+
+def _unattacked_tier_fields(
+    architect_summary: dict[str, Any],
+    tiers: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Name the tiers that completed without an attack phase.
+
+    Written only when the Architect run names any. ``mixed`` coverage needs
+    at least one tier whose attack phase recorded a ruling; otherwise the
+    coverage is ``none``. A malformed record writes only a flag that keeps
+    the row from reading as passed.
+    """
+
+    if (
+        "unattacked_tiers" not in architect_summary
+        and "unattacked_tier_count" not in architect_summary
+    ):
+        return {}
+    names = architect_summary.get("unattacked_tiers")
+    count = architect_summary.get("unattacked_tier_count")
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(name, str) and name for name in names)
+        or len(set(names)) != len(names)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count != len(names)
+    ):
+        return {"unattacked_tiers_malformed": True}
+    ruled = any(
+        tier.get("phase_3_breach_status") in _BREACH_RULING_STATUSES
+        for tier in tiers or ()
+    )
+    return {
+        "unattacked_tiers": list(names),
+        "unattacked_tier_count": count,
+        "attack_phase_coverage": "mixed" if ruled else "none",
+    }
+
+
+# Breach statuses of an attack phase that reached a ruling on its tier.
+_BREACH_RULING_STATUSES = frozenset({"no_attacks", "proceed"})
 
 
 def _breach_transport_reask_fields(tier_results: object) -> dict[str, Any]:
@@ -2948,40 +3046,62 @@ def _implement_child_declares_accounting_debt(run_dir: Path | None) -> bool:
 def _server_error_call_bounds(
     costs: dict[str, Any],
 ) -> dict[int, UsageCostBounds] | None:
-    """Per-call recovered server-error bounds of a child cost summary.
+    """Per-call request bounds of a child cost summary.
 
-    ``None`` unless ``server_error_summary_covered`` recomputes that every
-    incomplete call of the summary is a recovered server error with its
-    bound; report labels grant nothing.
+    ``None`` unless ``request_bound_summary_covered`` recomputes that every
+    incomplete call of the summary is a recovered server error or an
+    implementer's call-wall bound with its bound; report labels grant
+    nothing. A summary without call-wall entries gives exactly its
+    server-error entries.
     """
 
-    if server_error_summary_covered(costs) is None:
+    if request_bound_summary_covered(costs) is None:
         return None
     return {
         entry["call_index"]: UsageCostBounds.from_record(entry["cost_bounds"])
-        for entry in costs["server_error_bounds_by_call"]
+        for key in ("server_error_bounds_by_call", "call_wall_bounds_by_call")
+        for entry in costs.get(key, ())
     }
 
 
 def _server_error_row_fields(
     costs: dict[str, Any], cost_usd: float,
 ) -> dict[str, Any] | None:
-    """The cost range of a task whose only gap is recovered server errors.
+    """The cost range of a task whose only gaps are request bounds.
 
     ``cost_usd`` stays the observed spend (the lower bound); the row adds the
-    upper bound and the count of lost attempts, and is not rankable.
+    upper bound, the count of lost attempts of recovered server errors and
+    the count of requests an implementer call's wall left unanswered, and is
+    not rankable. A summary without call-wall entries gives exactly the
+    server-error fields.
     """
 
-    bounds = server_error_summary_covered(costs)
+    bounds = request_bound_summary_covered(costs)
     if bounds is None:
         return None
+    lost = sum(
+        1 for segment in bounds.segments
+        if segment.policy == SERVER_ERROR_BOUND_POLICY
+    )
+    unanswered = sum(
+        1 for segment in bounds.segments
+        if segment.policy == CALL_WALL_BOUND_POLICY
+    )
+    if not unanswered:
+        return {
+            "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
+            "cost_upper_bound_usd": cost_usd + server_error_excess_usd(bounds),
+            "server_error_lost_attempts": lost,
+            "rankable": False,
+        }
     return {
-        "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
-        "cost_upper_bound_usd": cost_usd + server_error_excess_usd(bounds),
-        "server_error_lost_attempts": sum(
-            1 for segment in bounds.segments
-            if segment.policy == SERVER_ERROR_BOUND_POLICY
-        ),
+        **({
+            "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
+            "server_error_lost_attempts": lost,
+        } if lost else {}),
+        "cost_upper_bound_usd": cost_usd + request_bound_excess_usd(bounds),
+        "call_wall_bound_policy": CALL_WALL_BOUND_POLICY,
+        "call_wall_unanswered_requests": unanswered,
         "rankable": False,
     }
 
@@ -3306,6 +3426,10 @@ def _single_call_implement_args(
         # A reply cut at the output limit costs one turn of the one call
         # instead of ending it (bounded inside max_turns by the backend).
         output_limit_continuation=True,
+        # The first denial at the consecutive-read limit gives the one call
+        # one write-only turn instead of ending it; the OpenAI-compatible
+        # bridge's rule (see SINGLE_CALL_READ_LIMIT_WRITE_TURN).
+        read_limit_write_turn=True,
     )
 
 
@@ -3880,8 +4004,58 @@ def _run_task_cascade(
             budget_usd=child_budget_usd,
             execution_fingerprint=summary["checkpoint_fingerprint"],
         )
+        # The gate settings fixed before any model call may name only paths
+        # the unchanged checkout holds.  Only counts are recorded, and only
+        # when a path is absent or the guard could not decide; a path judged
+        # absent stops the task before the first check's first play.
+        gate_paths = judge_gate_setting_paths(
+            kwargs["extra_parameters"],
+            task_id=checkout_inst.task_id,
+            repo=checkout_inst.repo,
+            language=checkout_inst.language,
+            workspace=host_workspace,
+        )
+        if gate_paths is not None:
+            summary[GATE_SETTING_PATHS_SUMMARY_KEY] = gate_paths
+            if gate_paths["state"] == "refused":
+                summary.update({
+                    "rc": 2,
+                    "cascade_status": "failed",
+                    "authoring_status": "failed",
+                    "status": "setup_failed",
+                    "failure_phase": "dev_verify_preflight",
+                    "failure_kind": GATE_NAMES_ABSENT_PATH,
+                    "error": (
+                        "the task's gate settings name "
+                        f"{gate_paths['paths_absent']} path(s) absent from "
+                        "the unchanged checkout "
+                        f"({gate_paths['paths_read']} read); refused before "
+                        "provider invocation"
+                    ),
+                })
+                logger.warning(
+                    "deepswe: task %s gate settings name %d path(s) absent "
+                    "from the unchanged checkout (%d read); skipping Architect",
+                    inst.task_id,
+                    gate_paths["paths_absent"],
+                    gate_paths["paths_read"],
+                )
+                return summary
+            logger.warning(
+                "deepswe: task %s gate settings undecided (reason=%s, %d read, "
+                "%d unjudged); the first check runs",
+                inst.task_id,
+                gate_paths["reason"],
+                gate_paths["paths_read"],
+                gate_paths["paths_unjudged"],
+            )
         preflight_log_dir = task_run_dir / "dev-verify-preflight"
         preflight_restorations: list[DevelopmentPreflightRestorationReceipt] = []
+        # The entry check's re-play record: summary only, never a parameter.
+        entry_replays: list[dict[str, Any]] = []
+        # The clean check's listing of collected test files: only where an
+        # attack file can be placed (the adversarial phase on, not one call).
+        clean_listings: list[dict[str, Any]] = []
         preflight = _run_dev_verify_preflight(
             spec=instance_corpus.latest_spec(),
             cwd=host_workspace,
@@ -3895,6 +4069,12 @@ def _run_task_cascade(
             ),
             extra_parameters=kwargs["extra_parameters"],
             restoration_callback=preflight_restorations.append,
+            entry_replay_callback=entry_replays.append,
+            clean_listing_callback=(
+                clean_listings.append
+                if kwargs["breach_policy"].enabled and not single_call_mode
+                else None
+            ),
         )
         preflight_runner = preflight.dev_verify
         clean_infrastructure_provenance = (
@@ -3928,7 +4108,16 @@ def _run_task_cascade(
             **gate_created_summary,
             # Without a record the summary keeps its earlier fields exactly.
             **(gate_rewritten_summary if gate_rewritten_paths else {}),
+            **(
+                {ENTRY_REPLAY_SUMMARY_KEY: entry_replays[-1]}
+                if entry_replays
+                else {}
+            ),
         }
+        if clean_listings:
+            summary["dev_verify_preflight"][CLEAN_LISTING_SUMMARY_KEY] = (
+                clean_listings[-1]
+            )
         if (
             not preflight.classification.startswith("success")
             or preflight_runner is None
@@ -4098,6 +4287,54 @@ def _run_task_cascade(
             )
             architect_parameters["deepswe_metadata"] = architect_metadata
             kwargs["extra_parameters"] = architect_parameters
+        if clean_listings:
+            listed = clean_listings[-1]
+            if (
+                listed["state"] == "absent"
+                and listed["absent_reason"] in CLEAN_LISTING_STOP_REASONS
+            ):
+                # The listing ran in the authoring container: one that could
+                # not leave the container and checkout proven usable stops the
+                # task here, before any provider invocation.
+                summary.update({
+                    "rc": 2,
+                    "cascade_status": "failed",
+                    "authoring_status": "failed",
+                    "status": "setup_failed",
+                    "failure_phase": "dev_verify_preflight",
+                    "failure_kind": "dev_verify_unavailable",
+                    "error": (
+                        "the clean check's listing of collected test files "
+                        "could not leave the authoring container and checkout "
+                        "proven usable before provider invocation: "
+                        f"{listed['absent_reason']}, "
+                        f"returncode={listed['returncode']}"
+                    )[:2000],
+                })
+                logger.warning(
+                    "deepswe: task %s clean listing of test files unavailable "
+                    "(%s); skipping Architect",
+                    inst.task_id,
+                    listed["absent_reason"],
+                )
+                return summary
+            if listed["state"] == "listed":
+                from crucible.workflows import _build_verify  # noqa: PLC0415
+
+                projection = {
+                    field: listed[field] for field in CLEAN_LISTING_PLACEMENT_FIELDS
+                }
+                listing_key = _build_verify.CLEAN_LISTED_TEST_FILES_KEY
+                if breach_workflow.clean_listed_test_paths(
+                    {listing_key: projection}
+                )[1] == "recorded":
+                    architect_parameters = dict(kwargs["extra_parameters"])
+                    architect_metadata = dict(
+                        architect_parameters["deepswe_metadata"]
+                    )
+                    architect_metadata[listing_key] = projection
+                    architect_parameters["deepswe_metadata"] = architect_metadata
+                    kwargs["extra_parameters"] = architect_parameters
         if getattr(args, "go_test_file_deps", "on") == "off":
             # Only the product setting writes the key; with the default the
             # metadata, and every gate's payload, stay as they were.
@@ -4284,6 +4521,19 @@ def _run_task_cascade(
             architect_summary = _architect_run_summary(child_run_dir)
             if architect_summary is not None:
                 summary.update(_architect_outcome_fields(architect_summary))
+                # A run with an unattacked tier is never reported passed.
+                if architect_error is None and (
+                    "attack_phase_coverage" in summary
+                    or summary.get("unattacked_tiers_malformed") is True
+                ):
+                    summary["cascade_status"] = (
+                        "failed"
+                        if summary.get("unattacked_tiers_malformed") is True
+                        else "not_attacked"
+                        if summary.get("attack_phase_coverage") == "none"
+                        else "partly_attacked"
+                    )
+                    summary["authoring_status"] = summary["cascade_status"]
                 development_budget = architect_summary.get(
                     "development_budget"
                 )
@@ -5042,6 +5292,21 @@ def _emit_summary(
         "headline_denominator": tasks_selected - len(setup_refusals),
         "tasks_setup_refused": len(setup_refusals),
         "setup_refusals": setup_refusals,
+        # Entry checks whose one-sided red on unchanged code was re-played
+        # and tolerated, among the task summaries this run holds.
+        "tasks_entry_check_tolerated": sum(
+            1
+            for s in task_summaries
+            if isinstance(s.get("dev_verify_preflight"), dict)
+            and isinstance(
+                s["dev_verify_preflight"].get(ENTRY_REPLAY_SUMMARY_KEY),
+                dict,
+            )
+            and s["dev_verify_preflight"][ENTRY_REPLAY_SUMMARY_KEY].get(
+                "status"
+            )
+            == "tolerated"
+        ),
         "pre_oracle_failures": [
             {
                 "task_id": s.get("task_id"),
@@ -5099,12 +5364,45 @@ def _emit_summary(
     if partially_observed:
         payload["tasks_partially_observed"] = len(partially_observed)
         payload["admitted_not_observed_total"] = sum(partially_observed)
+    # Tasks with a tier completed without an attack phase; absent when every
+    # task's tiers were attacked. ``tasks_resolved`` stays the verifier's
+    # count over every graded task.
+    unattacked = [
+        s for s in task_summaries
+        if isinstance(s.get("unattacked_tier_count"), int)
+        and not isinstance(s.get("unattacked_tier_count"), bool)
+        and s["unattacked_tier_count"] > 0
+    ]
+    if unattacked:
+        payload["tasks_not_attacked"] = sum(
+            1 for s in unattacked if s.get("attack_phase_coverage") == "none"
+        )
+        payload["tasks_partly_attacked"] = sum(
+            1 for s in unattacked if s.get("attack_phase_coverage") == "mixed"
+        )
+        payload["tasks_resolved_not_attacked"] = sum(
+            1 for s in unattacked if s.get("status") == "resolved"
+        )
+        payload["tasks_resolved_attacked"] = sum(
+            1 for s in task_summaries
+            if s.get("status") == "resolved"
+            and "unattacked_tiers" not in s
+            and s.get("unattacked_tiers_malformed") is not True
+        )
     server_error_bound = cost_summary.get("server_error_cost_bound")
     if isinstance(server_error_bound, dict):
         # The headline range: observed spend, its upper bound and the count
         # of lost attempts booked at their bound.
         payload["cost_upper_bound_usd"] = server_error_bound["cost_upper_usd"]
         payload["server_error_lost_attempts"] = server_error_bound["lost_attempts"]
+    call_wall_bound = cost_summary.get("call_wall_cost_bound")
+    if isinstance(call_wall_bound, dict):
+        # Requests an implementer call's wall left unanswered, booked at their
+        # bound; the upper end counts every bound of the sweep.
+        payload["cost_upper_bound_usd"] = call_wall_bound["cost_upper_usd"]
+        payload["call_wall_unanswered_requests"] = (
+            call_wall_bound["unanswered_requests"]
+        )
     if getattr(args, "diagnostic_cost_policy", None) is not None:
         payload.update({
             "diagnostic_cost_policy": args.diagnostic_cost_policy,
@@ -5137,6 +5435,7 @@ def _single_call_policy_summary(args: argparse.Namespace) -> dict[str, Any]:
         "max_calls": 1,
         "max_turns": args.max_turns,
         "read_call_limit": SINGLE_CALL_READ_CALL_LIMIT,
+        "read_limit_write_turn": dict(SINGLE_CALL_READ_LIMIT_WRITE_TURN),
         "development_budget_digest": (
             _single_call_development_budget_policy(budget).digest
             if budget is not None and budget > 0
@@ -5187,12 +5486,14 @@ _HIDDEN_VERIFIER_FAILURE_STATUSES = frozenset({
 
 
 # Typed refusals of a task before Architect starts: the breach admission
-# refuses its runner parameters, or its preflight gate record cannot be bound.
+# refuses its runner parameters, its preflight gate record cannot be bound,
+# or its gate settings name a path absent from the unchanged checkout.
 # A gate or toolchain that could not run or failed is not a refusal.
 _TYPED_SETUP_REFUSALS = frozenset({
     ("breach_admission", "unsafe_breach_runner_parameters"),
     ("dev_verify_preflight", "gate_created_paths_unbindable"),
     ("dev_verify_preflight", "gate_rewritten_paths_unbindable"),
+    ("dev_verify_preflight", GATE_NAMES_ABSENT_PATH),
 })
 
 
@@ -5484,6 +5785,9 @@ def _deepswe_checkpoint_fingerprint(
             if single_call
             else _deepswe_development_budget_policy(
                 child_budget_usd, planner_count=args.planner_count,
+                planner_response_max_tokens=(
+                    _configured_planner_response_max_tokens(args)
+                ),
             )
         )
         if child_budget_usd is not None and child_budget_usd > 0
@@ -5516,6 +5820,11 @@ def _deepswe_checkpoint_fingerprint(
                 "execution_mode": SINGLE_CALL_MODE,
                 "implementer_read_call_limit": SINGLE_CALL_READ_CALL_LIMIT,
                 "single_call_write_scope_rule": SINGLE_CALL_WRITE_SCOPE_RULE,
+                # A row made before or without the read-limit write turn is
+                # not resumed under it.
+                "single_call_read_limit_write_turn": dict(
+                    SINGLE_CALL_READ_LIMIT_WRITE_TURN
+                ),
                 # A resume recomputes child_budget_usd from the row itself,
                 # so bind the requested ceiling too: changing it halts.
                 "budget_usd_per_instance": args.budget_usd_per_instance,
@@ -5615,6 +5924,14 @@ def _deepswe_checkpoint_fingerprint(
             # The code that decides an attack's named items are absent.
             "absent_code_protocol": file_digest(
                 common_runner_root / "absent_code.py"
+            ),
+            # The shipping gate's flaky replay: the base evidence protocol
+            # and the decision module that holds the replay's switch.
+            "flaky_replay_protocol": file_digest(
+                common_runner_root / "flaky_replay.py"
+            ),
+            "flaky_gate_replay": file_digest(
+                workflow_root / "_flaky_gate_replay.py"
             ),
             # The project-suite command and its shared failure budget affect
             # both repair feedback and clean-base comparison.  They are
@@ -5922,6 +6239,10 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
         record.update({
             field: summary.get(field) for field in _SERVER_ERROR_ROW_FIELDS
         })
+    if summary.get("call_wall_bound_policy") is not None:
+        record.update({
+            field: summary.get(field) for field in _CALL_WALL_ROW_FIELDS
+        })
     if summary.get("execution_mode") is not None:
         record.update({
             field: summary.get(field) for field in _SINGLE_CALL_LIFECYCLE_KEYS
@@ -5944,7 +6265,49 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
     for field in _TRANSPORT_REASK_LIFECYCLE_KEYS:
         if field in summary:
             record[field] = summary[field]
+    # Tiers completed without an attack phase: copied only when present.
+    for field in _NOT_ATTACKED_LIFECYCLE_KEYS:
+        if field in summary:
+            record[field] = summary[field]
     return record
+
+
+_NOT_ATTACKED_LIFECYCLE_KEYS = (
+    "unattacked_tiers",
+    "unattacked_tier_count",
+    "attack_phase_coverage",
+)
+
+
+def _validate_not_attacked_fields(
+    value: dict[str, Any], *, line_number: int,
+) -> None:
+    """All three keys or none; never with a passed or failed authoring."""
+
+    present = [
+        field for field in _NOT_ATTACKED_LIFECYCLE_KEYS if field in value
+    ]
+    if not present:
+        return
+    names = value.get("unattacked_tiers")
+    count = value.get("unattacked_tier_count")
+    if (
+        len(present) != len(_NOT_ATTACKED_LIFECYCLE_KEYS)
+        or not isinstance(names, list)
+        or not names
+        or not all(isinstance(name, str) and name for name in names)
+        or len(set(names)) != len(names)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count != len(names)
+        or value.get("attack_phase_coverage") not in {"none", "mixed"}
+        or value.get("authoring_status")
+        not in {"not_attacked", "partly_attacked", "error"}
+    ):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has invalid not-attacked "
+            "tier fields"
+        )
 
 
 _ATTACK_DEFERRAL_LIFECYCLE_KEYS = (
@@ -6050,6 +6413,14 @@ _SERVER_ERROR_ROW_FIELDS = (
     "server_error_lost_attempts",
     "rankable",
 )
+# A row whose cost range also holds requests an implementer call's wall left
+# unanswered (none of these is a key of the not-attacked row fields).
+_CALL_WALL_ROW_FIELDS = (
+    "call_wall_bound_policy",
+    "call_wall_unanswered_requests",
+    "cost_upper_bound_usd",
+    "rankable",
+)
 
 
 def _validate_server_error_row(value: dict[str, Any], *, line_number: int) -> None:
@@ -6095,6 +6466,63 @@ def _validate_server_error_row(value: dict[str, Any], *, line_number: int) -> No
         raise ValueError(
             f"lifecycle JSONL line {line_number} has a missing or "
             "contradictory server-error cost range"
+        )
+
+
+def _validate_call_wall_row(value: dict[str, Any], *, line_number: int) -> None:
+    """A graded row whose cost range holds call-wall bounds.
+
+    Its marks are exact: the call-wall policy with at least one unanswered
+    request, the server-error marks only as a pair with at least one lost
+    attempt, an upper bound not below the observed cost, ``rankable`` false,
+    complete cost accounting otherwise, no diagnostic mark beside them, and
+    the Architect cost summary the range is recomputed from.
+    """
+
+    unanswered = value.get("call_wall_unanswered_requests")
+    upper = value.get("cost_upper_bound_usd")
+    cost_usd = value.get("cost_usd")
+    lost = value.get("server_error_lost_attempts")
+    valid = (
+        value.get("call_wall_bound_policy") == CALL_WALL_BOUND_POLICY
+        and type(unanswered) is int
+        and unanswered >= 1
+        and (
+            not {"cost_bound_policy", "server_error_lost_attempts"}.intersection(value)
+            or (
+                value.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY
+                and type(lost) is int
+                and lost >= 1
+            )
+        )
+        and type(upper) in (int, float)
+        and math.isfinite(upper)
+        and type(cost_usd) in (int, float)
+        and math.isfinite(cost_usd)
+        and upper >= cost_usd
+        and value.get("rankable") is False
+        and value.get("cost_incomplete") is False
+        and not {"diagnostic_cost_policy", "diagnostic_only", "promotable"}.intersection(value)
+        and value.get("status_policy") != "diagnostic_only"
+        and type(value.get("architect_costs")) is dict
+    )
+    if valid:
+        try:
+            fields = _server_error_row_fields(value["architect_costs"], cost_usd)
+        except (TypeError, ValueError, KeyError):
+            fields = None
+        valid = (
+            fields is not None
+            and fields.get("call_wall_unanswered_requests") == unanswered
+            and fields.get("server_error_lost_attempts") == lost
+            and math.isclose(
+                fields["cost_upper_bound_usd"], upper, rel_tol=1e-12, abs_tol=1e-12,
+            )
+        )
+    if not valid:
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has a missing or "
+            "contradictory call-wall cost range"
         )
 
 
@@ -6179,7 +6607,9 @@ def _validate_lifecycle_record(
             f"lifecycle JSONL line {line_number} has invalid status_policy"
         )
     diagnostic_fields = {"diagnostic_cost_policy", "diagnostic_only", "rankable", "promotable"}
-    if set(_SERVER_ERROR_ROW_FIELDS[:-1]).intersection(value):
+    if set(_CALL_WALL_ROW_FIELDS[:2]).intersection(value):
+        _validate_call_wall_row(value, line_number=line_number)
+    elif set(_SERVER_ERROR_ROW_FIELDS[:-1]).intersection(value):
         _validate_server_error_row(value, line_number=line_number)
     elif diagnostic_fields.intersection(value) or status_policy == "diagnostic_only":
         from ._diagnostic_cost import DIAGNOSTIC_COST_POLICY
@@ -6234,6 +6664,7 @@ def _validate_lifecycle_record(
     _validate_admitted_not_observed_fields(value, line_number=line_number)
     _validate_attack_deferral_fields(value, line_number=line_number)
     _validate_transport_reask_fields(value, line_number=line_number)
+    _validate_not_attacked_fields(value, line_number=line_number)
     secondary_failures = value.get("secondary_failures")
     if (
         not isinstance(secondary_failures, list)
@@ -7218,11 +7649,13 @@ def _implement_serial(
                 )
 
     run_dir = handle.run_dir
-    # Recovered server-error bounds reach this ledger only from a child cost
-    # summary whose every incomplete call ``server_error_summary_covered``
-    # explains (or a validated checkpoint row); the budget checks below use
-    # the worst case.
-    cost = CostAccumulator(server_error_admission=True)
+    # Recovered server-error bounds and implementer call-wall bounds reach
+    # this ledger only from a child cost summary whose every incomplete call
+    # ``request_bound_summary_covered`` explains (its producer, the cascade's
+    # accumulator, admitted the call-wall bound only under the cascade's
+    # ledger), or a validated checkpoint row; the budget checks below use the
+    # worst case.
+    cost = CostAccumulator(server_error_admission=True, call_wall_admission=True)
     task_summaries: list[dict[str, Any]] = []
     halt_reason: str | None = None
     completed: dict[str, dict[str, Any]] = {}

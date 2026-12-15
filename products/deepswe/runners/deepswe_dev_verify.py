@@ -178,6 +178,7 @@ from crucible.common.runners.pytest_policy import (
     PYTEST_DEV_VERIFY_REPORT_ARG,
 )
 from crucible.common.runners.repair_progress import (
+    FAILING_TEST_ID_MAX_CHARS,
     FAILING_TEST_IDS_OUTPUT_KEY,
     REPAIR_FAILURE_SET_OUTPUT_KEY,
     RepairFailure,
@@ -208,6 +209,7 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     compare_lib0_breach_outcomes,
     compare_outcomes,
     compare_to_clean_base_floor,
+    failure_parents,
     GoFileFacts,
     GoPackageClauseError,
     GoScanError,
@@ -216,6 +218,8 @@ from crucible.products.deepswe.runners.dev_verify_outcome import (
     go_json_top_level_test_ids,
     go_test_file_dependencies,
     go_top_level_test_names,
+    jest_reported_no_tests,
+    js_called_relative_import_specifiers,
     lib0_frame_modules,
     lib0_frame_tests,
     lib0_single_skipped,
@@ -322,6 +326,15 @@ PROVENANCE_INFRASTRUCTURE_FLAGS = (
     "dev_verify_dependency_unavailable",
     "dev_verify_parser_unavailable",
 )
+# What one play of a workflow-owned clean probe (the entry check) parsed on
+# each side, with exact failing ids: the entry check's re-play of unchanged
+# code compares plays by these facts.  Emitted only on a clean probe.
+CLEAN_PROBE_PLAY_KEY = "dev_verify_clean_probe_play"
+CLEAN_PROBE_PLAY_SCHEMA = "crucible.deepswe-clean-probe-play.v1"
+# A side lists its failing ids only when it has at most this many, each a
+# printable id of at most ``FAILING_TEST_ID_MAX_CHARS`` characters; else the
+# list is null and the side's ids are unknown.
+CLEAN_PROBE_PLAY_MAX_IDS = 20
 GATE_CREATED_PATHS_KEY = "dev_verify_gate_created_paths"
 GATE_CREATED_PATHS_SCHEMA = "crucible.deepswe-gate-created-paths.v1"
 # One contained command carries the complete record as a single ``bash -c``
@@ -1122,6 +1135,99 @@ def _type_test_files_not_selected(
     ))
 
 
+# The source extensions an output extension of a relative import specifier
+# stands for under a TypeScript build.
+_JS_OUTPUT_EXTENSION_SOURCES = {
+    ".js": (".ts", ".tsx"),
+    ".jsx": (".tsx",),
+    ".mjs": (".mts",),
+    ".cjs": (".cts",),
+}
+# The extensions a JavaScript module resolver may try for one stem.  Under an
+# output-extension substitution every file of the stem other than the module
+# must be absent, so that no other file can be the one loaded.
+_JS_SAME_STEM_EXTENSIONS = (
+    "", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts",
+    ".json", ".node",
+)
+
+
+def _support_module_candidate(
+    test_file: str,
+    *,
+    language: str,
+    parser_kind: str,
+) -> bool:
+    """Whether a declared file may be a support module Jest did not take.
+
+    Only a weak-named JavaScript or TypeScript file under Jest qualifies; the
+    play and the importing test file decide the rest.
+    """
+
+    return (
+        language in {"javascript", "typescript"}
+        and parser_kind == "jest"
+        and _DECLARED_JS_TS_TEST_RE.search(PurePosixPath(test_file).name)
+        is None
+    )
+
+
+def _imports_support_module(
+    container_id: str,
+    importer: str,
+    module: str,
+    *,
+    deadline: _RunnerDeadline | None = None,
+) -> bool:
+    """Whether ``importer`` calls a static relative import of ``module``.
+
+    The importer's text is read with the bounded file reader (nothing of the
+    candidate runs).  A specifier names the module only exactly, or by an
+    output extension (``.js`` for ``.ts`` or ``.tsx``, ``.jsx`` for ``.tsx``,
+    ``.mjs`` for ``.mts``, ``.cjs`` for ``.cts``) while no other file of the
+    same stem exists (neither the specifier's own path nor the bare stem nor
+    any sibling with another JavaScript, TypeScript, JSON or native-addon
+    extension).  Any read or path-state failure means no import.
+    """
+
+    try:
+        state, text = _read_go_test_file(container_id, importer, deadline=deadline)
+    except (OSError, ValueError):
+        return False
+    if state != "file":
+        return False
+    for specifier in js_called_relative_import_specifiers(text):
+        resolved = posixpath.normpath(
+            posixpath.join(posixpath.dirname(importer), specifier)
+        )
+        if (
+            resolved in {".", ".."}
+            or resolved.startswith("../")
+            or posixpath.isabs(resolved)
+        ):
+            continue
+        if resolved == module:
+            return True
+        stem, extension = posixpath.splitext(resolved)
+        if module not in {
+            stem + source
+            for source in _JS_OUTPUT_EXTENSION_SOURCES.get(extension, ())
+        }:
+            continue
+        try:
+            if all(
+                _declared_container_path_state(
+                    container_id, stem + sibling, deadline=deadline,
+                ) == "absent"
+                for sibling in _JS_SAME_STEM_EXTENSIONS
+                if stem + sibling != module
+            ):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def _is_declared_native_test_path(
     path: str,
     language: str,
@@ -1812,6 +1918,36 @@ def _comparison_values(
     }
 
 
+def _go_tool_evidence_text(output: str) -> str:
+    """Return ``output`` without the lines that are a test's own go-json output.
+
+    A ``go test -json`` record whose ``Action`` is ``output`` and whose
+    ``Test`` names a test carries what that test printed, not what the Go tool
+    reported. Every other line is kept: lines outside the structured stream
+    (including a failed ``go build`` step), build-output and build-fail
+    records, package-level records without a test, and any line that is not a
+    complete JSON object.
+    """
+
+    kept: list[str] = []
+    for line in output.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("{") and '"Test"' in stripped:
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                record = None
+            if (
+                isinstance(record, dict)
+                and record.get("Action") == "output"
+                and isinstance(record.get("Test"), str)
+                and record["Test"]
+            ):
+                continue
+        kept.append(line)
+    return "".join(kept)
+
+
 def _candidate_infrastructure_values(
     *,
     language: str,
@@ -1829,10 +1965,13 @@ def _candidate_infrastructure_values(
         and "crucible supervisor:" in output
         and _TS_CLEAN_SUPERVISOR_FAILURE_RE.search(output)
     )
+    # Only the Go tool's own evidence counts: phrases a test printed inside
+    # its own go-json output record do not prove a missing module.
+    go_tool_output = _go_tool_evidence_text(output) if language == "go" else ""
     dependency_signature = bool(
         language == "go"
-        and _SEALED_NETWORK_FAILURE_RE.search(output)
-        and _GO_REMOTE_DEPENDENCY_RE.search(output)
+        and _SEALED_NETWORK_FAILURE_RE.search(go_tool_output)
+        and _GO_REMOTE_DEPENDENCY_RE.search(go_tool_output)
     )
     supervisor_unavailable = supervisor_signature and (
         clean_probe
@@ -1917,6 +2056,71 @@ def _clean_infrastructure_provenance(
             name: values.get(name) == 1.0
             for name in PROVENANCE_INFRASTRUCTURE_FLAGS
         },
+    }
+
+
+def _clean_probe_side(outcome: TestOutcome) -> dict[str, object]:
+    """One side of a clean-probe play: its parse, counts and exact ids."""
+
+    ids = [node_id for node_id, _status, _reason in outcome.failures]
+    exact = len(ids) <= CLEAN_PROBE_PLAY_MAX_IDS and all(
+        isinstance(node_id, str)
+        and 0 < len(node_id) <= FAILING_TEST_ID_MAX_CHARS
+        and node_id == node_id.strip()
+        and all(
+            ord(character) >= 0x20 and ord(character) != 0x7F
+            for character in node_id
+        )
+        for node_id in ids
+    )
+    summary = dict(outcome.summary)
+    record: dict[str, object] = {
+        "returncode": outcome.returncode,
+        "parser_kind": outcome.parser_kind,
+        "structurally_valid": outcome.structurally_valid,
+        "failure_set_complete": outcome.failure_set_complete,
+        "tests_run": outcome.tests_run,
+        "summary": {key: summary[key] for key in sorted(summary)},
+        "failures_total": (
+            summary.get("tests_failed", 0) + summary.get("tests_errored", 0)
+        ),
+        "failing_ids": ids if exact else None,
+    }
+    # Each failing id's top-level parent, aligned with ``failing_ids``, where
+    # the parser kind's own naming records one (go-json sub-tests only); the
+    # key is left out otherwise.  Only the entry check's reader reads it.
+    if exact:
+        parents = failure_parents(outcome.parser_kind, ids)
+        if parents is not None and any(parent is not None for parent in parents):
+            record["failing_parents"] = parents
+    return record
+
+
+def _clean_probe_play_record(
+    *,
+    process_returncode: int,
+    candidate: TestOutcome,
+    baseline: TestOutcome | None,
+    comparison: BaselineComparison | None,
+) -> dict[str, object]:
+    """The facts of one clean-probe play the entry check compares plays by.
+
+    ``baseline`` is the clean-base outcome the candidate was compared with,
+    ``None`` when the call made no comparison with a valid clean base (the
+    entry check's re-plays of the candidate side carry no clean-base
+    identity, so they neither play the clean base nor use its cache).
+    """
+
+    return {
+        "schema": CLEAN_PROBE_PLAY_SCHEMA,
+        "process_returncode": process_returncode,
+        "candidate": _clean_probe_side(candidate),
+        "baseline": (
+            _clean_probe_side(baseline) if baseline is not None else None
+        ),
+        "comparison_mode": (
+            comparison.mode if comparison is not None else None
+        ),
     }
 
 
@@ -5621,7 +5825,16 @@ def _accepted_predecessor_outcomes(
                 "reference"
             )
         by_path[item.path] = (item.command_sha256, outcome)
-    if set(by_path) != set(predecessor_test_files):
+    # A support module the predecessor gate did not select has no accepted
+    # outcome; it is played afresh in this gate and is judged again there.
+    unbound = set(predecessor_test_files) - set(by_path)
+    if set(by_path) - set(predecessor_test_files) or any(
+        path not in cumulative_test_files
+        or not _support_module_candidate(
+            path, language=language, parser_kind=parser_kind,
+        )
+        for path in unbound
+    ):
         raise ValueError(
             "accepted verification reference does not bind every predecessor "
             "declared test file"
@@ -5835,6 +6048,56 @@ def _declared_test_probe_command(
     )
 
 
+def _decide_support_modules(
+    container_id: str,
+    parameters: dict[str, Any],
+    *,
+    held: list[tuple[str, int, int]],
+    passed_with_tests: dict[str, int],
+    deadline: _RunnerDeadline | None = None,
+) -> tuple[list[str], set[int]]:
+    """Decide the held plays of weak-named files Jest did not take.
+
+    A held file is not selected only when a declared test file of the same
+    slice passed with tests in this gate and calls a static relative import
+    of it.  Returns the ``not_selected`` lines in the held order and the
+    indexes of the record lines of their plays.
+    """
+
+    slices = parse_declared_verification_surface(
+        parameters[DECLARED_VERIFICATION_SURFACE_KEY]
+    )
+    exempted: list[str] = []
+    dropped: set[int] = set()
+    for test_file, start, end in held:
+        for partner in sorted(passed_with_tests):
+            slice_id = next(
+                (
+                    item.slice_id
+                    for item in slices
+                    if partner != test_file
+                    and {test_file, partner}
+                    <= {*item.files_in_scope, *item.creates_paths}
+                ),
+                None,
+            )
+            if slice_id is None or not _imports_support_module(
+                container_id, partner, test_file, deadline=deadline,
+            ):
+                continue
+            exempted.append(
+                f"path={test_file} status=not_selected reason=the test runner "
+                "took no test from this file (Jest: no tests found); the "
+                f"declared test file {partner} of slice {slice_id}, which "
+                f"passed with {passed_with_tests[partner]} tests in this "
+                "gate, imports it and calls what it imports; it is verified "
+                "through that file and the full suite"
+            )
+            dropped.update(range(start, end))
+            break
+    return exempted, dropped
+
+
 def _run_declared_test_probes(
     container_id: str,
     parameters: dict[str, Any],
@@ -5927,6 +6190,12 @@ def _run_declared_test_probes(
     effective_rc = 0
     wall_seconds = 0.0
     diagnostics = ["[crucible declared-test verification]", *not_selected]
+    header_length = len(diagnostics)
+    # Plays of a weak-named file Jest did not take, with their record lines,
+    # decided after every file has played; and each file that passed with
+    # tests in this gate, with its test count.
+    held: list[tuple[str, int, int]] = []
+    passed_with_tests: dict[str, int] = {}
     baseline_residue_errors: list[str] = []
     if baseline is not None:
         probe_error = _probe_clean_baseline_container(
@@ -6282,6 +6551,7 @@ def _run_declared_test_probes(
                 comparison.effective_returncode
                 if comparison is not None else candidate_outcome.returncode
             )
+            hold = False
             if probe_rc == 0 and (
                 candidate_outcome.structurally_valid or leftover_judged
             ):
@@ -6290,6 +6560,35 @@ def _run_declared_test_probes(
                     comparison.mode
                     if comparison is not None else "passed"
                 )
+                if (
+                    candidate_outcome.structurally_valid
+                    and not leftover_judged
+                    and candidate_outcome.returncode == 0
+                    and (candidate_outcome.tests_run or 0) > 0
+                ):
+                    passed_with_tests[test_file] = int(
+                        candidate_outcome.tests_run or 0
+                    )
+            elif (
+                comparison is None
+                and not leftover_judged
+                and not clean_base_lines
+                and not candidate_outcome.structurally_valid
+                and _support_module_candidate(
+                    test_file, language=language, parser_kind=parser_kind,
+                )
+                and jest_reported_no_tests(
+                    probe_stdout,
+                    probe_stderr,
+                    rc,
+                    shlex.split(command)[-1],
+                )
+            ):
+                # Jest did not take this weak-named file.  It is counted after
+                # the loop: it fails as below unless a declared test file of
+                # its slice that passed with tests imports it.
+                hold = True
+                status = "structurally_invalid"
             else:
                 failed += 1
                 if (
@@ -6303,6 +6602,7 @@ def _run_declared_test_probes(
                 else:
                     effective_rc = max(effective_rc, probe_rc, 1)
                     status = "failed"
+            slot_start = len(diagnostics)
             reason = (
                 comparison.reason
                 if comparison is not None else candidate_outcome.structural_error
@@ -6322,6 +6622,8 @@ def _run_declared_test_probes(
                     diagnostics.append(
                         f"path={test_file} output_tail:\n{output_tail}"
                     )
+            if hold:
+                held.append((test_file, slot_start, len(diagnostics)))
         except (_RunnerDeadlineExceeded, _ContainedCommandNotStarted):
             # Neither is evidence about this file: the caller ends the
             # probes as a timeout or as unavailable.
@@ -6354,6 +6656,32 @@ def _run_declared_test_probes(
         # The clean-base checkout no longer is one: no file comparison of
         # this run is evidence about the candidate.
         raise ValueError(baseline_residue_errors[0])
+    if held:
+        exempted, dropped = _decide_support_modules(
+            container_id,
+            parameters,
+            held=held,
+            passed_with_tests=passed_with_tests,
+            deadline=deadline,
+        )
+        unexempted = len(held) - len(exempted)
+        failed += unexempted
+        structural += unexempted
+        if unexempted:
+            effective_rc = max(effective_rc, 2)
+        # An exempted file is not an obligation, as a type-test file is not:
+        # its line joins the header block and its play's lines are dropped.
+        required -= len(exempted)
+        executed -= len(exempted)
+        diagnostics = [
+            *diagnostics[:header_length],
+            *exempted,
+            *(
+                line
+                for index, line in enumerate(diagnostics)
+                if index >= header_length and index not in dropped
+            ),
+        ]
     values = {
         "dev_verify_declared_test_files_required": float(required),
         "dev_verify_declared_test_files_executed": float(executed),
@@ -6416,6 +6744,7 @@ def _emit_kpi(
     declared_verification_reference: dict[str, object] | None = None,
     repair_failure_set: dict[str, object] | None = None,
     clean_infrastructure_provenance: dict[str, object] | None = None,
+    clean_probe_play: dict[str, object] | None = None,
     breach_observation_failure_payload: dict[str, str] | None = None,
     failing_test_ids: tuple[str, ...] = (),
     go_added_test_floor: dict[str, object] | None = None,
@@ -6442,6 +6771,8 @@ def _emit_kpi(
         payload[CLEAN_INFRASTRUCTURE_PROVENANCE_KEY] = (
             clean_infrastructure_provenance
         )
+    if clean_probe_play is not None:
+        payload[CLEAN_PROBE_PLAY_KEY] = clean_probe_play
     if breach_observation_failure_payload is not None:
         payload[BREACH_OBSERVATION_FAILURE_KEY] = (
             breach_observation_failure_payload
@@ -6670,8 +7001,10 @@ def _run_flaky_base_evidence(
     """Play the gate's suite command on the clean base for requested ids.
 
     Each play is preceded by the clean-base producer's probe and followed by
-    its residue removal; at most each id's budget of plays is made, and an
-    id stops at its first failure in a counted play.  A play that did not
+    its residue removal.  The protocol gives every id a budget of exactly one
+    play (``FLAKY_BASE_PLAYS_PER_CALL``), so a call plays the base once for
+    all its ids; the workflow pairs each call with a play of the candidate
+    and makes more calls for more plays.  A play that did not
     run, ended with another process status, parsed invalid or incomplete,
     or used another parser is no evidence and no failure of any id.  The
     baseline cache is never read or written, and the candidate's container
@@ -7378,6 +7711,8 @@ def _run_dev_verify(
         return _expected_breach_test_delta(parameters)
 
     comparison: BaselineComparison | None = None
+    # The valid clean-base outcome ``compare_outcomes`` judged against.
+    compared_baseline: TestOutcome | None = None
     baseline_attempted = False
     baseline, baseline_error = _baseline_metadata(
         metadata,
@@ -7487,6 +7822,7 @@ def _run_dev_verify(
                     cache_hit=cache_hit,
                     cache_key=cache_key,
                 )
+                compared_baseline = baseline_outcome
             effective_rc = comparison.effective_returncode
             values.update(_comparison_values(
                 comparison,
@@ -7948,6 +8284,16 @@ def _run_dev_verify(
                 language=language,
                 command=command,
                 values=values,
+            )
+            if clean_probe
+            else None
+        ),
+        clean_probe_play=(
+            _clean_probe_play_record(
+                process_returncode=rc,
+                candidate=candidate,
+                baseline=compared_baseline,
+                comparison=comparison,
             )
             if clean_probe
             else None

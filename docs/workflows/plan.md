@@ -61,10 +61,37 @@ runs, and the call ends with the max-turns signal as before unless the forced
 reply finished with a reported reason other than that limit, kept within the
 call's budget, and that same strict decoder accepts it as written (no fence is
 unwrapped); the draft is then that reply, and it is noted, reviewed, compared
-and corrected like any other draft. A forced reply that is cut again, fenced
-or refused by the decoder still ends with the max-turns signal; an end at the
-turn limit, a tool limit or the budget, and every other role, keep their
-ending as before. Planning still never goes on after a cut reply.
+and corrected like any other draft. When the decoder refuses that finished
+reply with its own error, the draft is asked once more, at most once per
+draft over all its adapter attempts: the forced request's messages, the
+forced reply as the assistant's turn, and one fixed user turn naming the
+decoder's error message (up to 1,000 characters; any other exception of the
+check is never named and the draft fails as before), with the same response
+schema, output limit, retries and no tools. The re-ask is sent only while the
+call's wall has not run out and the cost of a full-size reply (the forced
+call's input and output tokens, the added turn's characters and 64 tokens of
+framing as input, the output limit as output) fits the call's remaining
+budget; otherwise nothing is sent and the draft fails as before. Its reply is
+the draft only when it finished with a reported reason other than the output
+limit, the booked cost stays within the call's budget, and the same strict
+decoder accepts it as written; nothing is unwrapped, joined to an earlier
+text or repaired. A transport fault, a stop or a substituted model of the
+re-ask ends the call as the forced call's would: a re-ask that ends because
+its HTTP 429 wait allowance is spent, with nothing else of the call unknown,
+is booked as a forced request in that case is, complete with the re-ask as a
+typed zero, so the draft is a lost call and the competition is not stopped on
+accounting and goes on with any other drafts. Every other such draft, and one
+whose re-ask reply came without usage or needed a retried attempt, lacks
+complete accounting, and the competition then stops as it does for any such
+draft, where without the re-ask the draft alone would have failed. The re-ask
+adds
+up to one output limit to the planner role's cumulative output allowance,
+which a later correction or revision then finds spent sooner. A forced reply
+that is cut again, fenced or refused by the decoder (after the re-ask, when
+one was sent) still ends with the max-turns signal; an end at the turn limit,
+a tool limit or the budget, and every other role, keep their ending as
+before. Planning still never goes on after a cut reply: the re-ask asks for
+the whole plan again after a finished reply.
 Whenever the ended-with text is not taken, the forced call runs unchanged, and
 its record keeps the slice ids of the text the planner ended with and of the
 forced reply, the reference ids the ended-with text declared, and the slice
@@ -469,6 +496,19 @@ overlaps an opaque span, or reaches an unclosed run, an escaped or unpaired
 backtick or any text after one, counts as a match and is not repaired; a
 backslash, a changed word or letter case, an addition, or a dropped quote
 outside a code span is never repaired.
+Only where that markup-only repair gives none, a second class is tried: a
+reference that is one root span with only its quote runs substituted. Each
+maximal run of the straight double or single quote, the backtick, the
+typographic quotes U+2018, U+2019, U+201C and U+201D, or the double low-9
+quotation mark U+201E must stand where the span has a non-empty run of those
+characters, of any length or kind, and every other character must be equal
+after whitespace collapse (Assay's `quote_class_requirement_repair`). A
+dropped quote run is never mapped, the match must be unique across all root
+sources, no single-backtick code span may be cut by the span's edges, a
+placement that touches a fence or multi-backtick span or reaches backtick
+markup the parser does not read fails closed, any backslash fails closed, and
+a reference made only of quote characters never qualifies. A reference the
+markup-only repair maps is never also given a quote-class repair.
 Assay's exact check then runs unchanged on the result, so a reference that is
 still not an excerpt fails as before. A candidate with nothing to repair is
 unchanged and records nothing. Within Assay's `plan` a replacement hint still
@@ -579,7 +619,11 @@ success. Normal Corpus runs retain manifest, saga, summary, result, and outcome
 files; events, traces, and domain artifacts are conditional. A competition also
 retains `plan_competition.json`, content-addressed physical call receipts and
 prompts, every candidate and review, the comparison packet/decision, synthesis
-gates, source identity, policy, and implementation digests. A draft's `raw_ref`
+gates, source identity, policy, and implementation digests. A winner published
+while an admitted recovered server error leaves `accounting_complete` false also
+gets a `server_error_publication` block in `plan_competition.json` (`policy`,
+`admitted_calls`, `lost_attempts`, `excess_usd`, `cost_upper_usd`, counted over
+the admitted calls); no other report carries it. A draft's `raw_ref`
 (an unwrapped natural end: its body, see below) and the comparison response
 keep the model's text as written; candidate
 artifacts, digests, reviews, the comparison packet, and the published DAG hold
@@ -594,7 +638,15 @@ the candidate label, every substitution
 candidate as it entered the repair (after any caller transform, the language
 projection and, in a competition, canonical scope paths; recorded under
 `raw_candidate_ref` as a `plan_candidates` artifact with its digest), and the
-digest of the repaired candidate. A draft's text as the model wrote it is its
+digest of the repaired candidate. A quote-class repair is recorded apart, in
+one `plan_quote_class_reference_repairs` artifact per repaired candidate,
+with its own policy name (`runner_quote_class_reference_repair_v1`) and the
+same fields: every quote-class substitution with its original reference text,
+the candidate as it entered the quote-class stage (after any markup-only
+repair of the same candidate; with none, the same `raw_candidate_ref` as
+above) with its digest, and the digest of the candidate after both stages; a
+markup-only record of a candidate that has both classes holds the digest of
+the markup-only stage. A draft's text as the model wrote it is its
 row's `raw_ref`, except for an unwrapped natural end: its `raw_ref` is the
 unwrapped body, and the text as written is kept as its own `plan_candidates`
 artifact under the row's `finalization` (see below). The label is for reading only (a call without one numbers its
@@ -602,23 +654,57 @@ candidates from `candidate_1`; an Architect validation repair re-plan labels
 both its reply and its one correction `validation_repair_<n>`); the record's
 ref identifies it. Every slipped reference counts, also one whose repair
 duplicates another reference of the same slice; that duplicate is not removed
-and stays in the published plan. `summary.json` counts the substitutions
-under `reference_repairs`, also on a failure terminal;
+and stays in the published plan. `summary.json` counts the markup-only
+substitutions under `reference_repairs` and the quote-class ones under
+`quote_class_reference_repairs` (each `count` and `records`), also on a
+failure terminal;
 `plan_competition.json` counts them per candidate
-row (zero for a draft that was not reviewed, and for one whose review raised:
-its repair is then only in `reference_repair_count` and the run summary), for
-a synthesis, and in `reference_repair_count`. A draft row holds `finalization`
+row (`reference_repairs` with `reference_repair_refs`, `quote_class_repairs`
+with `quote_class_repair_refs`; zero for a draft that was not reviewed, and
+for one whose review raised: its repair is then only in the run's totals and
+the run summary), for a synthesis, and in `reference_repair_count` and
+`quote_class_repair_count`. `unmapped_reference_findings` in
+`plan_competition.json` counts, under `forced`, `correction` and `revision`,
+the requirement-reference findings of Assay's exact check that are left
+after both repair classes on a candidate whose text is a forced draft reply
+(a draft whose adapter consulted the opt-in above and kept no natural end), a
+draft or synthesis correction, or a revision, once per reference position;
+the run summary carries the same three counts under
+`unmapped_reference_findings` with one record per such candidate. They are
+counts only; no check reads them. A draft row holds `finalization`
 when its adapter consulted the opt-in above (`natural_end_kept`,
 `natural_end_unwrapped`, and per forced call `natural_slice_ids`,
 `natural_reference_ids`, `forced_slice_ids` and `lost_slice_ids`; an
 unreadable text records `null` ids and no lost ids; an unwrapped natural end
 adds `natural_end_chars_outside`, `natural_end_as_written_sha256`,
 `natural_end_body_sha256` and `natural_end_as_written_ref`; a forced call
-after a cut reply whose forced reply finished adds `after_output_cut`,
-`forced_finish_reason` and `kept_after_cut`), and
-`draft_notes` (id, category, location) when a decoded draft has notes.
-`kept_after_cut_count` counts the drafts kept after a cut reply and is
-present only in a run that has one.
+after a cut reply adds `after_output_cut`, `forced_finish_reason` and
+`kept_after_cut`, and `keep_offered` false when the forced reply was not
+offered to the keep: cut again, empty, without a finish reason or past the
+budget; a refused offer adds `keep_refusal_kind` (`strict_json`,
+`closed_schema`, `topology`, `scope_path`, `internal` for an exception that
+is not the decoder's refusal, `other` for every other refusal) and, except
+for `internal`, the length and digest of the decoder's message
+(`keep_refusal_chars`, `keep_refusal_sha256`; never its text); a re-asked
+call adds `reask_offered`, `reask_outcome` (`kept`, `refused`, `cut`,
+`no_finish`, `no_text`, `not_sent_budget`, `not_sent_deadline`,
+`not_sent_cancellation`, `transport_error`, `http_429_unserved` for a re-ask
+booked as a typed zero, `stopped`, `identity_rejected`, `raised`),
+`reask_finish_reason`, `kept_after_reask`, `reask_refusal_kind`
+for a refused reply, and for a reply with text `reask_slice_ids` and
+`reask_lost_slice_ids`, the slices of the cut text the reply lacks, which are
+noted to the reviewers like lost slices; the record then also holds
+`reask_offered_count`), and
+`draft_notes` (id, category, location) when a decoded draft has notes. A
+draft that failed holds `finalization` too when its forced reply after a cut
+was not kept as written. `kept_after_cut_count` counts the drafts kept after
+a cut reply and is present only in a run that has one;
+`kept_after_reask_count` counts the drafts that succeeded with a reply kept
+after a re-ask (`kept_after_cut` stays false for them), and `reask_count`
+the drafts whose re-ask was sent, failed ones included; each is present only
+when not zero. `draft_finalization` maps each draft whose forced reply after
+a cut was not kept as written to its record, whatever the competition's
+status; it is absent otherwise.
 `natural_end_unwrap_count` counts the unwrapped drafts of the run, so per
 route; it is 0 on a route that never consults the opt-in. Like
 `forced_calls`, the unwrap keys cover every attempt of the draft: if the

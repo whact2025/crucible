@@ -310,6 +310,15 @@ def test_tier_breach_failure_statuses_are_permanent() -> None:
         ), status
 
 
+def test_walk_with_unattacked_tiers_is_never_a_success() -> None:
+    """A run whose tier completed without an attack phase is registered as
+    a permanent failure: never a success, never an automatic retry."""
+
+    assert classify_terminal_status("tiers_not_attacked") is (
+        TerminalClass.PERMANENT_FAILURE
+    )
+
+
 def test_judged_statuses_stay_permanent() -> None:
     """Typing the unjudged cases must not move a judged failure."""
 

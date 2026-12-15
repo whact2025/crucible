@@ -1851,6 +1851,7 @@ def test_review_retry_paid_terminal_is_persisted_before_any_gate_or_rereview(
     assert retained.classification == classification
 
 
+@pytest.mark.timeout(300)
 def test_mandatory_tail_stays_protected_after_tier_review_retry(
     tmp_path,
     monkeypatch,
@@ -3855,6 +3856,7 @@ def test_coverage_reask_keeps_the_predecessor_relative_view(
     assert "## THIS TIER'S CHANGE" in seen[0].decode("utf-8")
 
 
+@pytest.mark.timeout(300)
 def test_unchanged_paths_carry_no_reask_key(tmp_path, monkeypatch):
     # (backend, retry budget, review calls, semantic non-passes consulted)
     cases = [
@@ -4192,6 +4194,7 @@ def _run_fallback(root: Path, monkeypatch, backend_type):
     return rc, summary, backend
 
 
+@pytest.mark.timeout(300)
 def test_second_inconclusive_keeps_the_pre_breach_fallback(
     tmp_path, monkeypatch,
 ):
@@ -4226,6 +4229,7 @@ def test_second_inconclusive_keeps_the_pre_breach_fallback(
     assert forced_backend.review_calls == 2
 
 
+@pytest.mark.timeout(300)
 def test_lost_reask_forgoes_the_pre_breach_fallback(tmp_path, monkeypatch):
     """Stated residual: a lost re-ask is unjudged, so no fallback runs.
 
@@ -4256,3 +4260,37 @@ def test_lost_reask_forgoes_the_pre_breach_fallback(tmp_path, monkeypatch):
         forced_rc, forced, _ = _run_fallback(forced_root, monkeypatch, lost)
     assert forced_rc == 0
     assert forced["phase_4_pre_breach_fallback"]["status"] == "landed"
+
+
+class _PromptRecordingFailThenPassBackend(_FailThenPassBackend):
+    """Record the user prompt of every implementer call."""
+
+    def __init__(self, repo: Path):
+        super().__init__(repo)
+        self.implement_prompts: list[str] = []
+
+    def invoke(self, invocation) -> InvocationResult:
+        if not self._is_review(invocation):
+            self.implement_prompts.append(invocation.user)
+        return super().invoke(invocation)
+
+
+def test_review_feedback_retry_keeps_the_existing_test_identity_rule(
+    tmp_path,
+    monkeypatch,
+):
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    rc, _summary, backend = _run(
+        tmp_path,
+        monkeypatch,
+        retry_budget=1,
+        backend_type=_PromptRecordingFailThenPassBackend,
+    )
+
+    assert rc == 0
+    first, retry = backend.implement_prompts
+    rule = _EXISTING_TEST_IDENTITY_BLOCK.strip()
+    assert "REVIEW-FEEDBACK RETRY (attempt 1)" in retry
+    for prompt in (first, retry):
+        assert prompt.count(rule) == 1

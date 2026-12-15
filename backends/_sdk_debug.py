@@ -66,6 +66,25 @@ unknown) and which time limit ended the call (``limit``: ``call_wall``,
 ``request_bound`` for the bound of one single-shot request, or ``null`` when
 a stop ended it). It is diagnostic only, like the rest of this payload.
 
+``result.rate_limit_replies`` is present only when the OpenAI-compatible
+backend read an HTTP 429 reply in the call: one entry per 429 reply, in
+order, with ``asked_wait_seconds`` (the wait the reply asked for, as read
+and before any cap, or ``null`` when it named none) and
+``rate_limit_headers`` (the reply's rate-limit headers whose names and
+values carry no identity, by the backend's stated rule). It is record only:
+nothing books, waits, retries or decides on it.
+
+``result.retry_exceptions`` is present only when the OpenAI-compatible
+backend retried a request after a transport error with no HTTP status in the
+call: one entry per such retried error, in order, with exactly
+``cause_class`` (the class name of the exception's cause, ``null`` when it
+has none), ``phase`` (``connect_or_pool``, ``write``, ``read_or_protocol`` or
+``unknown``, typed from the HTTP client's exception classes on the exception's
+chain of causes only, never from a message) and ``response_received``
+(``false`` for ``connect_or_pool``, else ``null`` for unknown). It holds no
+text of an error. It is record only: nothing books, retries or decides on it,
+and ``result.stop_exception`` keeps its meaning (present only on a stop).
+
 Redaction always happens before truncation or hashing. ``text_captures`` gives
 exact redacted character counts and a SHA-256 for every bounded text field.
 When a result exists, its complete redacted diagnostic projection is stored in
@@ -740,6 +759,8 @@ class SdkDebugSink:
         attempt: int = 0,
         finish_reasons: Sequence[str | None] | None = None,
         stop_exception: Mapping[str, Any] | None = None,
+        rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
+        retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
 
@@ -750,7 +771,10 @@ class SdkDebugSink:
         reply, in order) has them recorded as ``result.finish_reasons``.
         A backend that passes ``stop_exception`` (what it knows of the
         exception caught when a deadline or stop ended the call) has it
-        recorded as ``result.stop_exception``.
+        recorded as ``result.stop_exception``. A backend that passes a
+        non-empty ``rate_limit_replies`` has it recorded as
+        ``result.rate_limit_replies``, and a non-empty ``retry_exceptions``
+        as ``result.retry_exceptions``.
         """
         if self.log_dir is None:
             return None
@@ -771,6 +795,8 @@ class SdkDebugSink:
                             backend=self.backend_name,
                             finish_reasons=finish_reasons,
                             stop_exception=stop_exception,
+                            rate_limit_replies=rate_limit_replies,
+                            retry_exceptions=retry_exceptions,
                         )
                     )
                 )
@@ -838,6 +864,8 @@ def _build_payload(
     backend: str,
     finish_reasons: Sequence[str | None] | None = None,
     stop_exception: Mapping[str, Any] | None = None,
+    rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
+    retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict:
     inv_payload: dict | None = None
     if invocation is not None:
@@ -886,6 +914,14 @@ def _build_payload(
             result_payload["finish_reasons"] = list(finish_reasons)
         if stop_exception is not None:
             result_payload["stop_exception"] = dict(stop_exception)
+        if rate_limit_replies:
+            result_payload["rate_limit_replies"] = [
+                dict(reply) for reply in rate_limit_replies
+            ]
+        if retry_exceptions:
+            result_payload["retry_exceptions"] = [
+                dict(entry) for entry in retry_exceptions
+            ]
 
     return {
         "schema_version": _SCHEMA_VERSION,

@@ -7,7 +7,9 @@
 run against the code before and after recovered server-error attempts were
 booked at their bound; ``tests/test_backends_openai_compat_server_error.py``
 compares the result with the projection the code produced before that
-change. Every sequence here (HTTP 429 waits included) must be unchanged.
+change. Every sequence here (HTTP 429 waits included) must be unchanged,
+except ``single_408_then_served``: a 408 reply was later bounded like a 504,
+and that one entry of the base was edited by hand to book its bound.
 """
 
 from __future__ import annotations
@@ -207,7 +209,7 @@ def project(result: Any) -> dict[str, Any]:
 
 
 def adapter_projections(module: Any) -> dict[str, Any]:
-    """Every sequence: no reply here may be booked at a server-error bound."""
+    """Every sequence: no reply here but the 408 may be booked at a bound."""
 
     def run(script, **kwargs):
         result, sent = play(module, script, **kwargs)

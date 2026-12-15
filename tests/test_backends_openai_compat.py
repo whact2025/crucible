@@ -4581,7 +4581,12 @@ def test_a_draft_without_a_cut_reply_is_the_same_with_or_without_the_keep(
         record = {}
         opt_in = competition._draft_finalization(_spec(), tmp_path, record)
         if not keep:
-            opt_in = replace(opt_in, keeps_after_cut=None)
+            opt_in = replace(
+                opt_in,
+                keeps_after_cut=None,
+                keeps_after_reask=None,
+                records_after_cut=None,
+            )
         result, requests = _recorded_requests(
             copy.deepcopy(script), max_turns=max_turns, opt_in=opt_in,
         )
@@ -4612,6 +4617,697 @@ def test_the_forced_outcome_carries_its_own_finish_reason():
 
     assert error is None
     assert forced.finish_reason == "length"
+
+
+# ----------------------------------------------------------------------
+# Planner draft: one named re-ask of a refused forced reply after a cut
+# ----------------------------------------------------------------------
+
+
+def _refusal(message="candidate.tiers[1] has an unknown member"):
+    return openai_compat.PlannerDraftRefusal(kind="closed_schema", message=message)
+
+
+def _reask_opt_in(seen, *, verdict="refusal", keeps=True):
+    """An opt-in that refuses the forced reply with ``verdict``."""
+
+    def keeps_after_cut(text, finish_reason):
+        seen.append(("offered", text, finish_reason))
+        return _refusal() if verdict == "refusal" else verdict
+
+    def keeps_after_reask(outcome, text, finish_reason):
+        seen.append((outcome, text, finish_reason))
+        return _refusal() if keeps == "refusal" else keeps
+
+    def records_after_cut(finish_reason, offered):
+        seen.append(("cut", finish_reason, offered))
+
+    return openai_compat.PlannerDraftFinalization(
+        accepts=lambda _text: None,
+        record_forced=lambda *_args: None,
+        keeps_after_cut=keeps_after_cut,
+        keeps_after_reask=keeps_after_reask,
+        records_after_cut=records_after_cut,
+    )
+
+
+def _reask_play(
+    script, opt_in, *, budget_usd=None, model="x", expected=None, retries=2,
+):
+    """Play ``script`` (replies, or exceptions to raise) as one opted-in draft.
+
+    Returns the result and every request's keywords, the timeout left out.
+    """
+
+    backend = OpenAIBackend(
+        model=model, expected_served_model=expected, capability="read_only",
+    )
+    backend.attach_toolset(_StubToolSet())
+    steps = iter(script)
+    requests = []
+
+    def _create(**kwargs):
+        requests.append(
+            json.loads(json.dumps(
+                {key: value for key, value in kwargs.items() if key != "timeout"},
+                default=repr,
+            ))
+        )
+        step = next(steps)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    with openai_compat.planner_draft_finalization(opt_in):
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=5, budget_usd=budget_usd,
+            response_schema=_ANSWER_SCHEMA,
+            policy=_policy(retries, timeout_seconds=600.0),
+        ))
+    assert next(steps, None) is None
+    return result, requests
+
+
+def _requests_named(result):
+    return [
+        event.name
+        for event in result.execution_trace.events
+        if event.kind == "request"
+    ]
+
+
+def test_a_refused_forced_reply_after_a_cut_is_asked_once_naming_the_error():
+    seen = []
+    result, requests = _reask_play(
+        [*_cut_then_forced(), _stub_response('{"answer":"again"}')],
+        _reask_opt_in(seen),
+    )
+
+    assert len(requests) == 4
+    forced, reask = requests[2], requests[3]
+    # The forced request's messages, the forced reply as the assistant's
+    # turn, then exactly the fixed text naming the decoder's message.
+    assert reask["messages"][:-2] == forced["messages"]
+    assert reask["messages"][-2] == {
+        "role": "assistant", "content": '{"answer":"final"}',
+    }
+    assert reask["messages"][-1] == {
+        "role": "user", "content": openai_compat._reask_nudge(_refusal()),
+    }
+    assert reask["messages"][-1]["content"] == (
+        "Your previous answer was not used: the plan decoder refused it with "
+        "this error: candidate.tiers[1] has an unknown member. Return the "
+        "complete plan again with that corrected, in the exact structured "
+        "format the system prompt requires. Return only that final "
+        "structured response."
+    )
+    assert forced["messages"][-1]["content"] == (
+        openai_compat._FORCED_AFTER_LOOP_NUDGE
+    )
+    assert {key: value for key, value in reask.items() if key != "messages"} == {
+        key: value for key, value in forced.items() if key != "messages"
+    }
+    assert "tools" not in reask
+    assert _requests_named(result)[-2:] == [
+        "forced_finalization_attempt_1", "planner_draft_reask_attempt_1",
+    ]
+    assert seen == [
+        ("cut", "stop", True),
+        ("offered", '{"answer":"final"}', "stop"),
+        ("replied", '{"answer":"again"}', "stop"),
+    ]
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    # The re-asked text as written, never joined to an earlier one.
+    assert result.final_message == '{"answer":"again"}'
+    assert [message.content for message in result.transcript][-2:] == [
+        '{"answer":"final"}', '{"answer":"again"}',
+    ]
+    assert result.usage.output_tokens == 4 * 20
+
+
+def test_a_reask_its_check_refuses_fails_the_draft_with_no_second_reask():
+    seen = []
+    result, requests = _reask_play(
+        [*_cut_then_forced(), _stub_response('{"answer":"again"}')],
+        _reask_opt_in(seen, keeps=False),
+    )
+
+    assert len(requests) == 4
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert [entry[0] for entry in seen] == ["cut", "offered", "replied"]
+
+
+@pytest.mark.parametrize(
+    ("text", "finish_reason"),
+    [('{"answer":"again"}', "length"), ('{"answer":"again"}', None), ("", "stop")],
+)
+def test_a_reask_cut_empty_or_unfinished_is_never_kept(text, finish_reason):
+    # Even a check that says yes keeps nothing that did not finish.
+    seen = []
+    result, requests = _reask_play(
+        [*_cut_then_forced(), _stub_response(text, finish_reason=finish_reason)],
+        _reask_opt_in(seen),
+    )
+
+    assert len(requests) == 4
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert seen[-1] == ("replied", text, finish_reason)
+
+
+@pytest.mark.parametrize("keeps", [1, "yes", None, "refusal"])
+def test_only_a_true_reask_check_keeps_the_reasked_reply(keeps):
+    result, requests = _reask_play(
+        [*_cut_then_forced(), _stub_response('{"answer":"again"}')],
+        _reask_opt_in([], keeps=keeps),
+    )
+
+    assert len(requests) == 4
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+
+
+@pytest.mark.parametrize("forced_finish_reason", ["length", None])
+def test_no_reask_after_a_forced_reply_that_did_not_finish(forced_finish_reason):
+    seen = []
+    result, requests = _reask_play(
+        _cut_then_forced(forced_finish_reason), _reask_opt_in(seen),
+    )
+
+    assert len(requests) == 3
+    assert result.stop_reason == "max_turns"
+    assert seen == [("cut", forced_finish_reason, False)]
+
+
+def test_no_reask_after_an_empty_forced_reply():
+    seen = []
+    result, requests = _reask_play(
+        [_tool_round(), _stub_response('{"answer":"na', finish_reason="length"),
+         _stub_response("")],
+        _reask_opt_in(seen),
+    )
+
+    assert len(requests) == 3
+    assert result.stop_reason == "max_turns"
+    assert seen == [("cut", "stop", False)]
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    [False, 1, "yes", None, "empty_message"],
+)
+def test_only_a_named_refusal_is_asked_again(verdict):
+    seen = []
+    if verdict == "empty_message":
+        verdict = _refusal("")
+    result, requests = _reask_play(_cut_then_forced(), _reask_opt_in(
+        seen, verdict=verdict,
+    ))
+
+    assert len(requests) == 3
+    assert result.stop_reason == "max_turns"
+    assert [entry[0] for entry in seen] == ["cut", "offered"]
+
+
+def test_no_reask_without_a_reask_check():
+    from dataclasses import replace
+
+    result, requests = _reask_play(
+        _cut_then_forced(),
+        replace(_reask_opt_in([]), keeps_after_reask=None),
+    )
+
+    assert len(requests) == 3
+    assert result.stop_reason == "max_turns"
+
+
+def test_no_reask_after_a_turn_limit_end_or_a_natural_end():
+    seen = []
+    turn_limit, _requests = _recorded_requests(
+        [_tool_round(finish_reason="length"), _stub_response('{"answer":"f"}')],
+        max_turns=1,
+        opt_in=_reask_opt_in(seen),
+    )
+    natural, requests = _recorded_requests(
+        [_tool_round(), _stub_response("not a plan"), _stub_response('{"a":1}')],
+        opt_in=_reask_opt_in(seen),
+    )
+
+    assert turn_limit.stop_reason == "max_turns"
+    assert natural.stop_reason == "end_turn" and len(requests) == 3
+    assert seen == []
+
+
+def test_a_reask_that_does_not_fit_the_budget_is_not_sent(monkeypatch, tmp_path):
+    pricing = tmp_path / "priced.yaml"
+    pricing.write_text(
+        "priced:\n  input_per_mtok: 1\n  output_per_mtok: 1\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    seen = []
+    # The output limit alone costs more than the budget left.
+    result, requests = _reask_play(
+        _cut_then_forced(), _reask_opt_in(seen), budget_usd=0.01, model="priced",
+    )
+
+    assert len(requests) == 3
+    assert seen[-1] == ("not_sent_budget", None, None)
+    assert result.stop_reason == "max_turns"
+    assert isinstance(result.error, MaxTurnsExceeded)
+
+
+def _reask_admission(monkeypatch, tmp_path):
+    """Price the model and return the spend before the re-ask and its estimate.
+
+    The estimate is the full-size reply the admission prices: the forced
+    call's input and output, the added turn and the framing as input, the
+    call's output limit (the backend's default) as output.
+    """
+
+    pricing = tmp_path / "priced.yaml"
+    pricing.write_text(
+        "priced:\n  input_per_mtok: 1\n  output_per_mtok: 1\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+    reply = compute_cost("priced", input_tokens=10, output_tokens=20)
+    estimate = compute_cost(
+        "priced",
+        input_tokens=(
+            10 + 20 + len(openai_compat._reask_nudge(_refusal()))
+            + openai_compat._REASK_INPUT_OVERHEAD_TOKENS
+        ),
+        output_tokens=16_384,
+    )
+    return 3 * reply, reply, estimate
+
+
+@pytest.mark.parametrize("margin", [1e-9, 1.0])
+def test_a_reask_that_fits_the_budget_is_sent_and_kept(
+    monkeypatch, tmp_path, margin,
+):
+    spent, reply, estimate = _reask_admission(monkeypatch, tmp_path)
+    budget = spent + estimate + margin
+    seen = []
+    result, requests = _reask_play(
+        [*_cut_then_forced(), _stub_response('{"answer":"again"}')],
+        _reask_opt_in(seen),
+        budget_usd=budget,
+        model="priced",
+    )
+
+    assert len(requests) == 4
+    assert seen[-1] == ("replied", '{"answer":"again"}', "stop")
+    assert result.error is None
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == '{"answer":"again"}'
+    assert result.usage.cost_usd == pytest.approx(spent + reply)
+    assert result.usage.cost_usd <= budget
+
+
+def test_a_reask_whose_estimate_is_just_over_the_budget_is_not_sent(
+    monkeypatch, tmp_path,
+):
+    spent, _reply, estimate = _reask_admission(monkeypatch, tmp_path)
+    seen = []
+    result, requests = _reask_play(
+        _cut_then_forced(),
+        _reask_opt_in(seen),
+        budget_usd=spent + estimate - 1e-9,
+        model="priced",
+    )
+
+    assert len(requests) == 3
+    assert seen[-1] == ("not_sent_budget", None, None)
+    assert result.stop_reason == "max_turns"
+
+
+def test_a_reask_booked_over_the_budget_is_not_kept(monkeypatch, tmp_path):
+    spent, _reply, estimate = _reask_admission(monkeypatch, tmp_path)
+    budget = spent + estimate + 0.01
+    seen = []
+    # Admitted by its estimate; the reply as booked costs more than is left.
+    result, requests = _reask_play(
+        [
+            *_cut_then_forced(),
+            _stub_response('{"answer":"again"}', in_tokens=1_000_000),
+        ],
+        _reask_opt_in(seen),
+        budget_usd=budget,
+        model="priced",
+    )
+
+    assert len(requests) == 4
+    # The check accepts the text; the budget still decides.
+    assert seen[-1] == ("replied", '{"answer":"again"}', "stop")
+    assert result.usage.cost_usd > budget
+    assert result.stop_reason == "budget_exhausted"
+    assert result.error is not None
+    assert result.error.kind == "budget_exhausted"
+
+
+def test_a_reask_whose_wall_ran_out_is_not_sent(monkeypatch):
+    seen = []
+    opt_in = _reask_opt_in(seen)
+
+    def keeps_after_cut(text, finish_reason):
+        # The wall runs out between the forced reply and the re-ask.
+        monkeypatch.setattr(
+            openai_compat._InvocationControl, "stopped", lambda _self: "deadline",
+        )
+        return _refusal()
+
+    from dataclasses import replace
+
+    result, requests = _reask_play(
+        _cut_then_forced(), replace(opt_in, keeps_after_cut=keeps_after_cut),
+    )
+
+    assert len(requests) == 3
+    assert seen[-1] == ("not_sent_deadline", None, None)
+    assert result.stop_reason == "max_turns"
+
+
+def test_a_transport_fault_of_the_reask_ends_as_the_forced_calls_would():
+    seen = []
+    result, requests = _reask_play(
+        [*_cut_then_forced(), ConnectionError("connection refused")],
+        _reask_opt_in(seen),
+        retries=1,
+    )
+
+    assert len(requests) == 4
+    assert result.stop_reason == "error"
+    assert result.error.kind == "transport"
+    assert result.completeness.token_usage_complete is False
+    assert seen[-1] == ("transport_error", None, None)
+
+
+class _RateLimitReply(Exception):
+    """An SDK status error that carries the provider's own HTTP 429 reply."""
+
+    def __init__(self):
+        super().__init__("Error code: 429 - rate limit exceeded")
+        self.status_code = 429
+        self.response = SimpleNamespace(status_code=429, headers={})
+
+
+# The 429 replies that spend one request's whole allowance (retry budget > 1).
+_SPENT_429 = openai_compat._RATE_LIMIT_MAX_WAITS + 1
+
+
+def _virtual_429_clock(patch):
+    """A clock that only the adapter's waits move: a 429 wait never sleeps."""
+
+    now = {"value": 1000.0}
+
+    def _sleep(delay):
+        now["value"] += delay
+
+    patch.setattr(openai_compat.time, "monotonic", lambda: now["value"])
+    patch.setattr(openai_compat.time, "sleep", _sleep)
+
+
+def _spent_429_play(monkeypatch, tmp_path, script, seen):
+    """Play ``script`` then a spent 429 allowance as one priced opted-in draft.
+
+    The pricing and the virtual clock are undone when the play returns.
+    """
+
+    pricing = tmp_path / "priced-429.yaml"
+    pricing.write_text(
+        "priced:\n  input_per_mtok: 1\n  output_per_mtok: 1\n", encoding="utf-8",
+    )
+    with monkeypatch.context() as patch:
+        patch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+        _virtual_429_clock(patch)
+        return _reask_play(
+            [*script, *(_RateLimitReply() for _ in range(_SPENT_429))],
+            _reask_opt_in(seen),
+            model="priced",
+            retries=3,
+        )
+
+
+def _unserved_events(result):
+    return [
+        event.name
+        for event in result.execution_trace.events
+        if event.kind == "usage"
+        and str(event.name).startswith(
+            openai_compat._RATE_LIMIT_UNSERVED_EVENT_PREFIX
+        )
+    ]
+
+
+def test_a_reask_that_spends_its_429_allowance_ends_as_the_forced_request_would(
+    monkeypatch, tmp_path,
+):
+    # The same spent allowance met by the forced request itself, for comparison.
+    forced_seen = []
+    forced, _forced_requests = _spent_429_play(
+        monkeypatch, tmp_path, _cut_then_forced()[:2], forced_seen,
+    )
+    seen = []
+    result, requests = _spent_429_play(
+        monkeypatch, tmp_path, _cut_then_forced(), seen,
+    )
+
+    assert len(requests) == 3 + _SPENT_429
+    assert _requests_named(result)[-(_SPENT_429 + 1):] == [
+        "forced_finalization_attempt_1",
+        *(f"planner_draft_reask_attempt_{n}" for n in range(1, _SPENT_429 + 1)),
+    ]
+    typed_zero = f"{openai_compat._RATE_LIMIT_UNSERVED_EVENT_PREFIX}{_SPENT_429}"
+    for spent in (forced, result):
+        # A transport error with status 429, booked complete from the served
+        # requests, the refused request as the typed zero.
+        assert spent.stop_reason == "error"
+        assert (spent.error.kind, spent.error.http_status, spent.error.retriable) == (
+            "transport", 429, True,
+        )
+        assert spent.completeness.token_usage_complete is True
+        assert spent.completeness.cost_complete is True
+        assert spent.pricing_evidence.complete is True
+        assert spent.pricing_evidence.reconciles(spent.usage)
+        assert spent.usage.cost_bounds is None
+        assert _unserved_events(spent) == [typed_zero]
+        assert [
+            (event.kind, event.name) for event in spent.execution_trace.events
+        ][-2:] == [("usage", typed_zero), ("terminal", "error")]
+    # The call costs what its served requests cost: the tool round, the cut
+    # reply and the forced reply; the refused re-ask adds no pricing segment.
+    reply = (10 + 20) / 1_000_000  # one served reply at one USD per million
+    assert len(forced.pricing_evidence.segments) == 2
+    assert forced.usage.cost_usd == pytest.approx(2 * reply)
+    assert len(result.pricing_evidence.segments) == 3
+    assert result.usage.cost_usd == pytest.approx(3 * reply)
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (30, 60)
+    # Nothing is kept: the opt-in is told the re-ask's own end.
+    assert forced_seen == []
+    assert seen == [
+        ("cut", "stop", True),
+        ("offered", '{"answer":"final"}', "stop"),
+        ("http_429_unserved", None, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "unknown", ["forced_reply_without_usage", "discarded_reask_attempt"],
+)
+def test_a_reask_spent_allowance_beside_another_unknown_stays_incomplete(
+    monkeypatch, tmp_path, unknown,
+):
+    script = _cut_then_forced()
+    if unknown == "forced_reply_without_usage":
+        script[-1] = _without_usage(script[-1])
+    else:
+        # A discarded attempt of the re-ask before its 429 replies.
+        script.append(ConnectionError("connection reset"))
+    seen = []
+    result, requests = _spent_429_play(monkeypatch, tmp_path, script, seen)
+
+    assert len(requests) == len(script) + _SPENT_429
+    assert result.stop_reason == "error"
+    assert (result.error.kind, result.error.http_status) == ("transport", 429)
+    assert result.completeness.token_usage_complete is False
+    assert result.completeness.cost_complete is False
+    assert _unserved_events(result) == []
+    assert seen[-1] == ("transport_error", None, None)
+
+
+def test_an_identity_rejection_of_the_reask_ends_as_the_forced_calls_would():
+    seen = []
+    result, _requests = _reask_play(
+        [*_cut_then_forced(),
+         _stub_response('{"answer":"again"}', model="substituted-model")],
+        _reask_opt_in(seen),
+        expected="x",
+    )
+
+    assert result.stop_reason == "model_mismatch"
+    assert result.final_message == ""
+    assert seen[-1] == ("identity_rejected", None, None)
+
+
+def test_an_unclassified_fault_of_the_reask_is_recorded_and_raised():
+    seen = []
+    with pytest.raises(RuntimeError, match="unknown re-ask SDK fault"):
+        _reask_play(
+            [*_cut_then_forced(), RuntimeError("unknown re-ask SDK fault")],
+            _reask_opt_in(seen),
+        )
+
+    assert seen[-1] == ("raised", None, None)
+
+
+def _stopped_in_flight(monkeypatch, stop, at_request, opt_in):
+    """Play a cut draft whose request ``at_request`` (1-based) is in flight
+    when the call's wall runs out (``deadline``) or the backend is closed
+    (``cancellation``); that request then fails as the transport would.
+    """
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(
+        "crucible.backends.openai_compat.time.monotonic", lambda: clock["now"],
+    )
+    backend = OpenAIBackend(model="x", capability="read_only")
+    backend.attach_toolset(_StubToolSet())
+    replies = iter([*_cut_then_forced(), _stub_response('{"answer":"again"}')])
+    sent = []
+
+    def _create(**kwargs):
+        sent.append(kwargs)
+        if len(sent) == at_request:
+            if stop == "deadline":
+                clock["now"] += 10_000.0
+                raise TimeoutError("request exceeded the remaining wall")
+            backend.close()
+            raise ConnectionError("client closed")
+        return next(replies)
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+        close=lambda: None,
+    )
+    policy = BackendPolicy(
+        retry_budget=1,
+        timeout_seconds=600.0,
+        on_cancellation="convert_to_backend_error",
+        on_max_turns="raise",
+    )
+    with openai_compat.planner_draft_finalization(opt_in):
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=5, budget_usd=None,
+            response_schema=_ANSWER_SCHEMA, policy=policy,
+        ))
+    return result, sent
+
+
+@pytest.mark.parametrize(
+    ("stop", "stop_reason", "last_events"),
+    [
+        ("deadline", "timeout", [("limit", "deadline"), ("terminal", None)]),
+        ("cancellation", "cancelled", None),
+    ],
+)
+def test_a_stop_during_the_reask_ends_as_a_stop_of_the_forced_call_would(
+    monkeypatch, stop, stop_reason, last_events,
+):
+    # The same stop met by the forced call itself, for comparison.
+    forced_seen = []
+    forced_stop, forced_sent = _stopped_in_flight(
+        monkeypatch, stop, 3, _reask_opt_in(forced_seen),
+    )
+    seen = []
+    result, sent = _stopped_in_flight(monkeypatch, stop, 4, _reask_opt_in(seen))
+
+    assert len(forced_sent) == 3 and forced_seen == []
+    assert len(sent) == 4
+    assert _requests_named(result)[-2:] == [
+        "forced_finalization_attempt_1", "planner_draft_reask_attempt_1",
+    ]
+    # The opt-in is told the re-ask was stopped; nothing is kept.
+    assert seen == [
+        ("cut", "stop", True),
+        ("offered", '{"answer":"final"}', "stop"),
+        ("stopped", None, None),
+    ]
+    assert result.stop_reason == forced_stop.stop_reason == stop_reason
+    assert type(result.error) is type(forced_stop.error)
+    assert result.error.kind == forced_stop.error.kind
+    assert result.completeness.token_usage_complete is False
+    assert forced_stop.completeness.token_usage_complete is False
+    events = [(event.kind, event.name) for event in result.execution_trace.events]
+    forced_events = [
+        (event.kind, event.name) for event in forced_stop.execution_trace.events
+    ]
+    assert [kind for kind, _name in events[-2:]] == [
+        kind for kind, _name in forced_events[-2:]
+    ]
+    if last_events is None:
+        assert [kind for kind, _name in events[-2:]] == ["cancellation", "terminal"]
+    else:
+        assert events[-2] == last_events[0]
+        assert events[-1][0] == "terminal"
+
+
+@pytest.mark.parametrize("continuation", [True, False])
+def test_an_implementer_call_inside_the_reask_opt_in_sees_no_reask(continuation):
+    # A call without a response schema (the implementer, with or without the
+    # output-limit continuation) is never offered, so it is never re-asked.
+    replies = [
+        _lookup_reply("r1"), _cut_reply(), _patch_reply("w1"),
+        _stub_response("DONE"),
+    ]
+    plain_backend, _plain_tools, plain_calls = _scripted_cut_backend(
+        copy.deepcopy(replies)
+    )
+    plain = _invoke_cut_script(plain_backend, opt_in=continuation, max_turns=8)
+    backend, _toolset, calls = _scripted_cut_backend(replies)
+    seen = []
+    with openai_compat.planner_draft_finalization(_reask_opt_in(seen)):
+        result = _invoke_cut_script(backend, opt_in=continuation, max_turns=8)
+
+    assert seen == []
+    assert [call["messages"] for call in calls] == [
+        call["messages"] for call in plain_calls
+    ]
+    assert result.stop_reason == plain.stop_reason
+    assert result.final_message == plain.final_message
+    assert "planner_draft_reask_attempt_1" not in _requests_named(result)
+
+
+def test_the_reask_names_at_most_a_bounded_error_text():
+    long = openai_compat.PlannerDraftRefusal("other", "e" * 1500)
+
+    nudge = openai_compat._reask_nudge(long)
+
+    assert ("e" * 1000 + " [error text cut].") in nudge
+    assert "e" * 1001 not in nudge
+
+
+def test_the_reask_sends_back_the_forced_replys_reasoning():
+    result, requests = _reask_play(
+        [
+            _tool_round(),
+            _stub_response('{"answer":"na', finish_reason="length"),
+            _stub_response('{"answer":"final"}', reasoning_content="thought"),
+            _stub_response('{"answer":"again"}'),
+        ],
+        _reask_opt_in([]),
+    )
+
+    assert requests[3]["messages"][-2] == {
+        "role": "assistant",
+        "content": '{"answer":"final"}',
+        "reasoning_content": "thought",
+    }
+    assert result.stop_reason == "end_turn"
 
 
 # ----------------------------------------------------------------------
@@ -4892,3 +5588,155 @@ def test_single_shot_finish_reason_is_in_the_backend_record(tmp_path):
     (record_path,) = tmp_path.glob("sdk_*_openai_compat.json")
     record = json.loads(record_path.read_text(encoding="utf-8"))
     assert record["result"]["finish_reasons"] == ["stop"]
+
+
+def _single_shot_transcript(response) -> tuple[tuple[str, str], ...]:
+    backend = OpenAIBackend(model="x")
+    backend._client = _stub_client(response)
+    result = backend.invoke(Invocation(
+        system="s", user="u", tools=None, max_turns=1, budget_usd=None,
+    ))
+    return tuple(
+        (message.role, message.content) for message in result.transcript
+    )
+
+
+def _with_message(response, **fields):
+    for name, value in fields.items():
+        setattr(response.choices[0].message, name, value)
+    return response
+
+
+def test_length_cut_without_content_keeps_an_empty_assistant_message():
+    assert _single_shot_transcript(
+        _stub_response(None, finish_reason="length"),
+    ) == (("user", "u"), ("assistant", ""))
+    assert _single_shot_transcript(
+        _stub_response("partial", finish_reason="length"),
+    ) == (("user", "u"), ("assistant", "partial"))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"content": [{"type": "text", "text": "parts"}]},
+        {"content": None, "refusal": "declined"},
+        {"content": "", "tool_calls": [_tool_call("c1", "read", "{}")]},
+        None,
+        ["parts"],
+        "parts",
+    ],
+    ids=[
+        "content_parts", "refusal_text", "tool_call", "no_message_object",
+        "message_list", "message_string",
+    ],
+)
+def test_length_cut_with_unreadable_visible_length_has_no_assistant(fields):
+    response = _stub_response(None, finish_reason="length")
+    if not isinstance(fields, dict):
+        response.choices[0].message = fields
+    else:
+        response = _with_message(response, **fields)
+
+    assert _single_shot_transcript(response) == (("user", "u"),)
+
+
+def test_unreadable_visible_length_without_a_cut_is_unchanged():
+    response = _with_message(
+        _stub_response(None), content=[{"type": "text", "text": "parts"}],
+    )
+    transcript = _single_shot_transcript(response)
+
+    assert transcript[0] == ("user", "u")
+    assert transcript[1:] == (("assistant", ""),)
+    response = _with_message(
+        _stub_response("ok", finish_reason="length"), refusal="",
+    )
+    assert _single_shot_transcript(response) == (
+        ("user", "u"), ("assistant", "ok"),
+    )
+
+
+def test_a_cut_reply_inside_and_outside_the_read_limit_write_turn(
+    monkeypatch,
+):
+    """The write-only turn at the read limit is in the tool loop; the
+    reading of a cut reply's visible length is in the tool-free call.
+
+    Inside the turn, a reply cut with no text and no tool call ends the call
+    as the denial did, keeps no empty assistant message and never asks the
+    reading. Outside it, a tool-free call made inside both opt-ins of the one
+    call keeps a cut reply's zero visible count, and keeps no assistant
+    message for a cut reply whose visible length cannot be read.
+    """
+
+    from crucible.tools._dispatch_budget import (
+        ProgressBoundedMutatingToolSet,
+    )
+
+    readings: list[object] = []
+    reading = openai_compat._visible_length_readable
+
+    def _spy(message):
+        readings.append(message)
+        return reading(message)
+
+    monkeypatch.setattr(openai_compat, "_visible_length_readable", _spy)
+    toolset = _CutToolSet()
+    backend = OpenAIBackend(model="x", capability="workspace_write")
+    backend.attach_toolset(ProgressBoundedMutatingToolSet(
+        toolset, max_consecutive_read_calls=2,
+    ))
+    replies = iter([
+        _stub_response(
+            "",
+            tool_calls=[
+                _tool_call(f"c{index}", "lookup", "{}") for index in range(3)
+            ],
+            finish_reason="tool_calls",
+        ),
+        _stub_response(None, out_tokens=64, finish_reason="length"),
+    ])
+    requests: list[dict] = []
+
+    def _create(**kwargs):
+        requests.append(copy.deepcopy(kwargs))
+        return next(replies)
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    with (
+        openai_compat.read_limit_write_turn(),
+        openai_compat.output_limit_continuation(),
+    ):
+        result = backend.invoke(Invocation(
+            system="s", user="u", tools=None, max_turns=30, budget_usd=None,
+        ))
+
+    assert len(requests) == 2
+    assert requests[1]["tool_choice"] == "required"
+    assert requests[1]["messages"][-1] == {
+        "role": "user",
+        "content": openai_compat._READ_LIMIT_WRITE_TURN_NUDGE,
+    }
+    assert result.stop_reason == "tool_budget_exhausted"
+    assert isinstance(result.error, MaxTurnsExceeded)
+    assert result.error.turns_used == 2
+    assert toolset.dispatched == [("lookup", {}), ("lookup", {})]
+    assert ("assistant", "") not in [
+        (message.role, message.content) for message in result.transcript
+    ]
+    assert readings == []
+
+    with (
+        openai_compat.read_limit_write_turn(),
+        openai_compat.output_limit_continuation(),
+    ):
+        assert _single_shot_transcript(
+            _stub_response(None, finish_reason="length"),
+        ) == (("user", "u"), ("assistant", ""))
+        assert _single_shot_transcript(_with_message(
+            _stub_response(None, finish_reason="length"), refusal="declined",
+        )) == (("user", "u"),)
+    assert len(readings) == 2

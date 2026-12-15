@@ -741,6 +741,33 @@ def test_empty_spec_runner_parameters_preserve_runtime_metadata():
     }
 
 
+def test_runner_input_never_carries_the_clean_preflight_test_file_listing():
+    from crucible.workflows._mutation_journal import GATE_REWRITTEN_PATHS_KEY
+
+    spec = _spec({})
+    metadata = {"container_id": "c" * 64, "language": "typescript"}
+    listing = {"paths": ["__tests__/a.test.ts"], "workdir": ""}
+    key = build_verify_module.CLEAN_LISTED_TEST_FILES_KEY
+    plain = runner_parameters(spec, {"deepswe_metadata": dict(metadata)})
+
+    assert key == "dev_verify_clean_listed_test_files"
+    assert runner_parameters(
+        spec, {"deepswe_metadata": {**metadata, key: listing}},
+    ) == plain
+    # The gate-rewritten record is still stripped, alone or beside it.
+    assert runner_parameters(
+        spec,
+        {"deepswe_metadata": {
+            **metadata, key: listing, GATE_REWRITTEN_PATHS_KEY: ["a.py"],
+        }},
+    ) == plain
+    assert runner_parameters(
+        spec,
+        {"deepswe_metadata": {**metadata, GATE_REWRITTEN_PATHS_KEY: ["a.py"]}},
+    ) == plain
+    assert plain == {"deepswe_metadata": metadata}
+
+
 def test_runtime_metadata_cannot_replace_resolved_languages():
     spec = _spec({})
     with pytest.raises(ValueError, match="workflow-owned"):
@@ -5852,7 +5879,8 @@ def test_validate_runner_path_accepts_good_inputs(good_path: str):
 
 
 # ----------------------------------------------------------------------
-# Base evidence mode of the dev_verify runner (inert: nothing calls it)
+# Base evidence mode of the dev_verify runner (called only by the tier's
+# flaky gate replay helper, behind its switch)
 # ----------------------------------------------------------------------
 
 _EVIDENCE_IDS = ("tests/test_widget.py::test_one",)
@@ -5894,7 +5922,7 @@ def _evidence_call(spec, **overrides):
         "extra_parameters": {"deepswe_metadata": {"container_id": "c1"}},
         "slice_directive": None,
         "ids": _EVIDENCE_IDS,
-        "budgets": (10,),
+        "budgets": (1,),
         "writer_epoch_members": None,
     }
     kwargs.update(overrides)
@@ -5921,7 +5949,7 @@ def test_dev_verify_refuses_a_base_evidence_request_in_its_parameters(
     captured = _captured_runner(monkeypatch)
     extra = {
         "deepswe_metadata": {"container_id": "c1"},
-        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(_EVIDENCE_IDS, (10,)),
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(_EVIDENCE_IDS, (1,)),
     }
     if trusted:
         extra = trusted_runner_overrides(extra)
@@ -6003,6 +6031,8 @@ def test_base_evidence_call_refuses_a_runner_without_the_capability(
     [
         pytest.param(("a", "b", "c", "d"), (1, 1, 1, 1), id="four-ids"),
         pytest.param(("a",), (11,), id="budget-eleven"),
+        pytest.param(("a",), (0,), id="budget-zero"),
+        pytest.param(("a",), (2,), id="budget-two"),
         pytest.param(("a\x00",), (1,), id="control-character"),
     ],
 )
@@ -6061,7 +6091,7 @@ def test_base_evidence_call_payload(monkeypatch, tmp_path: Path):
     )
     ids = _EVIDENCE_IDS + ("tests/test_widget.py::test_two",)
     returned = _evidence_call(
-        spec, ids=ids, budgets=(10, 0), cwd=str(tmp_path),
+        spec, ids=ids, budgets=(1, 1), cwd=str(tmp_path),
     )
     assert returned is result
     (call,) = captured
@@ -6075,7 +6105,7 @@ def test_base_evidence_call_payload(monkeypatch, tmp_path: Path):
         "deepswe_metadata", FLAKY_BASE_EVIDENCE_REQUEST_KEY,
     }
     assert payload["parameters"][FLAKY_BASE_EVIDENCE_REQUEST_KEY] == (
-        build_request(ids, (10, 0))
+        build_request(ids, (1, 1))
     )
 
 
@@ -6132,13 +6162,21 @@ def _flaky_references(tree: ast.AST) -> list[str]:
 
 
 def test_no_workflow_tool_or_product_module_reaches_the_base_evidence_mode():
-    """Inert: only the protocol, the gate layer and the runner know the mode."""
+    """Only the protocol, the gate layer, the runner and the flaky replay
+    decision know the mode; the tier reaches it only from its replay helper."""
 
     allowed = {
         _REPO_ROOT / "workflows" / "_build_verify.py",
+        _REPO_ROOT / "workflows" / "_flaky_gate_replay.py",
         _REPO_ROOT / "products" / "deepswe" / "runners"
         / "deepswe_dev_verify.py",
     }
+    tier_path = _REPO_ROOT / "workflows" / "tier.py"
+    replay_helper = "_replay_flaky_gate_failure"
+    # The DeepSWE checkpoint recipe digests the protocol's source file; it
+    # names the file, it never reaches the mode.
+    recipe_path = _REPO_ROOT / "workflows" / "deepswe.py"
+    recipe_function = "_deepswe_checkpoint_fingerprint"
     scanned = 0
     offenders: dict[str, list[str]] = {}
     for root in ("workflows", "tools", "products"):
@@ -6146,9 +6184,28 @@ def test_no_workflow_tool_or_product_module_reaches_the_base_evidence_mode():
             if path in allowed or ".venv" in path.parts:
                 continue
             scanned += 1
-            references = _flaky_references(
-                ast.parse(path.read_text(encoding="utf-8"))
-            )
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            if path == tier_path:
+                (helper,) = (
+                    node for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == replay_helper
+                )
+                assert _flaky_references(helper) == [
+                    "dev_verify_flaky_base_evidence"
+                ]
+                tree.body.remove(helper)
+            if path == recipe_path:
+                (recipe,) = (
+                    node for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == recipe_function
+                )
+                assert sorted(_flaky_references(recipe)) == [
+                    "flaky_replay.py", "flaky_replay_protocol",
+                ]
+                tree.body.remove(recipe)
+            references = _flaky_references(tree)
             if references:
                 offenders[str(path.relative_to(_REPO_ROOT))] = references
     assert scanned > 100

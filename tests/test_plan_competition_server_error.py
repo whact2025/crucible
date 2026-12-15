@@ -11,15 +11,18 @@ every budget check compares the worst case.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 
 from assay import (
     BackendExecutionEvent,
+    LifecycleEvent,
     UsageCostBoundSegment,
     UsageCostBounds,
     UsagePricingEvidence,
 )
+from assay.corpus.store import Corpus
 import pytest
 
 from crucible.backends import server_error_bound as seb
@@ -30,9 +33,15 @@ from crucible.backends.cost_bounds import (
 from crucible.backends.pricing import ModelPricing
 from crucible.common.cost import CostAccumulator
 from crucible.rubrics import load
-from crucible.workflows import architect, plan
+from crucible.workflows import architect, deepswe, plan
 from crucible.workflows import _plan_competition as competition
+from crucible.workflows._benchmark_planning import (
+    BenchmarkPlanningPolicy,
+    benchmark_plan_matches_policy,
+    bind_benchmark_planning_policy,
+)
 
+from tests.test_benchmark_planning_budget import _development_policy, _tier_boundary
 from tests.test_plan_competition import (
     COMPLETE,
     Pool,
@@ -170,6 +179,19 @@ _CORRECTED = {
 }
 
 
+def _assert_block(report, pool):
+    """The published report names the admitted cause, counted over its calls."""
+
+    block = report["server_error_publication"]
+    assert block == {
+        "policy": SERVER_ERROR_BOUND_POLICY,
+        "admitted_calls": 1,
+        "lost_attempts": 1,
+        "excess_usd": pytest.approx(pool.upper, rel=1e-12),
+        "cost_upper_usd": pytest.approx(report["cost_usd"] + pool.upper, rel=1e-12),
+    }
+
+
 def test_a_recovered_server_error_correction_publishes_the_winner(tmp_path):
     pool, ledger, before, outcome, report = _run(
         tmp_path, admission=True, server_error_label="plan_1_correction", **_CORRECTED,
@@ -182,6 +204,11 @@ def test_a_recovered_server_error_correction_publishes_the_winner(tmp_path):
     assert rows["plan_1"]["correction"]["status"] == "corrected"
     # The accounting is still reported incomplete, never as complete.
     assert report["accounting_complete"] is False
+    _assert_block(report, pool)
+    # Producer and ledger agree on the worst case of the lost attempt.
+    assert report["server_error_publication"]["excess_usd"] == pytest.approx(
+        ledger.server_error_excess_usd, rel=1e-12,
+    )
     assert outcome.execution_completeness.cost_complete is False
     assert outcome.pricing_evidence is not None
     assert outcome.pricing_evidence.complete is False
@@ -203,6 +230,7 @@ def test_without_admission_the_same_correction_stops_the_competition(tmp_path):
     rows = {row["id"]: row for row in report["candidates"]}
     assert rows["plan_1"]["correction"]["status"] == "accounting_incomplete"
     assert not _reviewed(pool, "plan_2")
+    assert "server_error_publication" not in report
 
 
 def test_a_correction_whose_worst_case_exceeds_its_share_ends_on_budget(tmp_path):
@@ -240,6 +268,7 @@ def test_the_published_winner_is_dropped_when_the_worst_case_exceeds_the_budget(
     assert not outcome.accepted
     assert outcome.status in {"budget_exhausted", "budget_accounting_incomplete"}, report
     assert report["status"] == outcome.status
+    assert "server_error_publication" not in report
 
 
 def test_an_unadmitted_call_beside_an_admitted_one_still_stops(tmp_path):
@@ -256,6 +285,7 @@ def test_an_unadmitted_call_beside_an_admitted_one_still_stops(tmp_path):
 
     assert not outcome.accepted
     assert outcome.status == "budget_accounting_incomplete", report
+    assert "server_error_publication" not in report
 
 
 def test_a_recovered_server_error_in_a_candidate_review_publishes_the_winner(tmp_path):
@@ -266,6 +296,7 @@ def test_a_recovered_server_error_in_a_candidate_review_publishes_the_winner(tmp
     assert pool.upper is not None
     assert outcome.accepted, (outcome.status, outcome.reason, report)
     assert report["accounting_complete"] is False
+    _assert_block(report, pool)
     architect._require_plan_outcome_pricing_reconciliation(
         outcome=outcome, usage_before=before, planning_usage=ledger,
         role="competition",
@@ -280,6 +311,7 @@ def test_a_recovered_server_error_in_the_comparison_publishes_the_winner(tmp_pat
     assert pool.upper is not None
     assert outcome.accepted, (outcome.status, outcome.reason, report)
     assert report["accounting_complete"] is False
+    _assert_block(report, pool)
 
 
 @pytest.mark.parametrize("label", ["plan_1_critic", "comparison"])
@@ -289,6 +321,7 @@ def test_without_admission_a_review_or_comparison_server_error_publishes_nothing
     _, _, _, outcome, report = _run(tmp_path, admission=False, server_error_label=label)
 
     assert not outcome.accepted, report
+    assert "server_error_publication" not in report
 
 
 @pytest.mark.parametrize("admission", [True, False])
@@ -319,6 +352,9 @@ def test_a_recovered_server_error_in_a_draft(tmp_path, admission):
     assert outcome.accepted is admission, (outcome.status, outcome.reason, report)
     if not admission:
         assert outcome.status == "budget_accounting_incomplete"
+        assert "server_error_publication" not in report
+    else:
+        _assert_block(report, pool)
 
 
 @pytest.mark.parametrize(
@@ -336,7 +372,158 @@ def test_a_recovered_server_error_in_the_synthesis_review_or_its_revision(
     assert pool.upper is not None
     assert outcome.accepted, (outcome.status, outcome.reason, report)
     assert report["accounting_complete"] is False
+    _assert_block(report, pool)
     architect._require_plan_outcome_pricing_reconciliation(
         outcome=outcome, usage_before=before, planning_usage=ledger,
         role="competition",
     )
+
+
+def test_a_competition_without_a_server_error_writes_no_block(tmp_path):
+    pool, _, _, outcome, report = _run(
+        tmp_path, admission=True, server_error_label="no_such_call",
+    )
+
+    assert pool.upper is None
+    assert outcome.accepted, (outcome.status, outcome.reason, report)
+    assert report["accounting_complete"] is True
+    assert "server_error_publication" not in report
+
+
+def _corpus_of(tmp_path):
+    return Corpus(tmp_path / "workspace/.crucible/specs/project/goal")
+
+
+def _strip_block(corpus, outcome):
+    """The same published outcome with the block removed from its report."""
+
+    event_ref = outcome.spec.lifecycle_event_refs[-1]
+    event = corpus.get_record(event_ref, as_type=LifecycleEvent)
+    binding = json.loads(event.reason)
+    report = json.loads(corpus.get_artifact(binding["report_ref"]))
+    report.pop("server_error_publication", None)
+    report_ref = corpus.put_artifact(
+        json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        kind="plan_competitions",
+    )
+    stripped = corpus.put_record(
+        replace(event, reason=json.dumps(
+            {**binding, "report_ref": str(report_ref)}, sort_keys=True,
+        )),
+        kind="lifecycle_events",
+    )
+    return replace(outcome, spec=replace(
+        outcome.spec,
+        lifecycle_event_refs=(*outcome.spec.lifecycle_event_refs[:-1], stripped),
+    ))
+
+
+@pytest.mark.parametrize("label", ["plan_1_critic", "comparison"])
+def test_the_published_report_binds_as_a_benchmark_plan(tmp_path, label):
+    _, _, _, outcome, report = _run(tmp_path, admission=True, server_error_label=label)
+    corpus = _corpus_of(tmp_path)
+    base = corpus.latest_spec()
+    policy = BenchmarkPlanningPolicy()
+
+    assert outcome.accepted and report["accounting_complete"] is False
+    bound = bind_benchmark_planning_policy(corpus, outcome.spec, policy)
+    assert len(bound.lifecycle_event_refs) == len(outcome.spec.lifecycle_event_refs) + 1
+    assert benchmark_plan_matches_policy(corpus, bound, policy)
+
+    # The same report without its block is refused, as before.
+    with pytest.raises(ValueError, match="does not establish this planning policy"):
+        bind_benchmark_planning_policy(corpus, _strip_block(corpus, outcome).spec, policy)
+    assert corpus.latest_spec() == base
+
+
+class _LedgerServerErrorPool(_ServerErrorPool):
+    """The budget ledger wraps each backend after its recovered server error."""
+
+    def __init__(self, ledger, **kwargs):
+        super().__init__(**kwargs)
+        self.ledger = ledger
+
+    def new_exclusive(self, role, **kwargs):
+        return self.ledger.wrap(role, super().new_exclusive(role, **kwargs))
+
+
+def _architect_with_a_server_error(tmp_path, monkeypatch, *, strip_block=False):
+    _, root, corpus, base = _repo(tmp_path)
+    pools = []
+
+    @contextmanager
+    def backend_pool(*args, development_budget_ledger=None, **kwargs):
+        pool = _LedgerServerErrorPool(
+            development_budget_ledger, server_error_label="plan_1_critic",
+        )
+        pools.append(pool)
+        yield pool
+
+    monkeypatch.setattr(architect, "backend_pool", backend_pool)
+    if strip_block:
+        competition_run = architect.run_plan_competition
+
+        def stripped(spec, **kwargs):
+            return _strip_block(kwargs["corpus"], competition_run(spec, **kwargs))
+
+        monkeypatch.setattr(architect, "run_plan_competition", stripped)
+    tier_calls = _tier_boundary(monkeypatch, corpus, root)
+    policy = BenchmarkPlanningPolicy(execution_fingerprint="sha256:" + "a" * 64)
+
+    def run():
+        return architect.run_architect(
+            spec=corpus.spec_dir, cwd=str(root), budget_usd=10,
+            planning_policy=policy, enable_source_tools=True,
+            development_budget_policy=_development_policy(4.0),
+        )
+
+    return run, pools, corpus, base, policy, tier_calls
+
+
+def test_the_architect_commits_a_benchmark_plan_published_under_a_server_error(
+    tmp_path, monkeypatch,
+):
+    # The stop path end to end: the competition, the planning reconciliation,
+    # the benchmark binder, the commit with its publication guard, the first
+    # tier and the run's cost summary.
+    run, pools, corpus, base, policy, tier_calls = _architect_with_a_server_error(
+        tmp_path, monkeypatch,
+    )
+
+    assert run() == 1
+    pool, = pools
+    assert pool.upper is not None
+    run_dir, = corpus.spec_dir.glob("runs/*_architect_*")
+    report = json.loads((run_dir / "plan_competition.json").read_text())
+    assert report["status"] == "accepted"
+    assert report["accounting_complete"] is False
+    _assert_block(report, pool)
+    latest = corpus.latest_spec()
+    assert latest.version == base.version + 1
+    assert benchmark_plan_matches_policy(corpus, latest, policy)
+    assert len(tier_calls) == 1
+    costs = json.loads((run_dir / "summary.json").read_text())["costs"]
+    block = costs["server_error_cost_bound"]
+    assert block["covered"] is True
+    assert block["lost_attempts"] == 1
+    total = deepswe._rollup_architect_cost(
+        CostAccumulator(server_error_admission=True), costs, task_id="task",
+    )
+    row = deepswe._server_error_row_fields(costs, total)
+    assert row["server_error_lost_attempts"] == 1
+    assert row["rankable"] is False
+
+
+def test_the_architect_refuses_the_same_plan_when_its_report_has_no_block(
+    tmp_path, monkeypatch,
+):
+    run, pools, corpus, base, _, tier_calls = _architect_with_a_server_error(
+        tmp_path, monkeypatch, strip_block=True,
+    )
+
+    with pytest.raises(ValueError, match="does not establish this planning policy"):
+        run()
+    pool, = pools
+    assert pool.upper is not None
+    assert corpus.latest_spec() == base
+    assert tier_calls == []

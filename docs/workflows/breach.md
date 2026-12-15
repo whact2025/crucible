@@ -20,10 +20,74 @@ production scope, then deterministic code reruns named observations. The Judge
 adjudicates evidence and target closure. Success additionally requires final
 shipping build/verification. Missing observations, schema failures, persistent
 blocking attacks, or non-pass adjudication cannot count as success.
-The Defender's pre-fix results, and its no-progress repair feedback, list the
-failing test ids the gate runner parsed (bounded as for Tier's build-feedback
-retries) under `failing_tests`, ahead of the runner records. The Judge's
-evidence does not change.
+The Defender's pre-fix results, and its no-progress and still-failing repair
+feedback, list the failing test ids the gate runner parsed (bounded as for
+Tier's build-feedback retries) under `failing_tests`, ahead of the runner
+records; the new-failure repair feedback (below) lists only its own ids, under
+`new_failing_tests`. The Judge's evidence does not change, except for the one
+key `defender_repair`, present only when the new-failure turn ran.
+
+In container mode a round has one Defender recovery turn, shared by its kinds
+and never given twice: an empty edit, then after the post-fix play a build
+break, no progress (every attack's status and failure signature unchanged),
+an admitted attack whose exact pre-fix and post-fix rows are both `failed` (a
+partial fix), or, last, a new failure outside the admitted attacks (below).
+The still-failing turn's feedback lists only those attacks
+(event `defender_still_failing_repair` and round key
+`defender_still_failing_attack_ids`, both present only when it ran). Every
+admitted attack is played again after any recovery turn, under the same test
+deny scope, frozen-bytes check and gate; the ledger, observation gate and
+Judge then run once on that play. The still-failing and new-failure turns can
+end the phase through the same exits as the existing recovery turn: an
+accounting or budget stop, a blocked or terminal Defender, a transport
+failure, a replay that cannot be observed, a gate error, or changed frozen
+test bytes. So a round that would otherwise go on to the Judge and a later
+round can now end the phase there, fail-closed. Nothing is carried into the
+next round.
+
+The new-failure turn is taken only where no other kind applies, after a
+Defender turn that made a fix (not the no-change record of a round whose
+attacks all passed before the fix, not an authority rejection, not an empty
+edit), and only when code reads from the post-fix play that every admitted
+attack row is exactly `passed`, the play is a failed, classified run without
+an observation failure, it is not the lib0 lane, the runner compared it with a
+valid clean base (failure set complete, base attempted and available,
+candidate comparable, no worsened base failure, no build-setting variant, at
+least one new failure), and its exported failing ids are exactly the first
+new ones, unaltered. The ids it names are those ids minus the admitted
+attacks' tests and the attack files' tests; with none left, or any fact
+missing, the round goes on exactly as before. Its feedback lists only those
+ids under `new_failing_tests` and forbids any test edit. Event
+`defender_new_failure_repair` names them; after the replay, event
+`defender_new_failure_repair_result` gives the result. The typed record
+`crucible.breach.defender-new-failure-repair.v1` (round key
+`defender_new_failure_repair`, and the same record under the Judge's
+`defender_repair` key) holds the ids before, the ids after (`null` unless
+the replay carries every fact above), whether the turn was rejected, and the
+result: `passed`, `attack_not_passed`, `new_failures_remain`, `failed_other`,
+`replay_gate_error`, `replay_observation_failure`, `replay_unavailable`, or
+`not_replayed` when the turn ended before its replay. The key and both events
+exist only when the turn ran. The observation gate, the final shipping gate
+and the rollback decide as before.
+
+No Defender turn (the main turn, the empty-edit turn or a recovery turn) may
+change a test. After the turn's other authority checks pass, code reads the
+paths of the Defender's write scope that this turn itself changed (against the
+turn's own pre-turn snapshot, never the cumulative modified-file list) and
+rejects the turn when one of them is a path the tier's test classifier names
+in that scope, a declared test file the pre-fix gate ran, or an attack test
+file, or when a changed Rust file's test items (items under a `#[test]`,
+`#[<path>::test]` or `cfg` attribute that implies a test build, or a whole
+file under an inner one) differ from their state before the turn. A file that
+cannot be read as text on either side, or a classifier that fails, counts as
+a change. A rejected turn is restored whole, writes
+`defender_authority_scope_rejected` with `defender_test_file_edit:<path>`,
+`defender_test_item_edit:<path>` or `defender_test_guard_unavailable`
+violations, and is classified `hard_fail_authority_scope`, as for any other
+authority rejection; a turn that changes no test is untouched. The pinned list
+of languages with inline test items is Rust only. For a directory in the scope,
+the test paths named above that lie beneath it are checked one by one; the
+Rust test items of files beneath a directory scope are not read.
 
 A Defender that ends with the terminal `BLOCKED` report, made no change (its
 own call observed an empty diff: no file it wrote, no scope escape, no
@@ -217,11 +281,11 @@ as for any failed row, its directive names the attack, file and names, and the
 same sha256 is checked before every post-fix play of the round. The post-fix
 play runs every admitted attack on those bytes under the unchanged gate and
 Judge rubric: a test that still does not compile is a build-break recovery
-then `incomplete`; one that compiles and fails is a no-progress recovery and a
-forced `revise`. A blocked Defender with nothing changed reaches the reason
-call and the deferral above through the same failed row. A sibling that needs
-the repair turn drops the proof; the next play probes again, before any
-Defender call.
+then `incomplete`; one that compiles and fails is a no-progress or
+still-failing recovery and a forced `revise`. A blocked Defender with nothing
+changed reaches the reason call and the deferral above through the same failed
+row. A sibling that needs the repair turn drops the proof; the next play
+probes again, before any Defender call.
 
 In the same lane a `SAFETY:` skip whose node mentions, only in its comments or
 literals, a compound identifier that no code token of the file uses, that the
@@ -258,7 +322,8 @@ generated test can cause it. One post-fix case is attributed to the Defender:
 when the pre-fix gate parsed a complete run and the post-fix gate's own
 command did not, a `channel` failure sends the Defender its single recovery
 turn with the gate's compiler output, if that turn (shared with the
-empty-edit and no-progress repairs) is still unspent and budget remains.
+empty-edit, no-progress, still-failing and new-failure repairs) is still
+unspent and budget remains.
 Otherwise the round ends `incomplete` as before. After the turn, the round
 ends as an observation failure only if its gate still cannot be observed.
 A gate that changed source or Git state keeps its
@@ -339,7 +404,18 @@ Breaker reply cut again after its re-ask skips the round as
 `round_skipped_breaker_inconclusive` with `skip_reason: breaker_inconclusive`,
 `round_cause: output_limit` and the same kind of error; the breach ends
 `inconclusive_breaker` (exit `3`, lifecycle `abandoned`), not
-`inconclusive_transport_failed`.
+`inconclusive_transport_failed`. When that cut happens in round 0, nothing is
+owed to the phase, no transport re-ask was taken, and the call telemetry
+records exactly two attempts whose last assistant message each has a recorded
+length of zero (a reply whose visible length cannot be read records no
+assistant message, and then no length), the round also carries
+`breaker_cut_without_text` (`crucible.breach.breaker-cut-without-text.v1`:
+`round 0`, `role impl_breaker`, `calls 2`, `visible_chars [0, 0]`,
+`terminal_reason output_length_exhausted`) and its event carries
+`visible_chars`. Nothing else about the breach changes; a Tier may then
+complete marked not attacked (see [tier.md](tier.md)). No other round records
+the key. The event is reachable on every backend that takes the output-limit
+re-ask: the OpenAI-compatible backend and the `local` backend built on it.
 
 Policy change: the roles that write files, the Test Author (with its bounded
 completion and its repair turn) and the Defender, go on after a reply cut at
@@ -375,7 +451,11 @@ rejection; cancellation and interruption; an indeterminate tool mutation;
 budget and turn limits; a forbidden delegation; a terminal `BLOCKED` or
 incomplete completion report; a missing or unreadable error. The backends
 are unchanged: they do not retry such a failure themselves, and no booking is
-added.
+added. A call of the OpenAI-compatible backend that ended because its 429
+wait allowance was spent ends on a transport failure with status 429 and, when
+nothing else of the call is unknown, complete usage (see
+[BENCHMARKS](../BENCHMARKS.md)); it is re-asked once with the cause
+`http_status:429`.
 
 The re-ask is made only when the failed call's usage is complete and the run
 has no accounting debt (otherwise the phase ends `incomplete_accounting` as

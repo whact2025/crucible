@@ -6,9 +6,11 @@
 A reply with status 429 is a refusal before service: the adapter waits as
 the reply asks (or on its own schedule) and sends the same request again,
 from an allowance separate from the retry budget, without marking the usage
-of the call incomplete. Every other retriable fault keeps its rule. The
-client is stubbed and the clock is virtual: nothing sleeps and nothing goes
-out.
+of the call incomplete. When the allowance is spent the 429 ends the call
+as a transport error; the refused request is booked as a typed zero (see
+``tests/test_backends_openai_compat_spent_429.py``). Every other retriable
+fault keeps its rule. The client is stubbed and the clock is virtual:
+nothing sleeps and nothing goes out.
 """
 
 from __future__ import annotations
@@ -345,10 +347,22 @@ def _assert_429_failure(result):
     assert result.error.kind == "transport"
     assert result.error.http_status == 429
     assert result.error.retriable is True
-    _assert_incomplete(result)
 
 
-def test_allowance_exhausted_by_count_ends_as_today(clock):
+def _assert_spent_allowance(result):
+    """The 429 ends the call; the refused request is booked as a zero."""
+
+    _assert_429_failure(result)
+    _assert_complete(result)
+    assert [
+        event.name
+        for event in result.execution_trace.events
+        if event.kind == "usage"
+        and event.name.startswith("http_429_unserved:")
+    ] == [f"http_429_unserved:{len(_refusals(result)) + 1}"]
+
+
+def test_allowance_exhausted_by_count_ends_the_call(clock):
     refusals = openai_compat._RATE_LIMIT_MAX_WAITS + 1
     result, sent = _play(clock, [RateLimitError() for _ in range(refusals)])
 
@@ -358,7 +372,7 @@ def test_allowance_exhausted_by_count_ends_as_today(clock):
     assert sum(_waits(sent)) == pytest.approx(
         openai_compat._RATE_LIMIT_TOTAL_WAIT_SECONDS
     )
-    _assert_429_failure(result)
+    _assert_spent_allowance(result)
     assert len(_refusals(result)) == openai_compat._RATE_LIMIT_MAX_WAITS
 
 
@@ -374,20 +388,20 @@ def test_replies_asking_no_wait_are_never_sent_back_to_back(clock):
     assert _waits(sent) == pytest.approx(
         [floor] * openai_compat._RATE_LIMIT_MAX_WAITS
     )
-    _assert_429_failure(result)
+    _assert_spent_allowance(result)
 
 
-def test_allowance_exhausted_by_total_time_ends_as_today(clock):
+def test_allowance_exhausted_by_total_time_ends_the_call(clock):
     result, sent = _play(
         clock,
         [RateLimitError({"retry-after": "60"}) for _ in range(6)],
     )
 
     assert _waits(sent) == pytest.approx([60.0] * 5)
-    _assert_429_failure(result)
+    _assert_spent_allowance(result)
 
 
-def test_tool_loop_allowance_exhausted_ends_as_today(clock):
+def test_tool_loop_allowance_exhausted_ends_the_call(clock):
     refusals = openai_compat._RATE_LIMIT_MAX_WAITS + 1
     result, sent = _play(
         clock,
@@ -397,7 +411,7 @@ def test_tool_loop_allowance_exhausted_ends_as_today(clock):
     )
 
     assert len(sent) == refusals + 1
-    _assert_429_failure(result)
+    _assert_spent_allowance(result)
     assert result.usage.input_tokens == 10
 
 
@@ -434,7 +448,7 @@ def test_retry_budget_one_sends_exactly_one_request(clock, site):
         )
 
     assert len(sent) == 1
-    _assert_429_failure(result)
+    _assert_spent_allowance(result)
     assert _refusals(result) == []
 
 
@@ -560,6 +574,7 @@ def test_status_without_a_reply_is_not_a_429_refusal(clock):
     assert len(sent) == 2
     assert _refusals(result) == []
     _assert_429_failure(result)
+    _assert_incomplete(result)
 
 
 # ----------------------------------------------------------------------

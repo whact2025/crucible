@@ -30,7 +30,7 @@
     "predecessor_surface_sha256": "e5af91c25ec8869eb5ff8649575f0c85c82e008f13561090a36ceff822c328ea",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "{\"Action\": \"run\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=4ce75f3b59338b36\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
+   "raw_output": "{\"Action\": \"run\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\", \"Test\": \"TestOld\"}\n{\"Action\": \"pass\", \"Package\": \"example.test/widget\"}\n\n[crucible dev-verify outcome]\nparser=go-json\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=9f0b34ab1aa791aa\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -115,7 +115,7 @@
        "output_sha256": "358daedbb27a5743b26bf3b9ec9d5b1f72b94d3094041cb915dcad20f843981b",
        "parser_kind": "jest",
        "returncode": 0,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -144,7 +144,7 @@
     "predecessor_surface_sha256": "6df1cf3527dda64ba4d64e87ba3ec2e12589643c5d3a433eb9a1fd11afc3a8ae",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "Tests:       2 passed, 2 total\n\n[crucible dev-verify outcome]\nparser=jest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=1a70dd4bd0783e44\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=src/widget.test.js status=baseline_match parser=jest tests_run=2 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
+   "raw_output": "Tests:       2 passed, 2 total\n\n[crucible dev-verify outcome]\nparser=jest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=e0b763da557fbd0c\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=src/widget.test.js status=baseline_match parser=jest tests_run=2 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -243,7 +243,7 @@
        "output_sha256": "e7ea5a314c4c92d29e9a51296ed71d6b8af671136c1e6cc3e5e0669c9e6b9c6e",
        "parser_kind": "lib0",
        "returncode": 0,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -280,7 +280,7 @@
     "predecessor_surface_sha256": "2bb74ff7f5a2300e679ff8e6b21f9b655eb7c31f31dc237e6970674c62197181",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "[1/1] map: iterators\nSuccess: iterators in 1.2ms\nrepeat: npm run test -- --filter \"\\[1/\" \n\nAll tests successful! in 9ms\n\n[crucible dev-verify outcome]\nparser=lib0\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=603194e325ad5370\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/y-widget.tests.js status=baseline_match parser=lib0 tests_run=1 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
+   "raw_output": "[1/1] map: iterators\nSuccess: iterators in 1.2ms\nrepeat: npm run test -- --filter \"\\[1/\" \n\nAll tests successful! in 9ms\n\n[crucible dev-verify outcome]\nparser=lib0\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=4561b9d8e493a76a\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/y-widget.tests.js status=baseline_match parser=lib0 tests_run=1 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -357,7 +357,7 @@
        "output_sha256": "77ff893b88b05bcb185f4c242b9c45eb9641c54a534ba0e41c0c4fc5a01c660f",
        "parser_kind": "mocha",
        "returncode": 0,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -394,7 +394,7 @@
     "predecessor_surface_sha256": "1f446588675a0a68beffb2f55dc4bba5ef3db2621e527def66a241fe339459d9",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "  5 passing (2s)\n\n[crucible dev-verify outcome]\nparser=mocha\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=true\ncache_key=0b07b87e1f3d229e\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/runner_tests.js status=baseline_match parser=mocha tests_run=3 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
+   "raw_output": "  5 passing (2s)\n\n[crucible dev-verify outcome]\nparser=mocha\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=true\ncache_key=78d7b26f72f73300\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/runner_tests.js status=baseline_match parser=mocha tests_run=3 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 1.0,
@@ -467,7 +467,7 @@
        "output_sha256": "30a3828f5cbf1469b70acf60906021bdbd5fc6b7c59766fc4b49135e1a90d891",
        "parser_kind": "pytest",
        "returncode": 0,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -496,7 +496,7 @@
     "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=baseline_match parser=pytest tests_run=1 baseline=accepted_predecessor comparison=baseline_match reason=candidate suite passed without regressing the clean base",
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=6b555e023d587577\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=baseline_match parser=pytest tests_run=1 baseline=accepted_predecessor comparison=baseline_match reason=candidate suite passed without regressing the clean base",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -571,7 +571,7 @@
        "output_sha256": "30a3828f5cbf1469b70acf60906021bdbd5fc6b7c59766fc4b49135e1a90d891",
        "parser_kind": "pytest",
        "returncode": 0,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -600,7 +600,7 @@
     "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=passed parser=pytest tests_run=1 baseline=absent comparison=none reason=",
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=6b555e023d587577\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=passed parser=pytest tests_run=1 baseline=absent comparison=none reason=",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -679,7 +679,7 @@
        "output_sha256": "30a3828f5cbf1469b70acf60906021bdbd5fc6b7c59766fc4b49135e1a90d891",
        "parser_kind": "pytest",
        "returncode": 0,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -708,7 +708,7 @@
     "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=baseline_match parser=pytest tests_run=1 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=6b555e023d587577\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=baseline_match parser=pytest tests_run=1 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -793,7 +793,7 @@
        "output_sha256": "116078630cba40619924f03ce219620dcc6acb62a94a14ea654b4ee46f6a4231",
        "parser_kind": "pytest",
        "returncode": 1,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -822,7 +822,7 @@
     "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=preexisting_only parser=pytest tests_run=1 baseline=safe comparison=preexisting_only reason=all candidate failures are unchanged clean-base failures",
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=6b555e023d587577\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=preexisting_only parser=pytest tests_run=1 baseline=safe comparison=preexisting_only reason=all candidate failures are unchanged clean-base failures",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,
@@ -907,7 +907,7 @@
        "output_sha256": "116078630cba40619924f03ce219620dcc6acb62a94a14ea654b4ee46f6a4231",
        "parser_kind": "pytest",
        "returncode": 1,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -936,7 +936,7 @@
     "predecessor_surface_sha256": "5665fc0cf26815c235422bd9d56cdfc92efe51f497446122ef31c9d8c94ab60d",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=c07bd819849db315\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=failed parser=pytest tests_run=1 baseline=safe comparison=regressed reason=candidate introduced failures on a passing clean base\npath=tests/test_declared.py output_tail:\n================ short test summary info ================\nFAILED tests/test_api.py::test_contract - AssertionError: expected value\n================ 1 failed in 0.10s ================\n",
+   "raw_output": "1 passed in 0.10s\n[crucible dev-verify outcome]\nparser=pytest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=6b555e023d587577\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=tests/test_declared.py status=failed parser=pytest tests_run=1 baseline=safe comparison=regressed reason=candidate introduced failures on a passing clean base\npath=tests/test_declared.py output_tail:\n================ short test summary info ================\nFAILED tests/test_api.py::test_contract - AssertionError: expected value\n================ 1 failed in 0.10s ================\n",
    "repair_failure_set": {
     "complete": true,
     "failures": [
@@ -1056,7 +1056,7 @@
        "output_sha256": "8ac2550ec03efc69de17281ce885b24cf5c719fc49a9baf99a8756be97f14f23",
        "parser_kind": "rust-libtest",
        "returncode": 0,
-       "schema": "crucible.deepswe.dev-verify-outcome.v5",
+       "schema": "crucible.deepswe.dev-verify-outcome.v6",
        "structural_error": "",
        "summary": [
         [
@@ -1093,7 +1093,7 @@
     "predecessor_surface_sha256": "8f4351df81446db7e7e1ec65faf849d296bca1575d091e9ea78e65a273d89049",
     "schema_version": "crucible.accepted-declared-verification-reference.v1"
    },
-   "raw_output": "running 1 test\ntest visible ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n\n[crucible dev-verify outcome]\nparser=rust-libtest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=587ec7e172a93046\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=crates/engine/tests/contract.rs status=baseline_match parser=rust-libtest tests_run=1 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
+   "raw_output": "running 1 test\ntest visible ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n\n[crucible dev-verify outcome]\nparser=rust-libtest\nstructurally_valid=true\nstructural_error=\n[crucible clean-base comparison]\nmode=baseline_match\nreason=candidate suite passed without regressing the clean base\ncache_hit=false\ncache_key=1064982aa08037cd\npreexisting_failures=0\nnew_failures=0\nworsened_failures=0\n[crucible declared-test verification]\npath=crates/engine/tests/contract.rs status=baseline_match parser=rust-libtest tests_run=1 baseline=safe comparison=baseline_match reason=candidate suite passed without regressing the clean base",
    "values": {
     "dev_verify_baseline_attempted": 1.0,
     "dev_verify_baseline_cache_hit": 0.0,

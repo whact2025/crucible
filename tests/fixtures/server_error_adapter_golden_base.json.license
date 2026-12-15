@@ -1,4 +1,6 @@
 Adapter projection of tests/server_error_adapter_golden.py captured from the
-code before recovered server-error attempts were booked at their bound.
+code before recovered server-error attempts were booked at their bound. One
+entry, single_408_then_served, was edited by hand when a recovered 408 reply
+joined the bounded statuses.
 SPDX-FileCopyrightText: 2026 Whact Inc.
 SPDX-License-Identifier: MIT

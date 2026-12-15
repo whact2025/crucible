@@ -46,6 +46,7 @@ from .test_workflows_breach import (
     _patch_backend,
     _review_v2,
     _setup_corpus,
+    _with_new_failures,
 )
 from .test_workflows_breach_block_reason import _reason_finding, _reason_response
 from .test_workflows_breach_rust_packages import (
@@ -760,6 +761,134 @@ def test_changed_frozen_bytes_stop_the_recovery_play(tmp_path: Path, monkeypatch
     assert summary["rounds"][0]["skip_reason"] == "absence_frozen_bytes_changed"
     assert "defender_no_progress_repair" in _statuses(events)
     assert len(_event(events, "absence_frozen_bytes_changed")) == 1
+    assert _judge_calls(run.scripted) == []
+
+
+def _absence_still_failing_round(tmp_path: Path, monkeypatch, *, tamper: bool):
+    """The absence attack, read through its override row, still fails after
+    the fix while its sibling passes: the round's still-failing turn."""
+
+    responses = [
+        *_admission(AID, SIB),
+        _implementation_response(),
+        _implementation_response(),
+        _implementation_response(),
+    ]
+    if not tamper:
+        responses.append(_judge_pass(AID, SIB))
+    run = _setup(
+        tmp_path, monkeypatch,
+        responses,
+        writes=[{FILE: ABSENT_AND_SIBLING}],
+        gates=[
+            _compile_failure(AID, SIB),
+            _failed(_rec(SIB, "failed")),
+            _failed(_rec(AID, "failed"), _rec(SIB, "passed")),
+            *(() if tamper else (
+                _gate(_rec(AID, "passed"), _rec(SIB, "passed")),
+                _gate(),
+            )),
+        ],
+    )
+    if tamper:
+        _tamper_after_defender(monkeypatch, on_call=2)
+    return run
+
+
+def test_a_still_failing_absence_attack_takes_the_turn_on_its_override_row(
+    tmp_path: Path, monkeypatch,
+):
+    run = _absence_still_failing_round(tmp_path, monkeypatch, tamper=False)
+
+    assert breach_mod.main(run.argv) == 0
+
+    defenders = _defender_calls(run.scripted)
+    assert len(defenders) == 2
+    assert "STILL-FAILING REPAIR (attempt 1)" in defenders[1]
+    # The replay runs every admitted attack on the same frozen bytes.
+    assert len(run.gates) == 5
+    assert run.gates[3]["file"] == ABSENT_AND_SIBLING
+    assert run.gates[3]["extra"]["breach_attack_ids"] == [AID, SIB]
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    assert summary["status"] == "proceed"
+    assert _event(events, "defender_still_failing_repair") == [{
+        "round": 0, "status": "defender_still_failing_repair", "attempt": 1,
+        "attack_ids": [AID],
+    }]
+    assert "defender_no_progress_repair" not in _statuses(events)
+    ledger = summary["rounds"][0]["attack_ledger"]
+    assert ledger[0]["pre_fix"]["evidence"]["source"] == "absence_probe"
+    assert [row["post_fix"]["status"] for row in ledger] == ["passed", "passed"]
+
+
+def test_changed_frozen_bytes_stop_the_still_failing_play(
+    tmp_path: Path, monkeypatch,
+):
+    run = _absence_still_failing_round(tmp_path, monkeypatch, tamper=True)
+
+    assert breach_mod.main(run.argv) == 3
+
+    assert len(run.gates) == 3
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    assert summary["status"] == "incomplete"
+    assert summary["rounds"][0]["skip_reason"] == "absence_frozen_bytes_changed"
+    assert "defender_still_failing_repair" in _statuses(events)
+    assert len(_event(events, "absence_frozen_bytes_changed")) == 1
+    assert _judge_calls(run.scripted) == []
+
+
+_NEW_FAILURE_ID = "quill/src/store.rs::tests::purge_keeps_other_scopes"
+
+
+def test_changed_frozen_bytes_stop_the_new_failure_play(
+    tmp_path: Path, monkeypatch,
+):
+    # The absence attack passes after the fix, read through its override
+    # row; the runner names one new failure elsewhere: the new-failure turn.
+    run = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission(AID),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+        ],
+        writes=[{FILE: ABSENT_FILE}],
+        gates=[
+            _compile_failure(AID),
+            _gate(),
+            _with_new_failures(_failed(_rec(AID, "passed")), _NEW_FAILURE_ID),
+        ],
+    )
+    _tamper_after_defender(monkeypatch, on_call=2)
+
+    assert breach_mod.main(run.argv) == 3
+
+    # The frozen bytes changed in the new turn: no replay, no Judge.
+    assert len(run.gates) == 3
+    defenders = _defender_calls(run.scripted)
+    assert len(defenders) == 2
+    assert "NEW-FAILURE REPAIR (attempt 1)" in defenders[1]
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    assert summary["status"] == "incomplete"
+    round_summary = summary["rounds"][0]
+    assert round_summary["skip_reason"] == "absence_frozen_bytes_changed"
+    assert len(_event(events, "absence_frozen_bytes_changed")) == 1
+    assert _event(events, "defender_new_failure_repair") == [{
+        "round": 0, "status": "defender_new_failure_repair", "attempt": 1,
+        "failing_test_ids": [_NEW_FAILURE_ID],
+    }]
+    assert _event(events, "defender_new_failure_repair_result") == []
+    assert round_summary["defender_new_failure_repair"] == {
+        "schema": "crucible.breach.defender-new-failure-repair.v1",
+        "kind": "new_failure",
+        "round": 0,
+        "attempt": 1,
+        "ids_before": [_NEW_FAILURE_ID],
+        "ids_after": None,
+        "turn_rejected": False,
+        "result": "not_replayed",
+    }
     assert _judge_calls(run.scripted) == []
 
 

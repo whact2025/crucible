@@ -33,7 +33,9 @@ from assay.canonical import hash_record
 from .test_workflows_breach import (
     _AUTHORITY_ISSUE,
     _AUTHORITY_REQUIREMENT,
+    _NEW_FAILURE_WIDGET,
     ScriptedBackend,
+    _attack_gate,
     _authority_directive,
     _authority_response,
     _blocked_implementation_result,
@@ -43,10 +45,14 @@ from .test_workflows_breach import (
     _contract_aware_build_verify_stub,
     _entailment_response,
     _implementation_response,
+    _judge_pass_from_ledger,
     _judge_proceed,
     _patch_named_attack_runs,
     _runner_result,
     _setup_corpus,
+    _spare_success_gates,
+    _structural_gate,
+    _with_new_failures,
 )
 from .test_workflows_breach_block_reason import (
     _reason_finding,
@@ -603,6 +609,131 @@ def test_owed_attack_is_required_even_when_the_breaker_passes(
         "status": "observed",
     }]
     assert "attack_deferral" not in summary
+
+
+def test_owed_attack_passing_beside_a_new_failure_takes_the_new_failure_turn(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from crucible.workflows import breach as breach_mod
+
+    dag = _destination_dag()
+    corpus, diff = _setup_corpus(
+        tmp_path, intent=_AUTHORITY_ISSUE, tier_dag=dag,
+    )
+    scripted = ScriptedBackend(
+        [
+            _breaker_clean(),
+            _implementation_response(),
+            _implementation_response(),
+            _implementation_response(),
+            _judge_pass_from_ledger("race_a"),
+        ],
+        mutate_production=True,
+    )
+    original_invoke = scripted.invoke
+    defender_prompts: list[str] = []
+
+    def invoke(invocation: Invocation) -> InvocationResult:
+        result = original_invoke(invocation)
+        if "# BREACH DEFENDER — production fix" in invocation.user:
+            defender_prompts.append(invocation.user)
+            if len(defender_prompts) > 1:
+                (Path.cwd() / "file").write_text(
+                    "defender-repaired\n", encoding="utf-8",
+                )
+        return result
+
+    scripted.invoke = invoke
+    monkeypatch.setattr(
+        "crucible.workflows._backends.resolve_for_role",
+        lambda role, *args, **kwargs: scripted,
+    )
+    # In a task container, where the round's recovery turns exist.
+    monkeypatch.setattr(
+        breach_mod,
+        "_load_deepswe_metadata",
+        lambda _path: {"container_id": "cid", "language": "python"},
+    )
+    monkeypatch.setattr(
+        breach_mod,
+        "validate_breach_observation_runner",
+        lambda *args, **kwargs: None,
+    )
+    # The source tier never landed in this corpus; its landing is not this
+    # test's subject, so the container gate's declared surface is the
+    # destination tier's own directive.
+    monkeypatch.setattr(
+        breach_mod._build_verify,
+        "accepted_plan_verification_directives",
+        lambda *_args, **_kwargs: (dag.tiers[1].slices[0].directive,),
+    )
+    monkeypatch.setattr(
+        breach_mod._build_verify,
+        "accepted_predecessor_verification_reference",
+        lambda *_args, **_kwargs: None,
+    )
+    outcomes = iter((
+        _attack_gate(race_a="FAILED"),
+        # The owed attack passes; the runner names one new failure.
+        _with_new_failures(
+            _structural_gate(
+                "tests/test_breach.py::test_race_a PASSED", valid=True,
+            ),
+            _NEW_FAILURE_WIDGET,
+        ),
+        _attack_gate(race_a="PASSED"),
+        *_spare_success_gates(),
+    ))
+    gate_slices: list[str] = []
+
+    def gate(*_args, **kwargs):
+        gate_slices.append(str(kwargs.get("slice_id", "")))
+        return next(outcomes)
+
+    monkeypatch.setattr(
+        breach_mod._build_verify,
+        "build_and_verify",
+        _contract_aware_build_verify_stub(gate),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    rc = breach_mod.main([
+        "--spec", str(corpus.spec_dir),
+        "--diff", str(diff),
+        "--max-rounds", "1",
+        *_authority_args(
+            tmp_path,
+            tier_id="t1",
+            directive=_engine_directive(("file",)),
+            owed_attacks=(_owed_record(dag=dag),),
+        ),
+    ])
+    summary, _outcome, events = _breach_run_files(corpus)
+
+    # The owed attack is the round's admitted attack; its passing row lets
+    # the new-failure turn run, naming only the runner's new failure.
+    assert "owed_attacks_only" in [event.get("status") for event in events]
+    assert len(defender_prompts) == 2
+    assert "NEW-FAILURE REPAIR (attempt 1)" in defender_prompts[1]
+    assert _NEW_FAILURE_WIDGET in defender_prompts[1]
+    # Pre-fix, post-fix, the new turn's replay, then the shipping gate.
+    assert len(gate_slices) == 4
+    assert [
+        event.get("failing_test_ids") for event in events
+        if event.get("status") == "defender_new_failure_repair"
+    ] == [[_NEW_FAILURE_WIDGET]]
+    record = summary["rounds"][0]["defender_new_failure_repair"]
+    assert record["ids_before"] == [_NEW_FAILURE_WIDGET]
+    assert record["result"] == "passed"
+    # The owed-row check is unchanged: observed passing, then accepted.
+    assert summary["status"] == "proceed"
+    assert rc == 0
+    assert summary["owed_attacks"] == [{
+        "attack_id": "race_a",
+        "source_tier_id": "t0",
+        "status": "observed",
+    }]
 
 
 def _deferral_inputs(**overrides) -> dict:

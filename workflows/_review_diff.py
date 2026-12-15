@@ -28,8 +28,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+import bisect
+import re
+from collections.abc import Iterable
+
 from assay.primitives.review import (
     _MAX_ARTIFACT_CHARS,
+    _MAX_MAPPER_CHUNKS,
     _source_anchors,
     _untrusted_source_frame,
 )
@@ -55,6 +60,10 @@ _TIMEOUT_S = 60
 
 class ReviewDiffError(RuntimeError):
     """The predecessor-relative view cannot be computed exactly."""
+
+
+class ReviewInputError(RuntimeError):
+    """The tier's own change cannot be reviewed even in chunks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +308,12 @@ def _text(diff: bytes) -> str:
     return diff.decode("utf-8", errors="replace").rstrip()
 
 
+def tier_change_section_heading() -> str:
+    """Return the own-change section's heading text without its marker."""
+
+    return _THIS_TIER_HEADING.removeprefix("## ")
+
+
 def tier_change_section(view: ReviewDiffView) -> list[str]:
     """Return the labelled section holding the tier's own change."""
 
@@ -339,6 +354,38 @@ def render_diff_scope_artifact(
         "```diff",
         _text(candidate_diff),
         "```",
+    ]
+    return "\n".join(lines).encode("utf-8")
+
+
+# Program-written notice that replaces the background when the two-section
+# input does not fit one review call. It states what was left out and why,
+# and that the tier's change itself is present whole.
+OWN_CHANGE_BACKGROUND_NOTICE = (
+    "Left out for size: only this cumulative background. The whole change "
+    "of this tier is in the section above, every added and removed line of "
+    "it. Lines not shown here are content earlier tiers delivered and had "
+    "accepted; they are not this tier's change."
+)
+
+
+def render_own_change_scope_artifact(view: ReviewDiffView) -> bytes:
+    """Render the tier's whole change with the background left out.
+
+    The background heading and the candidate digest stay, so the input keeps
+    the two labels the scope rubric names; only the cumulative diff text is
+    replaced by the program-written notice.
+    """
+
+    lines = [
+        f"<!-- {REVIEW_DIFF_BASE_SCHEMA} -->",
+        "",
+        *tier_change_section(view),
+        "",
+        _BACKGROUND_HEADING,
+        "",
+        f"candidate_diff_sha256: sha256:{view.candidate_diff_sha256}",
+        OWN_CHANGE_BACKGROUND_NOTICE,
     ]
     return "\n".join(lines).encode("utf-8")
 
@@ -387,6 +434,229 @@ def fits_single_review_call(
         for source_id, text in sources
     )
     return framed + REVIEW_VIEW_PROMPT_RESERVE_CHARS <= _MAX_ARTIFACT_CHARS
+
+
+def fits_chunked_review(
+    artifact: bytes,
+    context: Mapping[str, str] | None,
+    *,
+    chunk_chars: int,
+) -> bool:
+    """Return whether the review library's chunked path can take these sources.
+
+    Every chunk holds at most ``chunk_chars`` characters of one source and an
+    empty source still takes one chunk, so this many chunks is the least the
+    library needs; more than its mapper limit can never be reviewed. The
+    library keeps its own, stricter checks before any provider call.
+    """
+
+    if chunk_chars <= 0:
+        return False
+    texts = [
+        artifact.decode("utf-8", errors="replace"),
+        *(context or {}).values(),
+    ]
+    needed = sum(max(1, -(-len(text) // chunk_chars)) for text in texts)
+    return needed <= _MAX_MAPPER_CHUNKS
+
+
+# --- Where a scope finding's cited lines lie ---------------------------------
+
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+# More occurrences than this of one excerpt cannot be told apart.
+_MAX_EXCERPT_OCCURRENCES = 64
+
+# Class words of one finding's citations, measured against the tier's change.
+CITATION_OUTSIDE_TIER_CHANGE = "outside_tier_change"
+CITATION_TIER_CHANGE = "tier_change"
+CITATION_MIXED = "mixed"
+CITATION_REMOVED_LINE = "removed_line"
+CITATION_NONE = "no_content_citation"
+CITATION_UNLOCATED = "unlocated"
+
+
+def _diff_body_lines(text: str) -> list[tuple[int, int, str]]:
+    """Return ``(start, end, marker)`` for every diff body line of ``text``.
+
+    Only the lines a hunk header counts are body lines (context, added or
+    removed); headers, fences, headings and notices are not.
+    """
+
+    out: list[tuple[int, int, str]] = []
+    old_left = new_left = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        start, offset = offset, offset + len(line)
+        body = line.rstrip("\r\n")
+        end = start + len(body)
+        if old_left > 0 or new_left > 0:
+            marker = body[:1]
+            if marker == " " and old_left > 0 and new_left > 0:
+                old_left -= 1
+                new_left -= 1
+            elif marker == "-" and old_left > 0:
+                old_left -= 1
+            elif marker == "+" and new_left > 0:
+                new_left -= 1
+            elif marker == "\\":
+                continue
+            else:
+                old_left = new_left = 0
+                marker = ""
+            if marker:
+                out.append((start, end, marker))
+                continue
+        match = _HUNK_HEADER.match(body)
+        if match is not None:
+            old_left = int(match.group(1) or 1)
+            new_left = int(match.group(2) or 1)
+    return out
+
+
+def tier_change_lines(review_diff: bytes) -> tuple[frozenset[str], frozenset[str]]:
+    """Return the contents of the added and of the removed lines of a view."""
+
+    text = review_diff.decode("utf-8", errors="replace")
+    added: set[str] = set()
+    removed: set[str] = set()
+    for start, end, marker in _diff_body_lines(text):
+        content = text[start + 1:end]
+        if marker == "+":
+            added.add(content)
+        elif marker == "-":
+            removed.add(content)
+    return frozenset(added), frozenset(removed)
+
+
+def scope_citation_class(
+    evidence: Iterable[object],
+    *,
+    artifact_text: str,
+    body_lines: list[tuple[int, int, str]],
+    tier_added: frozenset[str],
+    tier_removed: frozenset[str],
+) -> tuple[str, int]:
+    """Classify one finding's cited diff lines against the tier's change.
+
+    A citation is an evidence excerpt taken from the reviewed artifact; every
+    diff body line any occurrence of it touches is a cited line. A cited line
+    lies outside the tier's change only when it is a context or added line of
+    the shown input whose content is neither added nor removed by the tier.
+    Anything else keeps the finding on the tier's change: a removed line, a
+    line the tier added or removed, an excerpt that cannot be found or is
+    found too often. Returns the class word and the count of cited content
+    lines.
+    """
+
+    starts = [start for start, _end, _marker in body_lines]
+    outside = changed = 0
+    for item in evidence:
+        if getattr(item, "source_id", "artifact") != "artifact":
+            continue
+        excerpt = getattr(item, "excerpt", "")
+        if not isinstance(excerpt, str) or not excerpt.strip():
+            continue
+        occurrences: list[int] = []
+        found = artifact_text.find(excerpt)
+        while found >= 0 and len(occurrences) <= _MAX_EXCERPT_OCCURRENCES:
+            occurrences.append(found)
+            found = artifact_text.find(excerpt, found + 1)
+        if not occurrences or len(occurrences) > _MAX_EXCERPT_OCCURRENCES:
+            return CITATION_UNLOCATED, 0
+        for begin in occurrences:
+            finish = begin + len(excerpt)
+            index = max(0, bisect.bisect_right(starts, begin) - 1)
+            while index < len(body_lines) and body_lines[index][0] < finish:
+                start, end, marker = body_lines[index]
+                index += 1
+                if end < begin or (end == begin and start != end):
+                    continue
+                content = artifact_text[start + 1:end]
+                if not content.strip():
+                    continue
+                if marker == "-":
+                    return CITATION_REMOVED_LINE, 0
+                if content in tier_added or content in tier_removed:
+                    changed += 1
+                else:
+                    outside += 1
+    if changed and outside:
+        return CITATION_MIXED, changed + outside
+    if changed:
+        return CITATION_TIER_CHANGE, changed
+    if outside:
+        return CITATION_OUTSIDE_TIER_CHANGE, outside
+    return CITATION_NONE, 0
+
+
+def scope_rereview_measures(
+    findings: Iterable[object],
+    *,
+    artifact: bytes,
+    review_diff: bytes,
+) -> dict[str, object] | None:
+    """Return the measures for a scope re-review, or ``None`` for today's route.
+
+    Only a verdict with at least one finding, every one of which has at least
+    one cited content line and every cited line outside the tier's change,
+    qualifies. Counts and class words only; no text.
+    """
+
+    items = tuple(findings)
+    if not items:
+        return None
+    measures = scope_findings_outside_tier_change(
+        items,
+        artifact=artifact,
+        review_diff=review_diff,
+    )
+    if measures["finding_indexes"] != tuple(range(len(items))):
+        return None
+    return {
+        "finding_count": len(items),
+        "cited_content_lines": measures["cited_content_lines"],
+        "cited_lines_outside_tier_change": measures["cited_content_lines"],
+        "tier_added_lines": measures["tier_added_lines"],
+        "tier_removed_lines": measures["tier_removed_lines"],
+    }
+
+
+def scope_findings_outside_tier_change(
+    findings: Iterable[object],
+    *,
+    artifact: bytes,
+    review_diff: bytes,
+) -> dict[str, object]:
+    """Return which findings cite only lines outside the tier's change.
+
+    ``finding_indexes`` holds, in order, the index of every finding with at
+    least one cited content line and every cited line outside the tier's
+    change; ``cited_content_lines`` counts their cited lines. Every other
+    finding keeps today's route. Counts and indexes only; no text.
+    """
+
+    artifact_text = artifact.decode("utf-8", errors="replace")
+    body_lines = _diff_body_lines(artifact_text)
+    tier_added, tier_removed = tier_change_lines(review_diff)
+    indexes: list[int] = []
+    cited = 0
+    for index, finding in enumerate(findings):
+        word, count = scope_citation_class(
+            getattr(finding, "evidence", ()),
+            artifact_text=artifact_text,
+            body_lines=body_lines,
+            tier_added=tier_added,
+            tier_removed=tier_removed,
+        )
+        if word == CITATION_OUTSIDE_TIER_CHANGE:
+            indexes.append(index)
+            cited += count
+    return {
+        "finding_indexes": tuple(indexes),
+        "cited_content_lines": cited,
+        "tier_added_lines": len(tier_added),
+        "tier_removed_lines": len(tier_removed),
+    }
 
 
 def review_view_record(

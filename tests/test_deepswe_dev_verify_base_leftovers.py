@@ -39,6 +39,7 @@ from tests.test_deepswe_dev_verify_clean_base import (  # noqa: F401
     _PYTEST_PASS,
     Answer,
     Box,
+    _ava_todo,
     _is_play,
     _lane_box,
     _parameters,
@@ -1122,3 +1123,71 @@ def _run_with_timeout(parameters: dict, seconds: float) -> tuple[int, dict]:
         stdout=stdout,
     )
     return rc, json.loads(stdout.getvalue())
+
+
+# --- an ava-tap declared file holding a to-do ---------------------------------
+
+
+def test_an_ava_leftover_play_with_a_todo_is_judged_on_the_counted_base(
+    monkeypatch, clean_base, rule_on,
+):
+    box, parameters, path = _lane_box(
+        "ava-tap", [_ava_todo(2, 1, rc=125)], [_ava_todo(2, 1, rc=125)],
+    )
+
+    rc, payload, _supervisor = _run_supervised(
+        monkeypatch, box, parameters,
+        {"candidate": [_census(4)], "baseline": [_census(4), _census(3)]},
+    )
+
+    assert rc == 0, payload["raw_output"]
+    values = payload["values"]
+    assert values["dev_verify_declared_test_base_leftover_judged"] == 1.0
+    raw = payload["raw_output"]
+    assert f"path={path} status=clean_base_leftover_floor_match" in raw
+    record = _record(raw, path)
+    assert "base_leftovers=judged refusal=none" in record
+    assert "floor_tests_run=3 " in record
+    (entry,) = payload["declared_verification_reference"]["outcomes"]
+    assert entry["outcome"]["returncode"] == 0
+    assert entry["outcome"]["tests_run"] == 3
+
+
+def test_an_ava_leftover_play_with_a_passing_test_turned_todo_is_refused(
+    monkeypatch, clean_base, rule_on,
+):
+    box, parameters, path = _lane_box(
+        "ava-tap", [_ava_todo(1, 2, rc=125)], [_ava_todo(2, 1, rc=125)],
+    )
+
+    rc, payload, _supervisor = _run_supervised(
+        monkeypatch, box, parameters,
+        {"candidate": [_census(4)], "baseline": [_census(4)]},
+    )
+
+    assert rc == 2
+    assert _leftover_keys(payload["values"])[
+        "dev_verify_declared_test_base_leftover_refused_floor_not_met"
+    ] == 1.0
+    assert "refusal=floor_not_met" in _record(payload["raw_output"], path)
+
+
+def test_the_same_base_plays_under_the_node_kind_have_no_count(
+    monkeypatch, clean_base, rule_on,
+):
+    box, parameters, path = _lane_box(
+        "node-tap",
+        [_passing("node-tap", 2, rc=125)],
+        [_ava_todo(2, 1, rc=125)],
+    )
+
+    rc, payload, _supervisor = _run_supervised(
+        monkeypatch, box, parameters,
+        {"candidate": [_census(4)], "baseline": [_census(4)]},
+    )
+
+    assert rc == 2
+    assert _leftover_keys(payload["values"])[
+        "dev_verify_declared_test_base_leftover_refused_base_no_count"
+    ] == 1.0
+    assert "refusal=base_no_count" in _record(payload["raw_output"], path)

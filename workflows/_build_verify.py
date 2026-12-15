@@ -135,6 +135,9 @@ logger = logging.getLogger(__name__)
 _SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 _RUNTIME_METADATA_KEYS = frozenset({"deepswe_metadata", "swebench_metadata"})
+# The clean preflight's listing of the test files its runner's configuration
+# collects; read only by the tier's attack-file placement, never a runner input.
+CLEAN_LISTED_TEST_FILES_KEY = "dev_verify_clean_listed_test_files"
 ACCEPTED_VERIFICATION_CHECKPOINT_ARTIFACT = (
     "accepted_declared_verification_checkpoint"
 )
@@ -3274,13 +3277,15 @@ def runner_parameters(
             GATE_REWRITTEN_PATHS_KEY,
         )
 
-        if GATE_REWRITTEN_PATHS_KEY in deepswe_metadata:
-            # The same-content rewrite record is journal authority only; the
-            # runner's input, and its baseline cache key, stay as they were.
+        stripped = {GATE_REWRITTEN_PATHS_KEY, CLEAN_LISTED_TEST_FILES_KEY}
+        if stripped.intersection(deepswe_metadata):
+            # The same-content rewrite record is journal authority only, and
+            # the clean preflight's test-file listing is placement input only;
+            # the runner's input, and its baseline cache key, stay as they were.
             runtime["deepswe_metadata"] = {
                 key: value
                 for key, value in deepswe_metadata.items()
-                if key != GATE_REWRITTEN_PATHS_KEY
+                if key not in stripped
             }
     if not isinstance(extra_parameters, _TrustedRunnerOverrides):
         forbidden = sorted(set(runtime) - _RUNTIME_METADATA_KEYS)

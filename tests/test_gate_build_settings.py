@@ -488,7 +488,7 @@ def test_settings_survive_a_plan_rewrite_that_replaces_tiers():
 
 # --- the base evidence request is a workflow-owned control too ---------------
 
-_EVIDENCE_REQUEST = build_request(("tests/test_widget.py::test_one",), (10,))
+_EVIDENCE_REQUEST = build_request(("tests/test_widget.py::test_one",), (1,))
 
 
 @pytest.mark.parametrize(
@@ -529,7 +529,7 @@ def test_no_spec_overlay_can_carry_a_base_evidence_request(
         if gate is _build_verify.dev_verify_flaky_base_evidence:
             kwargs.update(
                 log_dir=None, timeout=None, slice_directive=None,
-                ids=("tests/test_widget.py::test_one",), budgets=(10,),
+                ids=("tests/test_widget.py::test_one",), budgets=(1,),
                 writer_epoch_members=None,
             )
         with pytest.raises(ValueError, match="workflow-owned"):

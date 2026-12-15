@@ -148,25 +148,115 @@ settlement, or quota requirements to get past a setup failure. DeepSWE's disk
 override bypasses only free-disk admission, never its quota requirement.
 
 A recovered server error on the OpenAI-compatible route is booked at a stated
-worst case instead of stopping the run. When a request gets a retriable 500,
-502, 503, 504 or 529 reply that carries no usage, and the adapter's own retry of
-that request is served, the lost attempt is booked at an upper bound computed
+worst case instead of stopping the run. This applies to every route of the
+OpenAI-compatible backend, charged routes included. When a request gets a
+retriable 408, 500, 502, 503, 504 or 529 reply that carries no usage, and the
+adapter's own retry of that request is served, the lost attempt is booked at an
+upper bound computed
 before the send: the UTF-8 bytes of the request body plus an allowance of 8,192
 tokens at the route's uncached input rate, plus the sent `max_tokens` at its
 output rate. That worst case is debited from the task and aggregate budgets
 before the run goes on; if it exceeds what is left, the run ends on budget.
 Before this, any discarded attempt that may have been billed made the call's
-accounting incomplete and stopped the run; that rule is changed for this one
-case only, because such a reply to a stateless request whose output limit was
-sent has a grounded upper bound, which other unknown attempts do not. Every
-other unknown still stops the run on accounting: a 429, 408 or 409 reply, a
-connection or timeout error, a server-error reply that carries usage (that
+accounting incomplete and stopped the run; that rule is changed for this case,
+because such a reply to a stateless request whose output limit was sent has a
+grounded upper bound, which other unknown attempts do not, save the one kind
+of attempt lost with no HTTP status that is bounded below. A 408
+request-timeout reply is bounded like a 504 gateway time-out: both are the
+route's reply to a sent request. Every other unknown still stops the run on
+accounting: a 409 reply, a connection or timeout error (save the call-wall
+bound of a cascade implementer call and an attempt lost on the SDK's own send
+failure whose retry is served, both below), a server-error or 408
+reply that carries usage (that
 usage is booked as reported), an unrecovered or mixed retry chain, a served
-retry larger than the bound, and a missing price row or output limit. A
+retry larger than the bound, and a missing price row or output limit. A 429
+reply is not among them: the adapter waits it out and retries, and it is not
+booked as a lost attempt. A
 recovered server error inside a review whose sources are too large for one
 prompt, so that they are reviewed in chunks, still stops that review on
 accounting. Under `--backend-limit-mode` such a call still revokes. On a zero-rate route the
 bound is 0 USD, so the count of lost attempts is the only signal.
+
+The adapter waits on 429 replies from an allowance of its own for each
+request: the wait the reply asks for, or 4 seconds doubling, at most 60
+seconds a wait, 8 waits and 300 seconds in all, the same for every role and
+route. When the allowance is spent, the 429 ends the call as a transport
+error with status 429, which the workflows treat as any transport stop: the
+step is restored, and the tier's one recovery call or the attack phase's one
+re-ask of the Test Author may follow under their existing rules. Every reply
+of that last request was a 429 read from the reply itself, a refusal before
+service, so the request is booked as a zero (a `usage` event
+`http_429_unserved:<number of 429 replies>`) and the call keeps the
+accounting of its served requests: complete when each of them reported its
+usage. This holds for the final-answer request that a turn limit forces as
+well: when that request's allowance is spent with nothing else of the call
+unknown, the call ends on its 429 transport error with complete accounting,
+not on the turn limit, so a partial answer is never handed on as a complete
+turn-limit result; when anything else is unknown, the turn-limit stop stays
+incomplete as before. Before this change, such a call was booked as incomplete and stopped
+the run on accounting; the waits themselves are unchanged, and only the end
+of a call whose allowance is spent changed. A 429 beside any other unknown
+in the same call (a connection, timeout or status-less error, a 408 or
+server-error reply even when bounded, a 429 whose own reply does not report
+429, a served reply without usage) keeps the call incomplete as before, and a
+wall or stop reached during a 429 wait ends the call as any wall or stop
+does. For each 429 reply, the call's `sdk_<seq>_openai_compat.json` record
+keeps `result.rate_limit_replies`: the wait the reply asked for, as read and
+before any cap (`null` when it named none), and the reply's rate-limit
+headers (names starting `x-ratelimit-`, `x-rate-limit-`, `ratelimit` or
+`retry-after`) whose name has no part naming an account, key, organization,
+project, user, team, tenant, owner, customer, partition or id, and whose value
+is a number, a duration, an HTTP date or a list of counter items; any other
+header is left out. It is record only: nothing books, waits, retries or
+decides on it, and a call without a 429 reply writes the same record as
+before.
+
+When the call's wall deadline ends an OpenAI-compatible tool-loop call while a
+request is in flight and the client gives up on that request's timeout, the
+request is recorded at an upper bound computed before it was sent: the
+serialized request plus the same 8,192-token allowance, every input token at
+the highest input-side rate of the route's price row (uncached, cache write or
+cache read), plus the sent `max_tokens` at the output rate. The trace gets one
+`usage` event `call_wall_bound:<input bound tokens>:<output limit tokens>`
+right before the wall's `limit` `deadline` event, and the result's usage
+carries the bound as its last cost-bound segment under the policy
+`openai-compat-call-wall-unanswered-request-upper-bound-v1`, after one exact
+segment for each served reply. The call still ends as a transport timeout
+with its accounting incomplete: the bound is never made exact and never
+counted as known usage. Nothing is
+recorded when anything else of the call is unknown (the same rule as a spent
+429 allowance above), when no reply of the call was served, when the call
+already holds a retry or a server-error bound, when the wall falls during a
+429 wait, a retry backoff or between requests, when a reply or an error
+arrives after the wall, or for a single-shot request, a final-answer request,
+a cancellation or a request's own time bound.
+
+Only a cascade implementer call admits that bound. The cascade's task budget
+ledger replays the recorded bound against the call's trace and price row when
+the call settles, and the tier's, the Architect's and the sweep's cost
+accounts admit it only while that ledger does (its authority not revoked). An
+admitted bound is debited from the task and aggregate budgets at its upper end
+(the served replies plus the bound) and reported apart from the observed cost
+and from recovered server-error bounds, as `call_wall_cost_bound` and
+`call_wall_bounds_by_call` in the cost summary; the run goes on, and if the
+bound exceeds what is left, the run ends on budget. That changes, for this
+case, the rule above that a timeout error stops the run on accounting (an
+attempt lost on the SDK's own send failure whose retry is served is the other
+exception, below). Every other role, the single call (`--single-call`) and
+planning keep the recorded bound as unknown usage and stop on accounting as
+before; the bound is
+neither complete nor admitted in the plan competition. A recorded bound that
+does not replay at the ledger revokes the ledger and stops the run on
+accounting as before; under `--backend-limit-mode` it does not replay, since
+that mode adds its own trace event before the terminal. A call with nothing
+recorded (every case listed above, a wall during a 429 wait among them) stays
+incomplete and stops on accounting as before. After an admitted wall the
+existing transport policy applies: a main implementer call gets the tier's one
+recovery call, and a build-feedback retry is not kept: the whole step, its
+gated first version included, is restored and the slice is a transport
+failure (`all_slices_transport_failed`, or `incomplete_transport_failed` when
+another step of the tier landed), as a build retry whose 429 allowance is spent
+already ends.
 
 When the call's wall deadline or a stop ends an OpenAI-compatible call while a
 request raised, the call's `sdk_<seq>_openai_compat.json` record keeps
@@ -178,7 +268,8 @@ timeout cannot). It is there to show where an unanswered request was when the
 call ended, for example whether it ever connected. It is diagnostic only:
 nothing books, decides or retries on it, the call still ends as a transport
 timeout or a cancellation with its usage unknown, and the run stops on
-accounting as before. It does not show whether the provider generated or
+accounting as before unless the call-wall bound of its in-flight request was
+admitted (above). It does not show whether the provider generated or
 billed anything. Every other call writes the same record as before.
 
 A request sent without tools as one completion (the judging and review
@@ -191,6 +282,59 @@ tokens per second; 9 minutes for output limits up to 32,768 tokens, 13 for
 65,536). When the client gives up at this bound the call ends exactly as at
 the wall, with the same result and no retry, and `result.stop_exception.limit`
 reads `request_bound` instead of `call_wall`.
+
+When an OpenAI-compatible request ends on a transport error with no HTTP
+status (a connection or timeout error) and the adapter retries it, in a
+request without tools, a tool loop or a final-answer request, the call's
+`sdk_<seq>_openai_compat.json` record keeps `result.retry_exceptions`: one
+entry for each such retried error of the call, in order, holding only the
+class name of the exception's cause, the request phase (`connect_or_pool`,
+`write`, `read_or_protocol`, or `unknown` when neither the exception nor its
+causes is one of the HTTP client's exception classes for those phases) and
+whether a response had arrived (`false` after a connect or pool failure,
+`null` when the code cannot tell). The phase is never read from an error's
+text, and the entry holds no text of an error. It is there to show where a
+lost attempt failed, for example whether it ever connected. It is record
+only: nothing books, budgets, retries or decides on it, the lost attempt's
+usage stays unknown, the call stays incomplete, and the run stops on
+accounting as before, save for the one kind of lost attempt that the next
+paragraph books at a bound without reading this record.
+`result.stop_exception` stays present only when a
+deadline or a stop ends the call. A 429 or server-error reply adds no entry,
+and a call without such a retry writes the same record as before.
+
+One kind of request lost with no HTTP status is now booked at the same worst
+case as a recovered server error instead of stopping the run: an attempt that
+ended on the SDK's own send failure (its connection error, or the time-out
+error derived from it) in a request without tools, a tool-loop round or a
+final-answer request, when the adapter's own retry of that request is served
+and fits the bound, and nothing else of the call is unknown. The client is
+built with no retries of its own and the request does not stream, so the
+lost attempt was one request that generated at most once, within the same
+pre-send bound whether it failed before it was sent, while it was written or
+while the reply was read. The trace gets one `usage` event
+`transport_loss_bound:<input bound tokens>:<output limit tokens>` right
+before the attempt's `retry` event, and the bound travels under the same
+policy as a server error, so the run's summaries, its row and its range
+count such an attempt among the lost attempts with no field to tell the two
+kinds apart (the trace event and `result.retry_exceptions` do). The run is
+graded, its cost is shown as a range, and it is not rankable. The record
+above is unchanged and nothing reads it for this. Everything else still stops
+the run on accounting: a second lost attempt of any kind in the same call
+(429 waits are not lost attempts), a retry that is not served or does not
+fit, a missing price row or output limit, a served reply without usage, a
+built-in connection, timeout or operating-system error that is not the SDK's
+send failure, a status-less error that escapes a tool loop, an empty-reply
+retry, a stop at the wall or at a request's own bound, and any other
+adapter (the OpenAI-compatible backend and the `local` backend, which builds
+the same adapter, both get the bound). The bound assumes one dropped
+connection hides at most one billed request and that routes on this adapter
+do not bill cache writes. It rests on the adapter's client sending one request
+per attempt, its own retries being off; the HTTP client it uses by default
+follows redirects and honours proxy settings from the environment, so a proxy
+or a redirect that sends a request again is outside what the code can see.
+An attack phase that would otherwise be marked not attacked still halts when
+its attack role lost such an attempt: the bound does not widen that mark.
 
 Both suites default to three independent complete plans per task. Drafts run
 concurrently, then each proposal receives deterministic checks and adversarial
@@ -209,8 +353,24 @@ is recorded as a `plan_reference_repairs` artifact and counted under
 count, on every terminal the run writes itself (an uncaught exception's generic
 failed summary carries it only inside `partial_summary`, when planning had
 written a summary first); a competition's `plan_competition.json` also counts
-them per draft. Anything else that is not an exact excerpt still ends that
-draft before review.
+them per draft. Where that gives no repair, a reference that copied one task
+span word for word with only its quote characters substituted (straight,
+typographic or low-9 double quotes, single quotes or backticks standing in for
+one another, no quote dropped) is replaced by that span in the same way,
+recorded apart as a `plan_quote_class_reference_repairs` artifact and counted
+apart under `quote_class_reference_repairs` in the summary and
+`quote_class_repair_count` in `plan_competition.json`. Anything else that is
+not an exact excerpt still ends that draft before review.
+
+A route whose strict structured replies (a forced draft reply, a correction,
+a revision) carry no escaped double quote loses double quotes in requirement
+references: the reply substitutes another quote character or drops the quote.
+The repair maps a substitution, never a dropped quote, and the exact check
+after it is unchanged. Such unmapped losses are a difference of that kind of
+route, not of the planner's reading of the task: the summary and
+`plan_competition.json` count, under `unmapped_reference_findings`, the
+requirement-reference findings left after the repair on forced draft replies,
+corrections and revisions, so that they can be read per arm.
 
 Each planner is told the deterministic rules that reject a draft before review
 (see the [plan reference](workflows/plan.md)); the rules themselves are
@@ -296,6 +456,17 @@ beside `cost_total_usd`. Both arms, `--single-call` included, book it alike. On
 resume such a row is reused like any graded row, and its upper bound is
 restored into the aggregate budget.
 
+A task whose accounting gaps include an admitted call-wall bound (see above)
+is graded the same way, keeps `cost_incomplete: false`, and reports
+`cost_upper_bound_usd` (observed spend plus every admitted bound),
+`call_wall_bound_policy` and `call_wall_unanswered_requests`; the
+server-error fields appear beside them only when such a bound is there too.
+The row is `rankable: false`, its hidden-verifier measurement carries
+`rankable` 0, and `summary.json` reports `call_wall_unanswered_requests` beside
+the sweep's range. Such a row is valid only with its Architect cost summary,
+from which the range is recomputed; on resume it is reused and its bound is
+restored into the aggregate budget. The single call never books this bound.
+
 ### Single-call comparison (`--single-call`)
 
 `--single-call` answers what the cascade adds over the bare model: each task is
@@ -337,6 +508,18 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   Each request's finish reason
   is in the call's `sdk_<seq>_openai_compat.json` record as
   `result.finish_reasons`.
+- Policy change: in this mode, on the OpenAI-compatible backend only, the first
+  read denied at the limit of 96 consecutive reads without a successful write
+  no longer ends the call. The rest of that reply runs with its reads refused
+  and its writes dispatched under the normal checks; unless one of those
+  writes succeeded, the next turn offers only the scoped write tools and
+  requires a call. It must fit inside the turn limit and the budget. No write
+  in that turn, or a write still refused after the one rejected-write
+  recovery, ends the call as the denial did before (a turn stop). After a
+  successful write the call goes on; a later read limit ends it as before. The
+  call gets this turn once. `summary.json` names the rule and its backend in
+  `single_call_policy.read_limit_write_turn`. Single calls on every other
+  backend keep the stop at that limit, and no cascade call gets the turn.
 - `--lifecycle-out` is required in this mode. Resuming does not repeat a call:
   a task whose one invocation was made and settled is kept as recorded,
   failures included. A row that cannot prove the call was never made, a call
@@ -349,6 +532,15 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
 - The shared system prompt mentions workflow-run tests and reinvocation, which
   do not occur in this mode; it is kept identical so the prompt is not a
   variable.
+- The cascade's implementer calls carry one paragraph more, appended to each
+  call's intent by Tier: existing tests keep their names, files and generated
+  ids and order (see [tier.md](workflows/tier.md)). The single call does not
+  get it, so the arms differ in that instruction.
+- The cascade's build-feedback retries also carry one fixed sentence: files
+  outside the slice's files in scope and files to create, a failing test's own
+  file included, cannot be changed by that slice, so such a failure is fixed in in-scope source or left
+  failing (see [tier.md](workflows/tier.md)). The single call has no such
+  retry and does not get it.
 - The write scope is every tracked top-level entry, so the call cannot create a
   new top-level file. Submodules are left out; a directory that holds one is
   narrowed to its other tracked entries.

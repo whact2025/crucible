@@ -19,13 +19,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import tempfile
 import unicodedata
 from typing import Callable, Iterable
 
 
-PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v5"
+PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v6"
 BASELINE_CACHE_SCHEMA = "crucible.deepswe.dev-verify-baseline.v1"
 _CACHE_ENV = "CRUCIBLE_DEEPSWE_BASELINE_CACHE"
 _MAX_FAILURES = 2_048
@@ -35,6 +36,26 @@ _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # "thread 'quote' (8368) panicked at vm/tests/surround.rs:22:44:".
 _VOLATILE_RE = re.compile(
     r"(?:0x[0-9a-fA-F]+|\b\d+(?:\.\d+)?(?:ms|s)\b|\(\d+\)(?= panicked at\b))"
+)
+# Source positions move with every edit above a failing line, so a failure
+# that is otherwise unchanged is compared without them. Only three forms are
+# masked, and only their numbers; the path, the function and the message stay.
+# A file reference "path.ext:L" or "path.ext:L:C", for these extensions only:
+_SOURCE_EXTENSIONS = (
+    "c", "cc", "cjs", "coffee", "cpp", "cs", "cts", "cxx", "go", "h", "hpp",
+    "java", "js", "jsx", "kt", "mjs", "mts", "php", "py", "pyi", "rb", "rs",
+    "scala", "svelte", "swift", "ts", "tsx", "vue",
+)
+_FILE_POSITION_RE = re.compile(
+    r"(?<=\w)(?P<ext>\.(?:" + "|".join(_SOURCE_EXTENSIONS) + r"))"
+    r":\d+(?P<column>:\d+)?"
+)
+# A Python frame: 'File "tests/test_api.py", line 12, in test_contract'.
+_PYTHON_FRAME_LINE_RE = re.compile(r'(?P<frame>\bFile "[^"\n]*", line )\d+')
+# The Rust test harness: "panicked at src/parse.rs:22:44:". A quoted message
+# after the words is the older form and stays in whole.
+_RUST_PANIC_POSITION_RE = re.compile(
+    r"(?P<site>\bpanicked at (?![\"'])\S+?):\d+:\d+"
 )
 _COUNT_RE = re.compile(
     r"(?P<count>\d{1,9})\s+"
@@ -127,6 +148,16 @@ _TAP_SUMMARY_RE = re.compile(
 _TAP_TYPE_RE = re.compile(r"^\s*type:\s*['\"]?(?P<type>test|suite)['\"]?\s*$")
 _TAP_LOCATION_RE = re.compile(
     r"^\s*location:\s*['\"]?(?P<location>.+?)['\"]?\s*$"
+)
+# The ava-tap runner prints its plan once, at column 0, after its results.
+_AVA_TAP_PLAN_RE = re.compile(r"^1\.\.(?P<count>\d{1,9})\s*$")
+_TAP_BAIL_OUT_RE = re.compile(r"^\s*Bail out!")
+# The only directive forms the runner was seen to print: the last token, in
+# upper case, with nothing after it. Used with fullmatch.
+_AVA_TAP_EXACT_DIRECTIVE_RE = re.compile(r"\s+# (?P<directive>SKIP|TODO)")
+# Directive-shaped text on a line that is not a result line.
+_AVA_TAP_STRAY_DIRECTIVE_RE = re.compile(
+    r"\s+#\s*(?P<directive>SKIP|TODO)\b.*$", re.IGNORECASE
 )
 # lib0/testing names a test by its module key and its uncamelized function
 # name, which holds no colon.
@@ -299,8 +330,19 @@ def _tuple_failures(raw: object) -> tuple[tuple[str, str, str], ...]:
     return tuple(failures)
 
 
+def _mask_source_positions(text: str) -> str:
+    text = _RUST_PANIC_POSITION_RE.sub(r"\g<site>:<line>:<column>", text)
+    text = _PYTHON_FRAME_LINE_RE.sub(r"\g<frame><line>", text)
+    return _FILE_POSITION_RE.sub(
+        lambda match: match.group("ext")
+        + (":<line>:<column>" if match.group("column") else ":<line>"),
+        text,
+    )
+
+
 def _normalize(text: str) -> str:
-    return " ".join(_VOLATILE_RE.sub("<volatile>", text).split())
+    masked = _mask_source_positions(text)
+    return " ".join(_VOLATILE_RE.sub("<volatile>", masked).split())
 
 
 def _fingerprint(text: str) -> str:
@@ -661,6 +703,41 @@ def _go_json_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOu
         summary=summary,
         failures=failures,
     )
+
+
+# The go-json parser names a failure "<Package>::<Test>" (above).  Go names a
+# sub-test "<parent>/<name>", and a top-level test is a Go identifier, so the
+# part of <Test> before its first "/" is the top-level test every sub-test
+# belongs to.  The id is split at its FIRST "::" (a Go import path holds no
+# ":"), never on "/" as a whole: package paths hold "/" too.
+def go_json_failure_parent(failure_id: str) -> str | None:
+    """The top-level test a go-json sub-test failure belongs to, or ``None``.
+
+    ``None`` for a top-level test and for any id this naming does not cover,
+    so such an id counts alone.
+    """
+
+    package, separator, test = failure_id.partition("::")
+    if not separator or not package or not test:
+        return None
+    top, slash, rest = test.partition("/")
+    if not slash or not rest or not top.isidentifier():
+        return None
+    return f"{package}::{top}"
+
+
+def failure_parents(
+    parser_kind: str, failure_ids: Iterable[str],
+) -> list[str | None] | None:
+    """Each failure's top-level parent from the parser kind's own naming.
+
+    Only go-json names sub-tests in a way that guarantees their parent;
+    every other kind records none (``None``).
+    """
+
+    if parser_kind != "go-json":
+        return None
+    return [go_json_failure_parent(failure_id) for failure_id in failure_ids]
 
 
 _GO_TEST_FUNCTION_RE = re.compile(r"(?<![\w.])func\s+(Test\w*)\s*[\[(]")
@@ -1511,6 +1588,590 @@ def _jest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutco
     )
 
 
+# Jest's whole output, and nothing else, when a file named with
+# ``--runTestsByPath`` falls outside its test pattern: it takes no test from
+# the file and exits 1.  Each line must appear once; the root line names the
+# configured root directory and the last line the path that was named.
+_JEST_NO_TESTS_FIXED_LINES = (
+    "No tests found, exiting with code 1",
+    "Run with `--passWithNoTests` to exit with code 0",
+    "Make sure Jest's configuration does not exclude this directory.",
+    "To set up Jest, make sure a package.json file exists.",
+    "Jest Documentation: https://jestjs.io/docs/configuration",
+)
+_JEST_NO_TESTS_ROOT_RE = re.compile(r"^No files found in /\S*\.$")
+
+
+def jest_reported_no_tests(
+    stdout: str,
+    stderr: str,
+    actual_returncode: int,
+    played_path: str,
+) -> bool:
+    """Return whether one Jest play printed exactly its no-tests message.
+
+    True only for process status 1 and an output whose non-empty lines are
+    exactly the message's seven lines, once each, the last naming
+    ``played_path``.  A missing summary alone, a crash (also one that prints
+    the message beside a stack), a configuration error, a suite that ran and
+    any other output are False.  The outcome of the play is not changed.
+    """
+
+    if actual_returncode != 1:
+        return False
+    lines = [
+        line.strip()
+        for line in _ANSI_RE.sub("", stdout + stderr).splitlines()
+        if line.strip()
+    ]
+    expected = [*_JEST_NO_TESTS_FIXED_LINES, f'Files: "{played_path}"']
+    roots = [line for line in lines if _JEST_NO_TESTS_ROOT_RE.match(line)]
+    return (
+        len(lines) == len(expected) + 1
+        and len(roots) == 1
+        and sorted(line for line in lines if line not in roots)
+        == sorted(expected)
+    )
+
+
+# A ``/`` after one of these starts a regular expression literal.
+_JS_REGEX_AFTER_PUNCTUATORS = frozenset("(,=:[!&|?{;+-*/%<>~^")
+# A ``/`` after one of these may be a division or a regular expression; the
+# scanner does not guess (``)`` ends a call or an ``if (...)`` head, ``}`` a
+# block or an object, ``!`` after an operand is a TypeScript non-null mark).
+_JS_SLASH_UNDECIDED_AFTER = frozenset({")", "}", "++", "--", "postfix!"})
+_JS_REGEX_AFTER_WORDS = frozenset({
+    "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+    "throw", "case", "do", "else", "yield", "await",
+})
+
+
+def _js_identifier_char(char: str) -> bool:
+    return char.isalnum() or char in "_$" or ord(char) > 0x7F
+
+
+def js_mask_source(text: str) -> str | None:
+    """Blank comments, string and template text and regular expressions.
+
+    Returns a text of the same length with the contents replaced by spaces
+    (newlines and delimiters kept; a template substitution is code), or
+    ``None`` when the text cannot be settled: an unterminated comment,
+    string, template, substitution or regular expression, a newline inside a
+    quoted string, or a ``/`` that is not a comment after ``)``, ``}``,
+    ``++``/``--`` or a ``!`` that follows an operand (where a division and a
+    regular expression cannot be told apart without parsing).
+    """
+
+    out = list(text)
+    length = len(text)
+
+    def blank(start: int, end: int) -> None:
+        for index in range(start, end):
+            if out[index] != "\n":
+                out[index] = " "
+
+    def template_text(start: int) -> tuple[int, bool] | None:
+        index = start
+        while index < length:
+            char = text[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char == "`":
+                blank(start, index)
+                return index + 1, False
+            if char == "$" and text[index + 1 : index + 2] == "{":
+                blank(start, index)
+                return index + 2, True
+            index += 1
+        return None
+
+    previous = ""
+    substitutions: list[int] = []
+    index = 0
+    while index < length:
+        char = text[index]
+        following = text[index + 1 : index + 2]
+        if char.isspace():
+            index += 1
+            continue
+        if char == "/" and following == "/":
+            end = text.find("\n", index)
+            end = length if end < 0 else end
+            blank(index + 2, end)
+            index = end
+            continue
+        if char == "/" and following == "*":
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return None
+            blank(index + 2, end)
+            index = end + 2
+            continue
+        if char in "'\"":
+            end = index + 1
+            while end < length and text[end] != char:
+                if text[end] == "\n":
+                    return None
+                end += 2 if text[end] == "\\" else 1
+            if end >= length or "\n" in text[index:end]:
+                return None
+            blank(index + 1, end)
+            index = end + 1
+            previous = "literal"
+            continue
+        if char == "`":
+            scanned = template_text(index + 1)
+            if scanned is None:
+                return None
+            index, opened = scanned
+            if opened:
+                substitutions.append(0)
+                previous = "{"
+            else:
+                previous = "literal"
+            continue
+        if char == "/":
+            if previous in _JS_SLASH_UNDECIDED_AFTER:
+                return None
+            if (
+                previous == ""
+                or previous in _JS_REGEX_AFTER_PUNCTUATORS
+                or previous in _JS_REGEX_AFTER_WORDS
+            ):
+                end = index + 1
+                in_class = False
+                while end < length:
+                    current = text[end]
+                    if current == "\n":
+                        return None
+                    if current == "\\":
+                        end += 2
+                        continue
+                    if in_class:
+                        in_class = current != "]"
+                    elif current == "[":
+                        in_class = True
+                    elif current == "/":
+                        break
+                    end += 1
+                if end >= length or "\n" in text[index:end]:
+                    return None
+                blank(index + 1, end)
+                end += 1
+                while end < length and _js_identifier_char(text[end]):
+                    end += 1
+                index = end
+                previous = "literal"
+                continue
+            previous = "/"
+            index += 1
+            continue
+        if char == "{":
+            if substitutions:
+                substitutions[-1] += 1
+            previous = "{"
+            index += 1
+            continue
+        if char == "}":
+            if substitutions and substitutions[-1] == 0:
+                substitutions.pop()
+                scanned = template_text(index + 1)
+                if scanned is None:
+                    return None
+                index, opened = scanned
+                if opened:
+                    substitutions.append(0)
+                    previous = "{"
+                else:
+                    previous = "literal"
+                continue
+            if substitutions:
+                substitutions[-1] -= 1
+            previous = "}"
+            index += 1
+            continue
+        if _js_identifier_char(char):
+            end = index + 1
+            while end < length and _js_identifier_char(text[end]):
+                end += 1
+            word = text[index:end]
+            previous = (
+                word if word in _JS_REGEX_AFTER_WORDS
+                else "literal" if char.isdigit()
+                else "name"
+            )
+            index = end
+            continue
+        if char in "+-" and following == char:
+            previous = char * 2
+            index += 2
+            continue
+        if char == "!" and following != "=" and previous in {
+            "name", "literal", ")", "]",
+        }:
+            previous = "postfix!"
+            index += 1
+            continue
+        previous = char
+        index += 1
+    if substitutions:
+        return None
+    return "".join(out)
+
+
+# The import header of a JS/TS file is read token by token, one line at a
+# time (lines split on LF alone).  A header line holds only these tokens; any
+# other character ends the header.  No pattern here crosses a line end.
+_JS_HEADER_TOKEN_RE = re.compile(
+    r"[ \t]*(?:"
+    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)"
+    r"|(?P<punct>[{},*;])"
+    r"|(?P<string>'[^'\\\n]*'|\"[^\"\\\n]*\")"
+    r"|(?P<comment>//[^\n]*)"
+    r")"
+)
+# A default binding of one of these names is another form of import
+# (``import type X``, ``import defer``, ``import source``) or a misreading.
+_JS_NOT_A_DEFAULT_NAME = frozenset({"type", "typeof", "defer", "source", "from"})
+# A header line, or the line that ends the header, starting with one of these
+# refuses the whole file: a hashbang (read by the language only at offset 0)
+# and the HTML-like comments, which hide the rest of a line in a script.
+_JS_HEADER_REFUSED_STARTS = ("#", "<!--", "-->")
+# An attribute clause that continues the import above it.
+_JS_ATTRIBUTE_CLAUSE_RE = re.compile(r"(?:with|assert)[ \t]*\{")
+# A module-mock call of the runner, up to its first argument.
+_JS_MODULE_MOCK_RE = re.compile(
+    r"(?<![\w$])(?:mock|doMock|unstable_mockModule|setMock)\s*\(\s*"
+)
+_JS_SPECIFIER_EXTENSIONS = frozenset(
+    {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
+)
+
+_JsToken = tuple[str, str]
+_JsHeaderImport = tuple[str, tuple[str, ...]]
+
+
+def _js_header_tokens(line: str) -> list[_JsToken] | None:
+    """Split one header line into tokens; ``None`` on any other character."""
+
+    tokens: list[_JsToken] = []
+    index = 0
+    while line[index:].strip(" \t"):
+        match = _JS_HEADER_TOKEN_RE.match(line, index)
+        if match is None or match.lastgroup is None:
+            return None
+        tokens.append((match.lastgroup, match.group(match.lastgroup)))
+        index = match.end()
+    return tokens
+
+
+def _js_import_clause_bindings(clause: list[_JsToken]) -> tuple[str, ...] | None:
+    """Return the value names an import clause binds, ``None`` if not a clause.
+
+    A clause is ``<default>``, ``{named}``, ``* as <name>``, or a default
+    followed by ``, {named}`` or ``, * as <name>``.  A named entry is
+    ``<name>``, ``<name> as <local>``, or either after ``type``.  A namespace
+    and a ``type`` entry bind no name here.
+    """
+
+    names: list[str] = []
+    rest = clause
+    if rest and rest[0][0] == "name":
+        if rest[0][1] in _JS_NOT_A_DEFAULT_NAME:
+            return None
+        names.append(rest[0][1])
+        if len(rest) == 1:
+            return tuple(names)
+        if rest[1] != ("punct", ",") or len(rest) == 2:
+            return None
+        rest = rest[2:]
+    if (
+        len(rest) == 3
+        and rest[0] == ("punct", "*")
+        and rest[1] == ("name", "as")
+        and rest[2][0] == "name"
+    ):
+        return tuple(names)
+    if len(rest) < 2 or rest[0] != ("punct", "{") or rest[-1] != ("punct", "}"):
+        return None
+    entries: list[list[str]] = []
+    current: list[str] = []
+    for kind, word in rest[1:-1]:
+        if kind == "name":
+            current.append(word)
+        elif (kind, word) == ("punct", ",") and current:
+            entries.append(current)
+            current = []
+        else:
+            return None
+    if current:
+        entries.append(current)
+    for entry in entries:
+        if len(entry) == 1 or (len(entry) == 3 and entry[1] == "as"):
+            if entry[0] != "type":
+                names.append(entry[-1])
+        elif entry[0] != "type" or not (
+            len(entry) == 2 or (len(entry) == 4 and entry[2] == "as")
+        ):
+            return None
+    return tuple(names)
+
+
+def _js_header_import(tokens: list[_JsToken]) -> _JsHeaderImport | None:
+    """Parse one whole import declaration of the header.
+
+    ``import <clause> from '<s>'``, ``import type <clause> from '<s>'`` (binds
+    nothing) or ``import '<s>'`` (binds nothing), then nothing but an optional
+    ``;`` and an optional ``//`` comment.  The specifier holds no backslash
+    (the token does not admit one).  Returns the specifier and the value names
+    bound, or ``None`` for anything else: ``import(``, ``import.meta``,
+    ``import x = require(...)``, ``import defer``, ``import source``, a quoted
+    or commented clause entry, or any code after the declaration.
+    """
+
+    rest = list(tokens)
+    if rest and rest[-1][0] == "comment":
+        rest.pop()
+    if rest and rest[-1] == ("punct", ";"):
+        rest.pop()
+    if len(rest) < 2 or rest[0] != ("name", "import") or rest[-1][0] != "string":
+        return None
+    specifier = rest[-1][1][1:-1]
+    middle = rest[1:-1]
+    if not specifier:
+        return None
+    if not middle:
+        return specifier, ()
+    if middle[-1] != ("name", "from"):
+        return None
+    clause = middle[:-1]
+    type_only = (
+        len(clause) > 1
+        and clause[0] == ("name", "type")
+        and clause[1] != ("punct", ",")
+    )
+    if type_only:
+        if _js_import_clause_bindings(clause[1:]) is None:
+            return None
+        return specifier, ()
+    bindings = _js_import_clause_bindings(clause)
+    return None if bindings is None else (specifier, bindings)
+
+
+def _js_multi_line_import(
+    lines: list[str], index: int, tokens: list[_JsToken],
+) -> tuple[list[_JsToken], int] | None:
+    """Join an import whose ``{}`` clause opens on line ``index``.
+
+    The lines after it up to the one that holds ``}`` may hold only names
+    (``as`` among them) and commas; the first line may hold no comment.
+    Returns the joined tokens and the index of the closing line, or ``None``.
+    """
+
+    if tokens[-1][0] == "comment":
+        return None
+    joined = list(tokens)
+    for later in range(index + 1, len(lines)):
+        more = _js_header_tokens(lines[later].removesuffix("\r"))
+        if more is None:
+            return None
+        joined.extend(more)
+        if ("punct", "}") in more:
+            return joined, later
+        if any(
+            kind != "name" and (kind, word) != ("punct", ",")
+            for kind, word in more
+        ):
+            return None
+    return None
+
+
+def js_import_header(
+    text: str,
+) -> tuple[tuple[_JsHeaderImport, ...], int] | None:
+    """Read the import header of a JS/TS file: its leading lines.
+
+    Nothing can be open at the start of a file: no comment, string, template,
+    regular expression, bracket or template substitution precedes offset 0.
+    Each element the grammar accepts is consumed to the end of its line and
+    leaves nothing open there, so every line the grammar reaches starts in
+    the state of the file's start, and the tokens it reads are those the
+    language reads.  Lines are split on LF alone (never ``splitlines()``,
+    which also splits on characters that end no line in the language); a
+    file holding any other line terminator is refused, so an LF is the only
+    line end.
+
+    A header line is, after spaces and tabs: blank; a whole-line ``//``
+    comment; a block comment that starts the line and whose ``*/`` is
+    followed by nothing on its line; a directive (a quoted string with no
+    backslash, then at most ``;``); or an import declaration
+    (``_js_header_import``; its ``{}`` clause may span lines holding only
+    names, ``as`` and commas).  The header ends at the first other line, or
+    at an element that does not end where its line ends.
+
+    Returns the header's imports (specifier and value names bound, in order)
+    and the offset where the header ends; ``None`` refuses the whole file: a
+    byte order mark, a CR not followed by LF, U+2028 or U+2029 anywhere; a
+    header block comment that does not close; a header line, or the line
+    that ends the header, that starts with ``#``, ``<!--`` or ``-->``, or
+    with ``with {`` or ``assert {``.
+    """
+
+    if (
+        "\ufeff" in text
+        or "\u2028" in text
+        or "\u2029" in text
+        or re.search(r"\r(?!\n)", text)
+    ):
+        return None
+    lines = text.split("\n")
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    imports: list[_JsHeaderImport] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index].removesuffix("\r")
+        stripped = line.lstrip(" \t")
+        if stripped.startswith(_JS_HEADER_REFUSED_STARTS) or (
+            _JS_ATTRIBUTE_CLAUSE_RE.match(stripped)
+        ):
+            return None
+        if not stripped:
+            index += 1
+            continue
+        if stripped.startswith("/*"):
+            opened = starts[index] + len(line) - len(stripped)
+            closed = text.find("*/", opened + 2)
+            if closed < 0:
+                return None
+            last = text.count("\n", 0, closed)
+            closing_line = lines[last].removesuffix("\r")
+            if closing_line[closed + 2 - starts[last] :].strip(" \t"):
+                break
+            index = last + 1
+            continue
+        tokens = _js_header_tokens(line)
+        if tokens is None:
+            break
+        if len(tokens) == 1 and tokens[0][0] == "comment":
+            index += 1
+            continue
+        if tokens[0][0] == "string":
+            if tokens[1:] not in ([], [("punct", ";")]):
+                break
+            index += 1
+            continue
+        if tokens[0] != ("name", "import"):
+            break
+        end = index
+        if ("punct", "{") in tokens and ("punct", "}") not in tokens:
+            joined = _js_multi_line_import(lines, index, tokens)
+            if joined is None:
+                break
+            tokens, end = joined
+        parsed = _js_header_import(tokens)
+        if parsed is None:
+            break
+        imports.append(parsed)
+        index = end + 1
+    return tuple(imports), min(starts[index], len(text))
+
+
+def _js_module_key(specifier: str) -> str:
+    """A specifier normalised, without a JavaScript or TypeScript extension."""
+
+    stem, extension = posixpath.splitext(posixpath.normpath(specifier))
+    return stem if extension in _JS_SPECIFIER_EXTENSIONS else stem + extension
+
+
+def _js_mocked_modules(body: str, masked: str) -> frozenset[str] | None:
+    """Return the keys of the modules a module-mock call names.
+
+    ``None`` when a mock call's first argument is not a string or a template
+    without substitutions, so the module it names cannot be read.
+    """
+
+    keys: set[str] = set()
+    for match in _JS_MODULE_MOCK_RE.finditer(masked):
+        start = match.end()
+        delimiter = masked[start : start + 1]
+        if delimiter not in {"'", '"', "`"}:
+            return None
+        close = masked.find(delimiter, start + 1)
+        if close < 0 or "${" in masked[start + 1 : close]:
+            return None
+        keys.add(_js_module_key(body[start + 1 : close]))
+    return frozenset(keys)
+
+
+def _js_calls_any(masked: str, names: tuple[str, ...]) -> bool:
+    """Whether masked code calls one of ``names``.
+
+    A call is the name not after a word character, ``$`` or ``.``, not
+    followed by a word character, then optional space and ``(``; a name
+    after ``function`` is its declaration, not a call.  Nothing else is
+    read: a member, type member or split member call of the same name also
+    counts (a residual named in ``js_called_relative_import_specifiers``).
+    """
+
+    for name in names:
+        for call in re.finditer(
+            rf"(?<![\w$.]){re.escape(name)}(?![\w$])\s*\(", masked,
+        ):
+            before = masked[: call.start()]
+            if not re.search(r"(?<![\w$])function\s*\*?\s*$", before):
+                return True
+    return False
+
+
+def js_called_relative_import_specifiers(text: str) -> tuple[str, ...]:
+    """Return the relative specifiers whose imported binding is called.
+
+    The import is read only from the file's import header
+    (``js_import_header``): an import anywhere else, also one inside a
+    comment, string or template, is never read.  A header import counts when
+    its specifier starts with ``./`` or ``../`` and a value name it binds is
+    called in the text after the header: the name not after a word
+    character, ``$`` or ``.``, then optional space and ``(``, and not after
+    ``function`` (``_js_calls_any``).  The call is looked for in that text
+    masked by ``js_mask_source``; a text the masker cannot settle gives no
+    specifier, nor does a module-mock call (``mock``, ``doMock``,
+    ``unstable_mockModule``, ``setMock``) whose first argument names the same
+    module, or whose first argument cannot be read.
+
+    The call is an honest-case check, not a proof that the module's tests
+    ran.  Not caught (residuals): a call in dead code; a skipped block; a
+    nested declaration that shadows the bound name; a mapping in the
+    runner's configuration that loads another file; only one of several
+    test-holding exports of the module being called; a call misread inside
+    deliberately constructed text; a name of the import also used in the
+    same file as an object or class member, a type member, or a member call
+    split from its dot, while the import itself is not otherwise called.
+    """
+
+    header = js_import_header(text)
+    if header is None:
+        return ()
+    imports, end = header
+    body = text[end:]
+    masked = js_mask_source(body)
+    if masked is None:
+        return ()
+    mocked = _js_mocked_modules(body, masked)
+    if mocked is None:
+        return ()
+    found = [
+        specifier
+        for specifier, names in imports
+        if specifier.startswith(("./", "../"))
+        and _js_module_key(specifier) not in mocked
+        and _js_calls_any(masked, names)
+    ]
+    return tuple(dict.fromkeys(found))
+
+
 def _vitest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutcome:
     combined = _ANSI_RE.sub("", stdout + stderr)
     lines = combined.splitlines()
@@ -1664,6 +2325,99 @@ def strict_tap_test_records(
     return tuple(records)
 
 
+def _ava_tap_todo_summary(lines: list[str]) -> dict[str, int] | None:
+    """Count an ava-tap stream that holds a to-do under the runner's totals.
+
+    The runner leaves a to-do out of its ``# tests`` figure and counts it in
+    its ``# fail`` figure, so such a stream never meets the generic sum. This
+    returns the summary when, and only when, the stream holds at least one
+    to-do and every figure the runner printed matches the counted result
+    lines: the one plan equals all result lines and comes after them;
+    ``# tests`` equals plain ok, plain not ok and skip; ``# fail`` equals
+    plain not ok and to-do; ``# pass`` equals plain ok; ``# skip`` is printed
+    exactly when a skip exists and equals the skips. Every to-do and skip
+    must be in the exact form the runner prints (``not ok N - title # TODO``,
+    ``ok N - title # SKIP``). Any other shape (a subtest, an indented result,
+    a bail-out, another summary kind, a repeated summary or plan, a
+    directive-shaped text off a result line) returns ``None``: the stream
+    stays refused. Lines are classified exactly as
+    :func:`strict_tap_test_records` classifies them, so plain not ok equals
+    the failed records.
+    """
+
+    plain_ok = plain_not_ok = todo = skip = 0
+    plans: list[tuple[int, int]] = []
+    kinds: dict[str, int] = {}
+    values: dict[str, int] = {}
+    last_result = -1
+    for index, line in enumerate(lines):
+        if _TAP_SUBTEST_RE.match(line) or _TAP_BAIL_OUT_RE.match(line):
+            return None
+        if plan := _AVA_TAP_PLAN_RE.match(line):
+            plans.append((index, int(plan.group("count"))))
+            continue
+        if summary_line := _TAP_SUMMARY_RE.match(line):
+            kind = summary_line.group("kind").lower()
+            kinds[kind] = kinds.get(kind, 0) + 1
+            values[kind] = int(summary_line.group("count"))
+            continue
+        result = _TAP_RESULT_RE.match(line)
+        if result is None:
+            if _AVA_TAP_STRAY_DIRECTIVE_RE.search(line) is not None:
+                return None
+            continue
+        if result.group("indent"):
+            return None
+        word = result.group("result").lower()
+        title = (result.group("title") or "").strip()
+        directive_match = _TAP_DIRECTIVE_RE.search(title)
+        directive = ""
+        if directive_match is not None:
+            if _AVA_TAP_EXACT_DIRECTIVE_RE.fullmatch(directive_match.group(0)) is None:
+                return None
+            directive = directive_match.group("directive").upper()
+        if not directive:
+            if word == "ok":
+                plain_ok += 1
+            else:
+                plain_not_ok += 1
+        elif directive == "TODO" and word == "not ok":
+            todo += 1
+        elif directive == "SKIP" and word == "ok":
+            skip += 1
+        else:
+            return None
+        last_result = index
+
+    if todo < 1:
+        return None
+    if not set(kinds) <= {"tests", "pass", "fail", "skip"}:
+        return None
+    if not (kinds.get("tests") == kinds.get("pass") == kinds.get("fail") == 1):
+        return None
+    if kinds.get("skip", 0) != (1 if skip > 0 else 0):
+        return None
+    if len(plans) != 1 or plans[0][0] <= last_result:
+        return None
+    if plans[0][1] != plain_ok + plain_not_ok + todo + skip:
+        return None
+    if values["tests"] != plain_ok + plain_not_ok + skip:
+        return None
+    if values["fail"] != plain_not_ok + todo:
+        return None
+    if values["pass"] != plain_ok:
+        return None
+    if skip and values["skip"] != skip:
+        return None
+    return {
+        "tests_passed": plain_ok,
+        "tests_failed": plain_not_ok,
+        "tests_errored": 0,
+        "tests_skipped": skip,
+        "tests_expected_failed": todo,
+    }
+
+
 def _tap_outcome(
     actual_returncode: int,
     stdout: str,
@@ -1699,20 +2453,28 @@ def _tap_outcome(
         terminal.get(key, 0)
         for key in ("pass", "fail", "cancelled", "skipped", "todo")
     )
-    if accounted != terminal["tests"]:
-        return _invalid(
-            parser_kind,
-            actual_returncode,
-            combined,
-            "TAP terminal accounting did not equal its test total",
+    if accounted == terminal["tests"]:
+        summary = {
+            "tests_passed": terminal.get("pass", 0),
+            "tests_failed": terminal.get("fail", 0),
+            "tests_errored": terminal.get("cancelled", 0),
+            "tests_skipped": terminal.get("skipped", 0),
+            "tests_expected_failed": terminal.get("todo", 0),
+        }
+    else:
+        # The ava-tap runner counts a to-do in its fail figure and not in its
+        # test total; only that arithmetic, checked line by line, is fitted.
+        fitted = (
+            _ava_tap_todo_summary(lines) if parser_kind == "ava-tap" else None
         )
-    summary = {
-        "tests_passed": terminal.get("pass", 0),
-        "tests_failed": terminal.get("fail", 0),
-        "tests_errored": terminal.get("cancelled", 0),
-        "tests_skipped": terminal.get("skipped", 0),
-        "tests_expected_failed": terminal.get("todo", 0),
-    }
+        if fitted is None:
+            return _invalid(
+                parser_kind,
+                actual_returncode,
+                combined,
+                "TAP terminal accounting did not equal its test total",
+            )
+        summary = fitted
     records = strict_tap_test_records(stdout, stderr, node_style=node_style)
     failures = tuple(
         (
