@@ -975,7 +975,9 @@ def _validate_generation_zero_family_transition(
     journals therefore retain a separate monotonic family projection.  The
     projection is durable authority, not advisory registry state: omitting a
     historical member is allowed only after the retained root has recorded
-    that member's exact children-first terminal proof.
+    that member's exact children-first terminal proof.  The same check, run
+    when a new member joins, decides which ended members the join retires
+    (:func:`_generation_zero_retirable_members`).
     """
 
     parsed = _parse_epoch_record(epoch_record)
@@ -1059,6 +1061,62 @@ def _validate_generation_zero_family_transition(
                 "generation-zero family rollover lacks an exact terminal "
                 f"proof for {transaction_id!r}"
             )
+
+
+def _generation_zero_retirable_members(
+    *,
+    epoch_record: object,
+    family: tuple[tuple[str, str | None], ...],
+    absent_ids: frozenset[str],
+    terminal_proofs: tuple[object, ...],
+) -> frozenset[str]:
+    """Return the absent members a first arm would accept as ended now.
+
+    The unchanged :func:`_validate_generation_zero_family_transition` is the
+    only comparator: a member is retired only if its removal (with its
+    already-retired descendants) from ``family`` passes that check, children
+    first.  The root is never retired.  Any doubt retires nothing.
+    """
+
+    try:
+        previous = _validate_family_topology(tuple(
+            _FamilyMember(transaction_id, parent)
+            for transaction_id, parent in family
+        ))
+        root_id = previous[0].transaction_id
+        children: dict[str, set[str]] = {
+            member.transaction_id: set() for member in previous
+        }
+        for member in previous:
+            if member.parent_transaction_id is not None:
+                children[member.parent_transaction_id].add(
+                    member.transaction_id
+                )
+        retired: set[str] = set()
+        for member in reversed(previous):
+            candidate = member.transaction_id
+            if (
+                candidate == root_id
+                or candidate not in absent_ids
+                or not children[candidate] <= retired
+            ):
+                continue
+            trial = retired | {candidate}
+            try:
+                _validate_generation_zero_family_transition(
+                    epoch_record=epoch_record,
+                    previous_family=family,
+                    replacement_family=tuple(
+                        pair for pair in family if pair[0] not in trial
+                    ),
+                    terminal_proofs=terminal_proofs,
+                )
+            except WriterEpochBlockedError:
+                continue
+            retired = trial
+        return frozenset(retired)
+    except Exception:
+        return frozenset()
 
 
 @dataclass(frozen=True, slots=True)

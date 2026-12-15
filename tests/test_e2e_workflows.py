@@ -286,9 +286,11 @@ def test_architect_recipe_end_to_end(tmp_path: Path, monkeypatch):
         "architect_judge": 1,
         "implementer": 2,
     }
+    from crucible.workflows.tier import _EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS
+
     assert [call.max_turns for call in backends["implementer"].calls] == [
         50,
-        8,
+        _EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS,
     ]
 
     # Latest Spec has tier_dag stamped + verdict + implementation refs.
@@ -476,9 +478,11 @@ def test_architect_recipe_reuses_accepted_plan(tmp_path: Path, monkeypatch):
     assert len(backends["architect_critic"].calls) == 0
     assert len(backends["architect_judge"].calls) == 0
     assert len(backends["implementer"].calls) == 2
+    from crucible.workflows.tier import _EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS
+
     assert [call.max_turns for call in backends["implementer"].calls] == [
         50,
-        8,
+        _EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS,
     ]
 
 

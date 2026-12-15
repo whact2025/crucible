@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import subprocess
 from dataclasses import replace
@@ -31,11 +32,16 @@ from crucible.common.runners.repair_progress import (
     RepairFailure,
     build_repair_failure_set,
 )
+from crucible.products.deepswe.runners.dev_verify_outcome import (
+    parse_test_outcome,
+)
 from crucible.workflows._build_verify import BuildVerifyOutcome, RunnerResult
 from crucible.workflows.tier import (
+    _build_error_text,
     _build_failure_signature,
     _build_failure_snapshot as _raw_build_failure_snapshot,
     _build_retry_test_surface_sha256,
+    _is_model_retriable_build_failure,
     _should_extend_build_retries,
 )
 
@@ -574,6 +580,101 @@ def test_progress_extension_denies_nonmonotonic_failure_sets(current_failures):
         current_failures=_build_failure_snapshot(current),
         progress_extensions_used=0,
     )
+
+
+def _mocha_fingerprinted_failures(
+    *failures: tuple[str, str, str],
+) -> tuple[tuple[str, str, str], ...]:
+    """Parse a mocha report so each failure carries the check's own fingerprint.
+
+    Each failure is ``(title, message, stack frame)``.
+    """
+
+    text = f"  1 passing (5ms)\n  {len(failures)} failing\n"
+    for number, (title, message, frame) in enumerate(failures, start=1):
+        text += (
+            f"\n  {number}) widget panel\n       {title}:\n"
+            f"     {message}\n       at {frame}\n"
+        )
+    parsed = parse_test_outcome(
+        language="javascript",
+        command="npx mocha",
+        actual_returncode=1,
+        stdout=text,
+        stderr="",
+    )
+    assert parsed.structurally_valid, parsed.structural_error
+    assert len(parsed.failures) == len(failures)
+    return parsed.failures
+
+
+_LABEL_MESSAGE = "AssertionError: expected 'a' to equal 'b'"
+_ICON_FAILURE = (
+    "renders the icon",
+    "AssertionError: expected 'x' to equal 'y'",
+    "Context.<anonymous> (tests/panel_tests.js:60:5)",
+)
+
+
+@pytest.mark.parametrize(
+    ("survivor", "extended"),
+    [
+        pytest.param(
+            (
+                "renders the label",
+                _LABEL_MESSAGE,
+                "Context.<anonymous> (tests/panel_tests.js:44:9)",
+            ),
+            True,
+            id="survivor-moved-only",
+        ),
+        pytest.param(
+            (
+                "renders the label",
+                "AssertionError: expected 'a' to equal 'c'",
+                "Context.<anonymous> (tests/panel_tests.js:42:17)",
+            ),
+            False,
+            id="survivor-message-changed",
+        ),
+        pytest.param(
+            (
+                "renders the label",
+                _LABEL_MESSAGE,
+                "Context.<anonymous> (tests/other_tests.js:42:17)",
+            ),
+            False,
+            id="survivor-frame-file-changed",
+        ),
+    ],
+)
+def test_progress_extension_reads_survivors_through_the_position_mask(
+    survivor, extended,
+):
+    # Between two repair attempts the code changes, so a surviving failure's
+    # stack positions can move. The development check's fingerprint masks
+    # source positions, so a survivor that only moved still counts as the
+    # same failure and the one extra repair is granted; any other change of
+    # its text still refuses it.
+    previous = _declared_dev_verify_failure(
+        raw_output="two failures",
+        failures=_mocha_fingerprinted_failures(
+            (
+                "renders the label",
+                _LABEL_MESSAGE,
+                "Context.<anonymous> (tests/panel_tests.js:42:17)",
+            ),
+            _ICON_FAILURE,
+        ),
+        output_sha256="5" * 64,
+    )
+    current = _declared_dev_verify_failure(
+        raw_output="one failure",
+        failures=_mocha_fingerprinted_failures(survivor),
+        output_sha256="6" * 64,
+    )
+
+    assert _progress_extension_allowed(previous, current) is extended
 
 
 def test_progress_extension_denies_partial_replacement():
@@ -1158,3 +1259,120 @@ def test_dev_verify_gate_that_could_not_run_ends_slice_inconclusive(
     assert summary["rollback_applied"] is True
     assert not (tmp_path / "repo" / "file_0.py").exists()
     assert summary["phase_3_breach"] is None
+
+
+# --- a declared file whose clean base gave no valid play ---------------------
+
+
+def _clean_base_gate(
+    monkeypatch, cache: Path, candidate: str, base: tuple[int, str, str],
+) -> BuildVerifyOutcome:
+    """Run the DeepSWE gate runner on one declared Python file and classify
+    its result as the build/verify gate does."""
+
+    from crucible.products.deepswe.runners import deepswe_dev_verify as runner
+    from crucible.workflows import _build_verify
+
+    from .test_deepswe_dev_verify_clean_base import (
+        _PY_FILE,
+        _parameters,
+        _python_box,
+    )
+
+    cache.mkdir(mode=0o700)
+    box = _python_box([(0, candidate, "")], [base])
+    with monkeypatch.context() as patch:
+        patch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(cache))
+        patch.setattr(
+            runner, "_probe_clean_baseline_container", lambda _b, **_k: "",
+        )
+        patch.setattr(runner.time, "monotonic", lambda: 1000.0)
+        patch.setattr(runner, "_run_docker_exec", box)
+        stdout = io.StringIO()
+        rc = runner.main(
+            stdin=io.StringIO(json.dumps({
+                "parameters": _parameters("python", _PY_FILE),
+            })),
+            stdout=stdout,
+        )
+    payload = json.loads(stdout.getvalue())
+    result = RunnerResult(
+        role="dev_verify",
+        runner="crucible.products.deepswe.runners.deepswe_dev_verify",
+        returncode=rc,
+        values={**payload["values"], "returncode": float(rc)},
+        raw_output=json.dumps(payload).encode("utf-8"),
+        stderr=b"",
+        duration_s=1.0,
+    )
+    if rc == 0:
+        classification = "success"
+    elif _build_verify._dev_verify_evidence_unavailable(result):
+        classification = "dev_verify_unavailable"
+    else:
+        classification = "dev_verify_failed"
+    return BuildVerifyOutcome(
+        classification, build=None, verify=None, dev_verify=result,
+    )
+
+
+def test_retry_feedback_of_a_floor_miss_names_the_clean_base(
+    tmp_path: Path, monkeypatch,
+):
+    gate = _clean_base_gate(
+        monkeypatch, tmp_path / "cache", "1 passed in 0.10s",
+        (125, "2 passed in 0.10s", ""),
+    )
+
+    assert gate.classification == "dev_verify_failed"
+    assert _is_model_retriable_build_failure(gate)
+    feedback = json.loads(_build_error_text(gate))
+    tail = feedback["records"][0]["output_tail"]
+    assert "the clean base (the unchanged checkout, not your change)" in tail
+    assert "fewer than the 2 the clean base's plays ran" in tail
+
+
+@pytest.mark.parametrize(
+    ("candidate", "base", "gates", "expected_rc", "expected_status"),
+    [
+        pytest.param(
+            "3 passed in 0.10s", (125, "2 passed in 0.10s", ""), 1, 0,
+            "complete", id="floor-met-slice-continues",
+        ),
+        pytest.param(
+            "3 passed in 0.10s", (125, "", "killed"), 1, 1,
+            "slice_inconclusive", id="no-base-count-halts-inconclusive",
+        ),
+        pytest.param(
+            "1 passed in 0.10s", (125, "2 passed in 0.10s", ""), 2, 1,
+            "slice_failed", id="floor-missed-after-retries-fails",
+        ),
+    ],
+)
+def test_clean_base_bookings_reach_the_tier_as_decided(
+    tmp_path: Path,
+    monkeypatch,
+    candidate: str,
+    base: tuple[int, str, str],
+    gates: int,
+    expected_rc: int,
+    expected_status: str,
+):
+    outcomes = tuple(
+        _clean_base_gate(
+            monkeypatch, tmp_path / f"cache-{index}", candidate, base,
+        )
+        for index in range(gates)
+    )
+
+    rc, backend, gate_calls, spec_dir = _run_tier_with_gate_sequence(
+        tmp_path,
+        monkeypatch,
+        outcomes,
+    )
+
+    assert rc == expected_rc
+    assert gate_calls == gates
+    assert backend.implement_calls == gates
+    summary, _outcome = _tier_run_documents(spec_dir)
+    assert summary["status"] == expected_status

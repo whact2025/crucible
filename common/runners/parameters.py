@@ -16,10 +16,20 @@ from crucible.common.runners.breach_observation import (
     BREACH_TEST_COMMAND_KEY,
     validate_breach_test_command,
 )
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+)
+
+# The accepted plan's build settings, injected by the workflow into the
+# development gate's parameters; no Spec overlay can supply or replace it.
+PLAN_BUILD_SETTINGS_KEY = "plan_build_settings"
+PLAN_BUILD_SETTINGS_SCHEMA = "crucible.plan-build-settings.v1"
 
 WORKFLOW_CONTROL_KEYS = frozenset({
     "breach_attack_ids",
     "breach_observations",
+    "breach_rust_absence_probe",
+    "breach_rust_held_out_suite",
     "breach_rust_isolate_discovery",
     "breach_rust_packages",
     "breach_rust_targets",
@@ -27,8 +37,10 @@ WORKFLOW_CONTROL_KEYS = frozenset({
     "deepswe_metadata",
     ACCEPTED_VERIFICATION_REFERENCE_KEY,
     DECLARED_VERIFICATION_SURFACE_KEY,
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
     "language",
     "languages",
+    PLAN_BUILD_SETTINGS_KEY,
     "role",
     "runner_mode",
     "runner_timeout_s",
@@ -283,6 +295,8 @@ def resolve_project_working_dir(
 
 
 __all__ = [
+    "PLAN_BUILD_SETTINGS_KEY",
+    "PLAN_BUILD_SETTINGS_SCHEMA",
     "WORKFLOW_CONTROL_KEYS",
     "for_language",
     "for_slice",

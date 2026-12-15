@@ -58,9 +58,15 @@ from assay.types.policy import PlanPolicy
 from crucible.backends.features import FeatureRequirement
 from crucible.backends.openai_compat import (
     PlannerDraftFinalization,
+    PlannerDraftRefusal,
     planner_draft_finalization,
 )
 from crucible.rules import available as available_rules
+from crucible.backends.cost_bounds import SERVER_ERROR_BOUND_POLICY
+from crucible.backends.server_error_bound import (
+    server_error_bound_call_covered,
+    server_error_segments,
+)
 from crucible.common.cost import CostAccumulator
 from crucible.common.read_only_sources import SourceReferenceError, _read_file
 from crucible.tools._builder import ToolSetBuilder
@@ -73,6 +79,7 @@ from ._outcome import (
     workspace_state_digest,
 )
 from ._backends import BackendCleanupError
+from ._diagnostic_cost import accounting_budget_debit, server_error_excess_usd
 from ._plan_draft_notes import (
     draft_reference_ids,
     draft_slice_ids,
@@ -471,6 +478,16 @@ def _sha256_text(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# Fixed words for the strict decoder's refusals, recorded only and never used
+# to steer anything; every other refusal is ``other``.
+_REFUSAL_KINDS = (
+    ("candidate file is not strict UTF-8 JSON", "strict_json"),
+    ("does not match the closed TierDAG schema", "closed_schema"),
+    ("candidate TierDAG topology is invalid", "topology"),
+    ("is empty after canonicalization", "scope_path"),
+)
+
+
 def _draft_finalization(
     spec: Any,
     root: Path,
@@ -492,6 +509,23 @@ def _draft_finalization(
     lost; no other part of either text is kept, and a text that cannot be read
     records ``None``. The record covers every adapter attempt of the draft,
     including the forced call of an attempt that was retried.
+
+    A forced reply that followed a reply cut at the output limit and finished
+    with a reason other than that limit is kept as the draft's answer only
+    when the same strict decoder accepts it as written (no fence is
+    unwrapped); its forced call then also records ``after_output_cut``, the
+    reply's ``forced_finish_reason`` and whether it was ``kept_after_cut``. A
+    forced reply after a cut that is not offered (cut again, empty, without a
+    finish reason, or past the budget) records the same three keys and
+    ``keep_offered`` false.
+
+    When that decoder refuses the reply with its own error (a ``ValueError``),
+    the call records the refusal's kind, length and digest, and the draft is
+    asked once more naming that error, at most once over all adapter attempts
+    of the draft; the re-asked reply is kept only when the same strict decoder
+    accepts it as written. The re-ask's outcome, finish reason, slice ids and
+    lost slice ids are recorded on the same forced call. Any other exception
+    is recorded as ``internal`` and never named to the model.
     """
 
     from ._plan_selection import _decode_authored_dag
@@ -500,12 +534,22 @@ def _draft_finalization(
     record.setdefault("natural_end_unwrapped", False)
     record.setdefault("forced_calls", [])
 
-    def decodes(text: str) -> bool:
+    def decode_refusal(text: str) -> PlannerDraftRefusal | None:
         try:
             _decode_authored_dag(text.encode("utf-8"), spec, str(root))
-        except Exception:  # noqa: BLE001 - any refusal means: force as today
-            return False
-        return True
+        except ValueError as exc:
+            message = str(exc)
+            kind = next(
+                (word for marker, word in _REFUSAL_KINDS if marker in message),
+                "other",
+            )
+            return PlannerDraftRefusal(kind=kind, message=message)
+        except Exception:  # noqa: BLE001 - not the decoder's refusal: unnamed
+            return PlannerDraftRefusal(kind="internal", message="")
+        return None
+
+    def decodes(text: str) -> bool:
+        return decode_refusal(text) is None
 
     def accepts(text: str) -> str | None:
         if decodes(text):
@@ -547,7 +591,93 @@ def _draft_finalization(
             }
         )
 
-    return PlannerDraftFinalization(accepts=accepts, record_forced=record_forced)
+    def keeps_after_cut(
+        forced: str, finish_reason: str | None,
+    ) -> bool | PlannerDraftRefusal:
+        # The strict decode every forced reply gets: no fence is unwrapped
+        # and the natural-end check above is never used.
+        finished = finish_reason is not None and finish_reason != "length"
+        refusal = decode_refusal(forced) if finished else None
+        kept = finished and refusal is None
+        call = record["forced_calls"][-1] if record["forced_calls"] else None
+        if call is not None:
+            call.update(
+                after_output_cut=True,
+                forced_finish_reason=finish_reason,
+                kept_after_cut=kept,
+            )
+        if refusal is None or call is None:
+            return kept
+        call["keep_refusal_kind"] = refusal.kind
+        if refusal.kind == "internal":
+            return False
+        call.update(
+            keep_refusal_chars=len(refusal.message),
+            keep_refusal_sha256=_sha256_text(refusal.message),
+        )
+        if "reask_offered_count" in record:
+            return False
+        call["reask_offered"] = True
+        record["reask_offered_count"] = 1
+        return refusal
+
+    def keeps_after_reask(
+        outcome: str, text: str | None, finish_reason: str | None,
+    ) -> bool:
+        refusal = None
+        if outcome == "replied":
+            if not text:
+                outcome = "no_text"
+            elif finish_reason is None or finish_reason == "length":
+                outcome = "cut" if finish_reason == "length" else "no_finish"
+            else:
+                # The same strict decode, as written: nothing is unwrapped,
+                # joined or repaired.
+                refusal = decode_refusal(text)
+                outcome = "kept" if refusal is None else "refused"
+        if not record["forced_calls"]:
+            return False
+        call = record["forced_calls"][-1]
+        call.update(
+            reask_outcome=outcome,
+            reask_finish_reason=finish_reason,
+            kept_after_reask=outcome == "kept",
+        )
+        if refusal is not None:
+            call["reask_refusal_kind"] = refusal.kind
+        if text:
+            try:
+                reask_ids = draft_slice_ids(text)
+                lost = [
+                    note.evidence[0].excerpt
+                    for note in lost_slice_notes(call["natural_slice_ids"], reask_ids)
+                ]
+            except Exception:  # noqa: BLE001 - recorded only
+                reask_ids, lost = None, []
+            call.update(
+                reask_slice_ids=None if reask_ids is None else list(reask_ids),
+                reask_lost_slice_ids=lost,
+            )
+        return outcome == "kept"
+
+    def records_after_cut(finish_reason: str | None, offered: bool) -> None:
+        # Only a reply that was not offered: an offered one is recorded by
+        # ``keeps_after_cut`` exactly as before.
+        if not offered and record["forced_calls"]:
+            record["forced_calls"][-1].update(
+                after_output_cut=True,
+                forced_finish_reason=finish_reason,
+                kept_after_cut=False,
+                keep_offered=False,
+            )
+
+    return PlannerDraftFinalization(
+        accepts=accepts,
+        record_forced=record_forced,
+        keeps_after_cut=keeps_after_cut,
+        keeps_after_reask=keeps_after_reask,
+        records_after_cut=records_after_cut,
+    )
 
 
 def _draft_note_checks(
@@ -560,8 +690,15 @@ def _draft_note_checks(
     """
 
     calls = record.get("forced_calls", ())
+    # A slice a re-asked reply dropped is lost like one the forced reply did.
     lost = tuple(
-        dict.fromkeys(slice_id for call in calls for slice_id in call["lost_slice_ids"])
+        dict.fromkeys(
+            slice_id
+            for call in calls
+            for slice_id in (
+                *call["lost_slice_ids"], *call.get("reask_lost_slice_ids", ())
+            )
+        )
     )
     known = tuple(
         dict.fromkeys(
@@ -820,10 +957,35 @@ def _terminal_without_ruling(
 
 
 def _repair_fields(repairs: list[dict[str, Any]]) -> dict[str, Any]:
+    # Each repair class apart: a quote-class repair is never counted as a
+    # markup-only one.
+    from .plan import _reference_repair_entries
+
+    markup, quoted, _ = _reference_repair_entries(repairs)
     return {
-        "reference_repairs": sum(entry["substitutions"] for entry in repairs),
-        "reference_repair_refs": [entry["record_ref"] for entry in repairs],
+        "reference_repairs": sum(entry["substitutions"] for entry in markup),
+        "reference_repair_refs": [entry["record_ref"] for entry in markup],
+        "quote_class_repairs": sum(entry["substitutions"] for entry in quoted),
+        "quote_class_repair_refs": [entry["record_ref"] for entry in quoted],
     }
+
+
+def _unmapped_reference_findings(verdicts: list[Any]) -> int:
+    """Requirement-reference findings left after every repair rule ran.
+
+    Assay's exact check reports a reference that is not an excerpt as a
+    ``non_root_requirement_ref`` finding. The runner repair ran before that
+    check, so each such finding is one that no repair rule mapped. Counted
+    once per reference location across the given verdicts.
+    """
+
+    return len({
+        finding.evidence[0].location
+        for verdict in verdicts
+        for finding in verdict.findings
+        if finding.evidence
+        and finding.evidence[0].kind == "non_root_requirement_ref"
+    })
 
 
 def run_plan_competition(
@@ -865,8 +1027,15 @@ def run_plan_competition(
     Runner reference repair (see ``plan.run_plan``) applies to every draft
     and to a proposed synthesis before their gates. Each candidate row and
     the synthesis record count their substitutions and name the repair
-    records; ``reference_repair_count`` totals them, and ``reference_repairs``
-    (when given) receives every record entry.
+    records, markup-only (``reference_repairs``) and quote-class
+    (``quote_class_repairs``) apart; ``reference_repair_count`` and
+    ``quote_class_repair_count`` total them, and ``reference_repairs`` (when
+    given) receives every record entry. ``unmapped_reference_findings``
+    counts, per path (``forced``, ``correction``, ``revision``), the
+    requirement-reference findings left after the repair on a candidate whose
+    text is a forced draft reply, a correction or a revision; the sink then
+    also receives one ``unmapped_reference_findings`` entry per such
+    candidate.
 
     Only a draft whose latest Critic and latest Judge verdicts are rulings
     (complete coverage, not a review protocol, infrastructure or budget
@@ -1027,8 +1196,15 @@ def run_plan_competition(
         "status": "running",
         "selected_id": None,
         "reference_repair_count": 0,
+        "quote_class_repair_count": 0,
+        "unmapped_reference_findings": dict.fromkeys(
+            plan_workflow.UNMAPPED_REFERENCE_PATHS, 0
+        ),
         "natural_end_unwrap_count": 0,
     }
+    # Drafts whose answer is a forced reply (their adapter consulted the
+    # opt-in and kept no natural end).
+    forced_drafts: set[str] = set()
     if max_draft_corrections:
         report.update(correction_count=0, corrections_admitted=0)
     candidate_repairs: dict[str, list[dict[str, Any]]] = {}
@@ -1039,6 +1215,9 @@ def run_plan_competition(
     # The as-written natural end of each draft whose fence was unwrapped.
     draft_as_written: dict[str, dict[str, str]] = {}
     calls: list[tuple[Any, Any, Any]] = []
+    # Per call, whether it is a recovered server error this run admits. Each
+    # flag is appended before its call, under the same lock.
+    calls_server_error: list[bool] = []
     physical_receipts: list[dict[str, Any]] = []
     initial_ledger = call_ledger.to_dict() if call_ledger is not None else {}
     initial_call_count = len(initial_ledger.get("pricing_evidence_by_call", ()))
@@ -1111,11 +1290,45 @@ def run_plan_competition(
             )
         )
 
-    def receipts_complete() -> bool:
-        return all(
+    # A recovered server-error bound is admitted only when the call ledger
+    # admits it: its run owns a budget ledger that replayed every call
+    # against the price row, and no diagnostic policy is set.
+    run_admits_server_error = bool(
+        call_ledger is not None
+        and getattr(call_ledger, "diagnostic_cost_policy", None) is None
+        and getattr(call_ledger, "server_error_admission", False) is True
+    )
+
+    def server_error_admitted(result: Any) -> bool:
+        # Exact match only, with the call's trace replayed.
+        return run_admits_server_error and server_error_bound_call_covered(result)
+
+
+    def receipt_complete(index: int) -> bool:
+        _usage, completeness, evidence = calls[index]
+        return bool(
             complete(completeness) and evidence is not None and evidence.complete
-            for _usage, completeness, evidence in calls
-        ) and (call_ledger is None or not call_ledger.to_dict()["rollup_incomplete"])
+        ) or calls_server_error[index]
+
+    def receipts_complete() -> bool:
+        return all(receipt_complete(index) for index in range(len(calls))) and (
+            call_ledger is None or not call_ledger.to_dict()["rollup_incomplete"]
+        )
+
+    def server_error_since(start: int) -> bool:
+        # Every call since ``start`` is complete or an admitted recovered
+        # server error, and at least one is such a server error.
+        count = len(calls)
+        return any(calls_server_error[start:count]) and all(
+            receipt_complete(index) for index in range(start, count)
+        )
+
+    def server_error_excess_since(start: int) -> float:
+        # The worst case of the lost attempts of the calls since ``start``.
+        return math.fsum(
+            server_error_excess_usd(getattr(call[0], "cost_bounds", None))
+            for call in calls[start:]
+        )
 
     def save_progress(authoritative_cost: float | None = None) -> None:
         physical_total = math.fsum(call[0].cost_usd for call in calls)
@@ -1181,6 +1394,7 @@ def run_plan_competition(
                         result = backend.invoke(invocation)
                 except BaseException:
                     with calls_lock:
+                        calls_server_error.append(False)
                         calls.append((Usage(), ExecutionCompleteness(), None))
                         report["calls"].append(
                             {
@@ -1193,7 +1407,9 @@ def run_plan_competition(
                 # Capture physical-call usage before a workflow wrapper or
                 # provider cleanup can fail. Never double-add the aggregate
                 # fixed-candidate/selection outcome to this call ledger.
+                admitted = server_error_admitted(result)
                 with calls_lock:
+                    calls_server_error.append(admitted)
                     calls.append(
                         (result.usage, result.completeness, result.pricing_evidence)
                     )
@@ -1340,15 +1556,51 @@ def run_plan_competition(
                     reference_repairs=repairs,
                     candidate_label=candidate_id,
                     candidate_review_notes=notes,
+                    # Handed over only when on, so a run without a budget
+                    # ledger reviews exactly as before.
+                    **(
+                        {"server_error_admission": True}
+                        if run_admits_server_error
+                        else {}
+                    ),
                 )
+
             finally:
                 # A recorded repair is counted even when review raises.
-                report["reference_repair_count"] += sum(
-                    entry["substitutions"] for entry in repairs
-                )
+                repaired = _repair_fields(repairs)
+                report["reference_repair_count"] += repaired["reference_repairs"]
+                report["quote_class_repair_count"] += repaired[
+                    "quote_class_repairs"
+                ]
                 if reference_repairs is not None:
                     reference_repairs.extend(repairs)
         add_refs(outcome.spec.verdict_refs[len(spec.verdict_refs) :])
+        # The reference findings no repair rule mapped, for a candidate whose
+        # text is a strict no-tools reply: a forced draft reply, a correction
+        # or a revision. Recorded only; nothing is decided on it.
+        path = (
+            "correction"
+            if candidate_id.endswith("_corrected")
+            else "revision"
+            if candidate_id.endswith("_revised")
+            else "forced"
+            if candidate_id in forced_drafts
+            else None
+        )
+        if path is not None:
+            unmapped = _unmapped_reference_findings([
+                corpus.get_record(ref, as_type=Verdict)
+                for ref in outcome.spec.verdict_refs[len(spec.verdict_refs) :]
+            ])
+            if unmapped:
+                report["unmapped_reference_findings"][path] += unmapped
+                if reference_repairs is not None:
+                    reference_repairs.append({
+                        "kind": plan_workflow.UNMAPPED_REFERENCE_FINDINGS_ENTRY,
+                        "candidate": candidate_id,
+                        "path": path,
+                        "findings": unmapped,
+                    })
         if outcome.status == "candidate_validation_rejected":
             gates = [
                 verdict
@@ -1567,10 +1819,12 @@ def run_plan_competition(
         typed_budget_denial: bool,
     ) -> tuple[Any, Callable[[Any], tuple[Finding, ...]], str] | str | None:
         entry["cost_usd"] = result.usage.cost_usd
-        if not complete(result.completeness) or not receipts_complete():
+        if not (
+            complete(result.completeness) or server_error_admitted(result)
+        ) or not receipts_complete():
             entry["status"] = "accounting_incomplete"
             return "a draft correction lacks complete execution evidence"
-        if result.usage.cost_usd > cap + 1e-12:
+        if accounting_budget_debit(result, policy=None) > cap + 1e-12:
             entry["status"] = "budget_exhausted"
             return None
         if result.error is not None:
@@ -1661,9 +1915,15 @@ def run_plan_competition(
         if cancelled():
             return "cancelled", "cancelled during synthesis review"
         if (
-            (len(calls) > before and not complete(outcome.execution_completeness))
+            (
+                len(calls) > before
+                and not (
+                    complete(outcome.execution_completeness)
+                    or server_error_since(before)
+                )
+            )
             or not receipts_complete()
-            or outcome.cost_usd > cap + 1e-12
+            or outcome.cost_usd + server_error_excess_since(before) > cap + 1e-12
         ):
             return (
                 "budget_exhausted",
@@ -1937,10 +2197,12 @@ def run_plan_competition(
         after: Any = None
         try:
             entry["cost_usd"] = result.usage.cost_usd
-            if not complete(result.completeness) or not receipts_complete():
+            if not (
+                complete(result.completeness) or server_error_admitted(result)
+            ) or not receipts_complete():
                 entry["status"] = "accounting_incomplete"
                 ended = incomplete
-            elif result.usage.cost_usd > cap + 1e-12:
+            elif accounting_budget_debit(result, policy=None) > cap + 1e-12:
                 entry["status"] = "budget_exhausted"
                 ended = (
                     "budget_exhausted",
@@ -2070,7 +2332,10 @@ def run_plan_competition(
             return revised, ("cancelled", "cancelled during the revised candidate's review")
         if (
             len(calls) > calls_before
-            and not complete(revised.execution_completeness)
+            and not (
+                complete(revised.execution_completeness)
+                or server_error_since(calls_before)
+            )
         ) or not receipts_complete():
             entry["status"] = "accounting_incomplete"
             return revised, (
@@ -2357,6 +2622,27 @@ def run_plan_competition(
             )
             raise
         report["drafts"] = drafted.to_summary()
+        # The record of each draft whose forced reply after a cut was not kept
+        # as written, persisted whatever the status below; absent otherwise.
+        cut_records = {
+            child_id: record
+            for child_id, record in draft_records.items()
+            if any(
+                call.get("after_output_cut") and call.get("kept_after_cut") is not True
+                for call in record.get("forced_calls", ())
+            )
+        }
+        if cut_records:
+            report["draft_finalization"] = cut_records
+        reask_sent = sum(
+            any(
+                not str(call.get("reask_outcome", "not_sent")).startswith("not_sent")
+                for call in record.get("forced_calls", ())
+            )
+            for record in cut_records.values()
+        )
+        if reask_sent:
+            report["reask_count"] = reask_sent
         if cancelled() or drafted.status == "cancelled":
             status, reason = (
                 "cancelled",
@@ -2370,7 +2656,15 @@ def run_plan_competition(
                 "independent drafts reused provider state",
             )
         elif (
-            not all(child.evidence_complete for child in drafted.children)
+            not all(
+                child.evidence_complete
+                or (
+                    child.cleanup_complete
+                    and child.result is not None
+                    and server_error_admitted(child.result)
+                )
+                for child in drafted.children
+            )
             or not receipts_complete()
         ):
             status, reason = (
@@ -2399,6 +2693,8 @@ def run_plan_competition(
                 report["candidates"].append(row)
                 if not child.successful or child.result is None:
                     row["reason"] = child.error_message
+                    if child.child_id in cut_records:
+                        row["finalization"] = cut_records[child.child_id]
                     continue
                 raw_ref = corpus.put_artifact(
                     child.result.final_message.encode("utf-8"),
@@ -2415,6 +2711,23 @@ def run_plan_competition(
                 )
                 if consulted:
                     row["finalization"] = record
+                    if not record.get("natural_end_kept"):
+                        forced_drafts.add(child.child_id)
+                if any(
+                    call.get("kept_after_cut") is True
+                    for call in record.get("forced_calls", ())
+                ):
+                    # Only a run with such a draft carries the count.
+                    report["kept_after_cut_count"] = (
+                        report.get("kept_after_cut_count", 0) + 1
+                    )
+                if any(
+                    call.get("kept_after_reask") is True
+                    for call in record.get("forced_calls", ())
+                ):
+                    report["kept_after_reask_count"] = (
+                        report.get("kept_after_reask_count", 0) + 1
+                    )
                 written = draft_as_written.get(child.child_id, {}).get("text")
                 if record.get("natural_end_unwrapped") and written is not None:
                     # raw_ref holds the unwrapped body; the text as the model
@@ -2495,7 +2808,10 @@ def run_plan_competition(
                         break
                     if (
                         len(calls) > calls_before_review
-                        and not complete(outcome.execution_completeness)
+                        and not (
+                            complete(outcome.execution_completeness)
+                            or server_error_since(calls_before_review)
+                        )
                     ) or not receipts_complete():
                         status, reason = (
                             "budget_accounting_incomplete",
@@ -2608,6 +2924,11 @@ def run_plan_competition(
                                 budget_usd=cap,
                                 max_turns=max_turns,
                                 project_root=str(root),
+                                **(
+                                    {"server_error_admission": True}
+                                    if run_admits_server_error
+                                    else {}
+                                ),
                             )
                         # Everything after the comparison, a revision and its
                         # review included, is paid from what the
@@ -2642,7 +2963,10 @@ def run_plan_competition(
                         if cancelled():
                             status, reason = "cancelled", "cancelled during comparison"
                         elif len(calls) > calls_before_comparison and (
-                            not complete(verdict.execution_completeness)
+                            not (
+                                complete(verdict.execution_completeness)
+                                or server_error_since(calls_before_comparison)
+                            )
                             or not receipts_complete()
                         ):
                             status, reason = (
@@ -2751,13 +3075,19 @@ def run_plan_competition(
                     )
         if winner is not None and winner.accepted:
             aggregate = plan_workflow._plan_failure_usage_fields(calls)
-            if not complete(aggregate["execution_completeness"]):
+            if not (
+                complete(aggregate["execution_completeness"])
+                or server_error_since(0)
+            ):
                 status, reason, winner = (
                     "budget_accounting_incomplete",
                     "complete competition accounting is required for acceptance",
                     None,
                 )
-            elif aggregate["cost_usd"] > budget_usd + 1e-12:
+            elif (
+                aggregate["cost_usd"] + server_error_excess_since(0)
+                > budget_usd + 1e-12
+            ):
                 status, reason, winner = (
                     "budget_exhausted",
                     "competition exceeded the shared total budget",
@@ -2871,15 +3201,26 @@ def run_plan_competition(
             )
         ):
             fields["pricing_evidence"] = evidence
+    # Incomplete accounting is published only when every call is complete or
+    # an admitted recovered server error and the ledger's reconciled evidence
+    # stands; its worst case is compared with the budget.
+    server_error_publication = bool(
+        server_error_since(0) and fields["pricing_evidence"] is not None
+    )
     if winner is not None and (
-        not complete(fields["execution_completeness"])
+        not (
+            complete(fields["execution_completeness"])
+            or server_error_publication
+        )
         or (
             fields["pricing_evidence"] is not None
             and not fields["pricing_evidence"].complete
+            and not server_error_publication
         )
-        or fields["cost_usd"] > budget_usd + 1e-12
+        or fields["cost_usd"] + server_error_excess_since(0) > budget_usd + 1e-12
         or (call_ledger is not None and call_ledger.to_dict()["rollup_incomplete"])
     ):
+
         winner = None
         status, reason = (
             "budget_accounting_incomplete",
@@ -2889,6 +3230,27 @@ def run_plan_competition(
     report.update(status=status, reason=reason)
     report["cost_usd"] = fields["cost_usd"]
     report["accounting_complete"] = complete(fields["execution_completeness"])
+    if winner is not None and server_error_publication:
+        # Name the one admitted cause of the incomplete accounting, counted
+        # over the admitted calls only; the benchmark binder recounts it from
+        # the stored call records.
+        admitted = [
+            call[0] for call, flag in zip(calls, calls_server_error, strict=True) if flag
+        ]
+        excess = math.fsum(
+            server_error_excess_usd(getattr(usage, "cost_bounds", None))
+            for usage in admitted
+        )
+        report["server_error_publication"] = {
+            "policy": SERVER_ERROR_BOUND_POLICY,
+            "admitted_calls": len(admitted),
+            "lost_attempts": sum(
+                len(server_error_segments(getattr(usage, "cost_bounds", None)))
+                for usage in admitted
+            ),
+            "excess_usd": excess,
+            "cost_upper_usd": fields["cost_usd"] + excess,
+        }
     save_progress(fields["cost_usd"])
     report_ref = corpus.put_artifact(
         json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8"),

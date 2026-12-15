@@ -1621,3 +1621,893 @@ def test_entailment_response_contract_accepts_complete_bindings():
         )
         == ()
     )
+
+
+# Retry-only citation of a bound location -------------------------------------
+
+QUOTE_ROOT = (
+    'Decoding prefers the "canonical" label, then alternatives in order.'
+)
+BACKSLASH_ROOT = "Decoding keeps a trailing \\ in each stored label."
+QUOTE_BACKSLASH_ROOT = 'A "quoted" label may hold a \\ mark and stays exact.'
+LINE_BREAK_ROOT = (
+    "Decoding checks the canonical label first,\nthen each alternative."
+)
+SIBLING_ROOT = "Each stored label keeps its declared order."
+
+
+class _CiteBackend:
+    name = "cite-stub"
+    model = "cite-stub-model"
+    capability = "text"
+    supports_review_evidence_anchors = False
+
+    def __init__(self, *replies: str) -> None:
+        self.replies = replies
+        self.invocations: list = []
+
+    def invoke(self, invocation):
+        from assay import (
+            BackendExecutionEvent,
+            BackendExecutionTrace,
+            ExecutionCompleteness,
+            InvocationResult,
+            Message,
+            Usage,
+        )
+
+        index = len(self.invocations)
+        if index >= len(self.replies):
+            raise AssertionError("review made an unexpected extra call")
+        self.invocations.append(invocation)
+        final = self.replies[index]
+        return InvocationResult(
+            final_message=final,
+            transcript=(
+                Message(role="user", content=invocation.user),
+                Message(role="assistant", content=final),
+            ),
+            usage=Usage(input_tokens=1, output_tokens=1, cost_usd=0.01),
+            stop_reason="end_turn",
+            error=None,
+            completeness=ExecutionCompleteness(
+                token_usage_complete=True,
+                cost_complete=True,
+                terminal_complete=True,
+                trace_complete=True,
+            ),
+            execution_trace=BackendExecutionTrace(
+                backend=self.name,
+                requested_model=self.model,
+                events=(BackendExecutionEvent(
+                    sequence=0, kind="terminal", name="end_turn",
+                ),),
+            ),
+        )
+
+
+def _cite_case(
+    root: str,
+    *,
+    oracle: str = ORACLES[LOOKUP_ATTACK],
+    sibling: bool = False,
+    bindings: list[tuple[int, str]] | None = None,
+    extra_unselected: bool = False,
+    sibling_root: str = SIBLING_ROOT,
+):
+    """Return authority, Breaker findings, and structural admission."""
+
+    from crucible.workflows.breach import (
+        _AttackAdmissionOutcome,
+        _parse_breach_authority_payload,
+        breach_authority_digest,
+        encode_breach_authority,
+    )
+
+    encoded, _ = encode_breach_authority(
+        tier_id="t0",
+        issue_text=ISSUE_CANARY,
+        slice_directives=(ImplementationDirective(
+            slice_id="lookup",
+            intent=f"{GENERATED_CANARY} Decode labels.",
+            files_in_scope=("lookup.py",),
+            creates_paths=(),
+            verify_mode="tests",
+            blast_radius={"max_files": 1},
+            requirement_refs=(root, sibling_root),
+        ),),
+    )
+    authority = _parse_breach_authority_payload(
+        json.loads(encoded),
+        encoded=encoded,
+        digest=breach_authority_digest(encoded),
+    )
+
+    def finding(attack_id: str, attack_oracle: str) -> Finding:
+        source = _breaker_finding(attack_id)
+        return dataclasses.replace(
+            source,
+            attack_spec=dataclasses.replace(
+                source.attack_spec, oracle=attack_oracle,
+            ),
+        )
+
+    def record(attack_id, pairs, classification="compatible"):
+        return {
+            "attack_id": attack_id,
+            "classification": classification,
+            "slice_ids": ["lookup"],
+            "citations": [
+                {"source": "slice:lookup", "excerpt": ref} for _, ref in pairs
+            ],
+            "requirement_bindings": [
+                {
+                    "slice_id": "lookup",
+                    "requirement_index": index,
+                    "requirement_ref": ref,
+                }
+                for index, ref in pairs
+            ],
+        }
+
+    findings = [finding(LOOKUP_ATTACK, oracle)]
+    records = [record(LOOKUP_ATTACK, bindings or [(0, root)])]
+    if sibling:
+        findings.append(finding(HASH_ATTACK, ORACLES[HASH_ATTACK]))
+        records.append(record(HASH_ATTACK, [(1, sibling_root)]))
+    if extra_unselected:
+        findings.append(finding(MERGE_ATTACK, ORACLES[MERGE_ATTACK]))
+        records.append(record(
+            MERGE_ATTACK, [(1, sibling_root)], classification="unsupported",
+        ))
+    findings_tuple = tuple(findings)
+    return authority, findings_tuple, _AttackAdmissionOutcome(
+        status="admitted",
+        admitted_findings=findings_tuple,
+        records=tuple(records),
+    )
+
+
+def _serial(text: str) -> str:
+    return json.dumps(text, ensure_ascii=False)[1:-1]
+
+
+def _cite_reply(
+    findings: list[tuple[str, str, list[tuple[str, str]]]],
+    *,
+    disposition: str | None = None,
+) -> str:
+    """Build one reply from (attack id, relation, [(location, excerpt)])."""
+
+    dispositions = {
+        "entailed": "addressed",
+        "not_entailed": "dismissed",
+        "inconclusive": "suspected",
+    }
+    return json.dumps({
+        "schema_version": "assay.review.v2",
+        "decision": "pass",
+        "reasoning": "Each full oracle was checked against its selected roots.",
+        "coverage": {
+            "complete": True,
+            "sources_reviewed": ["artifact"],
+            "omissions": [],
+        },
+        "findings": [
+            {
+                "id": attack_id,
+                "criterion_id": "attack_entailment",
+                "severity": "Low",
+                "confidence": 0.9,
+                "disposition": disposition or dispositions[relation],
+                "category": relation,
+                "targets": [],
+                "evidence": [
+                    {
+                        "source_id": "artifact",
+                        "kind": "root_requirement",
+                        "location": location,
+                        "excerpt": excerpt,
+                    }
+                    for location, excerpt in evidence
+                ],
+                "proposal": None,
+                "attack_spec": None,
+            }
+            for attack_id, relation, evidence in findings
+        ],
+    })
+
+
+def _oracle_cite(oracle: str = ORACLES[LOOKUP_ATTACK]) -> tuple[str, str]:
+    return (f"attack:{LOOKUP_ATTACK}:oracle", _serial(oracle))
+
+
+def _run_cite(tmp_path, case, *replies: str, budget: int = 8, catalog=True):
+    from types import SimpleNamespace
+
+    from assay.corpus.store import Corpus
+
+    from crucible.rubrics import load
+    from crucible.workflows import _review as review_module
+    from crucible.workflows._review import review
+    from crucible.workflows.breach import (
+        _attack_entailment_bound_location_catalog,
+        _attack_entailment_response_contract_errors,
+        _bound_location_citation_repairs,
+        _build_attack_entailment_artifact,
+        _canonicalize_attack_entailment_citations,
+        _validate_attack_entailment_verdict,
+    )
+
+    authority, findings, structural = case
+    corpus = Corpus(tmp_path / "corpus")
+    packet = _build_attack_entailment_artifact(
+        authority, findings, structural.records,
+    )
+    ref = corpus.put_artifact(
+        packet, kind="analysis_inputs", name_hint="entailment.json",
+    )
+    bound = (
+        _attack_entailment_bound_location_catalog(
+            authority=authority,
+            breaker_findings=findings,
+            structural_admission=structural,
+            artifact_bytes=packet,
+            artifact_ref=ref,
+        )
+        if catalog
+        else None
+    )
+    calls: list[dict] = []
+    assay_review = review_module._assay_review
+
+    def recording(*args, **kwargs):
+        calls.append(dict(kwargs))
+        return assay_review(*args, **kwargs)
+
+    backend = _CiteBackend(*replies)
+    review_module._assay_review = recording
+    try:
+        verdict = review(
+            ref,
+            load("breach_attack_entailment"),
+            backend=backend,
+            corpus=corpus,
+            response_retry_budget=budget,
+            response_contract_validator=(
+                lambda candidate: _attack_entailment_response_contract_errors(
+                    breaker_findings=findings,
+                    structural_admission=structural,
+                    verdict=candidate,
+                )
+            ),
+            response_contract_canonicalizer=(
+                lambda candidate: _canonicalize_attack_entailment_citations(
+                    breaker_findings=findings,
+                    structural_admission=structural,
+                    artifact_text=packet.decode("utf-8"),
+                    verdict=candidate,
+                )
+            ),
+            review_anchor_policy="off",
+            bound_location_catalog=bound,
+        )
+    finally:
+        review_module._assay_review = assay_review
+    admission = _validate_attack_entailment_verdict(
+        breaker_findings=findings,
+        structural_admission=structural,
+        verdict=verdict,
+    )
+    return SimpleNamespace(
+        corpus=corpus,
+        verdict=verdict,
+        admission=admission,
+        repairs=_bound_location_citation_repairs(
+            corpus, verdict, authority=authority, source_artifact=ref,
+        ),
+        calls=calls,
+        catalog=bound,
+        packet=packet.decode("utf-8"),
+        ref=ref,
+    )
+
+
+def _retry_manifest_of(run) -> dict:
+    return json.loads(run.corpus.get_artifact(
+        run.verdict.artifacts["review_retry_manifest"]
+    ))
+
+
+_LOCATION = "requirement:lookup:0"
+
+
+@pytest.mark.parametrize(
+    ("root", "misquote"),
+    [
+        (QUOTE_ROOT, QUOTE_ROOT.replace('"', "")),
+        (BACKSLASH_ROOT, BACKSLASH_ROOT.replace("\\", "")),
+        (LINE_BREAK_ROOT, LINE_BREAK_ROOT.replace("\n", " ")),
+    ],
+)
+def test_retry_cites_a_misquoted_bound_clause_by_location(
+    tmp_path, root, misquote,
+):
+    case = _cite_case(root)
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, misquote),
+        ])]),
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, _LOCATION),
+        ])]),
+    )
+
+    assert misquote not in run.packet
+    assert "bound_location_catalog" not in run.calls[0]
+    assert run.calls[1]["bound_location_catalog"] is run.catalog
+    assert run.verdict.decision == "pass"
+    assert run.admission.status == "admitted"
+    assert run.admission.admitted_findings == ()
+    assert run.admission.records[0]["entailment"] == "not_entailed"
+    oracle_repair, root_repair = run.repairs
+    # The exact oracle quote is a catalog location too; it is recorded as such.
+    assert oracle_repair["location"] == f"attack:{LOOKUP_ATTACK}:oracle"
+    assert oracle_repair["excerpt_form"] == "bound_bytes"
+    assert root_repair == {
+        "operation": "bound_location_citation_excerpt",
+        "attack_id": LOOKUP_ATTACK,
+        "path": "findings[0].evidence[1].excerpt",
+        "location": _LOCATION,
+        "excerpt_form": "location_string",
+        "before_sha256": (
+            "sha256:" + hashlib.sha256(_LOCATION.encode()).hexdigest()
+        ),
+        "before_chars": len(_LOCATION),
+        "after_sha256": (
+            "sha256:" + hashlib.sha256(_serial(root).encode()).hexdigest()
+        ),
+        "after_chars": len(_serial(root)),
+        "authority_digest": case[0].digest,
+        "active_view_sha256": run.repairs[0]["active_view_sha256"],
+        "source_artifact_ref": str(run.ref),
+        "citation_report_ref": str(
+            run.verdict.artifacts["review_bound_location_citation"]
+        ),
+    }
+    assert run.repairs[0]["active_view_sha256"].startswith("sha256:")
+    assert root not in json.dumps(run.repairs)
+
+
+def test_retry_citation_admits_an_entailed_quote_and_backslash_clause(
+    tmp_path,
+):
+    case = _cite_case(QUOTE_BACKSLASH_ROOT)
+    misquote = QUOTE_BACKSLASH_ROOT.replace('"', "'").replace("\\", "/")
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "entailed", [
+            _oracle_cite(), (_LOCATION, misquote),
+        ])]),
+        _cite_reply([(LOOKUP_ATTACK, "entailed", [
+            _oracle_cite(), (_LOCATION, misquote),
+        ])]),
+    )
+
+    assert run.admission.status == "admitted"
+    assert run.admission.admitted_findings == case[1]
+    assert [repair["excerpt_form"] for repair in run.repairs] == [
+        "bound_bytes", "not_in_source",
+    ]
+
+
+def test_admission_through_a_substituted_citation_equals_a_first_reply(
+    tmp_path,
+):
+    """Later steps read the admission, which is the same either way."""
+
+    case = _cite_case(QUOTE_BACKSLASH_ROOT)
+    exact = _cite_reply([(LOOKUP_ATTACK, "entailed", [
+        _oracle_cite(), (_LOCATION, _serial(QUOTE_BACKSLASH_ROOT)),
+    ])])
+    first = _run_cite(tmp_path / "first", case, exact)
+    retried = _run_cite(
+        tmp_path / "retried",
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "entailed", [
+            _oracle_cite(), (_LOCATION, QUOTE_BACKSLASH_ROOT),
+        ])]),
+        _cite_reply([(LOOKUP_ATTACK, "entailed", [
+            _oracle_cite(), (_LOCATION, _LOCATION),
+        ])]),
+    )
+
+    assert len(first.calls) == 1 and len(retried.calls) == 2
+    assert retried.verdict.findings == first.verdict.findings
+    assert retried.admission == first.admission
+    assert retried.admission.admitted_findings == case[1]
+    # Only the round's repair list names the retry; the admission does not.
+    assert first.repairs == ()
+    assert [repair["excerpt_form"] for repair in retried.repairs] == [
+        "bound_bytes", "location_string",
+    ]
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["requirement:lookup:0:0", "requirement:lookup:9"],
+)
+def test_retry_with_a_malformed_or_unbound_location_stays_refused(
+    tmp_path, location,
+):
+    case = _cite_case(QUOTE_ROOT)
+    misquote = QUOTE_ROOT.replace('"', "")
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, misquote),
+        ])]),
+        *(
+            _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+                _oracle_cite(), (location, location),
+            ])])
+            for _ in range(2)
+        ),
+        budget=2,
+    )
+
+    assert run.verdict.decision == "inconclusive"
+    assert run.admission.status == "inconclusive"
+    assert run.repairs == ()
+    manifest = _retry_manifest_of(run)
+    assert manifest["terminal_reason"] == "retries_exhausted"
+    assert manifest["attempts"][1]["validation_error"] == (
+        "invalid review_v2 response: findings[0].evidence[1].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    # Only the well-formed location keeps the next retry eligible.
+    assert ("bound_location_catalog" in run.calls[2]) is (
+        location == "requirement:lookup:9"
+    )
+
+
+def test_retry_citing_a_sibling_attacks_location_stays_refused(tmp_path):
+    case = _cite_case(QUOTE_ROOT, sibling=True)
+    misquote = QUOTE_ROOT.replace('"', "")
+    sibling_cite = ("requirement:lookup:1", "requirement:lookup:1")
+    hash_cite = [
+        (f"attack:{HASH_ATTACK}:oracle", _serial(ORACLES[HASH_ATTACK])),
+        ("requirement:lookup:1", SIBLING_ROOT),
+    ]
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([
+            (LOOKUP_ATTACK, "not_entailed", [
+                _oracle_cite(), (_LOCATION, misquote),
+            ]),
+            (HASH_ATTACK, "not_entailed", hash_cite),
+        ]),
+        _cite_reply([
+            (LOOKUP_ATTACK, "not_entailed", [_oracle_cite(), sibling_cite]),
+            (HASH_ATTACK, "not_entailed", hash_cite),
+        ]),
+        budget=1,
+    )
+
+    assert run.calls[1]["bound_location_catalog"] is run.catalog
+    assert run.verdict.decision == "inconclusive"
+    assert run.repairs == ()
+    assert "invalid root location 'requirement:lookup:1'" in (
+        _retry_manifest_of(run)["attempts"][1]["validation_error"]
+    )
+
+
+def test_first_attempt_location_strings_are_judged_as_today(tmp_path):
+    case = _cite_case(QUOTE_ROOT)
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, _LOCATION),
+        ])]),
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, _serial(QUOTE_ROOT)),
+        ])]),
+    )
+
+    assert "bound_location_catalog" not in run.calls[0]
+    assert "bound_location_catalog" not in run.calls[1]
+    first_error = _retry_manifest_of(run)["attempts"][0]["validation_error"]
+    assert first_error.startswith("Rubric-specific response contract failed:")
+    assert "root citation is not the complete bound requirement" in first_error
+    assert run.admission.status == "admitted"
+    assert run.repairs == ()
+
+
+def test_retry_after_an_empty_root_excerpt_is_not_eligible(tmp_path):
+    case = _cite_case(QUOTE_ROOT)
+    misquote = QUOTE_ROOT.replace('"', "")
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, ""),
+        ])]),
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, misquote),
+        ])]),
+        budget=1,
+    )
+
+    assert "bound_location_catalog" not in run.calls[1]
+    assert run.verdict.decision == "inconclusive"
+    assert run.admission.status == "inconclusive"
+
+
+def test_retry_cites_a_misquoted_oracle_by_location(tmp_path):
+    oracle = 'Decoding returns "canonical" before any \\ alternative.'
+    case = _cite_case(LOOKUP_ROOT, oracle=oracle)
+    misquote = oracle.replace('"', "").replace("\\", "")
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "entailed", [
+            (f"attack:{LOOKUP_ATTACK}:oracle", misquote),
+            (_LOCATION, LOOKUP_ROOT),
+        ])]),
+        _cite_reply([(LOOKUP_ATTACK, "entailed", [
+            (f"attack:{LOOKUP_ATTACK}:oracle", misquote),
+            (_LOCATION, LOOKUP_ROOT),
+        ])]),
+    )
+
+    assert run.calls[1]["bound_location_catalog"] is run.catalog
+    assert run.admission.status == "admitted"
+    assert run.admission.admitted_findings == case[1]
+    assert [
+        (repair["location"], repair["excerpt_form"]) for repair in run.repairs
+    ] == [
+        (f"attack:{LOOKUP_ATTACK}:oracle", "not_in_source"),
+        (_LOCATION, "bound_bytes"),
+    ]
+
+
+def test_catalog_leaves_out_a_location_bound_twice():
+    from crucible.workflows.breach import (
+        _attack_entailment_bound_location_catalog,
+        _build_attack_entailment_artifact,
+    )
+
+    authority, findings, structural = _cite_case(
+        QUOTE_ROOT, bindings=[(0, QUOTE_ROOT), (0, QUOTE_ROOT)],
+    )
+    packet = _build_attack_entailment_artifact(
+        authority, findings, structural.records,
+    )
+    catalog = _attack_entailment_bound_location_catalog(
+        authority=authority,
+        breaker_findings=findings,
+        structural_admission=structural,
+        artifact_bytes=packet,
+        artifact_ref="sha256:" + hashlib.sha256(packet).hexdigest(),
+    )
+
+    assert [entry.location for entry in catalog.entries] == [
+        f"attack:{LOOKUP_ATTACK}:oracle",
+    ]
+
+
+def test_catalog_leaves_out_a_binding_that_is_not_the_active_clause():
+    from crucible.workflows.breach import (
+        _attack_entailment_bound_location_catalog,
+        _build_attack_entailment_artifact,
+    )
+
+    authority, findings, structural = _cite_case(
+        QUOTE_ROOT, bindings=[(0, SIBLING_ROOT)],
+    )
+    packet = _build_attack_entailment_artifact(
+        authority, findings, structural.records,
+    )
+    catalog = _attack_entailment_bound_location_catalog(
+        authority=authority,
+        breaker_findings=findings,
+        structural_admission=structural,
+        artifact_bytes=packet,
+        artifact_ref="sha256:" + hashlib.sha256(packet).hexdigest(),
+    )
+
+    assert [entry.location for entry in catalog.entries] == [
+        f"attack:{LOOKUP_ATTACK}:oracle",
+    ]
+
+
+def test_catalog_requires_the_packets_authority_and_content_hash():
+    from crucible.workflows.breach import (
+        _attack_entailment_bound_location_catalog,
+        _build_attack_entailment_artifact,
+    )
+
+    authority, findings, structural = _cite_case(QUOTE_ROOT)
+    other_authority, _, _ = _cite_case(BACKSLASH_ROOT)
+    packet = _build_attack_entailment_artifact(
+        authority, findings, structural.records,
+    )
+    ref = "sha256:" + hashlib.sha256(packet).hexdigest()
+    kwargs = {
+        "breaker_findings": findings,
+        "structural_admission": structural,
+    }
+
+    assert _attack_entailment_bound_location_catalog(
+        authority=other_authority, artifact_bytes=packet, artifact_ref=ref,
+        **kwargs,
+    ) is None
+    assert _attack_entailment_bound_location_catalog(
+        authority=authority,
+        artifact_bytes=packet,
+        artifact_ref="sha256:" + "0" * 64,
+        **kwargs,
+    ) is None
+    catalog = _attack_entailment_bound_location_catalog(
+        authority=authority, artifact_bytes=packet, artifact_ref=ref, **kwargs,
+    )
+    assert catalog.source_sha256 == ref
+    assert [
+        (entry.finding_id, entry.location, entry.excerpt)
+        for entry in catalog.entries
+    ] == [
+        (
+            LOOKUP_ATTACK,
+            f"attack:{LOOKUP_ATTACK}:oracle",
+            _serial(ORACLES[LOOKUP_ATTACK]),
+        ),
+        (LOOKUP_ATTACK, _LOCATION, _serial(QUOTE_ROOT)),
+    ]
+
+
+def test_catalog_leaves_out_an_attack_the_packet_does_not_show():
+    from crucible.workflows.breach import (
+        _attack_entailment_bound_location_catalog,
+        _build_attack_entailment_artifact,
+    )
+
+    authority, findings, structural = _cite_case(
+        QUOTE_ROOT, extra_unselected=True,
+    )
+    packet = _build_attack_entailment_artifact(
+        authority, findings, structural.records,
+    )
+    catalog = _attack_entailment_bound_location_catalog(
+        authority=authority,
+        breaker_findings=findings,
+        structural_admission=structural,
+        artifact_bytes=packet,
+        artifact_ref="sha256:" + hashlib.sha256(packet).hexdigest(),
+    )
+
+    assert MERGE_ATTACK not in packet.decode("utf-8")
+    assert {entry.finding_id for entry in catalog.entries} == {LOOKUP_ATTACK}
+
+
+def test_first_attempt_acceptance_is_unchanged_by_a_catalog(tmp_path):
+    from assay.canonical import hash_record
+
+    case = _cite_case(QUOTE_ROOT)
+    reply = _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+        _oracle_cite(), (_LOCATION, _serial(QUOTE_ROOT)),
+    ])])
+    with_catalog = _run_cite(tmp_path / "with", case, reply)
+    without = _run_cite(tmp_path / "without", case, reply, catalog=False)
+
+    assert with_catalog.catalog is not None
+    assert "bound_location_catalog" not in with_catalog.calls[0]
+    assert hash_record(with_catalog.verdict) == hash_record(without.verdict)
+    assert with_catalog.admission == without.admission
+    assert with_catalog.repairs == ()
+    assert sorted(
+        path.relative_to(tmp_path / "with").as_posix()
+        for path in (tmp_path / "with").rglob("*.bin")
+    ) == sorted(
+        path.relative_to(tmp_path / "without").as_posix()
+        for path in (tmp_path / "without").rglob("*.bin")
+    )
+
+
+@pytest.mark.parametrize(
+    "other_text",
+    [SIBLING_ROOT, "root_requirements"],
+)
+def test_retry_quoting_other_packet_text_at_its_own_location_stays_refused(
+    tmp_path, other_text,
+):
+    case = _cite_case(QUOTE_ROOT, sibling=True)
+    misquote = QUOTE_ROOT.replace('"', "")
+    hash_cite = [
+        (f"attack:{HASH_ATTACK}:oracle", _serial(ORACLES[HASH_ATTACK])),
+        ("requirement:lookup:1", SIBLING_ROOT),
+    ]
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([
+            (LOOKUP_ATTACK, "not_entailed", [
+                _oracle_cite(), (_LOCATION, misquote),
+            ]),
+            (HASH_ATTACK, "not_entailed", hash_cite),
+        ]),
+        _cite_reply([
+            (LOOKUP_ATTACK, "not_entailed", [
+                _oracle_cite(), (_LOCATION, other_text),
+            ]),
+            (HASH_ATTACK, "not_entailed", hash_cite),
+        ]),
+        budget=1,
+    )
+
+    assert other_text in run.packet
+    assert run.calls[1]["bound_location_catalog"] is run.catalog
+    assert run.verdict.decision == "inconclusive"
+    assert run.admission.status == "inconclusive"
+    assert run.repairs == ()
+    assert "root citation is not the complete bound requirement" in (
+        _retry_manifest_of(run)["attempts"][1]["validation_error"]
+    )
+    report = json.loads(run.corpus.get_artifact(
+        _retry_manifest_of(run)["attempts"][1]["bound_location_citation_ref"]
+    ))
+    assert [item["reason"] for item in report["declined"]] == [
+        "excerpt_is_other_source_text",
+    ]
+
+
+def test_substitution_refused_by_the_workflow_validator_is_not_kept(tmp_path):
+    case = _cite_case(QUOTE_ROOT)
+    misquote = QUOTE_ROOT.replace('"', "")
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([(LOOKUP_ATTACK, "not_entailed", [
+            _oracle_cite(), (_LOCATION, misquote),
+        ])]),
+        _cite_reply(
+            [(LOOKUP_ATTACK, "entailed", [
+                _oracle_cite(), (_LOCATION, _LOCATION),
+            ])],
+            disposition="dismissed",
+        ),
+        _cite_reply(
+            [(LOOKUP_ATTACK, "entailed", [
+                _oracle_cite(), (_LOCATION, _LOCATION),
+            ])],
+            disposition="dismissed",
+        ),
+        budget=2,
+    )
+
+    assert run.calls[1]["bound_location_catalog"] is run.catalog
+    assert "bound_location_catalog" not in run.calls[2]
+    manifest = _retry_manifest_of(run)
+    assert manifest["attempts"][1]["validation_error"].startswith(
+        "Rubric-specific response contract failed:"
+    )
+    assert manifest["terminal_reason"] == "retries_exhausted"
+    assert run.verdict.decision == "inconclusive"
+    assert run.admission.status == "inconclusive"
+    assert run.admission.admitted_findings == ()
+    assert run.repairs == ()
+
+
+@pytest.mark.parametrize(
+    ("written", "accepted"),
+    [
+        # The sibling attack's clause, holding a quote and a backslash,
+        # written unescaped at the reply's own location: refused as today.
+        (QUOTE_BACKSLASH_ROOT, False),
+        # The own clause written unescaped is still replaced and accepted.
+        (QUOTE_ROOT, True),
+    ],
+)
+def test_retry_writing_a_sibling_clause_unescaped_stays_refused(
+    tmp_path, written, accepted,
+):
+    case = _cite_case(
+        QUOTE_ROOT, sibling=True, sibling_root=QUOTE_BACKSLASH_ROOT,
+    )
+    misquote = QUOTE_ROOT.replace('"', "")
+    hash_cite = [
+        (f"attack:{HASH_ATTACK}:oracle", _serial(ORACLES[HASH_ATTACK])),
+        ("requirement:lookup:1", _serial(QUOTE_BACKSLASH_ROOT)),
+    ]
+    run = _run_cite(
+        tmp_path,
+        case,
+        _cite_reply([
+            (LOOKUP_ATTACK, "not_entailed", [
+                _oracle_cite(), (_LOCATION, misquote),
+            ]),
+            (HASH_ATTACK, "not_entailed", hash_cite),
+        ]),
+        _cite_reply([
+            (LOOKUP_ATTACK, "not_entailed", [
+                _oracle_cite(), (_LOCATION, written),
+            ]),
+            (HASH_ATTACK, "not_entailed", hash_cite),
+        ]),
+        budget=1,
+    )
+
+    assert written not in run.packet
+    assert run.calls[1]["bound_location_catalog"] is run.catalog
+    manifest = _retry_manifest_of(run)
+    report = json.loads(run.corpus.get_artifact(
+        manifest["attempts"][1]["bound_location_citation_ref"]
+    ))
+    assert written not in json.dumps(report, ensure_ascii=False)
+    if accepted:
+        assert run.verdict.decision == "pass"
+        assert run.admission.status == "admitted"
+        assert [
+            (repair["location"], repair["excerpt_form"])
+            for repair in run.repairs
+        ] == [
+            (f"attack:{LOOKUP_ATTACK}:oracle", "bound_bytes"),
+            (_LOCATION, "not_in_source"),
+            (f"attack:{HASH_ATTACK}:oracle", "bound_bytes"),
+            ("requirement:lookup:1", "bound_bytes"),
+        ]
+        assert report["decoded_sha256"].startswith("sha256:")
+        return
+    assert run.verdict.decision == "inconclusive"
+    assert run.admission.status == "inconclusive"
+    assert run.repairs == ()
+    assert manifest["terminal_reason"] == "retries_exhausted"
+    assert manifest["attempts"][1]["validation_error"] == (
+        "invalid review_v2 response: findings[0].evidence[1].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    assert [
+        (item["location"], item["reason"]) for item in report["declined"]
+    ] == [(_LOCATION, "excerpt_is_other_bound_text")]
+    assert report["decoded_sha256"].startswith("sha256:")
+
+
+def test_catalog_carries_the_decoded_forms_of_the_packets_bound_texts():
+    from crucible.workflows.breach import (
+        _attack_entailment_bound_location_catalog,
+        _build_attack_entailment_artifact,
+    )
+
+    authority, findings, structural = _cite_case(
+        QUOTE_ROOT, sibling=True, sibling_root=QUOTE_BACKSLASH_ROOT,
+    )
+    packet = _build_attack_entailment_artifact(
+        authority, findings, structural.records,
+    )
+    catalog = _attack_entailment_bound_location_catalog(
+        authority=authority,
+        breaker_findings=findings,
+        structural_admission=structural,
+        artifact_bytes=packet,
+        artifact_ref="sha256:" + hashlib.sha256(packet).hexdigest(),
+    )
+
+    assert {
+        entry.location: entry.decoded for entry in catalog.entries
+    } == {
+        f"attack:{HASH_ATTACK}:oracle": ORACLES[HASH_ATTACK],
+        "requirement:lookup:1": QUOTE_BACKSLASH_ROOT,
+        f"attack:{LOOKUP_ATTACK}:oracle": ORACLES[LOOKUP_ATTACK],
+        _LOCATION: QUOTE_ROOT,
+    }
+    assert all(
+        entry.excerpt == _serial(entry.decoded) for entry in catalog.entries
+    )
+    # Every bound text has an entry here, so no further text is listed.
+    assert catalog.other_decoded == ()

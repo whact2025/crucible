@@ -354,6 +354,24 @@ def test_missing_explicit_config_fails_instead_of_falling_back(
         load_routing(config_path=tmp_path / "missing-arm.yaml")
 
 
+def test_missing_environment_route_cannot_change_the_reviewer(tmp_path, monkeypatch):
+    spec_dir = tmp_path / "spec"
+    spec_config = spec_dir / ".crucible/backends.yaml"
+    _write_yaml(spec_config, {"default": {"model": "spec-model"}})
+    env_config = tmp_path / "review.yaml"
+    _write_yaml(env_config, {"default": {"model": "selected-reviewer"}})
+    monkeypatch.setenv("CRUCIBLE_BACKEND_CONFIG", str(env_config))
+    routing = load_routing(spec_dir=spec_dir)
+    assert routing.default.model == "selected-reviewer"
+
+    env_config.unlink()
+    with pytest.raises(ValueError, match="explicit backend routing config is not a file"):
+        load_routing(spec_dir=spec_dir)
+    with bind_routing_snapshot(routing):
+        assert load_routing(spec_dir=spec_dir) is routing
+    assert load_routing(config_path=spec_config).default.model == "spec-model"
+
+
 def test_discovery_config_path_arg_wins_over_spec_local(tmp_path, monkeypatch):
     """Explicit --backend-config beats <spec>/.crucible/backends.yaml."""
     monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
@@ -1283,7 +1301,8 @@ def test_inference_hub_profile_routes_every_role_to_glm_5_3(product):
     # The differences from the default: the plan reviewers (the comparison
     # runs as the Judge) and the writers (the implementer, and breach_defender,
     # which also runs the breach Test Author) may write 32768 output tokens on
-    # this route, and the tool-less build roles ask for low reasoning effort.
+    # this route, and the tool-less build roles ask for low reasoning effort
+    # and may write the same 32768 output tokens.
     limited = {
         "architect_critic",
         "architect_judge",
@@ -1297,8 +1316,12 @@ def test_inference_hub_profile_routes_every_role_to_glm_5_3(product):
         assert routing.for_role(role) == routing.default
     for role in low_effort:
         assert routing.roles[role].effort == "low"
-        assert routing.roles[role].extra == {}
-        assert routing.for_role(role) == replace(routing.default, effort="low")
+        assert routing.roles[role].extra == {"max_tokens": 32_768}
+        assert routing.for_role(role) == replace(
+            routing.default,
+            effort="low",
+            extra={**routing.default.extra, "max_tokens": 32_768},
+        )
     for role in limited:
         assert routing.roles[role].extra == {"max_tokens": 32_768}
         assert routing.for_role(role) == replace(
@@ -1361,7 +1384,13 @@ def test_inference_hub_reviewer_requests_carry_their_own_output_limit(
         return sent
 
     answer = '{"answer":"final"}'
-    for role in ("architect_critic", "architect_judge"):
+    # The plan reviewers and the tool-less judging roles of the build (the
+    # Breaker, the breach Judge and the tier review rubrics) send 32768.
+    for role in (
+        "architect_critic",
+        "architect_judge",
+        *sorted(_INFERENCE_HUB_LOW_EFFORT_ROLES[product]),
+    ):
         assert limits(role, [_stub_response(answer, model=model)], tools=False) == [
             32_768
         ]

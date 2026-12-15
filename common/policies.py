@@ -124,6 +124,16 @@ class ReviewPolicy:
     # task when the reviewer handed back an actionable fix.
     retry_budget: int = 0
 
+    # Show the gating ``diff_scope`` and ``tier_completeness`` reviews the
+    # tier's change relative to the proven accepted state its dependency
+    # tiers left, with the base-relative candidate kept as labelled
+    # background, whenever an accepted dependency wrote a path of the tier's
+    # surface. An unprovable predecessor state fails the tier closed before
+    # paid work. Default OFF: every product that does not opt in keeps
+    # today's review input byte for byte. Candidate identity, evidence
+    # bindings and ``api_contract_fidelity`` always stay base-relative.
+    predecessor_relative_review: bool = False
+
 
 @dataclass(frozen=True)
 class CruciblePolicies:

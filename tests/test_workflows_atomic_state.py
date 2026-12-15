@@ -545,3 +545,64 @@ def test_validate_rejects_missing_context_without_publishing_verdict(
     assert summary["status"] == "setup_error"
     assert summary["error_kind"] == "missing_rule_context"
     assert summary["context_rule_ids"] == ["cited_path_exists"]
+
+
+@pytest.mark.parametrize("rules", ["", " ", ", ,"])
+def test_validate_rejects_explicit_empty_rule_selection(tmp_path, rules):
+    from crucible.workflows import validate as module
+
+    corpus = _corpus(tmp_path)
+    assert module.main(["--spec", str(corpus.spec_dir), "--rules", rules]) == 2
+    assert corpus.latest_spec().verdict_refs == ()
+    summary = _latest_summary(corpus)
+    assert summary["status"] == "setup_error"
+    assert summary["error_kind"] == "empty_ruleset"
+
+
+@pytest.mark.parametrize("project_path", ["", "nested/project"])
+def test_validate_requires_the_effective_project_directory(tmp_path, project_path):
+    from crucible.workflows import validate as module
+
+    corpus = Corpus(tmp_path / "corpus")
+    base = Spec.from_yaml(MINIMAL_YAML)
+    spec = dataclasses.replace(
+        base, project_context=dataclasses.replace(
+            base.project_context, submodule_path=project_path or None,
+        ),
+    )
+    corpus.put_spec(spec)
+    corpus.put_spec(spec.with_tier_dag(_spec_with_dag().tier_dag))
+    workspace = tmp_path / "workspace"
+    project = workspace / project_path
+    project.parent.mkdir(parents=True, exist_ok=True)
+    args = [
+        "--spec", str(corpus.spec_dir), "--workspace-root", str(workspace),
+        "--rules", "scope_covers_intent",
+    ]
+
+    assert module.main(args) == 2
+    project.touch()
+    assert module.main(args) == 2
+    assert corpus.latest_spec().verdict_refs == ()
+    summary = _latest_summary(corpus)
+    assert summary["error_kind"] == "missing_rule_context"
+    assert str(project) in summary["message"]
+
+    project.unlink()
+    project.mkdir()
+    assert module.main(args) == 0
+    assert _latest_summary(corpus)["run_rule_ids"] == ["scope_covers_intent"]
+
+
+def test_validate_infers_context_only_in_canonical_corpus_layout(tmp_path):
+    from crucible.workflows import validate as module
+
+    workspace = tmp_path / "workspace"
+    for collection, expected in [(".crucible/specs", 0), ("elsewhere/specs", 2)]:
+        corpus = Corpus(workspace / collection / "project" / "solution")
+        corpus.put_spec(Spec.from_yaml(MINIMAL_YAML))
+        corpus.put_spec(_spec_with_dag())
+        assert module.main([
+            "--spec", str(corpus.spec_dir), "--rules", "scope_covers_intent",
+        ]) == expected
+        assert bool(corpus.latest_spec().verdict_refs) is (expected == 0)

@@ -22,11 +22,19 @@ from pathlib import Path
 from typing import Any
 
 import assay
-from assay.canonical import hash_record
-from assay.corpus.store import Corpus
+from assay import InvocationResult
+from assay.canonical import hash_record, parse
+from assay.corpus.store import Corpus, decode_dataclass
 from assay.types.artifacts import LifecycleEvent
 from assay.types.spec import Spec
 
+from crucible.backends.cost_bounds import SERVER_ERROR_BOUND_POLICY
+from crucible.backends.server_error_bound import (
+    server_error_bound_call_covered,
+    server_error_segments,
+)
+
+from ._diagnostic_cost import server_error_excess_usd
 from ._plan_provenance import _latest_plan_terminal, validate_plan_digest_format
 from ._run import exec_ctx_now
 
@@ -258,6 +266,87 @@ def benchmark_plan_matches_policy(
         return False
 
 
+_SERVER_ERROR_PUBLICATION = "server_error_publication"
+_SERVER_ERROR_KEYS = frozenset({
+    "policy", "admitted_calls", "lost_attempts", "excess_usd", "cost_upper_usd",
+})
+
+
+def _finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _complete_call(result: InvocationResult) -> bool:
+    completeness = result.completeness
+    return all(
+        getattr(completeness, name) is True
+        for name in (
+            "token_usage_complete", "cost_complete", "terminal_complete", "trace_complete",
+        )
+    ) and result.pricing_evidence is not None and result.pricing_evidence.complete
+
+
+def _server_error_publication_holds(corpus: Corpus, report: dict[str, Any]) -> bool:
+    """Recount a competition published under an admitted recovered server error.
+
+    The report's block is never trusted alone. Every stored call record is
+    decoded again and must be complete, or covered by the exact recovered
+    server-error policy with its trace replayed against the price row; the
+    block's counts and worst case must equal that recount.
+    """
+
+    block = report.get(_SERVER_ERROR_PUBLICATION)
+    if type(block) is not dict or set(block) != _SERVER_ERROR_KEYS:
+        return False
+    admitted_calls = block["admitted_calls"]
+    lost_attempts = block["lost_attempts"]
+    excess = block["excess_usd"]
+    upper = block["cost_upper_usd"]
+    if (
+        block["policy"] != SERVER_ERROR_BOUND_POLICY
+        or type(admitted_calls) is not int
+        or admitted_calls < 1
+        or type(lost_attempts) is not int
+        or not _finite_number(excess)
+        or not _finite_number(upper)
+        or not _finite_number(report["cost_usd"])
+        or not _finite_number(report["budget_usd"])
+        or not math.isclose(
+            upper, report["cost_usd"] + excess, rel_tol=1e-12, abs_tol=1e-12,
+        )
+        or upper > report["budget_usd"] + 1e-12
+    ):
+        return False
+    rows = report["calls"]
+    if type(rows) is not list:
+        return False
+    covered = []
+    for row in rows:
+        # A row without a stored result is a call that raised: a transport
+        # failure or a lost usage record.
+        if "result_ref" not in row:
+            return False
+        result = decode_dataclass(
+            parse(corpus.get_artifact(row["result_ref"])), InvocationResult,
+        )
+        bounds = result.usage.cost_bounds
+        if _complete_call(result):
+            if server_error_segments(bounds):
+                return False
+        elif server_error_bound_call_covered(result):
+            covered.append(bounds)
+        else:
+            return False
+    return (
+        len(covered) == admitted_calls
+        and sum(len(server_error_segments(bounds)) for bounds in covered) == lost_attempts
+        and math.isclose(
+            math.fsum(server_error_excess_usd(bounds) for bounds in covered),
+            excess, rel_tol=1e-12, abs_tol=1e-12,
+        )
+    )
+
+
 def _competition_proof(
     corpus: Corpus,
     spec: Spec,
@@ -282,7 +371,18 @@ def _competition_proof(
             or type(report["planner_count"]) is not int
             or report["planner_count"] != policy.planner_count
             or report["status"] != "accepted"
-            or report["accounting_complete"] is not True
+            # Incomplete accounting is accepted only when published under an
+            # admitted recovered server error that the stored calls recount.
+            or not (
+                (
+                    report["accounting_complete"] is True
+                    and _SERVER_ERROR_PUBLICATION not in report
+                )
+                or (
+                    report["accounting_complete"] is False
+                    and _server_error_publication_holds(corpus, report)
+                )
+            )
             or binding["source_spec"] != str(hash_record(source_spec))
             or report["source_identity"]["spec"] != binding["source_spec"]
         ):

@@ -24,7 +24,13 @@ system_prompt: |
     This requires a shared code subject in the finding, rejected diff, and gate
     failure; a generic, unrelated, environmental, or transport failure is not
     enough. Dismiss only the exact contradicted generated sub-obligation; a
-    ``requirement_ref`` can never be dismissed.
+    ``requirement_ref`` can never be dismissed. This classification is
+    admitted only for a finding whose packet ``rubric`` is
+    ``tier_completeness`` and whose category is none of ``out_of_scope``,
+    ``forbidden_file``, ``missing_create`` and ``incidental_change``. Every
+    other finding, including every ``diff_scope`` finding, is classified
+    ``actionable`` or ``inconclusive``; the workflow refuses any other
+    ruling on it.
   - ``inconclusive``: the evidence cannot safely decide whether the finding is
     actionable. This fails closed and permits no reconciliation.
 
@@ -65,8 +71,12 @@ system_prompt: |
   - ``location=candidate.diff`` and
     ``location=rejected_retry:<zero-based-index>`` are allowed as supplemental
     evidence when they quote that exact hash-bound field. They never replace a
-    required finding, requirement, slice, or gate citation. ``location=issue``
-    is allowed as supplemental root evidence. Do not emit any other location.
+    required finding, requirement, slice, or gate citation. When the packet's
+    candidate carries ``review_diff`` (the candidate relative to the accepted
+    state its dependency tiers left, as the gating reviewers saw it),
+    ``location=candidate.review_diff`` is allowed on the same terms.
+    ``location=issue`` is allowed as supplemental root evidence. Do not emit
+    any other location.
 
   Use disposition ``addressed`` for actionable, ``dismissed`` for
   verification_conflict, and ``suspected`` for inconclusive. Use

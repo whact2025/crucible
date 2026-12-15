@@ -708,3 +708,28 @@ def test_plan_provenance_selection_has_no_product_name_branching() -> None:
     assert "deepswe" not in source
     assert "swebench" not in source
     assert "adaptix" not in source
+
+
+def test_plan_review_runtime_abi_moves_for_evidence_slot_feedback(
+    monkeypatch,
+) -> None:
+    """Plan-review repair prompts can now name further failing slots."""
+
+    spec = _spec()
+    current = _fingerprint(spec)
+    assert provenance_module.review_module.PLAN_REVIEW_RUNTIME_ABI == (
+        "crucible.plan-review-adapter-runtime.v12"
+    )
+    monkeypatch.setattr(
+        provenance_module.review_module,
+        "PLAN_REVIEW_RUNTIME_ABI",
+        "crucible.plan-review-adapter-runtime.v11",
+    )
+
+    previous = _fingerprint(spec)
+
+    assert previous != current
+    assert (
+        previous.component_digests["review.runtime_abi"]
+        != current.component_digests["review.runtime_abi"]
+    )

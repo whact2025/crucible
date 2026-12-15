@@ -1930,3 +1930,101 @@ def test_reconcile_lands_plan_whose_later_intent_names_a_proven_create(
         assert summary["validation"]["decision"] == "pass"
         assert _NAMED_CREATE_FINDING not in finding_ids
         assert lifecycle_kinds[-1] == "landed"
+
+
+# ----------------------------------------------------------------------
+# Accepted predecessor postimages for a review-only view of a tier
+# ----------------------------------------------------------------------
+
+
+def _shared_file_chain_plan() -> tuple[Tier, ...]:
+    return (
+        Tier(
+            tier_id="t0",
+            depends_on=(),
+            slices=(_slice(
+                "first",
+                intent="Create the shared module and extend the notes.",
+                files_in_scope=("notes.txt",),
+                creates_paths=("shared.py",),
+            ),),
+        ),
+        Tier(
+            tier_id="t1",
+            depends_on=("t0",),
+            slices=(_slice(
+                "second",
+                intent="Extend the shared module and retire the notes.",
+                files_in_scope=("shared.py", "notes.txt"),
+            ),),
+        ),
+        Tier(
+            tier_id="t2",
+            depends_on=("t1",),
+            slices=(_slice(
+                "third",
+                intent="Extend the shared module and add its own module.",
+                files_in_scope=("shared.py",),
+                creates_paths=("own.py",),
+            ),),
+        ),
+    )
+
+
+def _land_shared_file_predecessors(tmp_path: Path) -> tuple[Path, Corpus]:
+    repo, corpus = _setup_plan(
+        tmp_path,
+        tiers=_shared_file_chain_plan(),
+        base_files={"seed.txt": "seed\n", "notes.txt": "n1\n"},
+    )
+    (repo / "shared.py").write_text("a0 = 0\n", encoding="utf-8")
+    (repo / "notes.txt").write_text("n1\nn2\n", encoding="utf-8")
+    _land_current_workspace(repo, corpus, tier_id="t0")
+    (repo / "shared.py").write_text("a0 = 0\na1 = 1\n", encoding="utf-8")
+    (repo / "notes.txt").unlink()
+    _land_current_workspace(repo, corpus, tier_id="t1")
+    return repo, corpus
+
+
+def test_admission_exposes_last_accepted_dependency_postimages(
+    tmp_path: Path,
+) -> None:
+    repo, corpus = _land_shared_file_predecessors(tmp_path)
+
+    _spec, plain, _rows = _evidence(repo, corpus)
+    _spec, admitted, _rows = _evidence(repo, corpus, admission_tier_id="t2")
+
+    # Admission itself decides exactly as before.
+    assert plain.predecessor_postimages is None
+    assert admitted.errors == ()
+    assert admitted.workspace_evidence_passed is True
+    assert admitted.accepted_tier_ids == ("t0", "t1")
+    assert admitted.predecessor_errors == ()
+    states = dict(admitted.predecessor_postimages or ())
+    # The last accepted writer wins; a dependency deletion has no mode; a
+    # path only the admission tier will write is not a predecessor path.
+    assert sorted(states) == ["notes.txt", "shared.py"]
+    assert states["shared.py"].content == b"a0 = 0\na1 = 1\n"
+    assert states["notes.txt"].mode is None
+    assert "own.py" not in states
+
+
+def test_admission_excludes_the_admission_tiers_own_records(
+    tmp_path: Path,
+) -> None:
+    repo, corpus = _land_shared_file_predecessors(tmp_path)
+    (repo / "shared.py").write_text(
+        "a0 = 0\na1 = 1\nb2 = 2\n",
+        encoding="utf-8",
+    )
+    (repo / "own.py").write_text("own = True\n", encoding="utf-8")
+    _land_current_workspace(repo, corpus, tier_id="t2")
+
+    _spec, admitted, _rows = _evidence(repo, corpus, admission_tier_id="t2")
+
+    assert admitted.workspace_evidence_passed is True
+    states = dict(admitted.predecessor_postimages or ())
+    # The resumed tier's landed record is the final writer of shared.py, but
+    # the predecessor state stays the accepted dependency postimage.
+    assert states["shared.py"].content == b"a0 = 0\na1 = 1\n"
+    assert "own.py" not in states

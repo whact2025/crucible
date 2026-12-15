@@ -46,7 +46,7 @@ RUBRICS_DIR = Path(__file__).parents[1] / "rubrics"
 
 
 def test_inventory_is_complete_and_all_bundled_rubrics_are_active():
-    assert len(available()) == 18
+    assert len(available()) == 19
     assert {item.name for item in contracts()} == set(available())
     assert available(include_dormant=False) == available()
     assert all(item.status == "active" for item in contracts())
@@ -848,6 +848,10 @@ _CONTRACT_TEXT_SHA256_BEFORE_REQUIRED_STRING_WORDING = {
     "breach_attack_entailment": (
         "cc2d7245675abb8a9271d95432360491cd73ce11a23030e0ef1f24ca3d9457e7"
     ),
+    # Added with the rubric itself; recorded from its first contract text.
+    "breach_defender_block_reason": (
+        "16a1e6aadcea9ccaf3d7b71515ec5c3d7e9edaebae7d1af67a80bc96ea503b73"
+    ),
     "breach_judge": (
         "4a221bf516ead05f2ca3ce4fa5130a7f3f84bfd59e74a985f0381d6566f7aec0"
     ),
@@ -1351,6 +1355,61 @@ def test_tier_completeness_reviews_allocated_increment_not_broad_root_clause():
     assert "crucible.tier-verification-evidence.v1" in prompt
     assert "gate_status`` is ``passed" in prompt
     assert "never substitutes for required edits" in prompt
+
+
+def test_gating_reviews_are_told_which_section_is_the_tiers_own_change():
+    """The trusted rubric text, not only the artifact, labels the sections."""
+
+    from crucible.workflows import _review_diff
+
+    scope = " ".join(load("diff_scope").system_prompt.split())
+    marker = f"<!-- {_review_diff.REVIEW_DIFF_BASE_SCHEMA} -->"
+    assert marker in scope
+    assert "``THIS TIER'S CHANGE``" in scope
+    assert "rule only on its lines" in scope
+    assert "``BACKGROUND: CUMULATIVE CHANGE VERSUS THE PROJECT BASE``" in scope
+    assert "a line that appears only there is never a finding" in scope
+    assert "removing content an earlier tier delivered" in scope
+
+    completeness = " ".join(load("tier_completeness").system_prompt.split())
+    assert (
+        "THIS TIER'S CHANGE (relative to the accepted state left by its "
+        "dependency tiers)"
+    ) in completeness
+    assert "the union diff after it is background" in completeness
+    assert "Verification evidence still binds to the union-diff digest" in (
+        completeness
+    )
+
+    authority = " ".join(
+        load("review_conflict_authority").system_prompt.split()
+    )
+    assert "``location=candidate.review_diff`` is allowed" in authority
+    assert "Do not emit any other location." in authority
+
+
+def test_review_view_headings_match_the_rubric_text():
+    from crucible.workflows import _review_diff
+
+    view = _review_diff.ReviewDiffView(
+        predecessor_state_sha256="sha256:" + "1" * 64,
+        predecessor_tree="2" * 40,
+        candidate_tree="3" * 40,
+        candidate_diff_sha256="4" * 64,
+        review_diff=b"+own\n",
+        review_diff_sha256="5" * 64,
+    )
+    artifact = _review_diff.render_diff_scope_artifact(view, b"+cumulative\n")
+    text = artifact.decode("utf-8")
+    scope = " ".join(load("diff_scope").system_prompt.split())
+
+    assert text.startswith(f"<!-- {_review_diff.REVIEW_DIFF_BASE_SCHEMA} -->")
+    assert (
+        "## THIS TIER'S CHANGE (relative to the accepted state left by its "
+        "dependency tiers)"
+    ) in text
+    assert "## BACKGROUND: CUMULATIVE CHANGE VERSUS THE PROJECT BASE" in text
+    assert "THIS TIER'S CHANGE" in scope
 
 
 def test_specialized_planners_keep_required_failure_taxonomies():
@@ -1868,7 +1927,7 @@ def test_inventory_markdown_is_deterministic_and_complete():
     assert rendered.startswith(
         "| Rubric | Family | Role | Status | Artifact | Floor |"
     )
-    assert rendered.count("\n| `") == 18
+    assert rendered.count("\n| `") == 19
     for name in available():
         assert f"| `{name}` |" in rendered
 

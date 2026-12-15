@@ -37,17 +37,15 @@ Runner protocol (mirrors ``assay.bench``):
 
 Classification matrix (returned by ``build_and_verify``):
 
-- ``success``        — build returned 0 AND verify returned 0 (or ordinary
-                       test verification is unconfigured). An explicitly
-                       requested benchmark never takes the unconfigured
-                       success path.
+- ``success``        — build succeeded and the requested verify adapter succeeded,
+                       or the directive allows a build alone.
 - ``build_failed``   — build returned non-zero. No verify attempted.
 - ``verify_failed``  — build passed, verify returned non-zero.
 - ``partial``        — verify returned 0 but the values map shows at
                        least one ``tests_failed > 0``. Pytest-style
                        runners can emit partial passes; the workflow
                        decides whether that's blocking.
-- ``runner_missing`` — Spec did not declare a ``build`` runner.
+- ``runner_missing`` — the Spec lacks a required build or verify adapter.
 
 The classifications above replace the coarser ``assay.implement``
 classifications (``success`` / ``soft_fail_no_changes`` /
@@ -74,19 +72,31 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 
 import psutil
 
 from crucible.common.runners.capabilities import (
     DECLARED_VERIFICATION_CHECKPOINT_V1,
+    FLAKY_BASE_EVIDENCE_V1,
     trusted_runner_has_capability,
+)
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    FLAKY_BASE_EVIDENCE_VALUE,
+    build_request,
 )
 from crucible.common.process_supervisor_contract import (
     TargetHeldDataDescriptor,
     encode_target_held_data_descriptors,
 )
-from crucible.common.runners.parameters import for_slice, validate_static
+from crucible.common.runners.parameters import (
+    PLAN_BUILD_SETTINGS_KEY,
+    PLAN_BUILD_SETTINGS_SCHEMA,
+    for_slice,
+    validate_static,
+)
 from crucible.common.runners.declared_verification import (
     ACCEPTED_VERIFICATION_REFERENCE_KEY,
     DECLARED_VERIFICATION_REFERENCE_OUTPUT_KEY,
@@ -125,6 +135,9 @@ logger = logging.getLogger(__name__)
 _SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 _RUNTIME_METADATA_KEYS = frozenset({"deepswe_metadata", "swebench_metadata"})
+# The clean preflight's listing of the test files its runner's configuration
+# collects; read only by the tier's attack-file placement, never a runner input.
+CLEAN_LISTED_TEST_FILES_KEY = "dev_verify_clean_listed_test_files"
 ACCEPTED_VERIFICATION_CHECKPOINT_ARTIFACT = (
     "accepted_declared_verification_checkpoint"
 )
@@ -1012,6 +1025,11 @@ class RunnerResult:
     # including a translated timeout or background-descendant failure, must
     # carry it.
     process_settlement_digest: str | None = None
+    # Name of the immutable log this call wrote, when it wrote one.  In
+    # memory only: not part of equality or repr.
+    log_name: str | None = dataclass_field(
+        default=None, compare=False, repr=False,
+    )
 
     def __post_init__(self) -> None:
         if (
@@ -3050,6 +3068,7 @@ def _run_runner(
             stderr=stderr,
             duration_s=time.monotonic() - start,
             process_settlement_digest=_process_settlement_digest(),
+            log_name=None if log_path is None else log_path.name,
         )
 
     duration = time.monotonic() - start
@@ -3130,6 +3149,7 @@ def _run_runner(
         stderr=stderr,
         duration_s=duration,
         process_settlement_digest=process_settlement_digest,
+        log_name=None if log_path is None else log_path.name,
     )
 
 
@@ -3257,13 +3277,15 @@ def runner_parameters(
             GATE_REWRITTEN_PATHS_KEY,
         )
 
-        if GATE_REWRITTEN_PATHS_KEY in deepswe_metadata:
-            # The same-content rewrite record is journal authority only; the
-            # runner's input, and its baseline cache key, stay as they were.
+        stripped = {GATE_REWRITTEN_PATHS_KEY, CLEAN_LISTED_TEST_FILES_KEY}
+        if stripped.intersection(deepswe_metadata):
+            # The same-content rewrite record is journal authority only, and
+            # the clean preflight's test-file listing is placement input only;
+            # the runner's input, and its baseline cache key, stay as they were.
             runtime["deepswe_metadata"] = {
                 key: value
                 for key, value in deepswe_metadata.items()
-                if key != GATE_REWRITTEN_PATHS_KEY
+                if key not in stripped
             }
     if not isinstance(extra_parameters, _TrustedRunnerOverrides):
         forbidden = sorted(set(runtime) - _RUNTIME_METADATA_KEYS)
@@ -3354,19 +3376,19 @@ def _requested_verify_mode(slice_directive) -> str:
     return mode
 
 
-def _missing_bench_runner() -> RunnerResult:
-    """Represent a requested benchmark with no adapter as a hard failure."""
+def _missing_verify_runner(mode: str) -> RunnerResult:
+    """Report an explicitly requested verification mode with no configured adapter."""
 
     message = (
-        b"bench verification was requested, but project_context.runners "
-        b"declares neither a verify nor test runner"
+        f"{mode} verification was requested, but project_context.runners "
+        "declares neither a verify nor test runner"
     )
     return RunnerResult(
         role="verify",
         runner="<unconfigured>",
         returncode=2,
         values={"returncode": 2.0},
-        raw_output=message,
+        raw_output=message.encode(),
         stderr=b"",
         duration_s=0.0,
     )
@@ -3381,15 +3403,15 @@ def verify(
     timeout: float | None = None,
     extra_parameters: dict | None = None,
     slice_directive=None,
+    verification_directives: tuple[object, ...] = (),
     writer_epoch_members: tuple[WriterEpochStorage, ...] | None = None,
 ) -> RunnerResult | None:
     """Run the project's verify (or ``test``) runner. ``verify`` wins.
 
     ``tests`` and ``bench`` are passed as the generic workflow-owned
     ``runner_mode``. ``skip`` / ``build_only`` return None. A missing runner
-    also returns None for ordinary tests,
-    but produces a failing synthetic result for ``bench`` because silently
-    omitting an explicitly requested benchmark would be a false success.
+    returns None only when a caller supplies no explicit verification mode.
+    Explicit tests and benchmarks require a configured adapter.
     """
     mode = _requested_verify_mode(slice_directive)
     if mode in ("skip", "build_only"):
@@ -3397,7 +3419,11 @@ def verify(
     runners = spec.project_context.runners or {}
     runner = runners.get("verify") or runners.get("test")
     if not runner:
-        return _missing_bench_runner() if mode == "bench" else None
+        for directive in (slice_directive, *verification_directives):
+            required_mode = getattr(directive, "verify_mode", None)
+            if required_mode in {"tests", "bench"}:
+                return _missing_verify_runner(required_mode)
+        return None
     languages = _resolve_languages(spec, slice_directive)
     payload = {
         "bench_id": f"verify_{slice_id or 'all'}",
@@ -3415,6 +3441,33 @@ def verify(
         cwd=cwd, timeout=timeout, log_dir=log_dir,
         writer_epoch_members=writer_epoch_members,
     )
+
+
+def _admitted_plan_build_settings(spec) -> tuple[str, ...]:
+    """The accepted plan's build settings, refused unless each is admissible.
+
+    The plan rule runs here again, so a plan accepted on a path that did not
+    run the full rule set cannot drive a gate with a setting the root intent
+    does not state.
+    """
+
+    tier_dag = getattr(spec, "tier_dag", None)
+    settings = tuple(getattr(tier_dag, "build_settings", ()) or ())
+    if not settings:
+        return ()
+    from crucible.rules.build_settings import build_settings  # noqa: PLC0415
+
+    findings = build_settings(spec)
+    if findings:
+        raise ValueError(
+            "the accepted plan records build settings that are not "
+            "admissible: "
+            + "; ".join(
+                f"{finding.id}: {finding.suggested_action}"
+                for finding in findings
+            )
+        )
+    return settings
 
 
 def dev_verify(
@@ -3455,6 +3508,8 @@ def dev_verify(
         for key in (
             DECLARED_VERIFICATION_SURFACE_KEY,
             ACCEPTED_VERIFICATION_REFERENCE_KEY,
+            PLAN_BUILD_SETTINGS_KEY,
+            FLAKY_BASE_EVIDENCE_REQUEST_KEY,
         )
         if key in parameters
     )
@@ -3464,6 +3519,7 @@ def dev_verify(
             "derived from accepted slice directives: "
             f"{forbidden_controls!r}"
         )
+    plan_build_settings = _admitted_plan_build_settings(spec)
     if (
         not checkpoint_capable
         and (verification_directives or accepted_verification_reference is not None)
@@ -3485,6 +3541,12 @@ def dev_verify(
         parameters[DECLARED_VERIFICATION_SURFACE_KEY] = (
             surface_from_directives(directives)
         )
+    if plan_build_settings:
+        # Only a plan that records settings changes the runner's input.
+        parameters[PLAN_BUILD_SETTINGS_KEY] = {
+            "schema_version": PLAN_BUILD_SETTINGS_SCHEMA,
+            "settings": list(plan_build_settings),
+        }
     if accepted_verification_reference is not None:
         if not directives:
             raise ValueError(
@@ -3522,6 +3584,74 @@ def dev_verify(
         cwd=cwd, timeout=timeout, log_dir=log_dir,
         writer_epoch_members=writer_epoch_members,
     )
+
+
+def dev_verify_flaky_base_evidence(
+    spec,
+    *,
+    slice_id: str | None,
+    cwd: str,
+    log_dir: Path | None,
+    timeout: float | None,
+    extra_parameters: dict | None,
+    slice_directive,
+    ids: tuple[str, ...],
+    budgets: tuple[int, ...],
+    writer_epoch_members: tuple[WriterEpochStorage, ...] | None,
+) -> RunnerResult:
+    """Ask the ``dev_verify`` runner for clean-base plays of the gate's suite.
+
+    The runner plays the gate's own suite command on the clean-base
+    container, at most ``budgets[i]`` times for ``ids[i]``, and returns the
+    record of ``crucible.common.runners.flaky_replay``; it plays nothing on
+    the candidate.  The parameters are the gate's own envelope without a
+    declared surface, plan build settings or accepted reference; the request
+    is the only key added.  Only a runner the trusted registry grants
+    ``FLAKY_BASE_EVIDENCE_V1`` is launched.
+    """
+
+    runner = (spec.project_context.runners or {}).get("dev_verify")
+    if not trusted_runner_has_capability(runner, FLAKY_BASE_EVIDENCE_V1):
+        raise ValueError(
+            "dev_verify runner does not have the trusted flaky base "
+            "evidence capability"
+        )
+    request = build_request(ids, budgets)
+    parameters = _inject_languages(
+        spec,
+        extra_parameters,
+        _resolve_languages(spec, slice_directive),
+        slice_id=slice_id,
+    )
+    forbidden_controls = sorted(
+        key
+        for key in (
+            DECLARED_VERIFICATION_SURFACE_KEY,
+            ACCEPTED_VERIFICATION_REFERENCE_KEY,
+            PLAN_BUILD_SETTINGS_KEY,
+            FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+        )
+        if key in parameters
+    )
+    if forbidden_controls:
+        raise ValueError(
+            "a base evidence call takes no workflow-owned control from its "
+            "parameters (no declared surface, accepted reference, plan build "
+            "settings or evidence request); it adds only its own request: "
+            f"{forbidden_controls!r}"
+        )
+    parameters[FLAKY_BASE_EVIDENCE_REQUEST_KEY] = request
+    payload = {
+        "bench_id": f"dev_verify_flaky_base_evidence_{slice_id or 'all'}",
+        "parameters": parameters,
+        "env": {},
+    }
+    with build_lock(Path(cwd)):
+        return _run_runner(
+            "dev_verify", runner, payload,
+            cwd=cwd, timeout=timeout, log_dir=log_dir,
+            writer_epoch_members=writer_epoch_members,
+        )
 
 
 @dataclass(frozen=True)
@@ -3657,8 +3787,8 @@ def build_and_verify(
 
     Classification strings:
       - ``success``           — build 0; gate runner 0 (or absent for an
-                                ordinary test gate). A requested benchmark
-                                requires a configured, acknowledging adapter.
+                                implicit gate). Explicit tests and benchmarks
+                                require a configured adapter.
       - ``build_failed``      — build returned non-zero.
       - ``verify_failed``     — build 0; the ``verify`` gate returned
                                 non-zero.
@@ -3674,7 +3804,7 @@ def build_and_verify(
                                 This is not model-retriable.
       - ``partial``           — gate returned 0 but values map shows
                                 ``tests_failed > 0``.
-      - ``runner_missing``    — spec did not declare a build runner.
+      - ``runner_missing``    — the Spec lacks a required build or verify adapter.
 
     ``build_timeout`` / ``verify_timeout`` are passed through to the
     subprocess runner; ``None`` disables the per-call timeout (NOT
@@ -3756,6 +3886,7 @@ def build_and_verify(
             v = verify(
                 spec, slice_id=slice_id, cwd=cwd, log_dir=log_dir,
                 timeout=verify_timeout, slice_directive=slice_directive,
+                verification_directives=verification_directives,
                 extra_parameters=extra_parameters,
                 writer_epoch_members=writer_epoch_members,
             )
@@ -3767,6 +3898,19 @@ def build_and_verify(
         "dev_verify_failed" if gate == "dev_verify" else "verify_failed"
     )
 
+    if (
+        gate == "dev_verify"
+        and v is not None
+        and FLAKY_BASE_EVIDENCE_VALUE in v.values
+    ):
+        # A base evidence payload carries no test counts; it is never an
+        # outcome of a gate.
+        return BuildVerifyOutcome(
+            classification="dev_verify_unavailable",
+            build=b,
+            verify=None,
+            dev_verify=v,
+        )
     if v is None:
         # No gate runner declared: build alone is the contract.
         _settle_no_process_writer_epoch(
@@ -3781,6 +3925,8 @@ def build_and_verify(
             dev_verify=dev_v,
         )
     if not v.ok:
+        if gate == "verify" and v.runner == "<unconfigured>":
+            failed_classification = "runner_missing"
         if gate == "dev_verify" and _dev_verify_evidence_unavailable(v):
             failed_classification = "dev_verify_unavailable"
         return BuildVerifyOutcome(

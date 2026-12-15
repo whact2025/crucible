@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import logging
 import math
@@ -56,6 +57,7 @@ from assay import (
     Invocation,
     InvocationResult,
     Usage,
+    UsageCostBounds,
     UsagePricingEvidence,
 )
 from assay.corpus.runs import RunResult
@@ -75,7 +77,11 @@ from crucible.common.cost import (
     parse_token_count,
 )
 from crucible.common.policies import BreachPolicy
-from crucible.backends.cost_bounds import DIAGNOSTIC_COST_POLICY
+from crucible.backends.cost_bounds import (
+    CALL_WALL_BOUND_POLICY,
+    DIAGNOSTIC_COST_POLICY,
+    SERVER_ERROR_BOUND_POLICY,
+)
 from crucible.backends.features import FeatureRequirement
 from crucible.rubrics import load as load_rubric
 from crucible.rules import available as _available_rules
@@ -87,6 +93,7 @@ from ._args import (
     validate_nonnegative_int, validate_positive_int,
 )
 from . import (
+    _attack_deferral,
     _build_verify,
     _mutation_journal,
     _outcome,
@@ -98,13 +105,18 @@ from ._atomic_persistence import commit_staged_spec
 from ._backends import backend_pool
 from ._diagnostic_cost import (
     accounting_blocks_paid_work,
+    call_wall_excess_usd,
+    costs_call_covered,
     diagnostic_call_covered,
     diagnostic_summary_bounds,
+    request_bound_summary_covered,
+    server_error_excess_usd,
     validate_diagnostic_cost_policy,
 )
 from ._development_budget import (
     DevelopmentBudgetLedger,
     DevelopmentBudgetPolicy,
+    call_wall_admission_of,
 )
 from ._finding_counts import blocking_findings, finding_counts
 from ._readonly_scheduler import (
@@ -141,7 +153,7 @@ from .plan import (
     _diagnostic_candidate_dag,
     _format_validation_findings,
     _has_read_only_sources,
-    _reference_repair_summary,
+    _reference_repair_summaries,
     _validate_blocked_event_factory,
     _with_validation_guidance,
     run_plan,
@@ -735,18 +747,16 @@ class _PlanningUsageBackend:
             for field_name in ("token_usage_complete", "cost_complete")
             if not bool(getattr(completeness, field_name, False))
         )
-        if debt and not diagnostic_call_covered(
-            result, policy=self._usage.diagnostic_cost_policy,
-        ):
+        # A recovered server error is covered only when this run's
+        # accumulator admits it (it owns a ledger that replayed the call).
+        if debt and not costs_call_covered(result, self._usage):
             self._usage.note_accounting_debt(
                 role=self._role,
                 missing=debt,
             )
         if getattr(getattr(result, "error", None), "kind", None) == "transport":
             self.transport_failure = True
-        if debt and not diagnostic_call_covered(
-            result, policy=self._usage.diagnostic_cost_policy,
-        ):
+        if debt and not costs_call_covered(result, self._usage):
             raise _PlanningAccountingIncomplete(
                 self._role,
                 debt,
@@ -941,6 +951,18 @@ class _PricingSummaryProjection:
     calls: tuple[dict[str, Any], ...] = ()
     segments: tuple[dict[str, Any], ...] = ()
     error: str | None = None
+    # Recovered server-error bounds that explain this summary's incomplete
+    # calls (``call_index`` indexes ``calls``); empty unless every incomplete
+    # call is explained by exactly one admitted bound.
+    server_error_bounds_by_call: tuple[dict[str, Any], ...] = ()
+    server_error_lost_attempts: int = 0
+    server_error_excess_usd: float = 0.0
+    # Call-wall bounds of implementer calls (``backends/call_wall_bound.py``)
+    # that, with the server-error bounds above, explain every incomplete call.
+    # Kept apart from them: only a Tier's summary may carry them.
+    call_wall_bounds_by_call: tuple[dict[str, Any], ...] = ()
+    call_wall_unanswered_requests: int = 0
+    call_wall_excess_usd: float = 0.0
 
 
 _CHILD_TERMINAL_ACCOUNTING_FLAGS = (
@@ -1587,7 +1609,11 @@ def _pricing_summary_projection(
             calls=tuple(calls),
             segments=tuple(aggregate_evidence["segments"]),
         )
-    if not aggregate_evidence["complete"]:
+    # Incomplete evidence is admitted only when every incomplete call is a
+    # recovered server error or an implementer's call-wall bound whose bound
+    # the summary's producer admitted.
+    server_error_bounds = request_bound_summary_covered(summary)
+    if not aggregate_evidence["complete"] and server_error_bounds is None:
         return invalid(
             "aggregate pricing evidence is incomplete",
             cache_creation=cache_creation_tokens,
@@ -1595,7 +1621,9 @@ def _pricing_summary_projection(
             calls=tuple(calls),
             segments=tuple(aggregate_evidence["segments"]),
         )
-    if any(not call["pricing_evidence"]["complete"] for call in calls):
+    if server_error_bounds is None and any(
+        not call["pricing_evidence"]["complete"] for call in calls
+    ):
         return invalid(
             "one or more logical calls have incomplete evidence",
             cache_creation=cache_creation_tokens,
@@ -1618,6 +1646,34 @@ def _pricing_summary_projection(
         cache_read_tokens=cache_read_tokens,
         calls=tuple(calls),
         segments=tuple(aggregate_evidence["segments"]),
+        **({
+            "server_error_bounds_by_call": tuple(
+                dict(entry)
+                for entry in summary.get("server_error_bounds_by_call", ())
+            ),
+            "server_error_lost_attempts": sum(
+                1
+                for segment in server_error_bounds.segments
+                if segment.policy == SERVER_ERROR_BOUND_POLICY
+            ),
+            "server_error_excess_usd": server_error_excess_usd(
+                server_error_bounds
+            ),
+        } if server_error_bounds is not None else {}),
+        **({
+            "call_wall_bounds_by_call": tuple(
+                dict(entry) for entry in summary["call_wall_bounds_by_call"]
+            ),
+            "call_wall_unanswered_requests": sum(
+                1
+                for segment in server_error_bounds.segments
+                if segment.policy == CALL_WALL_BOUND_POLICY
+            ),
+            "call_wall_excess_usd": call_wall_excess_usd(server_error_bounds),
+        } if (
+            server_error_bounds is not None
+            and "call_wall_bounds_by_call" in summary
+        ) else {}),
     )
 
 
@@ -1747,12 +1803,29 @@ def _require_plan_outcome_pricing_reconciliation(
                 for segment in call["pricing_evidence"]["segments"]
             ]
             completeness = getattr(outcome, "execution_completeness", None)
+            # An incomplete outcome is admitted only when every incomplete
+            # call it added is a recovered server error explained by the
+            # post-plan projection (whose producer admitted the bound).
+            explained = {
+                entry["call_index"]
+                for entry in after_projection.server_error_bounds_by_call
+            }
+            delta_incomplete = [
+                index
+                for index in range(before_calls, after_calls)
+                if not after_projection.calls[index]["pricing_evidence"][
+                    "complete"
+                ]
+            ]
+            server_error_delta = bool(delta_incomplete) and all(
+                index in explained for index in delta_incomplete
+            )
             if normalized_evidence is None or evidence_usage is None:
                 error = (
                     "PlanOutcome pricing evidence is absent or invalid: "
                     f"{evidence_error}"
                 )
-            elif not normalized_evidence["complete"]:
+            elif not normalized_evidence["complete"] and not server_error_delta:
                 error = "PlanOutcome pricing evidence is incomplete"
             elif normalized_evidence["segments"] != expected_segments:
                 error = "PlanOutcome segments contradict backend-call order"
@@ -1761,9 +1834,12 @@ def _require_plan_outcome_pricing_reconciliation(
                 normalized_outcome_usage,
             ):
                 error = "PlanOutcome evidence does not reconcile its usage"
-            elif completeness is None or not (
-                bool(getattr(completeness, "token_usage_complete", False))
-                and bool(getattr(completeness, "cost_complete", False))
+            elif completeness is None or (
+                not (
+                    bool(getattr(completeness, "token_usage_complete", False))
+                    and bool(getattr(completeness, "cost_complete", False))
+                )
+                and not server_error_delta
             ):
                 error = "PlanOutcome aggregate accounting is incomplete"
     if error is None:
@@ -1794,6 +1870,8 @@ def _authoritative_cost_summary(
     tier_token_rollup_incomplete: bool = False,
     pricing_rollup_incomplete: bool = False,
     accounting_incomplete: bool = False,
+    tier_server_error_bounds_by_call: tuple[dict[str, Any], ...] = (),
+    tier_call_wall_bounds_by_call: tuple[dict[str, Any], ...] = (),
 ) -> dict:
     """Combine record attribution with the authoritative phase ledger.
 
@@ -1818,6 +1896,13 @@ def _authoritative_cost_summary(
     record_rollup_by_role = rollup["by_role"]
     record_rollup_by_backend = rollup["by_backend"]
     record_rollup_by_model = rollup["by_model"]
+    # Record debt is explained only when every incomplete record is a
+    # recovered server error or an implementer's call-wall bound whose bound
+    # the record accumulator admitted.
+    record_debt_explained = bool(
+        not rollup["rollup_incomplete"]
+        or request_bound_summary_covered(rollup) is not None
+    )
     # Record-backed evidence is diagnostic only: it excludes discarded
     # retries and would double-count retained planning/tier calls. Replace it
     # below with the phase-authoritative ordered ledger.
@@ -1825,6 +1910,10 @@ def _authoritative_cost_summary(
     rollup.pop("total_cache_read_tokens", None)
     rollup.pop("pricing_evidence", None)
     rollup.pop("pricing_evidence_by_call", None)
+    rollup.pop("server_error_cost_bound", None)
+    rollup.pop("server_error_bounds_by_call", None)
+    rollup.pop("call_wall_cost_bound", None)
+    rollup.pop("call_wall_bounds_by_call", None)
     remaining = _remaining_budget(budget_usd, spent_usd)
     usage_rollup = (
         planning_usage.to_dict()
@@ -1851,6 +1940,8 @@ def _authoritative_cost_summary(
         # A later Tier/record enabled v2 pricing mode, but legacy planning
         # calls cannot be silently omitted from the logical-call ledger.
         pricing_rollup_incomplete = True
+    # Gaps that no recovered server-error bound can explain.
+    pricing_gap_unexplained = pricing_rollup_incomplete
     authoritative_pricing_calls = (
         tuple(planning_pricing.calls)
         + tuple(tier_pricing_evidence_by_call)
@@ -1914,12 +2005,15 @@ def _authoritative_cost_summary(
         call_usage = _pricing_usage_sum(tuple(
             call["usage"] for call in authoritative_pricing_calls
         ))
+        call_usage_matches = _pricing_usage_matches(
+            call_usage, authoritative_usage,
+        )
         if (
             any(
                 not call["pricing_evidence"]["complete"]
                 for call in authoritative_pricing_calls
             )
-            or not _pricing_usage_matches(call_usage, authoritative_usage)
+            or not call_usage_matches
         ):
             pricing_rollup_incomplete = True
             accounting_debt = True
@@ -1927,6 +2021,75 @@ def _authoritative_cost_summary(
             combined_accounting_debt_by_role.setdefault(
                 "pricing_evidence",
                 ["cost_complete", "token_usage_complete"],
+            )
+        if not call_usage_matches:
+            pricing_gap_unexplained = True
+    # Recovered server-error bounds of the authoritative ledger, indexed into
+    # ``authoritative_pricing_calls``. Raw debt and incompleteness flags stay
+    # as computed above; only the remaining budget is restored, net of the
+    # worst case, when every gap is such a bound and nothing else is owed.
+    server_error_entries = [
+        dict(entry) for entry in planning_pricing.server_error_bounds_by_call
+    ] + [
+        {**entry, "call_index": entry["call_index"] + len(planning_pricing.calls)}
+        for entry in tier_server_error_bounds_by_call
+    ]
+    # Call-wall bounds come only from child Tiers (planning never admits
+    # them), offset the same way; each incomplete call is explained by
+    # exactly one entry of either ledger.
+    call_wall_entries = [
+        {**entry, "call_index": entry["call_index"] + len(planning_pricing.calls)}
+        for entry in tier_call_wall_bounds_by_call
+    ]
+    server_error_covered = False
+    server_error_excess = 0.0
+    call_wall_excess = 0.0
+    if server_error_entries or call_wall_entries:
+        explained = {
+            entry["call_index"]
+            for entry in (*server_error_entries, *call_wall_entries)
+        }
+        server_error_excess = math.fsum(
+            server_error_excess_usd(
+                UsageCostBounds.from_record(entry["cost_bounds"])
+            )
+            for entry in server_error_entries
+        )
+        call_wall_excess = math.fsum(
+            call_wall_excess_usd(
+                UsageCostBounds.from_record(entry["cost_bounds"])
+            )
+            for entry in call_wall_entries
+        )
+        server_error_covered = bool(
+            pricing_active
+            and not pricing_gap_unexplained
+            and not accounting_incomplete
+            and not tier_token_rollup_incomplete
+            and not planning_accounting_debt
+            and record_debt_explained
+            and len(explained) == (
+                len(server_error_entries) + len(call_wall_entries)
+            )
+            and all(
+                index in explained
+                for index, call in enumerate(authoritative_pricing_calls)
+                if not call["pricing_evidence"]["complete"]
+            )
+            and all(
+                0 <= index < len(authoritative_pricing_calls)
+                and not authoritative_pricing_calls[index]["pricing_evidence"][
+                    "complete"
+                ]
+                for index in explained
+            )
+        )
+        if server_error_covered:
+            remaining = _remaining_budget(
+                budget_usd,
+                spent_usd + server_error_excess + call_wall_excess
+                if call_wall_entries
+                else spent_usd + server_error_excess,
             )
     rollup.update({
         "total_usd": round(spent_usd, 6),
@@ -2048,6 +2211,42 @@ def _authoritative_cost_summary(
             "record_cache_read_tokens": record_cache_read_tokens,
             "pricing_rollup_incomplete": pricing_rollup_incomplete,
         })
+    if server_error_entries:
+        rollup["server_error_cost_bound"] = {
+            "policy": SERVER_ERROR_BOUND_POLICY,
+            "lost_attempts": sum(
+                1
+                for entry in server_error_entries
+                for segment in UsageCostBounds.from_record(
+                    entry["cost_bounds"]
+                ).segments
+                if segment.policy == SERVER_ERROR_BOUND_POLICY
+            ),
+            "server_error_excess_usd": server_error_excess,
+            "cost_lower_usd": spent_usd,
+            "cost_upper_usd": spent_usd + server_error_excess,
+            "covered": server_error_covered,
+        }
+        rollup["server_error_bounds_by_call"] = server_error_entries
+    if call_wall_entries:
+        # Reported apart from known cost and from the server-error bounds:
+        # the upper end counts both kinds of bound.
+        rollup["call_wall_cost_bound"] = {
+            "policy": CALL_WALL_BOUND_POLICY,
+            "unanswered_requests": sum(
+                1
+                for entry in call_wall_entries
+                for segment in UsageCostBounds.from_record(
+                    entry["cost_bounds"]
+                ).segments
+                if segment.policy == CALL_WALL_BOUND_POLICY
+            ),
+            "call_wall_excess_usd": call_wall_excess,
+            "cost_lower_usd": spent_usd,
+            "cost_upper_usd": spent_usd + server_error_excess + call_wall_excess,
+            "covered": server_error_covered,
+        }
+        rollup["call_wall_bounds_by_call"] = call_wall_entries
     if usage_rollup.get("diagnostic_cost_policy") == DIAGNOSTIC_COST_POLICY:
         # Early planning failures do not reach the final Tier summary path.
         # Retain their call-side receipts independently of deterministic
@@ -2075,6 +2274,12 @@ def _authoritative_cost_summary(
     return rollup
 
 
+# A walk whose tiers all completed while at least one tier's attack phase had
+# no ruling only because the Breaker reply and its re-ask were cut with no
+# visible text. Never ``complete``; the tiers are named in the summary.
+STATUS_TIERS_NOT_ATTACKED = "tiers_not_attacked"
+
+
 def _terminal_status(
     *,
     failed_tiers: list[dict],
@@ -2082,6 +2287,8 @@ def _terminal_status(
     budget_exhausted: bool,
     stopped_early: bool,
     checkpoint_failed: bool = False,
+    pending_attacks_unobserved: bool = False,
+    tiers_not_attacked: bool = False,
 ) -> str:
     """Classify the architect walk without conflating stop with completion."""
 
@@ -2115,7 +2322,109 @@ def _terminal_status(
         return "checkpoint_failed"
     if stopped_early:
         return "partial_stopped"
+    if pending_attacks_unobserved:
+        # A failed attack deferred to a later tier was never observed
+        # passing there: the DAG may not complete.
+        return "pending_attack_unobserved"
+    if tiers_not_attacked:
+        return STATUS_TIERS_NOT_ATTACKED
     return "complete"
+
+
+def _attack_deferral_enabled(args) -> bool:
+    """A tier may defer a failed attack only under canonical authority."""
+
+    policy = getattr(args, "breach_policy", None)
+    return bool(
+        policy is not None
+        and getattr(policy, "enabled", False)
+        and getattr(policy, "require_attack_authority", False)
+    )
+
+
+def _ledger_before_dispatch(
+    ledger: list[dict],
+    tier_id: str,
+    dag_digest: str,
+) -> tuple[list[dict], tuple[dict, ...]]:
+    """Prepare the deferral ledger for one tier dispatch.
+
+    A re-run source replaces its own records; a re-run destination must
+    observe again; the owed set is this tier's pending current-plan
+    records. Two owed records sharing an attack id (only a corrupt ledger)
+    both become ``unobserved`` and nothing is owed.
+    """
+
+    updated: list[dict] = []
+    for record in ledger:
+        if record["source_tier_id"] == tier_id:
+            continue
+        if (
+            record["destination_tier_id"] == tier_id
+            and record["status"] == "observed"
+        ):
+            record = {
+                **record,
+                "status": "pending",
+                "status_reason": None,
+                "observed_by_run": None,
+            }
+        updated.append(record)
+    owed = [
+        record for record in updated
+        if record["destination_tier_id"] == tier_id
+        and record["status"] == "pending"
+        and record["tier_dag_digest"] == dag_digest
+    ]
+    owed_ids = [record["attack_id"] for record in owed]
+    if len(owed_ids) != len(set(owed_ids)):
+        colliding = {
+            attack_id for attack_id in owed_ids
+            if owed_ids.count(attack_id) > 1
+        }
+        updated = [
+            {
+                **record,
+                "status": "unobserved",
+                "status_reason": "owed_attack_id_collision",
+            }
+            if record in owed and record["attack_id"] in colliding
+            else record
+            for record in updated
+        ]
+        return updated, ()
+    return updated, tuple(owed)
+
+
+def _attack_deferral_summary(ledger: list[dict]) -> list[dict]:
+    """Typed view of every deferral record; no requirement text."""
+
+    return [
+        {
+            "attack_id": record["attack_id"],
+            "source_tier_id": record["source_tier_id"],
+            "destination_tier_id": record["destination_tier_id"],
+            "status": record["status"],
+            "status_reason": record["status_reason"],
+            "block_reason_kind": record["block_reason_kind"],
+            "bound_requirements": [
+                {
+                    "slice_id": binding["slice_id"],
+                    "requirement_index": binding["requirement_index"],
+                    "requirement_sha256": hashlib.sha256(
+                        str(binding["requirement_ref"]).encode("utf-8")
+                    ).hexdigest(),
+                }
+                for binding in record["admission_record"][
+                    "requirement_bindings"
+                ]
+            ],
+        }
+        for record in sorted(
+            ledger,
+            key=lambda item: (item["source_tier_id"], item["attack_id"]),
+        )
+    ]
 
 
 def _completed_tier_skip_is_safe(
@@ -2284,6 +2593,36 @@ def _is_trusted_tier_final_workspace_binding(
     return True
 
 
+def _is_verdict_without_model_call(verdict: Verdict) -> bool:
+    """Whether a verdict carries no model call at all.
+
+    Deterministic verdicts (validation gates, staged candidate validation,
+    the critic-inflation check, a selection verdict issued without review)
+    name no backend and carry no usage, cost or pricing evidence. A
+    model-backed verdict always names its backend, including one whose call
+    failed before any usage was known, so it is never taken for this case.
+    Every field must be empty: any backend, model, token count, cost, bound,
+    completeness or pricing evidence keeps the verdict an ordinary record.
+    """
+
+    cost = verdict.cost_usd
+    return bool(
+        verdict.backend_name is None
+        and verdict.model_name is None
+        and type(verdict.input_tokens) is int
+        and verdict.input_tokens == 0
+        and type(verdict.output_tokens) is int
+        and verdict.output_tokens == 0
+        and verdict.cache_creation_tokens in (None, 0)
+        and verdict.cache_read_tokens in (None, 0)
+        and type(cost) in (int, float)
+        and cost == 0.0
+        and verdict.pricing_evidence is None
+        and verdict.cost_bounds is None
+        and verdict.execution_completeness is None
+    )
+
+
 def _record_spec_delta_into_costs(
     costs: CostAccumulator,
     *,
@@ -2309,6 +2648,10 @@ def _record_spec_delta_into_costs(
     A ``<kind>_<rubric>`` composite would stutter for the common
     case (``critic_plan_critic``). Operators inspecting ``by_role``
     in ``summary.json`` see one entry per rubric.
+
+    A verdict that made no model call (``_is_verdict_without_model_call``)
+    is skipped like a trusted final workspace binding: it is not a backend
+    call, so it is neither attributed nor counted as a pricing gap.
 
     ``prior_spec`` is used to sanity-assert the spec's verdict/impl
     refs prefix matches what we recorded at baseline — protects
@@ -2379,6 +2722,8 @@ def _record_spec_delta_into_costs(
             costs.note_unloaded_ref()
             continue
         if not isinstance(verdict, Verdict):
+            continue
+        if _is_verdict_without_model_call(verdict):
             continue
         costs.record(
             role=verdict.rubric or verdict.kind or "review",
@@ -2832,7 +3177,12 @@ def _validation_gate(
             ),
             reference_repairs=reference_repairs,
             candidate_label=f"validation_repair_{attempt + 1}",
+            **({"server_error_admission": True}
+               if planning_usage is not None
+               and planning_usage.server_error_admission else {}),
         )
+
+
         if repair_usage_before is not None and planning_usage is not None:
             _require_plan_outcome_pricing_reconciliation(
                 outcome=repair_outcome,
@@ -3377,6 +3727,13 @@ def run_architect(
         if development_budget_policy is not None
         else None
     )
+    if development_budget_ledger is not None:
+        # The cascade's ledger admits an implementer call's call-wall bound:
+        # it replays the bound against the call's trace and price row at
+        # settle, and every accumulator of the run derives its own admission
+        # from this flag. The single call's ledger never sets it, and
+        # planning never admits it.
+        development_budget_ledger.call_wall_admission = True
     if fresh_lineage and (not restart or not persistent_workspace):
         raise ValueError(
             "fresh_lineage requires a restarted persistent workspace"
@@ -3736,7 +4093,7 @@ def run_architect(
                 **_development_budget_summary_fields(development_budget_ledger),
                 **({"planning_policy": planning_policy.identity()}
                    if planning_policy is not None else {}),
-                "reference_repairs": _reference_repair_summary(reference_repairs),
+                **_reference_repair_summaries(reference_repairs),
             }
 
         def _finalize_planner_tool_budget(reason: str) -> None:
@@ -3786,11 +4143,14 @@ def run_architect(
         planner_tool_budget_terminal_callback[0] = (
             _finalize_planner_tool_budget
         )
+        # A recovered server-error bound on a record is admitted only in a
+        # run whose budget ledger replayed every call against the price row.
         planning_usage = CostAccumulator(
             max_cost_usd=(
                 args.budget_usd if args.diagnostic_cost_policy is not None else None
             ),
             diagnostic_cost_policy=args.diagnostic_cost_policy,
+            server_error_admission=development_budget_ledger is not None,
         )
         if pool is None:
             planner_backend = None
@@ -3885,19 +4245,31 @@ def run_architect(
         # phase below.
         costs = CostAccumulator(
             diagnostic_cost_policy=args.diagnostic_cost_policy,
+            server_error_admission=development_budget_ledger is not None,
+            call_wall_admission=call_wall_admission_of(development_budget_ledger),
         )
         authoritative_spent_usd = 0.0
+        # The worst case of admitted recovered server-error attempts of child
+        # Tiers (planning's own is on ``planning_usage``).
+        authoritative_tier_server_error_excess_usd = 0.0
+        # The worst case of admitted call-wall bounds of child Tiers' implementer
+        # calls (planning never admits them).
+        authoritative_tier_call_wall_excess_usd = 0.0
 
         def _planning_remaining_budget() -> float | None:
             """Partition planning without changing the owning task's budget."""
-            total_remaining = _remaining_budget(args.budget_usd, authoritative_spent_usd)
+            total_remaining = _remaining_budget(
+                args.budget_usd,
+                authoritative_spent_usd + planning_usage.server_error_excess_usd,
+            )
             caps = [] if total_remaining is None else [total_remaining]
             if planning_policy is not None and planning_policy.planning_budget_share is not None:
                 assert args.budget_usd is not None
                 caps.append(max(
                     0.0,
                     args.budget_usd * planning_policy.planning_budget_share
-                    - planning_usage.total_cost_usd,
+                    - planning_usage.total_cost_usd
+                    - planning_usage.server_error_excess_usd,
                 ))
             if development_budget_ledger is not None:
                 caps.append(development_budget_ledger.group_dispatch_capacity("planning_review"))
@@ -4401,6 +4773,10 @@ def run_architect(
                         ),
                         diagnostic_cost_policy=args.diagnostic_cost_policy,
                         reference_repairs=reference_repairs,
+                        # Passed only when on, so a run without a ledger
+                        # calls the plan step exactly as before.
+                        **({"server_error_admission": True}
+                           if planning_usage.server_error_admission else {}),
                     )
                 _require_plan_outcome_pricing_reconciliation(
                     outcome=plan_outcome,
@@ -4838,7 +5214,7 @@ def run_architect(
                     corpus=corpus, cwd=args.cwd, checkpoints=checkpoints,
                 ),
                 "costs": planning_usage.to_dict(),
-                "reference_repairs": _reference_repair_summary(reference_repairs),
+                **_reference_repair_summaries(reference_repairs),
             })
             handle.finalize_elapsed(RunResult(
                 status="diagnostic_plan_shape_unsupported",
@@ -4880,7 +5256,7 @@ def run_architect(
                     costs, budget_usd=args.budget_usd,
                     spent_usd=authoritative_spent_usd, planning_usage=planning_usage,
                 ),
-                "reference_repairs": _reference_repair_summary(reference_repairs),
+                **_reference_repair_summaries(reference_repairs),
             })
             handle.finalize_elapsed(RunResult(status="validate_blocked", cost_usd=authoritative_spent_usd))
             return 2
@@ -4917,6 +5293,36 @@ def run_architect(
 
             ordered_tiers = planned.tier_dag.topo_order()
             tier_results: list[dict] = []
+            # Durable record of failed attacks deferred to a later tier. The
+            # tiers write it; nothing is written unless a record changes.
+            deferral_ledger_file = _attack_deferral.ledger_path(Path(args.spec))
+            deferral_dag_digest = str(hash_record(planned.tier_dag))
+            deferral_ledger: list[dict] = []
+            deferral_ledger_error: str | None = None
+            try:
+                if args.restart and deferral_ledger_file.exists():
+                    _attack_deferral.write_ledger(deferral_ledger_file, ())
+                deferral_ledger = list(
+                    _attack_deferral.load_ledger(deferral_ledger_file)
+                )
+                stale_ledger = [
+                    {
+                        **record,
+                        "status": "unobserved",
+                        "status_reason": "tier_dag_changed",
+                    }
+                    if record["tier_dag_digest"] != deferral_dag_digest
+                    and record["status"] not in {"observed", "unobserved"}
+                    else record
+                    for record in deferral_ledger
+                ]
+                if stale_ledger != deferral_ledger:
+                    _attack_deferral.write_ledger(
+                        deferral_ledger_file, stale_ledger,
+                    )
+                    deferral_ledger = stale_ledger
+            except (OSError, ValueError) as exc:
+                deferral_ledger_error = str(exc)[:500]
             cur_spec = planned
             stopped_early = False
             budget_exhausted = False
@@ -4926,6 +5332,8 @@ def run_architect(
             authoritative_tier_cache_creation_tokens = 0
             authoritative_tier_cache_read_tokens = 0
             authoritative_tier_pricing_calls: list[dict[str, Any]] = []
+            authoritative_tier_server_error_bounds: list[dict[str, Any]] = []
+            authoritative_tier_call_wall_bounds: list[dict[str, Any]] = []
             tier_pricing_evidence_active = False
             pricing_rollup_incomplete = False
             tier_token_rollup_incomplete = False
@@ -4947,6 +5355,12 @@ def run_architect(
 
             for tier_idx, tier in enumerate(ordered_tiers):
                 operation_id = f"tier-{tier_idx}"
+                if deferral_ledger_error is not None:
+                    logger.error(
+                        "architect: attack deferral ledger unreadable; no "
+                        "tier is dispatched"
+                    )
+                    break
                 if (
                     not args.restart
                     and _completed_tier_skip_is_safe(
@@ -4961,6 +5375,28 @@ def run_architect(
                         "implementations already have a landed lifecycle",
                         tier.tier_id,
                     )
+                    skipped_ledger = [
+                        {
+                            **record,
+                            "status": "unobserved",
+                            "status_reason": (
+                                "destination_landed_without_observation"
+                            ),
+                        }
+                        if record["destination_tier_id"] == tier.tier_id
+                        and record["status"] == "pending"
+                        and record["tier_dag_digest"] == deferral_dag_digest
+                        else record
+                        for record in deferral_ledger
+                    ]
+                    if skipped_ledger != deferral_ledger:
+                        try:
+                            _attack_deferral.write_ledger(
+                                deferral_ledger_file, skipped_ledger,
+                            )
+                        except (OSError, ValueError) as exc:
+                            deferral_ledger_error = str(exc)[:500]
+                        deferral_ledger = skipped_ledger
                     checkpoints.observe_tier(ArchitectCheckpoint(
                         kind="tier",
                         corpus=corpus,
@@ -5002,6 +5438,9 @@ def run_architect(
                         planning_usage.budget_cost_usd
                         if args.diagnostic_cost_policy is not None
                         else authoritative_spent_usd
+                        + planning_usage.server_error_excess_usd
+                        + authoritative_tier_server_error_excess_usd
+                        + authoritative_tier_call_wall_excess_usd
                     ),
                 )
                 spent_before_tier_usd = authoritative_spent_usd
@@ -5029,6 +5468,28 @@ def run_architect(
                     tier.tier_id, len(tier.slices),
                 )
                 tier_start_spec = cur_spec
+                dispatch_ledger, owed_for_tier = _ledger_before_dispatch(
+                    deferral_ledger, tier.tier_id, deferral_dag_digest,
+                )
+                if dispatch_ledger != deferral_ledger:
+                    try:
+                        _attack_deferral.write_ledger(
+                            deferral_ledger_file, dispatch_ledger,
+                        )
+                    except (OSError, ValueError) as exc:
+                        deferral_ledger_error = str(exc)[:500]
+                        break
+                    deferral_ledger = dispatch_ledger
+                deferral_kwargs: dict[str, Any] = {}
+                if _attack_deferral_enabled(args):
+                    deferral_kwargs["attack_deferral_ledger"] = (
+                        deferral_ledger_file
+                    )
+                if owed_for_tier:
+                    deferral_kwargs["attack_deferral_ledger"] = (
+                        deferral_ledger_file
+                    )
+                    deferral_kwargs["owed_attacks"] = owed_for_tier
                 tier_exception: Exception | None = None
                 with _outcome.child_operation(
                     handle.run_dir,
@@ -5083,6 +5544,7 @@ def run_architect(
                             development_budget_ledger=(
                                 development_budget_ledger
                             ),
+                            **deferral_kwargs,
                         )
                     except Exception as exc:  # noqa: BLE001 — child boundary
                         tier_exception = exc
@@ -5170,6 +5632,78 @@ def run_architect(
                     "terminal_class": child_run["terminal_class"],
                     "run_dir": child_run["run_dir"],
                 }
+                # Admitted attacks the tier accepted unobserved (typed SAFETY
+                # skip); written only when the child summary counts any.
+                unobserved_count = (
+                    child_run.get("summary") or {}
+                ).get("admitted_not_observed_count")
+                if (
+                    isinstance(unobserved_count, int)
+                    and not isinstance(unobserved_count, bool)
+                    and unobserved_count > 0
+                ):
+                    tier_result["admitted_not_observed_count"] = (
+                        unobserved_count
+                    )
+                # A tier that completed without an attack phase is named
+                # whatever its own outcome, also when it raised later and its
+                # marked summary was kept as the failure's partial summary.
+                marked_summary = child_run.get("summary") or {}
+                if (
+                    marked_summary.get("attack_phase") == "not_attacked"
+                    or (
+                        isinstance(
+                            marked_summary.get("partial_summary"), dict,
+                        )
+                        and marked_summary["partial_summary"].get(
+                            "attack_phase"
+                        ) == "not_attacked"
+                    )
+                ):
+                    tier_result["attack_phase"] = "not_attacked"
+                # The tier is the writer of pending and observed records.
+                try:
+                    deferral_ledger = list(
+                        _attack_deferral.load_ledger(deferral_ledger_file)
+                    )
+                    if tier_rc != 0:
+                        # An unlanded destination no longer shows the bytes
+                        # that made its owed attacks pass.
+                        unlanded_ledger = [
+                            {
+                                **record,
+                                "status": "pending",
+                                "status_reason": "destination_not_landed",
+                                "observed_by_run": None,
+                            }
+                            if record["destination_tier_id"] == tier.tier_id
+                            and record["status"] == "observed"
+                            else record
+                            for record in deferral_ledger
+                        ]
+                        if unlanded_ledger != deferral_ledger:
+                            _attack_deferral.write_ledger(
+                                deferral_ledger_file, unlanded_ledger,
+                            )
+                            deferral_ledger = unlanded_ledger
+                except (OSError, ValueError) as exc:
+                    deferral_ledger_error = str(exc)[:500]
+                tier_child_summary = child_run.get("summary") or {}
+                child_deferral = tier_child_summary.get("attack_deferral")
+                if isinstance(child_deferral, dict):
+                    tier_result["attack_deferral"] = {
+                        "attack_id": child_deferral.get("attack_id"),
+                        "destination_tier_id": child_deferral.get(
+                            "destination_tier_id"
+                        ),
+                    }
+                child_owed = tier_child_summary.get("owed_attacks")
+                if isinstance(child_owed, list):
+                    tier_result["owed_attacks_observed"] = sum(
+                        1 for item in child_owed
+                        if isinstance(item, dict)
+                        and item.get("status") == "observed"
+                    )
                 if (
                     child_run["run_dir"] is not None
                     and child_run["error_kind"] is not None
@@ -5210,6 +5744,10 @@ def run_architect(
                 cur_spec = corpus.latest_spec() or cur_spec
                 tier_costs = CostAccumulator(
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=development_budget_ledger is not None,
+                    call_wall_admission=call_wall_admission_of(
+                        development_budget_ledger,
+                    ),
                 )
                 reconciliation_failed = False
                 try:
@@ -5343,6 +5881,28 @@ def run_architect(
                     )
                     authoritative_tier_cache_read_tokens += (
                         child_pricing.cache_read_tokens
+                    )
+                    authoritative_tier_server_error_bounds.extend(
+                        {
+                            **entry,
+                            "call_index": entry["call_index"]
+                            + len(authoritative_tier_pricing_calls),
+                        }
+                        for entry in child_pricing.server_error_bounds_by_call
+                    )
+                    authoritative_tier_server_error_excess_usd += (
+                        child_pricing.server_error_excess_usd
+                    )
+                    authoritative_tier_call_wall_bounds.extend(
+                        {
+                            **entry,
+                            "call_index": entry["call_index"]
+                            + len(authoritative_tier_pricing_calls),
+                        }
+                        for entry in child_pricing.call_wall_bounds_by_call
+                    )
+                    authoritative_tier_call_wall_excess_usd += (
+                        child_pricing.call_wall_excess_usd
                     )
                     authoritative_tier_pricing_calls.extend(
                         child_pricing.calls
@@ -5571,7 +6131,11 @@ def run_architect(
                     budget_exhausted = True
                 if (
                     args.budget_usd is not None
-                    and authoritative_spent_usd > args.budget_usd
+                    and authoritative_spent_usd
+                    + planning_usage.server_error_excess_usd
+                    + authoritative_tier_server_error_excess_usd
+                    + authoritative_tier_call_wall_excess_usd
+                    > args.budget_usd
                 ):
                     budget_exhausted = True
                     logger.error(
@@ -5581,12 +6145,18 @@ def run_architect(
                         authoritative_spent_usd,
                         args.budget_usd,
                     )
+                # Debt explained only by admitted recovered server-error
+                # bounds or implementer call-wall bounds does not halt the
+                # walk; any other cause still does.
+                tier_cost_summary = tier_costs.to_dict()
                 tier_rollup_incomplete = bool(
-                    tier_costs.to_dict()["rollup_incomplete"]
+                    tier_cost_summary["rollup_incomplete"]
+                    and request_bound_summary_covered(tier_cost_summary) is None
                 )
                 if isinstance(child_costs, Mapping):
                     tier_rollup_incomplete = tier_rollup_incomplete or bool(
                         child_costs.get("rollup_incomplete", False)
+                        and request_bound_summary_covered(child_costs) is None
                     )
                 if (
                     reconciliation_failed
@@ -5616,7 +6186,11 @@ def run_architect(
                         ),
                     },
                     "budget_remaining_usd": _remaining_budget(
-                        args.budget_usd, authoritative_spent_usd,
+                        args.budget_usd,
+                        authoritative_spent_usd
+                        + planning_usage.server_error_excess_usd
+                        + authoritative_tier_server_error_excess_usd
+                        + authoritative_tier_call_wall_excess_usd,
                     ),
                     "cost_rollup_incomplete": tier_rollup_incomplete,
                 })
@@ -5696,7 +6270,11 @@ def run_architect(
             )
 
         failed_tiers = [r for r in tier_results if r["tier_rc"] != 0]
-        if costs.to_dict()["rollup_incomplete"]:
+        record_cost_summary = costs.to_dict()
+        if (
+            record_cost_summary["rollup_incomplete"]
+            and request_bound_summary_covered(record_cost_summary) is None
+        ):
             accounting_incomplete = True
         cost_summary = _authoritative_cost_summary(
             costs,
@@ -5716,15 +6294,41 @@ def run_architect(
             tier_token_rollup_incomplete=tier_token_rollup_incomplete,
             pricing_rollup_incomplete=pricing_rollup_incomplete,
             accounting_incomplete=accounting_incomplete,
+            tier_server_error_bounds_by_call=tuple(
+                authoritative_tier_server_error_bounds
+            ),
+            tier_call_wall_bounds_by_call=tuple(
+                authoritative_tier_call_wall_bounds
+            ),
         )
-        if cost_summary.get("pricing_rollup_incomplete", False):
+        # The raw flag stays; incompleteness explained only by admitted
+        # recovered server-error or call-wall bounds does not end the walk as
+        # incomplete.
+        if (
+            cost_summary.get("pricing_rollup_incomplete", False)
+            and request_bound_summary_covered(cost_summary) is None
+        ):
             accounting_incomplete = True
+
+        pending_attacks_unobserved = (
+            deferral_ledger_error is not None
+            or any(
+                record["status"] != "observed" for record in deferral_ledger
+            )
+        )
+        unattacked_tier_ids = [
+            result["tier_id"]
+            for result in tier_results
+            if result.get("attack_phase") == "not_attacked"
+        ]
         status = _terminal_status(
             failed_tiers=failed_tiers,
             accounting_incomplete=accounting_incomplete,
             budget_exhausted=budget_exhausted,
             stopped_early=stopped_early,
             checkpoint_failed=bool(checkpoints.errors),
+            pending_attacks_unobserved=pending_attacks_unobserved,
+            tiers_not_attacked=bool(unattacked_tier_ids),
         )
         # A Tier completion is not the terminal review boundary for a
         # multi-tier DAG: later tiers must retain their mandatory review tail.
@@ -5788,11 +6392,38 @@ def run_architect(
                 },
             })
             cost_summary.pop("cost_bounds_by_call", None)
+        admitted_not_observed_total = sum(
+            int(result.get("admitted_not_observed_count", 0))
+            for result in tier_results
+        )
+        if admitted_not_observed_total > 0:
+            summary["admitted_not_observed_count"] = admitted_not_observed_total
+            summary["adversarial_observation"] = "partially_observed"
+        if deferral_ledger:
+            summary["attack_deferrals"] = _attack_deferral_summary(
+                deferral_ledger
+            )
+        if deferral_ledger_error is not None:
+            summary["attack_deferral_ledger_error"] = deferral_ledger_error
+        if unattacked_tier_ids:
+            summary["unattacked_tiers"] = list(unattacked_tier_ids)
+            summary["unattacked_tier_count"] = len(unattacked_tier_ids)
+            logger.warning(
+                "architect: %d tier(s) completed without an attack phase "
+                "(Breaker cut at the output limit with no visible text): %s",
+                len(unattacked_tier_ids), ", ".join(unattacked_tier_ids),
+            )
         handle.write_summary(summary)
         logger.info(
             "architect: status=%s tiers_executed=%d tiers_failed=%d",
             summary["status"], summary["tiers_executed"], summary["tiers_failed"],
         )
+        if admitted_not_observed_total > 0:
+            logger.info(
+                "architect: %d admitted attack(s) accepted unobserved; "
+                "adversarial phase partially observed",
+                admitted_not_observed_total,
+            )
         handle.finalize_elapsed(RunResult(
             status=summary["status"],
             cost_usd=authoritative_spent_usd,
@@ -5805,6 +6436,8 @@ def run_architect(
             or budget_exhausted
             or accounting_incomplete
             or checkpoints.errors
+            or pending_attacks_unobserved
+            or unattacked_tier_ids
         ) else 0
 
 

@@ -17,6 +17,15 @@ DIAGNOSTIC_COST_POLICY = "kimi-k3.1-pro-cache-read-upper-bound-v1"
 # The one exact model whose rate card the policy replays.
 DIAGNOSTIC_COST_MODEL = "kimi-k3.1-pro"
 EXACT_COST_BOUND_POLICY = "observed-exact-cost-v1"
+# A recovered retriable server-error attempt of the OpenAI-compatible adapter,
+# booked at its pre-send upper bound (backends/server_error_bound.py).
+# Admitted only by exact match; never a run-level opt-in.
+SERVER_ERROR_BOUND_POLICY = "openai-compat-recovered-5xx-request-upper-bound-v1"
+# A request of an OpenAI-compatible tool loop left unanswered when the call's
+# own cumulative wall ended it, recorded at its pre-send upper bound
+# (backends/call_wall_bound.py). Record only: no reader admits it, so such a
+# call stays incomplete accounting.
+CALL_WALL_BOUND_POLICY = "openai-compat-call-wall-unanswered-request-upper-bound-v1"
 
 
 def valid_diagnostic_cost_bounds(usage: Any, bounds: UsageCostBounds | None = None) -> bool:

@@ -21,6 +21,8 @@ from typing import Any
 
 from assay import TierDAG
 
+from crucible.common.scope_reading import ScopePathError, decide_scope_reading
+
 MAX_REFERENCES = 64
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_EXCERPT_BYTES = 16 * 1024
@@ -97,20 +99,30 @@ def _read_file(root: Path, relative: str, submodule_path: str | None) -> bytes:
         return blob
 
 
-def _canonical_write_scope(path: str, *, project_name: str) -> str:
-    # Read references use exact project-relative spelling. Reject ambiguous
-    # write aliases instead of guessing whether tool path normalization will
-    # strip a redundant project prefix in a later workspace state.
+def _canonical_write_scope(path: str, *, project_root: Path) -> str:
+    pure = PurePosixPath(path)
+    error = "source references require canonical project-relative write scopes"
     if (
-        not path
+        not pure.parts
         or "\\" in path
-        or PurePosixPath(path).is_absolute()
-        or PurePosixPath(path).as_posix() != path
-        or ".." in PurePosixPath(path).parts
-        or path == project_name
-        or path.startswith(project_name + "/")
+        or pure.is_absolute()
+        or pure.as_posix() != path
+        or ".." in pure.parts
     ):
-        raise SourceReferenceError("source references require canonical project-relative write scopes")
+        raise SourceReferenceError(error)
+    if pure.parts[0] == project_root.name and len(pure.parts) > 1:
+        # A real package can share the checkout's name. Require the literal
+        # reading and an existing literal parent: the in-process writer and
+        # journal strip the prefix for a missing path with a missing parent.
+        try:
+            if project_root.resolve(strict=True) != project_root:
+                raise SourceReferenceError(error)
+            decide_scope_reading(project_root).require_literal(path)
+            parent = project_root / pure.parent
+            if parent.resolve(strict=True) != parent or not parent.is_dir():
+                raise SourceReferenceError(error)
+        except (OSError, RuntimeError, ScopePathError) as exc:
+            raise SourceReferenceError(error) from exc
     return path
 
 
@@ -120,10 +132,9 @@ def _declaration_excerpt(
     """Check one declaration in capture order; raise at its first error."""
     # A read-only field must never mask authority to modify that same
     # source, including an enclosing directory in the write scope.
+    project_root = root.joinpath(*_parts(submodule_path)) if submodule_path else root
     for write in (*slice_.directive.files_in_scope, *slice_.directive.creates_paths):
-        write = _canonical_write_scope(
-            write, project_name=Path(submodule_path).name if submodule_path else root.name,
-        )
+        write = _canonical_write_scope(write, project_root=project_root)
         if reference.path == write or reference.path.startswith(write.rstrip("/") + "/"):
             raise SourceReferenceError("read-only reference overlaps the slice write scope")
     if reference.path not in cache:

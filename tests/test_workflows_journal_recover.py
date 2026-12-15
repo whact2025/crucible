@@ -2784,3 +2784,64 @@ def test_registry_swap_between_family_bindings_deletes_no_marker(
     assert marker_names.issubset({path.name for path in parked.iterdir()})
     assert marker_names.issubset({path.name for path in registry.iterdir()})
     assert (source / "a.txt").read_text(encoding="utf-8") == "model postimage\n"
+
+
+def test_recovery_restores_retained_journal_with_absent_path_beneath_root(
+    tmp_path: Path,
+) -> None:
+    """A crashed journal whose snapshot holds an absence beneath a directory
+    scope root is recovered to that snapshot."""
+
+    source = tmp_path / "absence-source"
+    source.mkdir()
+    _git(source, "init", "-q", "-b", "main")
+    _git(source, "config", "user.email", "recover@test.invalid")
+    _git(source, "config", "user.name", "Recovery Test")
+    (source / "specs").mkdir()
+    (source / "specs" / "base.txt").write_text(
+        "committed baseline\n", encoding="utf-8"
+    )
+    _git(source, "add", "-A")
+    _git(source, "commit", "-qm", "baseline")
+    base = _git(source, "rev-parse", "HEAD").decode().strip()
+    before = {
+        path: item for path, item in _tree_image(source).items()
+        if path != ".git" and not path.startswith(".git/")
+    }
+
+    corpus = Corpus(tmp_path / "absence-corpus")
+    spec = _spec(base)
+    corpus.put_spec(spec)
+    with workspace_mutation_lock(source):
+        journal = WorkspaceMutationJournal.begin(
+            cwd=source,
+            journal_root=(
+                Path(corpus.spec_dir) / "runs" / "absence-run" / "mutations"
+            ),
+            slice_id="absence",
+            scope=("specs", "specs/probe_case.txt"),
+            sequence=1,
+            spec=spec,
+        )
+    assert "specs" in journal._manifest["recursive_scope"]
+    assert journal._manifest["entries"]["specs/probe_case.txt"] == {
+        "kind": "missing"
+    }
+    (source / "specs" / "probe_case.txt").write_text(
+        "written before the crash\n", encoding="utf-8"
+    )
+    (source / "specs" / "base.txt").write_text(
+        "edited before the crash\n", encoding="utf-8"
+    )
+    _simulate_death(journal)
+
+    report = recover_mutation_journals(corpus, source)
+
+    assert report.failures == ()
+    assert report.recovered
+    after = {
+        path: item for path, item in _tree_image(source).items()
+        if path != ".git" and not path.startswith(".git/")
+    }
+    assert after == before
+    assert not (source / "specs" / "probe_case.txt").exists()

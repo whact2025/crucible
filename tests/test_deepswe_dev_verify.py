@@ -22,6 +22,8 @@ Coverage:
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import importlib
 import io
 import json
@@ -29,10 +31,19 @@ import os
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from crucible.common.runners.flaky_replay import (
+    FLAKY_BASE_EVIDENCE_OUTPUT_KEY,
+    FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+    FLAKY_BASE_EVIDENCE_VALUE,
+    FLAKY_BASE_PLAYS_PER_CALL,
+    build_request,
+    parse_record,
+)
 from crucible.common.runners.observations import PYTEST_OBSERVER_PASSED
 from crucible.common.runners.pytest_policy import PYTEST_DEV_VERIFY_MAXFAIL_ARG
 from crucible.products.deepswe.runners import deepswe_dev_verify as dv
@@ -248,6 +259,170 @@ def test_exact_clean_provenance_admits_matching_candidate_signature():
         language="go",
         command=command + " --candidate-modified",
     )
+
+
+_GO_FETCH_FAILURE = (
+    "go: downloading github.com/acme/module v1.0.0; "
+    "Get https://proxy.golang.org/acme: dial tcp: lookup "
+    "proxy.golang.org: no such host"
+)
+
+
+def _go_json(**record) -> str:
+    return json.dumps(record)
+
+
+def _go_test_output_lines(text: str) -> list[str]:
+    return [
+        _go_json(
+            Action="output",
+            Package="example.invalid/project",
+            Test="TestRemoteClient",
+            Output=text + "\n",
+        ),
+        _go_json(
+            Action="fail",
+            Package="example.invalid/project",
+            Test="TestRemoteClient",
+        ),
+    ]
+
+
+def test_go_dependency_phrases_inside_test_output_do_not_count():
+    output = "\n".join((
+        _go_json(Action="run", Package="example.invalid/project", Test="TestRemoteClient"),
+        *_go_test_output_lines(_GO_FETCH_FAILURE),
+        _go_json(Action="output", Package="example.invalid/project", Output="FAIL\n"),
+        _go_json(Action="fail", Package="example.invalid/project"),
+    ))
+
+    values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=output,
+        parser_kind="go-json",
+        clean_probe=True,
+    )
+
+    assert values["dev_verify_dependency_signature"] == 0.0
+    assert values["dev_verify_dependency_unavailable"] == 0.0
+    assert values["dev_verify_infrastructure_unavailable"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "tool_evidence",
+    [
+        pytest.param(
+            [_GO_FETCH_FAILURE],
+            id="tool-line-outside-structured-stream",
+        ),
+        pytest.param(
+            [
+                _go_json(
+                    ImportPath="example.invalid/project [example.invalid/project.test]",
+                    Action="build-output",
+                    Output=_GO_FETCH_FAILURE + "\n",
+                ),
+                _go_json(
+                    ImportPath="example.invalid/project [example.invalid/project.test]",
+                    Action="build-fail",
+                ),
+            ],
+            id="build-output-record",
+        ),
+        pytest.param(
+            [
+                _go_json(
+                    ImportPath="example.invalid/project",
+                    Action="build-fail",
+                    Output=_GO_FETCH_FAILURE + "\n",
+                ),
+            ],
+            id="build-fail-record",
+        ),
+        pytest.param(
+            [
+                _go_json(
+                    Action="output",
+                    Package="example.invalid/other",
+                    Output=_GO_FETCH_FAILURE + "\n",
+                ),
+                _go_json(
+                    Action="output",
+                    Package="example.invalid/other",
+                    Output="FAIL\texample.invalid/other [setup failed]\n",
+                ),
+                _go_json(Action="fail", Package="example.invalid/other"),
+            ],
+            id="package-level-fail-without-test",
+        ),
+        pytest.param(
+            [
+                "example.invalid/project imports",
+                "\tgithub.com/acme/module: " + _GO_FETCH_FAILURE,
+            ],
+            id="failed-build-step",
+        ),
+        pytest.param(
+            [
+                '{"Action": "output", "Package": "example.invalid/project", '
+                '"Test": "TestRemoteClient", "Output": "' + _GO_FETCH_FAILURE,
+            ],
+            id="incomplete-record-is-not-test-output",
+        ),
+    ],
+)
+def test_go_tool_dependency_evidence_still_stops_clean_probe(tool_evidence):
+    output = "\n".join((
+        *_go_test_output_lines("assertion failed"),
+        *tool_evidence,
+    ))
+
+    values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=output,
+        parser_kind="go-json",
+        clean_probe=True,
+    )
+
+    assert values["dev_verify_dependency_signature"] == 1.0
+    assert values["dev_verify_dependency_unavailable"] == 1.0
+    assert values["dev_verify_infrastructure_unavailable"] == 1.0
+
+
+def test_later_gate_honours_proven_clean_dependency_flag():
+    flags = frozenset({"dev_verify_dependency_unavailable"})
+    tool_output = "\n".join((
+        *_go_test_output_lines("assertion failed"),
+        _go_json(
+            ImportPath="example.invalid/project",
+            Action="build-output",
+            Output=_GO_FETCH_FAILURE + "\n",
+        ),
+    ))
+    test_only_output = "\n".join(_go_test_output_lines(_GO_FETCH_FAILURE))
+
+    tool_values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=tool_output,
+        parser_kind="go-json",
+        proven_clean_flags=flags,
+    )
+    test_only_values = dv._candidate_infrastructure_values(
+        language="go",
+        process_returncode=1,
+        output=test_only_output,
+        parser_kind="go-json",
+        proven_clean_flags=flags,
+    )
+
+    assert tool_values["dev_verify_dependency_unavailable"] == 1.0
+    assert tool_values["dev_verify_infrastructure_unavailable"] == 1.0
+    assert test_only_values["dev_verify_dependency_signature"] == 0.0
+    assert test_only_values["dev_verify_dependency_unavailable"] == 0.0
+    assert test_only_values["dev_verify_infrastructure_unavailable"] == 0.0
 
 
 def test_candidate_infrastructure_values_leave_model_compile_error_actionable():
@@ -2155,16 +2330,15 @@ def test_calibrated_per_project_default_misfire_overrides():
     # katex: jest only (skip yarn lint/ts + yarn-version pin).
     k = resolve_dev_verify_command(task_id="x", repo="KaTeX/KaTeX")
     assert k is not None and "jest" in k
-    # testem: task-level scoped mocha (excludes headless-failing browser tests).
+    # testem: no task entry; the task resolves like a task of its repository
+    # without one, to the language default.
     t = resolve_dev_verify_command(
         task_id="testem-bail-on-test-failure", repo="testem/testem",
     )
-    assert t is not None and "mocha" in t and "bail_on_test_failure" in t
-    assert "browser_launcher" not in t  # the headless-failing files are excluded
-    # Explicit-file list must include the mirrored breach test (mocha
-    # globs *_tests.js → breach.py writes tests/breach_tests.js) so the
-    # per-round breach gate actually runs the adversarial tests.
-    assert "breach_tests.js" in t
+    assert t == resolve_dev_verify_command(
+        task_id="example-task-without-entry", repo="testem/testem",
+    )
+    assert t is None
 
 
 def test_python_gate_commands_report_failed_and_errored_ids():
@@ -3454,3 +3628,574 @@ def test_gate_run_without_gate_created_paths_evidence_runs_one_command(
     assert rc == 0
     assert container.kinds() == ["gate"]
     assert "dev_verify_gate_created_paths_removed" not in payload["values"]
+
+
+# --- base evidence mode: clean-base plays of the gate's suite on request ----
+
+_EV_IMAGE = "registry.test/image@sha256:" + "a" * 64
+_EV_COMMIT = "b" * 40
+_EV_A = "tests/test_widget.py::test_alpha"
+_EV_B = "tests/test_widget.py::test_beta"
+_EV_VALUE_KEYS = {
+    "returncode",
+    FLAKY_BASE_EVIDENCE_VALUE,
+    f"{FLAKY_BASE_EVIDENCE_VALUE}_plays",
+    f"{FLAKY_BASE_EVIDENCE_VALUE}_found",
+}
+
+
+def _ev_suite(*failing: str, passed: int = 4) -> tuple[int, str, str]:
+    if not failing:
+        return 0, f"{passed} passed in 0.50s\n", ""
+    lines = [
+        "================ short test summary info ================",
+        *(f"FAILED {test_id} - AssertionError: boom" for test_id in failing),
+        f"================ {len(failing)} failed, {passed} passed "
+        "in 0.50s ================",
+    ]
+    return 1, "\n".join(lines) + "\n", ""
+
+
+def _ev_params(
+    ids: tuple[str, ...] = (_EV_A,),
+    budgets: tuple[int, ...] | None = None,
+    *,
+    baseline: bool = True,
+    **metadata: Any,
+) -> dict:
+    meta: dict[str, Any] = {"container_id": "cand", "language": "python"}
+    if baseline:
+        meta.update(
+            baseline_container_id="base",
+            image_digest=_EV_IMAGE,
+            base_commit=_EV_COMMIT,
+        )
+    meta.update(metadata)
+    return {
+        "role": "dev_verify",
+        "deepswe_metadata": meta,
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY: build_request(
+            ids, budgets if budgets is not None else (1,) * len(ids),
+        ),
+    }
+
+
+class _EvidenceBase:
+    """Scripted clean-base container: suite answers and probe answers."""
+
+    def __init__(self, plays, *, probes=(), clock=None, play_seconds=0.0):
+        self.plays = list(plays)
+        self.probes = list(probes)
+        self.clock = clock
+        self.play_seconds = play_seconds
+        self.exec_calls: list[tuple[str, str]] = []
+        self.probe_calls = 0
+
+    def exec(self, container_id, command, **_kwargs):
+        self.exec_calls.append((container_id, command))
+        answer = self.plays.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        if self.clock is not None:
+            self.clock[0] += self.play_seconds
+        return answer
+
+    def probe(self, _baseline, **_kwargs):
+        self.probe_calls += 1
+        return self.probes.pop(0) if self.probes else ""
+
+
+def _ev_run(monkeypatch, box: _EvidenceBase, parameters: dict):
+    def _never(*_args, **_kwargs):
+        raise AssertionError("base evidence mode touched the baseline cache")
+
+    monkeypatch.setattr(dv, "_run_docker_exec", box.exec)
+    monkeypatch.setattr(dv, "_probe_clean_baseline_container", box.probe)
+    monkeypatch.setattr(dv, "cached_baseline_outcome", _never)
+    monkeypatch.setattr(dv, "compare_outcomes", _never)
+    rc, payload = _run(parameters)
+    return rc, payload, payload.get(FLAKY_BASE_EVIDENCE_OUTPUT_KEY)
+
+
+def _ev_parsed(record: dict):
+    return parse_record(record)
+
+
+def test_evidence_request_only_in_a_language_overlay_is_refused(monkeypatch):
+    parameters = _ev_params()
+    request = parameters.pop(FLAKY_BASE_EVIDENCE_REQUEST_KEY)
+    parameters["per_language"] = {
+        "python": {FLAKY_BASE_EVIDENCE_REQUEST_KEY: request},
+    }
+    box = _EvidenceBase([])
+    rc, payload, record = _ev_run(monkeypatch, box, parameters)
+    assert rc == 2
+    assert record is None
+    assert payload["values"]["dev_verify_language_unavailable"] == 1.0
+    assert box.exec_calls == [] and box.probe_calls == 0
+
+
+def test_evidence_found_in_the_calls_one_play(monkeypatch):
+    red = _ev_suite(_EV_A)
+    box = _EvidenceBase([red, _ev_suite(), _ev_suite()])
+    rc, payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 0
+    assert set(payload["values"]) == _EV_VALUE_KEYS
+    assert payload["values"][FLAKY_BASE_EVIDENCE_VALUE] == 1.0
+    assert payload["values"][f"{FLAKY_BASE_EVIDENCE_VALUE}_plays"] == 1.0
+    assert payload["values"][f"{FLAKY_BASE_EVIDENCE_VALUE}_found"] == 1.0
+    assert set(payload) == {
+        "values", "wall_seconds", "raw_output", FLAKY_BASE_EVIDENCE_OUTPUT_KEY,
+    }
+    assert record.status == "complete" and record.clean_after is True
+    command = dv._LANG_TO_COMMAND["python"]
+    assert box.exec_calls == [("base", command)]
+    assert box.probe_calls == 2
+    expected = dv.parse_test_outcome(
+        language="python", command=command, actual_returncode=red[0],
+        stdout=red[1], stderr=red[2], parser_hint=None,
+    )
+    (entry,) = record.ids
+    assert entry.status == "found" and entry.plays == 1
+    assert entry.evidence is not None
+    assert entry.evidence.play == 1
+    assert entry.evidence.fingerprint == expected.failures[0][2]
+    assert entry.evidence.output_sha256 == expected.output_sha256
+    assert record.base_identity is not None
+    assert record.base_identity.command_sha256 == hashlib.sha256(
+        command.encode("utf-8")
+    ).hexdigest()
+    assert record.base_identity.image_digest == _EV_IMAGE
+    assert [play.counted for play in record.plays] == [True]
+    # The record as the runner's own one-play path builds it: its cap is
+    # the per-call cap the protocol requires.
+    assert raw["max_plays_per_id"] == FLAKY_BASE_PLAYS_PER_CALL == 1
+    assert record.max_plays_per_id == 1
+
+
+def test_evidence_not_found_in_the_calls_one_play(monkeypatch):
+    box = _EvidenceBase([_ev_suite()] * 3)
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 1
+    assert record.status == "complete"
+    assert record.ids[0].status == "not_found"
+    assert record.ids[0].plays == 1
+    assert len(record.plays) == 1
+    assert len(box.exec_calls) == 1 and box.probe_calls == 2
+
+
+def test_evidence_for_two_ids_is_one_play_for_both(monkeypatch):
+    box = _EvidenceBase([_ev_suite(_EV_A), _ev_suite(_EV_B)])
+    rc, _payload, raw = _ev_run(
+        monkeypatch, box, _ev_params((_EV_A, _EV_B)),
+    )
+    record = _ev_parsed(raw)
+    assert rc == 1
+    assert len(record.plays) == 1
+    assert [(entry.status, entry.plays) for entry in record.ids] == [
+        ("found", 1), ("not_found", 1),
+    ]
+
+
+@pytest.mark.parametrize("budgets", [[0], [2], [10], [0, 1]])
+def test_evidence_request_with_a_budget_other_than_one_is_refused(
+    monkeypatch, budgets,
+):
+    parameters = _ev_params((_EV_A, _EV_B)[: len(budgets)])
+    parameters[FLAKY_BASE_EVIDENCE_REQUEST_KEY]["budgets"] = budgets
+    box = _EvidenceBase([])
+    rc, _payload, raw = _ev_run(monkeypatch, box, parameters)
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "refused"
+    assert box.exec_calls == [] and box.probe_calls == 0
+
+
+def test_evidence_failure_of_an_unrequested_id_is_an_observation_only(
+    monkeypatch,
+):
+    box = _EvidenceBase([_ev_suite(_EV_B)])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params((_EV_A,)))
+    record = _ev_parsed(raw)
+    assert rc == 1
+    assert record.ids[0].status == "not_found"
+    assert record.plays[0].counted is True
+    assert record.plays[0].failing_ids == (_EV_B,)
+
+
+@pytest.mark.parametrize("status", [2, 3, 5, 124, 125])
+def test_evidence_play_with_another_process_status_is_no_evidence(
+    monkeypatch, status,
+):
+    _rc, output, stderr = _ev_suite(_EV_A)
+    box = _EvidenceBase([(status, output, stderr), _ev_suite(_EV_A)])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 1
+    (first,) = record.plays
+    assert first.counted is False
+    assert first.reason == "process_status"
+    assert first.process_returncode == status
+    # Its failures are recorded as observations all the same.
+    assert first.failing_ids == (_EV_A,)
+    assert record.ids[0].status == "not_found"
+    assert record.ids[0].evidence is None
+
+
+def test_evidence_play_that_parses_invalid_is_no_evidence(monkeypatch):
+    box = _EvidenceBase([(1, "collection was interrupted\n", "")])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params((_EV_A,)))
+    record = _ev_parsed(raw)
+    assert rc == 1
+    assert record.plays[0].reason == "invalid_parse"
+    assert record.ids[0].status == "not_found"
+
+
+def test_evidence_play_with_another_parser_is_no_evidence(monkeypatch):
+    box = _EvidenceBase([_ev_suite(_EV_A)] * 2)
+    rc, _payload, raw = _ev_run(
+        monkeypatch, box,
+        _ev_params((_EV_A,), dev_verify_clean_parser_kind="jest"),
+    )
+    record = _ev_parsed(raw)
+    assert rc == 1
+    assert [play.reason for play in record.plays] == ["parser_differs"]
+    assert record.ids[0].status == "not_found"
+
+
+def test_evidence_probe_error_after_the_play_ends_the_call(monkeypatch):
+    box = _EvidenceBase(
+        [_ev_suite(_EV_A)],
+        probes=["", "baseline Git HEAD differs"],
+    )
+    rc, payload, raw = _ev_run(
+        monkeypatch, box, _ev_params((_EV_A, _EV_B)),
+    )
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "base_unavailable"
+    assert record.clean_after is False
+    assert len(box.exec_calls) == 1
+    # The finding of the play is kept as an observation; nothing counts.
+    assert record.plays[0].failing_ids == (_EV_A,)
+    assert [entry.status for entry in record.ids] == [
+        "base_unavailable", "base_unavailable",
+    ]
+    assert all(entry.evidence is None for entry in record.ids)
+    assert payload["values"]["dev_verify_infrastructure_unavailable"] == 1.0
+
+
+def test_evidence_residue_error_ends_the_call(monkeypatch):
+    monkeypatch.setattr(
+        dv, "_baseline_gate_residue_error",
+        lambda *_a, **_k: "clean-base checkout was not restored",
+    )
+    box = _EvidenceBase([_ev_suite(_EV_A), _ev_suite(_EV_A)])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "base_unavailable"
+    assert len(record.plays) == 1
+    assert record.plays[0].reason == "gate_residue"
+    assert record.plays[0].counted is False
+    assert record.ids[0].evidence is None
+
+
+@pytest.mark.parametrize("status", [122, 126, 127])
+def test_evidence_play_that_did_not_run_ends_the_call(monkeypatch, status):
+    box = _EvidenceBase([(status, "", "no run"), _ev_suite(_EV_A)])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "base_unavailable"
+    assert len(box.exec_calls) == 1
+    assert record.plays[0].reason == "process_status"
+
+
+def test_evidence_on_a_base_left_dirty_counts_nothing(monkeypatch):
+    box = _EvidenceBase([_ev_suite(_EV_A)], probes=["", "worktree is dirty"])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "base_unavailable"
+    assert record.clean_after is False
+    assert record.ids[0].status == "base_unavailable"
+    assert record.ids[0].evidence is None
+    assert box.probe_calls == 2
+
+
+def test_evidence_deadline_during_a_play(monkeypatch):
+    box = _EvidenceBase([dv._RunnerDeadlineExceeded("window closed")])
+    rc, payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 124
+    assert payload["values"]["returncode"] == 124.0
+    assert record.status == "deadline"
+    assert record.clean_after is False
+    assert len(record.plays) == 0
+    # The play that ended in the exception was charged.
+    assert record.ids[0].plays == 1
+    assert box.probe_calls == 1
+
+
+def test_evidence_host_error_ends_the_call(monkeypatch):
+    box = _EvidenceBase([OSError("docker client vanished")])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "base_unavailable"
+    assert record.clean_after is False
+    assert box.probe_calls == 1
+
+
+def test_evidence_window_rule_never_stops_the_calls_only_play(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dv.time, "monotonic", lambda: clock[0])
+    box = _EvidenceBase([_ev_suite()] * 3, clock=clock, play_seconds=40.0)
+    parameters = _ev_params()
+    parameters["runner_timeout_s"] = 100.0
+    rc, _payload, raw = _ev_run(monkeypatch, box, parameters)
+    record = _ev_parsed(raw)
+    assert rc == 1
+    assert record.status == "complete"
+    assert record.clean_after is True
+    assert len(record.plays) == 1
+    assert (record.ids[0].status, record.ids[0].plays) == ("not_found", 1)
+
+
+def test_evidence_play_with_many_failures_keeps_twenty_ids(monkeypatch):
+    failing = tuple(f"tests/test_many.py::test_{n:02d}" for n in range(24))
+    box = _EvidenceBase([_ev_suite(*failing, _EV_A)])
+    rc, _payload, raw = _ev_run(monkeypatch, box, _ev_params())
+    record = _ev_parsed(raw)
+    assert rc == 0
+    play = record.plays[0]
+    assert len(play.failing_ids) == 20
+    assert play.failing_ids_truncated is True
+    assert play.tests_failed == 25
+    assert record.ids[0].status == "found"
+
+
+def test_evidence_request_inside_runtime_metadata_is_ignored(monkeypatch):
+    parameters = _ev_params(baseline=False)
+    request = parameters.pop(FLAKY_BASE_EVIDENCE_REQUEST_KEY)
+    parameters["deepswe_metadata"][FLAKY_BASE_EVIDENCE_REQUEST_KEY] = request
+    # No environment variable is read for the request either.
+    for name in (
+        FLAKY_BASE_EVIDENCE_REQUEST_KEY, FLAKY_BASE_EVIDENCE_REQUEST_KEY.upper(),
+    ):
+        monkeypatch.setenv(name, json.dumps(request))
+    box = _EvidenceBase([_ev_suite()])
+    monkeypatch.setattr(dv, "_run_docker_exec", box.exec)
+    rc, payload = _run(parameters)
+    assert rc == 0
+    assert FLAKY_BASE_EVIDENCE_OUTPUT_KEY not in payload
+    assert FLAKY_BASE_EVIDENCE_VALUE not in payload["values"]
+    assert payload["values"]["tests_passed"] == 4.0
+    assert [call[0] for call in box.exec_calls] == ["cand"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        pytest.param("breach_observations", True, id="breach-observations"),
+        pytest.param("declared_verification_surface", {"slices": []},
+                     id="declared-surface"),
+        pytest.param("accepted_declared_verification_reference", {},
+                     id="accepted-reference"),
+        pytest.param("plan_build_settings", {"settings": ["widgets"]},
+                     id="plan-settings"),
+        pytest.param(FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+                     {"schema_version": "x", "ids": [], "budgets": []},
+                     id="invalid-request"),
+    ],
+)
+def test_evidence_request_with_gate_controls_is_refused(monkeypatch, key, value):
+    parameters = _ev_params()
+    parameters[key] = value
+    box = _EvidenceBase([_ev_suite(_EV_A)])
+    rc, payload, raw = _ev_run(monkeypatch, box, parameters)
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "refused"
+    assert record.ids == () and record.plays == ()
+    assert payload["values"]["dev_verify_runner_configuration_unavailable"] == 1.0
+    assert box.exec_calls == [] and box.probe_calls == 0
+
+
+def test_evidence_without_clean_base_metadata_is_base_unavailable(monkeypatch):
+    box = _EvidenceBase([_ev_suite(_EV_A)])
+    rc, _payload, raw = _ev_run(
+        monkeypatch, box, _ev_params(baseline=False),
+    )
+    record = _ev_parsed(raw)
+    assert rc == 2
+    assert record.status == "base_unavailable"
+    assert record.base_identity is None
+    assert record.ids[0].status == "base_unavailable"
+    assert box.exec_calls == [] and box.probe_calls == 0
+
+
+def test_the_runner_reads_the_request_only_from_its_parameters():
+    """The key is read in one place: membership in, or a get from, the
+    runner's top-level ``parameters`` (never metadata, files or the
+    environment)."""
+
+    tree = ast.parse(Path(dv.__file__).read_text(encoding="utf-8"))
+    uses: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and any(
+            isinstance(side, ast.Name)
+            and side.id == "FLAKY_BASE_EVIDENCE_REQUEST_KEY"
+            for side in (node.left, *node.comparators)
+        ):
+            assert isinstance(node.ops[0], ast.In)
+            (container,) = node.comparators
+            assert isinstance(container, ast.Name)
+            uses.append(f"in {container.id}")
+        if (
+            isinstance(node, ast.Call)
+            and any(
+                isinstance(arg, ast.Name)
+                and arg.id == "FLAKY_BASE_EVIDENCE_REQUEST_KEY"
+                for arg in node.args
+            )
+        ):
+            assert isinstance(node.func, ast.Attribute)
+            assert isinstance(node.func.value, ast.Name)
+            uses.append(f"{node.func.value.id}.{node.func.attr}")
+    assert sorted(uses) == ["in parameters", "parameters.get"]
+
+
+# --- the values a breach round's new-failure reader relies on ----------------
+
+_NF_OLD = "tests/test_widget.py::test_keeps_order"
+_NF_NEW = "tests/test_widget.py::test_renders_index"
+_NF_COMMAND = dv._LANG_TO_COMMAND["python"]
+
+
+def _nf_run(monkeypatch, tmp_path, *, candidate, base):
+    """One gate play against a clean base; every container command answered
+    here, the clean-base cache in ``tmp_path``."""
+
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    monkeypatch.setattr(
+        dv, "_probe_clean_baseline_container", lambda _b, **_k: "",
+    )
+    calls: list[tuple[str, str]] = []
+
+    def _exec(container_id, command, **_kwargs):
+        calls.append((container_id, command))
+        return {"cand": candidate, "base": base}[container_id]
+
+    monkeypatch.setattr(dv, "_run_docker_exec", _exec)
+    rc, payload = _run({
+        "role": "dev_verify",
+        "deepswe_metadata": {
+            "container_id": "cand",
+            "language": "python",
+            "baseline_container_id": "base",
+            "image_digest": "registry.test/image@sha256:" + "e" * 64,
+            "base_commit": "f" * 40,
+        },
+    })
+    assert calls == [("cand", _NF_COMMAND), ("base", _NF_COMMAND)]
+    return rc, payload
+
+
+def test_regressed_play_on_a_valid_base_exports_only_its_new_failures(
+    monkeypatch, tmp_path,
+):
+    from crucible.common.runners.repair_progress import runner_failing_test_ids
+
+    rc, payload = _nf_run(
+        monkeypatch, tmp_path,
+        candidate=_ev_suite(_NF_OLD, _NF_NEW, passed=3),
+        base=_ev_suite(_NF_OLD, passed=4),
+    )
+
+    assert rc == 1
+    values = payload["values"]
+    assert values["dev_verify_failure_set_complete"] == 1.0
+    assert values["dev_verify_baseline_attempted"] == 1.0
+    assert values["dev_verify_baseline_unavailable"] == 0.0
+    assert values["dev_verify_candidate_incomparable"] == 0.0
+    assert values.get("dev_verify_infrastructure_unavailable", 0.0) == 0.0
+    assert values["dev_verify_worsened_failures"] == 0.0
+    assert values["dev_verify_new_failures"] == 1.0
+    assert "dev_verify_build_setting_runs" not in values
+    # The base's own failure is not exported: only the new one.
+    assert payload["failing_test_ids"] == [_NF_NEW]
+    assert runner_failing_test_ids(payload) == [_NF_NEW]
+
+
+def test_invalid_clean_base_sets_base_unavailable_and_exports_no_ids(
+    monkeypatch, tmp_path,
+):
+    rc, payload = _nf_run(
+        monkeypatch, tmp_path,
+        candidate=_ev_suite(_NF_NEW, passed=4),
+        base=(1, "no test summary here\n", ""),
+    )
+
+    assert rc == 2
+    values = payload["values"]
+    assert values["dev_verify_baseline_attempted"] == 1.0
+    assert values["dev_verify_baseline_unavailable"] == 1.0
+    assert values["dev_verify_infrastructure_unavailable"] == 1.0
+    assert "failing_test_ids" not in payload
+
+
+def test_non_passing_increase_is_worsened_without_ids(monkeypatch, tmp_path):
+    rc, payload = _nf_run(
+        monkeypatch, tmp_path,
+        candidate=(0, "5 passed, 1 skipped in 0.50s\n", ""),
+        base=(0, "5 passed in 0.50s\n", ""),
+    )
+
+    assert rc == 1
+    values = payload["values"]
+    assert values["dev_verify_baseline_unavailable"] == 0.0
+    assert values["dev_verify_worsened_failures"] == 1.0
+    assert values["dev_verify_new_failures"] == 0.0
+    assert "failing_test_ids" not in payload
+
+
+def test_build_setting_runs_are_named_beside_their_failing_ids(
+    monkeypatch, tmp_path,
+):
+    from .test_deepswe_dev_verify_go_floor import (
+        MODULE,
+        OLD_SUITE,
+        GoContainer,
+        _plain_params,
+        _settings,
+        _suite,
+    )
+
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    monkeypatch.setattr(
+        dv, "_probe_clean_baseline_container", lambda _b, **_k: "",
+    )
+    container = GoContainer(
+        files={},
+        suites={
+            ("candidate", ""): (0, OLD_SUITE),
+            ("candidate", "widgets"): (1, _suite(("fail", "TestOld"))),
+            ("baseline", ""): (0, OLD_SUITE),
+            ("baseline", "widgets"): (0, OLD_SUITE),
+        },
+    )
+    monkeypatch.setattr(dv, "_run_docker_exec", container)
+
+    rc, payload = _run({**_plain_params(), **_settings("widgets")})
+
+    # The exported id comes from the setting's build, not from the default
+    # comparison (no new failure there): the runs key says so.
+    assert rc == 1
+    values = payload["values"]
+    assert values["dev_verify_build_setting_runs"] == 1.0
+    assert values["dev_verify_new_failures"] == 0.0
+    assert payload["failing_test_ids"] == [f"{MODULE}::TestOld"]

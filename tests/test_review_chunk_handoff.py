@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib
 import json
 
 import pytest
@@ -1236,3 +1237,226 @@ def test_chunked_closure_preserves_qualified_prior_ref_and_evidence(
             "crucible.review-input.v2" not in request["chunk_text"]
             for request in chunk_requests
         )
+
+
+# A retained artifact shown verbatim by its envelope is counted once ----------
+
+
+def _library_review_module():
+    return importlib.import_module("assay.primitives.review")
+
+
+def _adapter_module():
+    return importlib.import_module("crucible.workflows._review")
+
+
+def _evidence_packet(chars: int) -> bytes:
+    """Compact ASCII JSON whose text holds quotes and newline escapes."""
+
+    line = '+    total = compute("alpha") + other_value_with_a_longer_name_here\n'
+    return json.dumps(
+        {"diff": line * (chars // len(line))},
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+
+
+def _quoted_lines(chars: int) -> str:
+    line = '{"path": "a\\b", "note": "' + "x" * 160 + '"}\n'
+    return (line * (chars // len(line) + 1))[:chars]
+
+
+def _json_envelope(artifact: str) -> str:
+    return json.dumps(
+        {"artifact": {"source_id": "artifact", "text": artifact}, "h": "x"},
+        ensure_ascii=False,
+        sort_keys=True,
+        indent=2,
+    )
+
+
+def _prior_verdict() -> Verdict:
+    return Verdict(
+        rubric="breach_breaker",
+        decision="pass",
+        findings=(),
+        artifact_ref=None,
+        artifact_commit=None,
+        reasoning="No finding.",
+        coverage=ReviewCoverage(
+            complete=True,
+            sources_reviewed=("artifact",),
+            omissions=(),
+        ),
+        backend_name="prior-stub",
+        transcript_ref=None,
+        cost_usd=0.0,
+        execution=None,
+    )
+
+
+def _gate_cases() -> dict[str, tuple[str, dict[str, str], dict[str, str]]]:
+    quoted = _quoted_lines(110_000)
+    changed = quoted[:500] + "y" + quoted[501:]
+    plain = "x" * 100_000
+    return {
+        "json-literal-contained": (
+            _json_envelope(quoted), {}, {"artifact": quoted},
+        ),
+        "raw-contained": (
+            "HEAD\n" + plain + "\nTAIL", {}, {"artifact": plain},
+        ),
+        "not-contained": (_json_envelope(changed), {}, {"artifact": quoted}),
+        "no-evidence-artifact": ("x" * 150_000, {"a": "y" * 60_000}, {}),
+        "evidence-artifact-equals-prompt": (
+            quoted, {"c": quoted[:95_000]}, {"artifact": quoted},
+        ),
+        "context-sum-at-limit": (
+            plain, {"a": "y" * 50_000, "b": "z" * 50_000}, {},
+        ),
+        "context-sum-over-limit": (
+            plain, {"a": "y" * 50_000, "b": "z" * 50_001}, {},
+        ),
+        "context-contains-artifact": (
+            quoted[:100_000], {"wrap": _json_envelope(quoted[:100_000])}, {},
+        ),
+        "evidence-named-like-envelope": (
+            quoted, {}, {"harness:prompt_envelope": _json_envelope(quoted)},
+        ),
+        "oversized-artifact": (
+            "x" * 1_000, {}, {"artifact": "y" * (_MAX_ARTIFACT_CHARS + 1)},
+        ),
+        "boundary-at-limit": (
+            "H" * 50_000 + plain, {}, {"artifact": plain, "prior:one": "p" * 50_000},
+        ),
+        "boundary-over-limit": (
+            "H" * 50_000 + plain, {}, {"artifact": plain, "prior:one": "p" * 50_001},
+        ),
+    }
+
+
+def test_contained_handoff_artifact_is_reviewed_in_one_prompt(tmp_path):
+    packet = _evidence_packet(110_000)
+    handoff = handoff_artifact(packet, [("red", _prior_verdict())])
+    parsed = parse_review_handoff(handoff)
+    assert parsed is not None
+    assert len(packet) + len(parsed.prompt_text) > _MAX_ARTIFACT_CHARS
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _OneShotPassBackend()
+
+    verdict = review(
+        handoff,
+        load("breach_judge"),
+        backend=backend,
+        corpus=corpus,
+        deterministic_source_evidence_repair=True,
+    )
+
+    assert len(backend.invocations) == 1
+    assert "review_source_manifest" not in verdict.artifacts
+    assert json.dumps(parsed.prompt_text, ensure_ascii=False) in (
+        backend.invocations[0].user
+    )
+    rubric_record = json.loads(corpus.get_artifact(verdict.rubric_ref))
+    assert rubric_record["response_repair_policy"][
+        "repair_unique_json_quote_escaped_excerpt_char_spans"
+    ] is True
+
+
+def test_envelope_without_the_exact_artifact_counts_both_in_adapter():
+    quoted = _quoted_lines(110_000)
+    changed = quoted[:500] + "y" + quoted[501:]
+
+    assert _adapter_module()._requires_assay_chunk_protocol(
+        prompt_artifact_text=_json_envelope(changed),
+        context={},
+        evidence_sources={"artifact": quoted},
+    ) is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "json-literal-contained",
+        "raw-contained",
+        "not-contained",
+        "no-evidence-artifact",
+        "evidence-artifact-equals-prompt",
+        "context-sum-at-limit",
+        "context-sum-over-limit",
+        "context-contains-artifact",
+        "evidence-named-like-envelope",
+        "oversized-artifact",
+        "boundary-at-limit",
+        "boundary-over-limit",
+    ],
+)
+def test_adapter_size_gate_matches_library_gate(case):
+    prompt_text, context, evidence = _gate_cases()[case]
+    library = _library_review_module()
+
+    assert _adapter_module()._requires_assay_chunk_protocol(
+        prompt_artifact_text=prompt_text,
+        context=context,
+        evidence_sources=evidence,
+    ) is library._requires_chunk_protocol(
+        library._review_sources(
+            artifact_text=prompt_text,
+            context=context,
+            evidence_source_texts=evidence,
+            required_source_ids=("artifact",),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("prior_chars", "expected"), [(50_000, False), (50_001, True)],
+)
+def test_adapter_contained_boundary_is_strictly_above_the_limit(
+    prior_chars, expected,
+):
+    plain = "x" * 100_000
+
+    assert _adapter_module()._requires_assay_chunk_protocol(
+        prompt_artifact_text="H" * 50_000 + plain,
+        context={},
+        evidence_sources={"artifact": plain, "prior:one": "p" * prior_chars},
+    ) is expected
+
+
+def test_small_handoff_review_bytes_match_the_full_sum_rule(
+    tmp_path, monkeypatch,
+):
+    handoff = handoff_artifact(
+        _evidence_packet(20_000), [("red", _prior_verdict())],
+    )
+
+    def run(root):
+        corpus = Corpus(root)
+        backend = _OneShotPassBackend()
+        verdict = review(
+            handoff,
+            load("breach_judge"),
+            backend=backend,
+            corpus=corpus,
+            deterministic_source_evidence_repair=True,
+        )
+        return (
+            [(item.system, item.user) for item in backend.invocations],
+            sorted(verdict.artifacts),
+            corpus.get_artifact(verdict.rubric_ref),
+            corpus.get_artifact(verdict.rendered_prompt_ref),
+        )
+
+    built = run(tmp_path / "built")
+    monkeypatch.setattr(
+        _adapter_module(), "_contained_artifact_chars", lambda **_: 0,
+    )
+    monkeypatch.setattr(
+        _library_review_module(), "_contained_artifact_chars", lambda **_: 0,
+    )
+    full_sum = run(tmp_path / "full-sum")
+
+    assert len(built[0]) == 1
+    assert built == full_sum

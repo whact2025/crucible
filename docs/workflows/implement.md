@@ -8,6 +8,9 @@ SPDX-License-Identifier: MIT
 Implement invokes the selected implementer against one accepted slice using
 its directive-scoped source/write tools. It records an attempt and its captured
 Implementation; it does not perform the complete Tier gate sequence.
+A file the write tools replace keeps its mode. A file they create gets the
+mode a checkout gives a non-executable file: `0o666` masked by the process
+umask.
 
 ```bash
 cd /path/to/target-repository

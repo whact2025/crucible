@@ -142,6 +142,23 @@ def test_in_scope_path_no_finding(tmp_path):
     assert scope_covers_intent(spec, RuleContext(workspace_root=tmp_path)) == ()
 
 
+@pytest.mark.parametrize("ext", ["cs", "py"])
+def test_directory_scope_covers_real_descendants_only(tmp_path, ext):
+    for directory in ("src/pkg", "src-sibling", "new"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "src/link").symlink_to(tmp_path / "src-sibling", target_is_directory=True)
+    for directory in ("src/pkg", "src-sibling", "new"):
+        (tmp_path / directory / f"Actor.{ext}").touch()
+    paths = [
+        f"src/pkg/Actor.{ext}", f"src-sibling/Actor.{ext}",
+        f"src/link/Actor.{ext}", f"new/Actor.{ext}",
+    ]
+    spec = _spec(intent="Update " + ", ".join(paths),
+                 files_in_scope=("src",), creates_paths=("new",))
+    findings = scope_covers_intent(spec, RuleContext(workspace_root=tmp_path))
+    assert {finding.targets for finding in findings} == {(path,) for path in paths[1:]}
+
+
 def test_creates_paths_branch_when_file_already_exists(tmp_path):
     # If a path is in creates_paths AND already exists on disk
     # (cited_path_exists is the rule that flags that as a separate

@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 from assay import ReviewCoverage, Spec, TierDAG, Verdict
-from assay.canonical import hash_record, serialize
+from assay.canonical import hash_record, parse, serialize
 from assay.corpus.store import Corpus
 from assay.primitives.plan import (
     _canonicalize_scope_path,
@@ -21,6 +21,7 @@ from assay.primitives.plan import (
     _validated_project_root,
 )
 
+from crucible.backends.server_error_bound import server_error_bound_call_covered
 from crucible.rubrics import load
 
 from ._review import is_review_infrastructure_failure, review
@@ -35,6 +36,10 @@ _RESPONSE_FIELDS = frozenset({
     "selected_digest", "synthesized_dag", "reason",
 })
 _CHAR_SPAN = re.compile(r"(?:^|;)chars:([0-9]+)-([0-9]+)\Z")
+# A compacted validator entry carries this key in place of ``verdict``, so a
+# reader that expects a whole Verdict there cannot take the summary for one.
+_VALIDATOR_SUMMARY = "validator_summary"
+_CARRIED_SEVERITIES = frozenset({"Critical", "High", "Medium"})
 
 
 @dataclass(frozen=True)
@@ -144,8 +149,17 @@ def _candidate_payload(candidate: PlanSelectionCandidate) -> dict[str, Any]:
     }
 
 
+def _server_error_admitted(verdict: Verdict, admission: bool) -> bool:
+    # A recovered server-error bound on a review record, by exact match, and
+    # only when the caller's run owns a budget ledger that replayed the call.
+    return bool(
+        admission and server_error_bound_call_covered(verdict, require_replay=False)
+    )
+
+
 def _review_evidence(
     candidate: PlanSelectionCandidate, corpus: Corpus,
+    *, server_error_admission: bool = False,
 ) -> list[dict[str, Any]]:
     evidence: list[dict[str, Any]] = []
     latest: dict[str, Verdict] = {}
@@ -163,11 +177,17 @@ def _review_evidence(
             raise ValueError(
                 f"candidate {candidate.id!r} final {role} reviewed another DAG"
             )
-        if not verdict.coverage.complete or verdict.accounting_debt:
+        admitted = _server_error_admitted(verdict, server_error_admission)
+        if not verdict.coverage.complete or (
+            verdict.accounting_debt and not admitted
+        ):
             raise ValueError(f"candidate {candidate.id!r} has incomplete {role} evidence")
         completeness = verdict.execution_completeness
         if completeness is None or not (
-            completeness.token_usage_complete and completeness.cost_complete
+            (
+                (completeness.token_usage_complete and completeness.cost_complete)
+                or admitted
+            )
             and completeness.terminal_complete
         ):
             raise ValueError(f"candidate {candidate.id!r} has incomplete {role} execution")
@@ -181,7 +201,74 @@ def _review_evidence(
         raise ValueError(
             f"candidate {candidate.id!r} is marked accepted without current pass gates"
         )
+    # The checks above read the full records; only the packet copy of a
+    # validator verdict is compacted, in place, so every entry keeps its index.
+    for index, item in enumerate(evidence):
+        if item["verdict"].kind != "validate":
+            continue
+        compact = _compact_validator_verdict(parse(serialize(item["verdict"])))
+        if compact is not None:
+            evidence[index] = {"ref": item["ref"], _VALIDATOR_SUMMARY: compact}
     return evidence
+
+
+def _compact_validator_verdict(verdict: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the packet form of a stored validator verdict, or ``None``.
+
+    ``verdict`` is the canonical JSON form of a stored ``Verdict``. Only a
+    deterministic validator verdict (kind ``validate``) with at least one
+    finding below Medium is compacted: its kind, decision and coverage, its
+    finding counts by category and by severity, and every finding at Medium or
+    above, whole and in record order. Any other verdict returns ``None`` and is
+    carried whole, exactly as before.
+    """
+
+    if verdict.get("kind") != "validate":
+        return None
+    findings = verdict["findings"]
+    if all(item["severity"] in _CARRIED_SEVERITIES for item in findings):
+        return None
+    by_category: dict[str, int] = {}
+    by_severity: dict[str, int] = {}
+    for item in findings:
+        by_category[item["category"]] = by_category.get(item["category"], 0) + 1
+        by_severity[item["severity"]] = by_severity.get(item["severity"], 0) + 1
+    return {
+        "kind": verdict["kind"],
+        "decision": verdict["decision"],
+        "coverage": verdict["coverage"],
+        "finding_count": len(findings),
+        "findings_by_category": by_category,
+        "findings_by_severity": by_severity,
+        "findings_medium_and_above": [
+            item for item in findings if item["severity"] in _CARRIED_SEVERITIES
+        ],
+    }
+
+
+def compact_comparison_reviews(
+    reviews: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return a stored comparison bundle's review list in its compact form.
+
+    ``reviews`` is one candidate's ``reviews`` list as decoded from a bundle
+    stored with full validator verdicts. The result is what the comparison
+    packet now carries for those records: the same entries in the same order,
+    each validator verdict with a finding below Medium replaced by its
+    summary. Pure: no Corpus, model, network or file access.
+    """
+
+    result: list[dict[str, Any]] = []
+    for item in reviews:
+        verdict = item.get("verdict")
+        compact = (
+            _compact_validator_verdict(verdict) if isinstance(verdict, dict) else None
+        )
+        result.append(
+            dict(item) if compact is None
+            else {"ref": item["ref"], _VALIDATOR_SUMMARY: compact}
+        )
+    return result
 
 
 def review_without_ruling(
@@ -345,6 +432,7 @@ def select_plan_candidate(
     budget_usd: float | None = None,
     max_turns: int = 5,
     project_root: str | None = None,
+    server_error_admission: bool = False,
 ) -> PlanSelectionResult:
     """Return an exact reviewed candidate or an unaccepted synthesis proposal.
 
@@ -356,6 +444,11 @@ def select_plan_candidate(
     scope paths are canonicalized against, as for a draft; ``None`` always
     removes a leading project/submodule-name segment. An invalid root raises
     before any selector call.
+
+    ``server_error_admission`` is set only by a caller whose run owns a
+    budget ledger that replayed every call; it then admits a recovered
+    server-error bound, by exact match only, on a review record and on the
+    selector's own verdict.
     """
 
     if not isinstance(spec, Spec):
@@ -382,7 +475,9 @@ def select_plan_candidate(
     evidence_error: str | None = None
     try:
         for candidate, payload in zip(candidates, payloads, strict=True):
-            payload["reviews"] = _review_evidence(candidate, corpus)
+            payload["reviews"] = _review_evidence(
+                candidate, corpus, server_error_admission=server_error_admission,
+            )
     except (ValueError, TypeError, OSError) as exc:
         evidence_error = f"candidate evidence is invalid: {exc}"
         bundle["evidence_error"] = evidence_error
@@ -402,7 +497,7 @@ def select_plan_candidate(
             for role in ("critic", "judge"):
                 final_index = max(
                     i for i, item in enumerate(payload["reviews"])
-                    if item["verdict"].kind == role
+                    if "verdict" in item and item["verdict"].kind == role
                 )
                 review_prefix = (*prefix, "reviews", final_index, "verdict")
                 evidence_paths.append((
@@ -450,6 +545,7 @@ def select_plan_candidate(
             # source anchors rarely lie wholly inside one field, so none
             # are offered.
             review_anchor_policy="paths_only",
+            **({"server_error_admission": True} if server_error_admission else {}),
         )
     verdict = replace(
         verdict,
@@ -465,14 +561,19 @@ def select_plan_candidate(
         try:
             if is_review_infrastructure_failure(verdict):
                 raise ValueError("selector review failed")
-            if verdict.accounting_debt:
+            admitted = _server_error_admitted(verdict, server_error_admission)
+            if verdict.accounting_debt and not admitted:
                 raise ValueError("selector accounting is incomplete")
             completeness = verdict.execution_completeness
             if completeness is None or not (
-                completeness.token_usage_complete and completeness.cost_complete
+                (
+                    (completeness.token_usage_complete and completeness.cost_complete)
+                    or admitted
+                )
                 and completeness.terminal_complete
             ):
                 raise ValueError("selector execution evidence is incomplete")
+
             response, dag = _parse_selection(
                 verdict, spec=spec, project_root=project_root,
                 source_spec_hash=source_spec_hash,

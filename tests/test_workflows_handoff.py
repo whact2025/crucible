@@ -2018,6 +2018,42 @@ def test_completed_slice_is_skipped_unless_redo(env, capsys):
     assert "--redo" in row["reason"]
 
 
+def test_required_handoff_rechecks_legacy_tier_success_with_missing_verifier(tmp_path, capsys):
+    from crucible.workflows import _partition
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    corpus = Corpus(tmp_path / "corpus")
+    base = Spec.from_yaml(MINIMAL_YAML)
+    base = replace(base, project_context=replace(
+        base.project_context, runners={"build": "crucible.common.runners.lang.python"},
+        runner_parameters={"build_command": [sys.executable, "-c", "pass"]},
+    ))
+    corpus.put_spec(base)
+    tier = _spec_with_dag().tier_dag.tiers[0]
+    target = tier.slices[0]
+    target = replace(target, directive=replace(target.directive, verify_mode="tests"))
+    tier = replace(tier, slices=(target,))
+    corpus.put_spec(base.with_tier_dag(TierDAG(tiers=(tier,))))
+    (repo / "seed.txt").write_text("candidate awaiting tests\n")
+    args = ["--spec", str(corpus.spec_dir), "--cwd", str(repo), "--slice", target.id]
+    assert handoff_main([*args, "--skip-verify"]) == 0
+    capsys.readouterr()
+    spec = corpus.latest_spec()
+    previous = corpus.get_record(spec.implementation_refs[-1], as_type=Implementation)
+    native = replace(previous, execution=replace(previous.execution, recipe="tier"), artifacts={})
+    native = _partition.attach_resume_identity(corpus, spec, tier, target, native)
+    corpus.commit(implementations=(native,))
+
+    assert handoff_main([*args, "--skip-verify"]) == 0
+    assert json.loads(capsys.readouterr().out)["targets"][0]["action"] == "skipped"
+    assert handoff_main(args) == 1
+    row = json.loads(capsys.readouterr().out)["targets"][0]
+    assert row["action"] != "skipped"
+    assert row["action"] == "failed" and "runner_missing" in row["reason"]
+
+
 def test_required_verify_replays_waived_handoff_without_implementer(
     env,
     capsys,
@@ -4000,14 +4036,18 @@ def test_failed_breach_child_can_rebind_exact_parent_candidate_inode(
                 before.st_dev,
                 before.st_ino,
             )
+            # Breach changes the candidate's bytes in place, so the full
+            # nested rollback must replace it (an unchanged regular file
+            # would be kept in place).
+            (repo / "seed.txt").write_text("breach probe\n", encoding="utf-8")
             _settle_fake_breach_writer_epoch(
                 argv,
                 phase="test_handoff_nested_breach_full_rollback",
             )
-            # A full nested rollback reconstructs every dirty baseline root
-            # even when Breach did not change it.  Holding the old inode open
-            # prevents immediate inode-number reuse and proves the production
-            # A -> B -> C failure shape deterministically.
+            # The full nested rollback reconstructs the changed dirty
+            # baseline root.  Holding the old inode open prevents immediate
+            # inode-number reuse and proves the production A -> B -> C
+            # failure shape deterministically.
             assert nested.restore(full=True)
             after = (repo / "seed.txt").stat()
             assert (after.st_dev, after.st_ino) != (

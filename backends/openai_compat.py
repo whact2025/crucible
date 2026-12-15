@@ -47,6 +47,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -54,9 +55,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace as _replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from assay import (
     BackendExecutionEvent,
@@ -73,6 +75,8 @@ from assay import (
     Message,
     TransportError,
     Usage,
+    UsageCostBounds,
+    UsageCostBoundSegment,
     UsagePricingEvidence,
     UsagePricingSegment,
 )
@@ -85,7 +89,29 @@ from crucible.tools._dispatch_budget import (
 from ._classify import ClassifiedError, RETRIABLE_HTTP_STATUSES
 from ._sdk_debug import SdkDebugSink
 from .capabilities import toolset_write_names
+from .call_wall_bound import (
+    PendingCallWallBound,
+    call_wall_bounds_replay_refusal,
+    call_wall_bounds_shape_refusal,
+    call_wall_event_name,
+    pending_call_wall_bound,
+)
+from .cost_bounds import (
+    CALL_WALL_BOUND_POLICY,
+    EXACT_COST_BOUND_POLICY,
+    SERVER_ERROR_BOUND_POLICY,
+)
 from .pricing import compute_cost
+from .server_error_bound import (
+    SERVER_ERROR_BOUND_EVENT_PREFIX,
+    SERVER_ERROR_BOUND_STATUSES,
+    PendingServerErrorBound,
+    pending_bound,
+    server_error_bounds_replay,
+    server_error_bounds_shape_valid,
+    server_error_event_name,
+    transport_loss_event_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,10 +135,21 @@ _CONTROL_POLL_SECONDS = 0.05
 # decides the wall of that call. The wall is checked before and after each
 # request, and what is left of it is handed to the SDK as the timeout of
 # the request, which its HTTP client applies to the connect, to each read,
-# to each write and to the wait for a connection separately. Nothing
-# shorter bounds a single request, and a reply that keeps arriving is not
-# cut at the wall.
+# to each write and to the wait for a connection separately. Only a
+# tool-less single-shot request gets a shorter bound of its own (below);
+# nothing shorter bounds a request of a tool loop, and a reply that keeps
+# arriving is not cut at the wall.
 _DEFAULT_TIMEOUT_SECONDS = 2700.0
+
+# The time bound of one tool-less single-shot request (one completion sent
+# without tools and not streamed: the judging and review roles). It was
+# sized by a count made on 2026-12-06 of every kept served single-shot
+# request of benchmark runs on this adapter: 1,275 served requests, none of
+# which took longer than 300 seconds. The longest took 243.1 seconds, and
+# the slowest reply of at least 4,096 output tokens ran at 86.3 output
+# tokens per second. See ``_single_shot_request_bound``.
+_SINGLE_SHOT_LONGEST_SERVED_SECONDS = 243.1
+_SINGLE_SHOT_SLOWEST_LARGE_TOKENS_PER_SECOND = 86.3
 
 _DEFAULT_POLICY = BackendPolicy(
     retry_budget=3,
@@ -125,9 +162,8 @@ _DEFAULT_POLICY = BackendPolicy(
 # it SENDS (``extra.provider_schema_omit_keywords``), for a provider whose
 # constrained decoder refuses a request that carries one of them. Only
 # validation keywords qualify, and they are removed only where removal widens
-# what the provider's decoder admits: never under ``not`` (where removal
-# narrows) or ``if`` (where it changes which branch applies). The schema the
-# caller holds is untouched and the caller's own reply checks run unchanged,
+# what the provider's decoder admits (see _schema_without_keywords). The
+# caller keeps its full schema and its own reply checks run unchanged,
 # so an omitted keyword is enforced only where those checks enforce it. A
 # structural keyword (type, properties, required, items, enum, const, the
 # combinators, $ref, $defs, additionalProperties, ...) can never be named.
@@ -153,15 +189,16 @@ PROVIDER_SCHEMA_OMITTABLE_KEYWORDS = frozenset(
 PROVIDER_SCHEMA_OMISSION_EVENT_PREFIX = "provider_response_schema_omitted_keywords:"
 # Positions whose value is a subschema, a list of subschemas, or a map from a
 # name (data, never a keyword) to a subschema. Every other value, such as the
-# literals under enum, const, default or examples, is copied as data, and the
-# ``not`` and ``if`` subtrees are copied unchanged (see above).
+# literals under enum, const, default or examples, is copied as data.
 _SCHEMA_DIRECT_SUBSCHEMA_KEYS = (
     "additionalItems",
     "additionalProperties",
     "contains",
     "contentSchema",
     "else",
+    "if",
     "items",
+    "not",
     "propertyNames",
     "then",
     "unevaluatedItems",
@@ -202,53 +239,124 @@ def validate_provider_schema_omissions(
     return tuple(names)
 
 
+def _choice_types_are_disjoint(branches: list) -> bool:
+    """Removing validation keywords cannot make disjoint JSON types overlap."""
+    seen: set[str] = set()
+    for branch in branches:
+        if branch is False:
+            continue
+        if not isinstance(branch, dict) or "$ref" in branch:
+            return False
+        declared = branch.get("type")
+        if isinstance(declared, str):
+            declared = [declared]
+        if not isinstance(declared, list) or not all(isinstance(t, str) for t in declared):
+            return False
+        kinds = set(declared)
+        if "number" in kinds:
+            kinds.add("integer")
+        if kinds & seen:
+            return False
+        seen.update(kinds)
+    return True
+
+
+def _schema_children(node: dict) -> Iterator[tuple[tuple[str, ...], Any, bool]]:
+    """Yield each subschema's pointer tokens, value and need for exact matching."""
+    for key in _SCHEMA_DIRECT_SUBSCHEMA_KEYS:
+        child = node.get(key)
+        exact = key in {"not", "if"} or (key == "contains" and "maxContains" in node)
+        if isinstance(child, (dict, bool)):
+            yield (key,), child, exact
+        elif key == "items" and isinstance(child, list):
+            for i, item in enumerate(child):
+                yield (key, str(i)), item, False
+    for key in _SCHEMA_SUBSCHEMA_ARRAY_KEYS:
+        children = node.get(key)
+        if isinstance(children, list):
+            exact = key == "oneOf" and len(children) > 1 and not _choice_types_are_disjoint(children)
+            for i, item in enumerate(children):
+                yield (key, str(i)), item, exact
+    for key in (*_SCHEMA_NAMED_SUBSCHEMA_MAP_KEYS, "dependencies"):
+        children = node.get(key)
+        if isinstance(children, dict):
+            for name, item in children.items():
+                if isinstance(item, (dict, bool)):
+                    yield (key, name), item, False
+
+
 def _schema_without_keywords(
     schema: Any,
     keywords: frozenset[str],
 ) -> tuple[Any, tuple[str, ...]]:
-    """Copy ``schema`` with ``keywords`` removed at every widening position.
+    """Remove only constraints whose relaxation preserves every valid response.
 
-    Subschemas under ``not`` and ``if`` are copied unchanged, since removal
-    there would narrow the schema or change which branch applies. Only
-    keyword positions are touched: a property named like a keyword is
-    a name under ``properties`` and stays, and literal values (enum, const,
-    default, examples) are copied unchanged. The input is never mutated.
-    Returns the copy and the sorted names actually removed.
+    In a negation, a conditional test, an exclusive choice or an upper-bounded
+    contains match, a newly matching value can invalidate its parent. Keep the
+    whole predicate and any schema it references. Follow document-local JSON
+    Pointers; send the original for reference scopes we cannot resolve here.
     """
-
     copied = deepcopy(schema)
-    removed: set[str] = set()
+    nodes: dict[tuple[str, ...], Any] = {}
+    edges: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    references: dict[tuple[str, ...], tuple[str, ...]] = {}
+    exact: list[tuple[str, ...]] = []
+    pending: list[tuple[tuple[str, ...], Any]] = [((), copied)]
+    nested_resource = False
 
-    def strip(node: Any) -> None:
+    while pending:
+        path, node = pending.pop()
+        nodes[path] = node
         if not isinstance(node, dict):
-            return
-        for keyword in keywords:
-            if keyword in node:
-                del node[keyword]
-                removed.add(keyword)
-        for key in _SCHEMA_DIRECT_SUBSCHEMA_KEYS:
-            child = node.get(key)
-            if isinstance(child, dict):
-                strip(child)
-            elif key == "items" and isinstance(child, list):
-                for item in child:
-                    strip(item)
-        for key in _SCHEMA_SUBSCHEMA_ARRAY_KEYS:
-            children = node.get(key)
-            if isinstance(children, list):
-                for item in children:
-                    strip(item)
-        for key in _SCHEMA_NAMED_SUBSCHEMA_MAP_KEYS:
-            children = node.get(key)
-            if isinstance(children, dict):
-                for item in children.values():
-                    strip(item)
-        dependencies = node.get("dependencies")
-        if isinstance(dependencies, dict):
-            for item in dependencies.values():
-                strip(item)
+            continue
+        nested_resource |= bool(path and ("$id" in node or "id" in node))
+        if "$dynamicRef" in node or "$recursiveRef" in node:
+            return copied, ()
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str) or not ref.startswith("#"):
+                return copied, ()
+            fragment = unquote(ref[1:])
+            if fragment and not fragment.startswith("/"):
+                return copied, ()
+            references[path] = tuple(
+                token.replace("~1", "/").replace("~0", "~")
+                for token in fragment.split("/")[1:]
+            )
+        children = []
+        edges[path] = children
+        for tokens, child, needs_exact in _schema_children(node):
+            child_path = path + tokens
+            children.append(child_path)
+            pending.append((child_path, child))
+            if needs_exact:
+                exact.append(child_path)
 
-    strip(copied)
+    # A nested resource can rebase a pointer. A pointer into arbitrary
+    # keyword data (rather than a schema position) can target a removed value.
+    if (nested_resource and references) or any(
+        target not in nodes for target in references.values()
+    ):
+        return copied, ()
+    for source, target in references.items():
+        edges[source].append(target)
+    protected: set[tuple[str, ...]] = set()
+    while exact:
+        path = exact.pop()
+        if path not in protected:
+            protected.add(path)
+            exact.extend(edges.get(path, ()))
+
+    # deepcopy preserves shared Python objects. A predicate reused in a
+    # positive position still has to keep its exact constraints.
+    protected_nodes = {id(nodes[path]) for path in protected}
+    removed: set[str] = set()
+    for node in nodes.values():
+        if id(node) not in protected_nodes and isinstance(node, dict):
+            omitted = keywords.intersection(node)
+            for keyword in omitted:
+                del node[keyword]
+            removed.update(omitted)
     return copied, tuple(sorted(removed))
 
 
@@ -266,6 +374,22 @@ class _ForcedFinalOutcome:
     # earlier attempt of this finalization was discarded before it arrived.
     usage_complete: bool
     retried: bool
+    # The finish reason the forced reply itself reported, if any.
+    finish_reason: str | None = None
+    # Opaque reasoning the reply carried; sent back only with a re-ask.
+    reasoning_content: str | None = None
+
+
+@dataclass(frozen=True)
+class PlannerDraftRefusal:
+    """A planner draft's strict decoder refusing a forced reply.
+
+    ``kind`` is a fixed word, recorded only; ``message`` is the decoder's own
+    error text, the only text a re-ask names.
+    """
+
+    kind: str
+    message: str
 
 
 @dataclass(frozen=True)
@@ -283,10 +407,36 @@ class PlannerDraftFinalization:
     ``record_forced`` receives the text the model ended with and the forced
     reply's text (``None`` when no reply came back). The turn-limit
     finalization is recorded the same way.
+
+    When the tool loop's last reply was cut at the output limit and the
+    forced reply came back with text, finished with a reported reason other
+    than the output limit, and stayed within the call's budget,
+    ``keeps_after_cut`` (if set) receives that text and finish reason and
+    returns ``True`` to keep the text as the call's answer: the call then
+    ends normally instead of with the max-turns signal. Anything else, a
+    failing check included, keeps the max-turns signal as without it. It is
+    never consulted after a turn-limit, tool-limit or budget end.
+
+    When ``keeps_after_cut`` returns a :class:`PlannerDraftRefusal` with a
+    message and ``keeps_after_reask`` is set, the call asks once more: the
+    forced request's messages, the forced reply as the assistant's turn, and
+    one fixed user turn naming that message, with the same schema, output
+    limit and no tools; it is sent only while a full-size reply's cost fits
+    the call's remaining budget and the call's wall has not run out.
+    ``keeps_after_reask`` receives the outcome (``replied``, or why nothing
+    usable came back), the reply's text and its finish reason, and returns
+    ``True`` to keep a reply that finished within the budget as the answer.
+    ``records_after_cut`` (if set) receives the forced reply's finish reason
+    and whether it was offered to ``keeps_after_cut``.
     """
 
     accepts: Callable[[str], str | None]
     record_forced: Callable[[str, str | None], None]
+    keeps_after_cut: (
+        Callable[[str, str | None], bool | PlannerDraftRefusal] | None
+    ) = None
+    keeps_after_reask: Callable[[str, str | None, str | None], bool] | None = None
+    records_after_cut: Callable[[str | None, bool], None] | None = None
 
 
 _PLANNER_DRAFT_FINALIZATION: ContextVar[PlannerDraftFinalization | None] = (
@@ -305,6 +455,89 @@ def planner_draft_finalization(
         yield
     finally:
         _PLANNER_DRAFT_FINALIZATION.reset(token)
+
+
+_OUTPUT_LIMIT_CONTINUATION: ContextVar[bool] = ContextVar(
+    "output_limit_continuation", default=False,
+)
+
+# Consecutive tool-less replies cut at the output limit that an opted-in call
+# survives; the reply that reaches the bound ends the call as before.
+OUTPUT_LIMIT_CUT_BOUND = 3
+
+_OUTPUT_LIMIT_CONTINUATION_NUDGE = (
+    "Output limit: your previous reply was cut at its output limit before "
+    "it finished. Continue the task from where it stopped. Make your next "
+    "step a tool call, and keep each reply short enough to finish."
+)
+
+
+@contextmanager
+def output_limit_continuation() -> Iterator[None]:
+    """Opt the tool-loop call made inside this block, on this thread, in.
+
+    Without the opt-in a tool-less reply cut at the output limit ends the
+    call with the max-turns signal. With it, such a reply costs one turn and
+    the call goes on while turns and budget remain, up to
+    ``OUTPUT_LIMIT_CUT_BOUND`` consecutive cut replies.
+    """
+
+    token = _OUTPUT_LIMIT_CONTINUATION.set(True)
+    try:
+        yield
+    finally:
+        _OUTPUT_LIMIT_CONTINUATION.reset(token)
+
+
+_READ_LIMIT_WRITE_TURN: ContextVar[bool] = ContextVar(
+    "read_limit_write_turn", default=False,
+)
+
+_READ_LIMIT_DENIED_READ = (
+    "ERROR: the limit of consecutive source reads without a successful write "
+    "is reached; this read was not run. No further read runs in this reply, "
+    "and reads open again only after a successful write."
+)
+
+_READ_LIMIT_WRITE_TURN_NUDGE = (
+    "Read limit: this call reached its limit of consecutive source reads "
+    "without a successful write, and reads are refused until a write "
+    "succeeds. The next turn offers only the scoped write tools. Apply your "
+    "best targeted source edit now with one of them; if no write is made, "
+    "the call ends."
+)
+
+
+@contextmanager
+def read_limit_write_turn() -> Iterator[None]:
+    """Opt the tool-loop call made inside this block, on this thread, in.
+
+    Without the opt-in a read denied at the limit of consecutive reads ends
+    the call with the max-turns signal. With it, the first such denial of the
+    call gives it one write-only turn inside ``max_turns`` and the budget: the
+    rest of the denied reply runs with its reads refused and its writes
+    dispatched, then the next turn offers only the scoped write tools. No
+    write in that turn, or a write still refused after the single
+    rejected-write recovery, ends the call as the denial would have. After a
+    successful write the call goes on in its normal loop; a later denial ends
+    it as before.
+    """
+
+    token = _READ_LIMIT_WRITE_TURN.set(True)
+    try:
+        yield
+    finally:
+        _READ_LIMIT_WRITE_TURN.reset(token)
+
+
+def _response_finish_reason(response: Any) -> str | None:
+    """The finish reason the provider reported for ``response``, if any."""
+
+    try:
+        reason = response.choices[0].finish_reason
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return None
+    return reason if isinstance(reason, str) and reason else None
 
 
 def _draft_accepts(opt_in: PlannerDraftFinalization, text: str) -> str | None:
@@ -329,6 +562,411 @@ def _record_forced_draft(
         opt_in.record_forced(natural, forced)
     except Exception:  # noqa: BLE001 - the record is recorded only
         pass
+
+
+_FORCED_AFTER_LOOP_NUDGE = (
+    "Tool exploration is complete. Produce the final "
+    "answer now in the exact structured format the "
+    "system prompt requires. Return only that final "
+    "structured response."
+)
+
+# The decoder's message is named up to this many characters.
+_REASK_ERROR_CHARS = 1000
+# Added to a re-ask's input estimate for the two added turns' framing.
+_REASK_INPUT_OVERHEAD_TOKENS = 64
+
+
+def _reask_nudge(refusal: PlannerDraftRefusal) -> str:
+    """The fixed re-ask text; only the decoder's own message is inserted."""
+
+    message = refusal.message
+    if len(message) > _REASK_ERROR_CHARS:
+        message = message[:_REASK_ERROR_CHARS] + " [error text cut]"
+    return (
+        "Your previous answer was not used: the plan decoder refused it with "
+        f"this error: {message}. Return the complete plan again with that "
+        "corrected, in the exact structured format the system prompt "
+        "requires. Return only that final structured response."
+    )
+
+
+def _offered_after_cut(
+    opt_in: PlannerDraftFinalization, forced: _ForcedFinalOutcome | None,
+) -> bool:
+    """Whether a forced reply after a cut is offered to ``keeps_after_cut``."""
+
+    return (
+        opt_in.keeps_after_cut is not None
+        and forced is not None
+        and bool(forced.text)
+        and forced.finish_reason is not None
+        and forced.finish_reason != "length"
+    )
+
+
+def _record_cut_draft(
+    opt_in: PlannerDraftFinalization,
+    forced: _ForcedFinalOutcome | None,
+    offered: bool,
+) -> None:
+    """Hand a forced reply after a cut to the opt-in; never fails the call."""
+
+    if opt_in.records_after_cut is None:
+        return
+    try:
+        opt_in.records_after_cut(
+            None if forced is None else forced.finish_reason, offered,
+        )
+    except Exception:  # noqa: BLE001 - the record is recorded only
+        pass
+
+
+def _draft_verdict_after_cut(
+    opt_in: PlannerDraftFinalization, forced: _ForcedFinalOutcome,
+) -> bool | PlannerDraftRefusal:
+    """Whether an opted-in draft keeps a forced reply that followed a cut.
+
+    Only a reply with text that finished with a reported reason other than
+    the output limit is offered; a failing check keeps the max-turns signal.
+    A refusal with a message is returned, to re-ask once, only when the
+    opt-in can judge the re-ask; every other result is ``False``.
+    """
+
+    keeps = opt_in.keeps_after_cut
+    if keeps is None or not _offered_after_cut(opt_in, forced):
+        return False
+    try:
+        verdict: Any = keeps(forced.text, forced.finish_reason)
+    except Exception:  # noqa: BLE001 - the opt-in never fails the call
+        return False
+    if verdict is True:
+        return True
+    if (
+        isinstance(verdict, PlannerDraftRefusal)
+        and isinstance(verdict.message, str)
+        and verdict.message
+        and opt_in.keeps_after_reask is not None
+    ):
+        return verdict
+    return False
+
+
+def _draft_keeps_after_reask(
+    opt_in: PlannerDraftFinalization,
+    outcome: str,
+    text: str | None,
+    finish_reason: str | None,
+) -> bool:
+    """Hand a re-ask's outcome to the opt-in; only ``True`` keeps."""
+
+    keeps = opt_in.keeps_after_reask
+    if keeps is None:
+        return False
+    try:
+        return keeps(outcome, text, finish_reason) is True
+    except Exception:  # noqa: BLE001 - the opt-in never fails the call
+        return False
+
+
+@dataclass
+class _ServerErrorAttempt:
+    """One discarded attempt booked at its pre-send bound.
+
+    ``status`` is the server-error reply's status, or ``None`` for an attempt
+    lost on the SDK's own send failure with no status.
+    """
+
+    status: int | None
+    bound: PendingServerErrorBound
+    request_key: str
+    served_segments_before: int
+    checked: bool = False
+    recovered: bool = False
+
+
+# Links of an exception's chain of causes searched for the HTTP client's
+# typed timeout; the chain the SDK builds is two or three links long.
+_STOP_EXCEPTION_CHAIN_LIMIT = 8
+
+
+def _single_shot_request_bound(max_tokens: int) -> float:
+    """Return the time bound, in seconds, of one single-shot request.
+
+    ``max_tokens`` is the output limit the request is sent with. The bound
+    is the larger of twice the longest served request and that limit at the
+    slowest measured speed of a large reply, rounded up to a full minute.
+    The caller never hands the client more than the call's remaining wall.
+    """
+
+    longest = Fraction(str(_SINGLE_SHOT_LONGEST_SERVED_SECONDS))
+    speed = Fraction(str(_SINGLE_SHOT_SLOWEST_LARGE_TOKENS_PER_SECOND))
+    seconds = max(2 * longest, Fraction(max_tokens) / speed)
+    return float(math.ceil(seconds / 60) * 60)
+
+
+def _is_client_timeout(exc: BaseException) -> bool:
+    """Whether the exception is, or is caused by, a client request timeout."""
+
+    import httpx
+    from openai import APITimeoutError
+
+    link: BaseException | None = exc
+    for _ in range(_STOP_EXCEPTION_CHAIN_LIMIT):
+        if link is None:
+            return False
+        if isinstance(link, (APITimeoutError, httpx.TimeoutException)):
+            return True
+        link = link.__cause__
+    return False
+
+
+def _stop_exception_evidence(
+    exc: BaseException,
+    *,
+    limit: str | None = None,
+) -> dict[str, Any]:
+    """Describe the exception caught when a deadline or stop ends a call.
+
+    Diagnostic only: it is written to the call's SDK debug record and
+    nothing books, decides or retries on it. ``phase`` is the HTTP client's
+    typed timeout found on the exception or its chain of causes (connect,
+    write, read or pool) and ``unknown`` for any other exception; it is never
+    read from a message. ``response_received`` is ``False`` after a connect
+    or pool timeout, where no connection carried the request, ``True`` when
+    the exception holds the client's response, and ``None`` (unknown)
+    otherwise: a read timeout does not tell whether headers had arrived.
+    ``limit`` names the time limit that ended the call: ``call_wall`` (the
+    cumulative wall), ``request_bound`` (the bound of one single-shot
+    request) or ``None`` when a stop, not a time limit, ended it.
+    """
+
+    cause = exc.__cause__
+    evidence: dict[str, Any] = {
+        "exception_class": type(exc).__name__,
+        "cause_class": None if cause is None else type(cause).__name__,
+        "phase": "unknown",
+        "response_received": None,
+        "limit": limit,
+    }
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - the SDK depends on it
+        return evidence
+    typed_phases: tuple[tuple[type[BaseException], str], ...] = (
+        (httpx.ConnectTimeout, "connect"),
+        (httpx.WriteTimeout, "write"),
+        (httpx.ReadTimeout, "read"),
+        (httpx.PoolTimeout, "pool"),
+    )
+    link: BaseException | None = exc
+    for _ in range(_STOP_EXCEPTION_CHAIN_LIMIT):
+        if link is None:
+            break
+        phase = next(
+            (name for cls, name in typed_phases if isinstance(link, cls)),
+            None,
+        )
+        if phase is not None:
+            evidence["phase"] = phase
+            break
+        link = link.__cause__
+    if evidence["phase"] in ("connect", "pool"):
+        evidence["response_received"] = False
+    elif isinstance(getattr(exc, "response", None), httpx.Response):
+        evidence["response_received"] = True
+    return evidence
+
+
+# The HTTP client's exception classes, by name in its module, for each phase a
+# retried request's transport error is typed as. A write or protocol failure
+# is never typed as connect: the request may have been sent in part or whole.
+_RETRY_PHASE_CLASS_NAMES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("connect_or_pool", ("ConnectError", "ConnectTimeout", "PoolTimeout")),
+    ("write", ("WriteError", "WriteTimeout")),
+    ("read_or_protocol", ("ReadError", "ReadTimeout", "RemoteProtocolError")),
+)
+
+# What a retried transport error records when nothing could be typed.
+_RETRY_EXCEPTION_UNKNOWN: dict[str, Any] = {
+    "cause_class": None,
+    "phase": "unknown",
+    "response_received": None,
+}
+
+
+def _retry_exception_fields(exc: BaseException) -> dict[str, Any]:
+    """Type a retried request's transport error; see the caller."""
+
+    import httpx
+
+    phase = "unknown"
+    link: BaseException | None = exc
+    for _ in range(_STOP_EXCEPTION_CHAIN_LIMIT):
+        if link is None:
+            break
+        phase = next(
+            (
+                name
+                for name, class_names in _RETRY_PHASE_CLASS_NAMES
+                if isinstance(
+                    link,
+                    tuple(getattr(httpx, class_name) for class_name in class_names),
+                )
+            ),
+            "unknown",
+        )
+        if phase != "unknown":
+            break
+        link = link.__cause__
+    cause = exc.__cause__
+    return {
+        "cause_class": None if cause is None else type(cause).__name__,
+        "phase": phase,
+        "response_received": False if phase == "connect_or_pool" else None,
+    }
+
+
+def _retry_exception_evidence(exc: BaseException) -> dict[str, Any]:
+    """Describe a request's transport error with no status that is retried.
+
+    Record only: it is written to the call's SDK debug record under its own
+    key, never as ``stop_exception``, and nothing books, retries, budgets or
+    decides on it. ``cause_class`` is the class name of the exception's cause
+    (``None`` when it has none). ``phase`` is typed only from the HTTP
+    client's exception classes found on the exception or its chain of
+    causes: ``connect_or_pool`` (``ConnectError``, ``ConnectTimeout``,
+    ``PoolTimeout``), ``write`` (``WriteError``, ``WriteTimeout``),
+    ``read_or_protocol`` (``ReadError``, ``ReadTimeout``,
+    ``RemoteProtocolError``), else ``unknown``; it is never read from a
+    message. ``response_received`` is ``False`` for ``connect_or_pool``,
+    where no connection carried the request, and ``None`` (unknown)
+    otherwise. It holds class names and these words only, never the text of
+    an error. A fault while typing gives the unknown record and never
+    reaches the call.
+    """
+
+    try:
+        return _retry_exception_fields(exc)
+    except Exception:  # noqa: BLE001 - a record fault changes no outcome
+        return dict(_RETRY_EXCEPTION_UNKNOWN)
+
+
+def _record_retried_transport_error(
+    control: _InvocationControl,
+    exc: BaseException,
+    error: ClassifiedError | None,
+) -> None:
+    """Keep the record of a retried transport error that has no status."""
+
+    if isinstance(error, TransportError) and error.http_status is None:
+        control.retry_exceptions.append(_retry_exception_evidence(exc))
+
+
+def _server_error_status(
+    exc: BaseException,
+    error: ClassifiedError | None,
+) -> int | None:
+    """Return the status of a retriable server-error reply, or ``None``.
+
+    As for an HTTP 429, only an SDK status error that carries the reply
+    itself counts: the classified status is one of the bounded server-error
+    statuses and the exception's ``response`` reports that same status.
+    """
+
+    if (
+        not isinstance(error, TransportError)
+        or error.http_status not in SERVER_ERROR_BOUND_STATUSES
+    ):
+        return None
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if type(status) is not int or status != error.http_status:
+        return None
+    return status
+
+
+def _transport_loss_eligible(
+    exc: BaseException,
+    error: ClassifiedError | None,
+    pending: PendingServerErrorBound | None,
+    control: _InvocationControl,
+) -> bool:
+    """Whether a lost attempt with no status may be booked at its bound.
+
+    Only the SDK's own send failure (its connection error, or the time-out
+    error derived from it) of a request whose bound was armed before the
+    send, when nothing else of the call that ``control`` holds is unknown: no
+    other bounded attempt, no unbounded one, no usage a status reply carried.
+    A tool loop keeps an earlier round's unbounded loss and a status reply's
+    usage in its own state, which this cannot see; such a call is refused
+    when the bound is attached and when it is replayed.
+    """
+
+    if not isinstance(error, TransportError) or error.http_status is not None:
+        return False
+    try:
+        from openai import APIConnectionError
+    except ImportError:  # pragma: no cover - the SDK is the client
+        return False
+    return (
+        isinstance(exc, APIConnectionError)
+        and pending is not None
+        and not control.server_error_bounds
+        and control.unbounded_unknowns == 0
+        and not control.reported_error_usage
+    )
+
+
+def _reported_error_usage(exc: BaseException) -> tuple[int, int, bool] | None:
+    """Return the usage a server-error reply carries in its parsed body.
+
+    ``None`` when the body names no usage. Otherwise the counters it reports
+    (a missing or malformed counter reads as zero) and whether both were
+    reported. Only the body the SDK already parsed is read.
+    """
+
+    body = getattr(exc, "body", None)
+    if not isinstance(body, Mapping):
+        return None
+    usage = body.get("usage")
+    if usage is None and isinstance(body.get("error"), Mapping):
+        usage = body["error"].get("usage")
+    if usage is None:
+        return None
+    if isinstance(usage, Mapping):
+        raw_in = usage.get("prompt_tokens")
+        raw_out = usage.get("completion_tokens")
+    else:
+        raw_in = getattr(usage, "prompt_tokens", None)
+        raw_out = getattr(usage, "completion_tokens", None)
+    in_known = type(raw_in) is int and raw_in >= 0
+    out_known = type(raw_out) is int and raw_out >= 0
+    return (
+        raw_in if in_known else 0,
+        raw_out if out_known else 0,
+        in_known and out_known,
+    )
+
+
+def _nothing_unknown_in_call(
+    *,
+    all_usage_complete: bool,
+    served_usage_complete: bool,
+    control: _InvocationControl,
+) -> bool:
+    """Whether nothing of a tool-loop call is unknown.
+
+    Every served reply reported its usage, no attempt was discarded, and the
+    call holds no discarded attempt, server-error bound or error-reply usage.
+    The one rule a request booked without a reply is held to: the request a
+    spent 429 allowance ended, and the request in flight at the call's wall.
+    """
+
+    return (
+        all_usage_complete
+        and served_usage_complete
+        and control.nothing_unknown()
+    )
 
 
 class _InvocationControl:
@@ -363,6 +1001,216 @@ class _InvocationControl:
             self.deadline = time.monotonic() + float(timeout_seconds)
         self._close_event = close_event
         self.events: list[BackendExecutionEvent] = []
+        # The provider's finish reason of each served reply, in order
+        # (``None`` where the reply reported none).
+        self.finish_reasons: list[str | None] = []
+        # Recovered server-error accounting of this call (see
+        # ``backends/server_error_bound.py``). The pending bound belongs to
+        # the request whose ``request`` event was recorded last; a request
+        # that returns normally clears it, and a handler takes it.
+        self.pending_server_error_bound: PendingServerErrorBound | None = None
+        self.server_error_bounds: list[_ServerErrorAttempt] = []
+        # Discarded attempts and other gaps of this call that no bound
+        # explains; any one keeps the call unbounded.
+        self.unbounded_unknowns = 0
+        # Set where a result is built: whether every served reply of the
+        # call reported its usage and no attempt was discarded except
+        # bounded server errors.
+        self.served_usage_complete = False
+        # Usage that a server-error reply carried, booked as it is and never
+        # bounded; drained into the result of the call.
+        self.reported_error_usage: list[tuple[int, int, bool]] = []
+        self._request_keys = 0
+        # When the single-shot request in flight was handed its own bound
+        # instead of the remaining wall: the time that bound runs out.
+        self.request_bound_deadline: float | None = None
+        # Record only: what each HTTP 429 reply of the call asked for (see
+        # ``_rate_limit_reply_record``). Written to the SDK debug record;
+        # nothing books, waits, retries or decides on it.
+        self.rate_limit_replies: list[dict[str, Any]] = []
+        # Record only: what is typed of each retried transport error with no
+        # status in the call, in order (see ``_retry_exception_evidence``).
+        # Written to the SDK debug record; nothing books, retries or decides
+        # on it.
+        self.retry_exceptions: list[dict[str, Any]] = []
+        # Set by the forced finalization when its 429 allowance is spent
+        # with no other fault: the number of 429 replies its request got.
+        self.finalization_unserved_refusals = 0
+        # Record only (see ``backends/call_wall_bound.py``): the call-wall
+        # bound of the request whose ``request`` event was recorded last,
+        # armed with its server-error bound before the send; the bound
+        # recorded when the wall ended the call with that request in flight;
+        # whether ``invoke()`` settles this call (only such a call records
+        # one); and, when the wall ended the call without a record, why.
+        self.pending_call_wall_bound: PendingCallWallBound | None = None
+        self.call_wall_bound: PendingCallWallBound | None = None
+        self.call_wall_booking = False
+        self.call_wall_refusal: str | None = None
+
+    def nothing_unknown(self) -> bool:
+        """No discarded attempt, server-error bound or error-reply usage.
+
+        A call ended by a spent 429 allowance is booked complete only when
+        this holds: an unknown of any kind, bounded or not, keeps the call
+        as it is booked without this rule.
+        """
+
+        return not (
+            self.unbounded_unknowns
+            or self.server_error_bounds
+            or self.reported_error_usage
+        )
+
+    def book_unserved_refusal(self, refusals: int) -> None:
+        """Book the request a spent 429 allowance ended as a typed zero."""
+
+        self.record(
+            "usage",
+            name=f"{_RATE_LIMIT_UNSERVED_EVENT_PREFIX}{refusals}",
+        )
+
+    def new_request_key(self) -> str:
+        """Name one logical request; its retries share the name."""
+
+        self._request_keys += 1
+        return f"request-{self._request_keys}"
+
+    def arm_server_error_bound(
+        self,
+        model: str,
+        request_kwargs: Mapping[str, Any],
+        max_tokens: Any,
+    ) -> None:
+        """Bound the request whose ``request`` event was just recorded."""
+
+        self.pending_server_error_bound = pending_bound(
+            model,
+            request_kwargs,
+            max_tokens,
+            request_sequence=len(self.events) - 1,
+        )
+        self.pending_call_wall_bound = pending_call_wall_bound(
+            model, self.pending_server_error_bound,
+        )
+
+    def book_call_wall_bound(self, refusal: str | None) -> str | None:
+        """Record the request in flight at the wall at its pre-send bound.
+
+        ``refusal`` is the tool loop's reason not to, or ``None``. Returns why
+        nothing was recorded, or ``None`` when the bound was recorded: one
+        ``usage`` event, before the wall's stop event. Both pending records
+        are taken either way.
+        """
+
+        wall = self.pending_call_wall_bound
+        self.pending_call_wall_bound = None
+        server = self.take_server_error_bound()
+        if refusal is not None:
+            return refusal
+        if not self.call_wall_booking:
+            return "not_invoke_settled"
+        if server is None or wall is None:
+            return "no_pending_bound"
+        if wall.request_sequence != server.request_sequence:
+            return "pending_mismatch"
+        if not self.nothing_unknown():
+            return "unknown_in_call"
+        if any(event.kind == "retry" for event in self.events):
+            return "retry_in_trace"
+        if any(
+            isinstance(event.name, str)
+            and event.name.startswith(SERVER_ERROR_BOUND_EVENT_PREFIX)
+            for event in self.events
+        ):
+            return "server_error_bound_in_trace"
+        self.call_wall_bound = wall
+        self.record("usage", name=call_wall_event_name(wall))
+        return None
+
+    def take_server_error_bound(self) -> PendingServerErrorBound | None:
+        """Take the pending bound if it belongs to the last request sent."""
+
+        pending = self.pending_server_error_bound
+        self.pending_server_error_bound = None
+        if pending is None:
+            return None
+        last_request = next(
+            (
+                event.sequence
+                for event in reversed(self.events)
+                if event.kind == "request"
+            ),
+            None,
+        )
+        return pending if last_request == pending.request_sequence else None
+
+    def record_server_error(
+        self,
+        status: int,
+        bound: PendingServerErrorBound,
+        *,
+        request_key: str,
+        served_segments_before: int,
+    ) -> None:
+        """Book one discarded attempt at its bound; a ``retry`` event follows."""
+
+        self.server_error_bounds.append(_ServerErrorAttempt(
+            status=status,
+            bound=bound,
+            request_key=request_key,
+            served_segments_before=served_segments_before,
+        ))
+        self.record("usage", name=server_error_event_name(status, bound))
+
+    def record_transport_loss(
+        self,
+        bound: PendingServerErrorBound,
+        *,
+        request_key: str,
+        served_segments_before: int,
+    ) -> None:
+        """Book one attempt lost with no status; a ``retry`` event follows."""
+
+        self.server_error_bounds.append(_ServerErrorAttempt(
+            status=None,
+            bound=bound,
+            request_key=request_key,
+            served_segments_before=served_segments_before,
+        ))
+        self.record("usage", name=transport_loss_event_name(bound))
+
+    def check_served(self, request_key: str, response: Any) -> None:
+        """Check each bound of this request against its served retry."""
+
+        for attempt in self.server_error_bounds:
+            if attempt.request_key != request_key or attempt.checked:
+                continue
+            attempt.checked = True
+            input_tokens, output_tokens = _usage_tokens(response)
+            if not _usage_is_complete(response):
+                exceeded = "no usage"
+            elif input_tokens > attempt.bound.input_bound_tokens:
+                exceeded = "input tokens"
+            elif output_tokens > attempt.bound.output_limit_tokens:
+                exceeded = "output tokens"
+            else:
+                attempt.recovered = True
+                continue
+            self.unbounded_unknowns += 1
+            if attempt.status is None:
+                logger.warning(
+                    "OpenAIBackend: the served retry after a transport loss "
+                    "does not fit the attempt's bound (%s); the attempt stays "
+                    "unbounded",
+                    exceeded,
+                )
+                continue
+            logger.warning(
+                "OpenAIBackend: the served retry after a %d reply does not "
+                "fit the attempt's bound (%s); the attempt stays unbounded",
+                attempt.status,
+                exceeded,
+            )
 
     def record(
         self,
@@ -409,6 +1257,36 @@ class _InvocationControl:
         if self.deadline is None:
             return None
         return max(self.deadline - time.monotonic(), 1e-6)
+
+    def bounded_request_timeout(self, bound: float | None) -> float | None:
+        """Return the timeout of a request that has a bound of its own.
+
+        The smaller of the remaining wall and ``bound``. The bound is kept
+        only when it is the smaller; a call without a wall is not bounded.
+        """
+
+        self.request_bound_deadline = None
+        remaining = self.request_timeout()
+        if bound is None or remaining is None or bound >= remaining:
+            return remaining
+        self.request_bound_deadline = time.monotonic() + bound
+        return bound
+
+    def request_bound_expired(self, exc: BaseException) -> bool:
+        """Whether ``exc`` is the client giving up at the request's bound.
+
+        True only for a client timeout raised once the bound has run out;
+        any other exception, or a timeout raised before then, is not. The
+        kept bound is cleared either way.
+        """
+
+        bound_deadline = self.request_bound_deadline
+        self.request_bound_deadline = None
+        return (
+            bound_deadline is not None
+            and time.monotonic() >= bound_deadline
+            and _is_client_timeout(exc)
+        )
 
     def wait(self, delay: float) -> str | None:
         """Wait interruptibly without extending the invocation deadline."""
@@ -463,7 +1341,7 @@ def _mark_prior_attempts_incomplete(
 # up to the total bound exactly: 4, 8, 16, 32, then 60 four times.
 _RATE_LIMIT_MAX_WAITS = 8
 # At most this many seconds of 429 waits for one request. A wait that would
-# go past it is not started and the 429 ends the call as it does today.
+# go past it is not started and the 429 ends the call.
 _RATE_LIMIT_TOTAL_WAIT_SECONDS = 300.0
 # The first wait when the reply names none; each further one doubles. A rate
 # limit is usually counted per minute, so a wait of seconds is the start.
@@ -475,6 +1353,55 @@ _RATE_LIMIT_MAX_WAIT_SECONDS = 60.0
 # of a second) is raised to this, so refusals are never answered back to back.
 _RATE_LIMIT_MIN_WAIT_SECONDS = 1.0
 _RATE_LIMIT_EVENT_NAME = "http_429"
+# When the allowance is spent, the 429 ends the call as a transport error
+# (status 429, retriable). Every reply of that request was a refusal before
+# service, so the request consumed nothing: it is booked as a typed zero, a
+# ``usage`` event named with this prefix and the number of 429 replies it
+# got, and the call keeps the completeness of its served requests. That holds
+# only when nothing else of the call is unknown: a discarded attempt of any
+# other kind (bounded or not), usage a server-error reply carried, a served
+# reply without usage, or a 429 that is not read from the reply itself keeps
+# the call incomplete. A wall or stop reached during a 429 wait ends the call
+# as any wall or stop does.
+_RATE_LIMIT_UNSERVED_EVENT_PREFIX = "http_429_unserved:"
+# Record only: the rate-limit headers kept for each 429 reply. A header is
+# kept when its lower-cased name starts with one of these prefixes, no part
+# of its name (split on ``-`` and ``_``) is one of the identity words below,
+# and its value is a number, a duration, an HTTP date, or a list of
+# ``name=number`` items whose names are counters, not identities. Any other
+# value could carry an account, key or organization and is left out with
+# its name.
+_RATE_LIMIT_HEADER_PREFIXES = (
+    "x-ratelimit-",
+    "x-rate-limit-",
+    "ratelimit",
+    "retry-after",
+)
+_RATE_LIMIT_IDENTITY_WORDS = frozenset({
+    "account",
+    "customer",
+    "id",
+    "key",
+    "org",
+    "organization",
+    "owner",
+    "partition",
+    "pk",
+    "project",
+    "team",
+    "tenant",
+    "user",
+})
+_RATE_LIMIT_HEADER_VALUE = re.compile(
+    r"[0-9]{1,12}(?:\.[0-9]{1,6})?"
+    r"|(?:[0-9]{1,9}(?:\.[0-9]{1,6})?(?:ms|h|m|s)){1,4}"
+    r"|[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} "
+    r"[0-9]{2}:[0-9]{2}:[0-9]{2} GMT"
+    r"|(?:limit|remaining|reset|r|t|q|w)=[0-9]{1,12}(?:\.[0-9]{1,6})?"
+    r"(?: ?[,;] ?(?:limit|remaining|reset|r|t|q|w)=[0-9]{1,12}"
+    r"(?:\.[0-9]{1,6})?){0,7}"
+)
+_RATE_LIMIT_HEADERS_KEPT = 32
 
 
 def _is_rate_limit_refusal(
@@ -544,21 +1471,79 @@ def _retry_after_seconds(exc: BaseException) -> float | None:
     return None
 
 
+def _rate_limit_headers(exc: BaseException) -> dict[str, str]:
+    """The rate-limit headers of a 429 reply that carry no identity."""
+
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    kept: dict[str, str] = {}
+    try:
+        items = list(headers.items()) if headers is not None else []
+    except Exception:  # noqa: BLE001 - an odd header object keeps nothing
+        return kept
+    for name, value in items:
+        if len(kept) >= _RATE_LIMIT_HEADERS_KEPT:
+            break
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        lowered = name.strip().lower()
+        if not lowered.startswith(_RATE_LIMIT_HEADER_PREFIXES):
+            continue
+        if _RATE_LIMIT_IDENTITY_WORDS.intersection(re.split(r"[-_]", lowered)):
+            continue
+        value = value.strip()
+        if _RATE_LIMIT_HEADER_VALUE.fullmatch(value) is None:
+            continue
+        kept[lowered] = value
+    return kept
+
+
+def _rate_limit_reply_record(exc: BaseException) -> dict[str, Any]:
+    """Record only: the wait one 429 reply asked for and its headers.
+
+    ``asked_wait_seconds`` is the wait as read from the reply, before any
+    cap or floor, or ``None`` when it named none. Nothing reads it back.
+    """
+
+    try:
+        asked = _retry_after_seconds(exc)
+    except Exception:  # noqa: BLE001 - the record never fails the call
+        asked = None
+    try:
+        headers = _rate_limit_headers(exc)
+    except Exception:  # noqa: BLE001 - the record never fails the call
+        headers = {}
+    return {"asked_wait_seconds": asked, "rate_limit_headers": headers}
+
+
 class _RateLimitWaits:
     """The HTTP 429 allowance of one provider request.
 
     A route whose retry budget is 1 is held to exactly one physical request
-    per call, so it never waits and a 429 ends the call as before.
+    per call, so it never waits and a 429 ends the call. ``refusals`` counts
+    the 429 replies of the request; ``replies``, when given, receives the
+    record of each.
     """
 
-    def __init__(self, retry_budget: int) -> None:
+    def __init__(
+        self,
+        retry_budget: int,
+        replies: list[dict[str, Any]] | None = None,
+    ) -> None:
         self._enabled = retry_budget > 1
         self.count = 0
         self.waited_seconds = 0.0
+        self.refusals = 0
+        self._replies = replies
 
     def next_wait(self, exc: BaseException) -> float | None:
-        """Return the wait before sending again, or ``None`` when spent."""
+        """Return the wait before sending again, or ``None`` when spent.
 
+        Called once for each 429 reply of the request.
+        """
+
+        self.refusals += 1
+        if self._replies is not None:
+            self._replies.append(_rate_limit_reply_record(exc))
         if not self._enabled or self.count >= _RATE_LIMIT_MAX_WAITS:
             return None
         asked = _retry_after_seconds(exc)
@@ -769,12 +1754,29 @@ class OpenAIBackend:
             timeout_seconds=policy.timeout_seconds,
             close_event=self._close_event,
         )
+        control.call_wall_booking = True
+        return self._settle_call_wall_bound(
+            self._settle_server_errors(
+                self._invoke_attempts(invocation, policy, control),
+                control,
+            ),
+            control,
+        )
+
+    def _invoke_attempts(
+        self,
+        invocation: Invocation,
+        policy: BackendPolicy,
+        control: _InvocationControl,
+    ) -> InvocationResult:
         # ``attempt`` counts the attempts of the retry budget; a wait on an
         # HTTP 429 refusal of the single-shot request uses its own allowance
         # and leaves both the count and the accounting of the call as they
         # were. Only a discarded attempt of another kind makes the usage of
         # a later reply a lower bound.
-        rate_limits = _RateLimitWaits(policy.retry_budget)
+        rate_limits = _RateLimitWaits(
+            policy.retry_budget, control.rate_limit_replies,
+        )
         attempt_discarded = False
         attempt = 0
         while attempt < max(1, policy.retry_budget):
@@ -791,11 +1793,16 @@ class OpenAIBackend:
                 datetime.timezone.utc
             ).isoformat(timespec="seconds")
             start_mono = time.monotonic()
+            # Set only when a deadline or a stop ends the call on an
+            # exception; written to the SDK debug record and read by nothing.
+            stop_exception: dict[str, Any] | None = None
+            control.request_bound_deadline = None
             try:
                 result = self._invoke_once(invocation, policy, control)
             except asyncio.CancelledError as exc:
                 if policy.on_cancellation == "raise":
                     raise
+                stop_exception = _stop_exception_evidence(exc)
                 result = self._control_result(
                     "cancellation",
                     policy,
@@ -806,6 +1813,12 @@ class OpenAIBackend:
                 )
             except BaseException as exc:  # noqa: BLE001
                 stopped = control.stopped()
+                limit = "call_wall" if stopped == "deadline" else None
+                # The client giving up at a single-shot request's own bound
+                # ends the call exactly as the wall would: no retry.
+                if control.request_bound_expired(exc) and stopped is None:
+                    stopped = "deadline"
+                    limit = "request_bound"
                 if stopped is not None:
                     result = self._control_result(
                         stopped,
@@ -820,6 +1833,12 @@ class OpenAIBackend:
                         started_iso=started_iso,
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
+                        finish_reasons=control.finish_reasons,
+                        stop_exception=_stop_exception_evidence(
+                            exc, limit=limit,
+                        ),
+                        rate_limit_replies=control.rate_limit_replies,
+                        retry_exceptions=control.retry_exceptions,
                     )
                     return result
                 err = self._classify(exc)
@@ -831,6 +1850,22 @@ class OpenAIBackend:
                         re_raised=True, attempt=attempt,
                     )
                     raise
+                # The bound of this attempt's request, if it was sent; a
+                # server-error reply of the single-shot request may be
+                # bounded, and usage it carries is booked as it is.
+                pending = control.take_server_error_bound()
+                server_error_status = (
+                    _server_error_status(exc, err)
+                    if self._toolset is None
+                    else None
+                )
+                reported_usage = (
+                    None
+                    if server_error_status is None
+                    else _reported_error_usage(exc)
+                )
+                if reported_usage is not None:
+                    control.reported_error_usage.append(reported_usage)
                 result = self._result_with_evidence(
                     final_message="",
                     transcript=(),
@@ -843,13 +1878,33 @@ class OpenAIBackend:
                 # The tool loop waits on its own 429 refusals; one that
                 # escaped it may follow served replies and is not waited on.
                 if self._toolset is None and _is_rate_limit_refusal(exc, err):
+                    delay = rate_limits.next_wait(exc)
+                    if (
+                        delay is None
+                        and not attempt_discarded
+                        and control.nothing_unknown()
+                    ):
+                        # The allowance is spent and every reply of the
+                        # request was a 429: nothing was served.
+                        control.book_unserved_refusal(rate_limits.refusals)
+                        result = self._result_with_evidence(
+                            final_message="",
+                            transcript=(),
+                            usage=Usage(),
+                            stop_reason="error",
+                            error=err,
+                            usage_complete=True,
+                            events=control.events,
+                        )
                     self._sdk_sink.dump(
                         invocation=invocation, result=result,
                         started_iso=started_iso,
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
+                        finish_reasons=control.finish_reasons,
+                        rate_limit_replies=control.rate_limit_replies,
+                        retry_exceptions=control.retry_exceptions,
                     )
-                    delay = rate_limits.next_wait(exc)
                     if delay is None:
                         return result
                     stopped = rate_limits.wait(
@@ -870,13 +1925,20 @@ class OpenAIBackend:
                         started_iso=started_iso,
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
+                        finish_reasons=control.finish_reasons,
+                        rate_limit_replies=control.rate_limit_replies,
+                        retry_exceptions=control.retry_exceptions,
                     )
                     return result
+                _record_retried_transport_error(control, exc, err)
                 self._sdk_sink.dump(
                     invocation=invocation, result=result,
                     started_iso=started_iso,
                     duration_s=time.monotonic() - start_mono,
                     attempt=attempt,
+                    finish_reasons=control.finish_reasons,
+                    rate_limit_replies=control.rate_limit_replies,
+                    retry_exceptions=control.retry_exceptions,
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
                 logger.info(
@@ -884,6 +1946,28 @@ class OpenAIBackend:
                     "retrying in %.1fs",
                     attempt + 1, type(exc).__name__, backoff,
                 )
+                if (
+                    server_error_status is not None
+                    and reported_usage is None
+                    and pending is not None
+                ):
+                    control.record_server_error(
+                        server_error_status,
+                        pending,
+                        request_key="single_shot",
+                        served_segments_before=0,
+                    )
+                elif self._toolset is None and _transport_loss_eligible(
+                    exc, err, pending, control,
+                ):
+                    # Never a status-less error that escaped a tool loop.
+                    control.record_transport_loss(
+                        pending,
+                        request_key="single_shot",
+                        served_segments_before=0,
+                    )
+                else:
+                    control.unbounded_unknowns += 1
                 control.record(
                     "retry",
                     name=getattr(err, "kind", type(exc).__name__),
@@ -905,6 +1989,10 @@ class OpenAIBackend:
                 started_iso=started_iso,
                 duration_s=time.monotonic() - start_mono,
                 attempt=attempt,
+                finish_reasons=control.finish_reasons,
+                stop_exception=stop_exception,
+                rate_limit_replies=control.rate_limit_replies,
+                retry_exceptions=control.retry_exceptions,
             )
             # Single-shot calls can return a structured retriable error (the
             # empty-completion guard below is the current producer) without
@@ -926,6 +2014,7 @@ class OpenAIBackend:
                     getattr(result.error, "kind", type(result.error).__name__),
                     backoff,
                 )
+                control.unbounded_unknowns += 1
                 control.record(
                     "retry",
                     name=getattr(
@@ -951,11 +2040,18 @@ class OpenAIBackend:
                 attempt_discarded = True
                 attempt += 1
                 continue
-            return (
-                _mark_prior_attempts_incomplete(result)
-                if attempt_discarded
-                else result
-            )
+            if not attempt_discarded:
+                return result
+            if self._toolset is None:
+                # Whether the served reply itself was complete, before the
+                # discarded attempts make the call incomplete.
+                control.served_usage_complete = (
+                    result.completeness.token_usage_complete is True
+                    and result.completeness.cost_complete is True
+                    and result.pricing_evidence is not None
+                    and result.pricing_evidence.complete is True
+                )
+            return _mark_prior_attempts_incomplete(result)
         return self._result_with_evidence(
             final_message="",
             transcript=(),
@@ -1090,16 +2186,19 @@ class OpenAIBackend:
                 control=control,
             )
         max_turns = min(max(1, invocation.max_turns or 1), max_rounds)
-        return self._invoke_with_tools(
-            invocation,
-            policy,
-            toolset,
-            max_turns=max_turns,
-            max_response_tokens=min(
-                self._max_tokens,
-                max_response_tokens,
+        return self._settle_server_errors(
+            self._invoke_with_tools(
+                invocation,
+                policy,
+                toolset,
+                max_turns=max_turns,
+                max_response_tokens=min(
+                    self._max_tokens,
+                    max_response_tokens,
+                ),
+                control=control,
             ),
-            control=control,
+            control,
         )
 
     def close(self) -> None:
@@ -1233,14 +2332,25 @@ class OpenAIBackend:
             "model": self.model,
             "messages": messages,
             "max_tokens": self._max_tokens,
-            "timeout": control.request_timeout(),
+            # The request's own bound when it is shorter than the wall.
+            "timeout": control.bounded_request_timeout(
+                _single_shot_request_bound(self._max_tokens)
+            ),
             **self._reasoning_kwargs(),
             **structured_kwargs,
         }
 
         self._record_schema_omissions(control, omitted_keywords)
         control.record("request", name="single_shot")
+        control.arm_server_error_bound(
+            self.model, create_kwargs, create_kwargs["max_tokens"],
+        )
         response = client.chat.completions.create(**create_kwargs)
+        control.request_bound_deadline = None
+        # Only a normal return clears the bound here; a raised error leaves
+        # it for the handler in ``invoke()`` to take.
+        control.pending_server_error_bound = None
+        control.check_served("single_shot", response)
         in_tokens, out_tokens = _usage_tokens(response)
         usage = self._usage(in_tokens, out_tokens)
         pricing_segments = _pricing_segments(
@@ -1257,6 +2367,7 @@ class OpenAIBackend:
             "usage",
             name="complete" if _usage_is_complete(response) else "incomplete",
         )
+        control.finish_reasons.append(_response_finish_reason(response))
         stopped = control.stopped()
         if stopped is not None:
             return self._control_result(
@@ -1292,9 +2403,17 @@ class OpenAIBackend:
         choice = response.choices[0]
         text = _message_text(choice.message)
         finish_reason = choice.finish_reason or "stop"
+        # A reply cut at the output limit whose visible length cannot be read
+        # (content neither text nor absent, a refusal text, a tool call)
+        # keeps no assistant message, so no visible count is derived from it.
         transcript = (
-            Message(role="user", content=invocation.user),
-            Message(role="assistant", content=text),
+            (Message(role="user", content=invocation.user),)
+            if finish_reason == "length"
+            and not _visible_length_readable(choice.message)
+            else (
+                Message(role="user", content=invocation.user),
+                Message(role="assistant", content=text),
+            )
         )
 
         if (
@@ -1378,6 +2497,223 @@ class OpenAIBackend:
             events=control.events,
         )
 
+    def _settle_server_errors(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        """Book what server-error replies of the call leave behind.
+
+        Usage a reply carried is booked as it is, and the call stays
+        incomplete. Attempts discarded after a server-error reply without
+        usage are attached as a typed bound only when the call has no other
+        gap, and so is the one attempt of a call lost on the SDK's own send
+        failure with no status; their completeness flags stay false. Every
+        other result is returned unchanged.
+        """
+
+        if control.reported_error_usage:
+            result = self._with_reported_error_usage(result, control)
+        if not control.server_error_bounds:
+            return result
+        return self._with_server_error_bounds(result, control)
+
+    def _with_reported_error_usage(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        reported = list(control.reported_error_usage)
+        control.reported_error_usage.clear()
+        input_tokens = result.usage.input_tokens
+        output_tokens = result.usage.output_tokens
+        cost_usd = result.usage.cost_usd
+        segments: list[UsagePricingSegment] = []
+        for reported_in, reported_out, both_reported in reported:
+            reported_cost = compute_cost(
+                self.model,
+                input_tokens=reported_in,
+                output_tokens=reported_out,
+            )
+            input_tokens += reported_in
+            output_tokens += reported_out
+            cost_usd += reported_cost
+            segments.extend(_pricing_segments(
+                both_reported,
+                input_tokens=reported_in,
+                output_tokens=reported_out,
+                cost_usd=reported_cost,
+            ))
+        served = (
+            () if result.pricing_evidence is None
+            else result.pricing_evidence.segments
+        )
+        return _replace(
+            result,
+            usage=_replace(
+                result.usage,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost_usd,
+            ),
+            completeness=_replace(
+                result.completeness,
+                token_usage_complete=False,
+                cost_complete=False,
+            ),
+            pricing_evidence=UsagePricingEvidence(
+                segments=(*segments, *served),
+                complete=False,
+            ),
+        )
+
+    def _with_server_error_bounds(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        attempts = control.server_error_bounds
+        completeness = result.completeness
+        evidence = result.pricing_evidence
+        if (
+            control.unbounded_unknowns
+            or control.served_usage_complete is not True
+            or not all(attempt.recovered for attempt in attempts)
+            or completeness.terminal_complete is not True
+            or completeness.trace_complete is not True
+            or evidence is None
+            or evidence.complete is not False
+            or result.usage.cost_bounds is not None
+        ):
+            return result
+        if any(attempt.status is None for attempt in attempts) and len(attempts) != 1:
+            # An attempt lost with no status is bounded only as the one lost
+            # attempt of its call.
+            return result
+        if completeness.token_usage_complete or completeness.cost_complete:
+            logger.error(
+                "OpenAIBackend: a call with discarded attempts reads complete; "
+                "its server-error bounds are not attached",
+            )
+            return result
+        segments: list[UsageCostBoundSegment] = []
+        for index, served in enumerate((*evidence.segments, None)):
+            segments.extend(
+                UsageCostBoundSegment(
+                    input_tokens=0,
+                    output_tokens=0,
+                    cache_creation_tokens=0,
+                    cache_read_tokens=0,
+                    lower_bound_usd=0.0,
+                    upper_bound_usd=attempt.bound.upper_bound_usd,
+                    policy=SERVER_ERROR_BOUND_POLICY,
+                )
+                for attempt in attempts
+                if min(attempt.served_segments_before, len(evidence.segments))
+                == index
+            )
+            if served is not None:
+                segments.append(UsageCostBoundSegment(
+                    input_tokens=served.input_tokens,
+                    output_tokens=served.output_tokens,
+                    cache_creation_tokens=served.cache_creation_tokens,
+                    cache_read_tokens=served.cache_read_tokens,
+                    lower_bound_usd=served.cost_usd,
+                    upper_bound_usd=served.cost_usd,
+                    policy=EXACT_COST_BOUND_POLICY,
+                ))
+        bounds = UsageCostBounds(segments=tuple(segments), coverage_complete=True)
+        usage = _replace(result.usage, cost_bounds=bounds)
+        if not (
+            server_error_bounds_shape_valid(usage, bounds)
+            and server_error_bounds_replay(result.execution_trace, bounds)
+        ):
+            logger.error(
+                "OpenAIBackend: server-error bounds do not reconcile with the "
+                "call's usage or trace; they are not attached",
+            )
+            return result
+        return _replace(result, usage=usage)
+
+    def _settle_call_wall_bound(
+        self,
+        result: InvocationResult,
+        control: _InvocationControl,
+    ) -> InvocationResult:
+        """Attach the call-wall bound recorded at the wall, as a record only.
+
+        The bound travels as a typed ``UsageCostBounds`` under
+        ``CALL_WALL_BOUND_POLICY``: the served replies as exact segments, then
+        the unanswered request. Nothing else of the result changes: the call
+        stays a non-retriable transport timeout with incomplete accounting,
+        and no reader admits the policy. Every other result is returned
+        unchanged.
+        """
+
+        wall = control.call_wall_bound
+        if wall is None:
+            return result
+        completeness = result.completeness
+        evidence = result.pricing_evidence
+        error = result.error
+        if (
+            result.stop_reason != "timeout"
+            or type(error) is not TransportError
+            or error.retriable is not False
+            or error.http_status is not None
+            or completeness.terminal_complete is not True
+            or completeness.trace_complete is not True
+            or completeness.token_usage_complete is not False
+            or completeness.cost_complete is not False
+            or evidence is None
+            or evidence.complete is not False
+            or result.usage.cost_bounds is not None
+            or not control.nothing_unknown()
+            or not UsagePricingEvidence(
+                segments=evidence.segments, complete=True,
+            ).reconciles(result.usage)
+        ):
+            logger.error(
+                "OpenAIBackend: the call-wall bound does not fit the call's "
+                "terminal; it is not attached",
+            )
+            return result
+        segments = tuple(
+            UsageCostBoundSegment(
+                input_tokens=served.input_tokens,
+                output_tokens=served.output_tokens,
+                cache_creation_tokens=served.cache_creation_tokens,
+                cache_read_tokens=served.cache_read_tokens,
+                lower_bound_usd=served.cost_usd,
+                upper_bound_usd=served.cost_usd,
+                policy=EXACT_COST_BOUND_POLICY,
+            )
+            for served in evidence.segments
+        ) + (
+            UsageCostBoundSegment(
+                input_tokens=0,
+                output_tokens=0,
+                cache_creation_tokens=0,
+                cache_read_tokens=0,
+                lower_bound_usd=0.0,
+                upper_bound_usd=wall.upper_bound_usd,
+                policy=CALL_WALL_BOUND_POLICY,
+            ),
+        )
+        bounds = UsageCostBounds(segments=segments, coverage_complete=True)
+        usage = _replace(result.usage, cost_bounds=bounds)
+        refusal = call_wall_bounds_shape_refusal(
+            usage, bounds,
+        ) or call_wall_bounds_replay_refusal(result.execution_trace, bounds)
+        if refusal is not None:
+            logger.error(
+                "OpenAIBackend: the call-wall bound does not replay against "
+                "the call's usage or trace (%s); it is not attached",
+                refusal,
+            )
+            return result
+        return _replace(result, usage=usage)
+
     def _control_result(
         self,
         stopped: str,
@@ -1392,10 +2728,24 @@ class OpenAIBackend:
         provider_request_id: str | None = None,
         tool_authority_digest: str | None = None,
         control: _InvocationControl | None = None,
+        call_wall_refusal: str | None = "not_in_flight",
     ) -> InvocationResult:
-        """Normalize one deadline/cancellation terminal at a safe boundary."""
+        """Normalize one deadline/cancellation terminal at a safe boundary.
+
+        At the wall, the tool loop's request in flight is recorded at its
+        pre-send bound (record only) unless ``call_wall_refusal`` names why
+        not; every other caller leaves it at its default.
+        """
 
         error, stop_reason = self._control_error(stopped, policy, message=message)
+        if control is not None and stopped == "deadline":
+            # Re-read: the single-shot request's own bound and cancellation
+            # are not the wall.
+            control.call_wall_refusal = (
+                control.book_call_wall_bound(call_wall_refusal)
+                if control.stopped() == "deadline"
+                else "not_at_wall"
+            )
         if control is not None:
             control.record_stop(stopped)
         return self._result_with_evidence(
@@ -1523,7 +2873,10 @@ class OpenAIBackend:
         the results as ``role=tool`` messages, and iterate. The loop
         ends when the model stops calling tools, on ``finish_reason=
         length``, when ``max_turns`` is hit, or when accumulated cost
-        exceeds ``invocation.budget_usd``.
+        exceeds ``invocation.budget_usd``. Inside
+        :func:`output_limit_continuation` a tool-less ``length`` reply instead
+        costs one turn while turns and budget remain, until
+        ``OUTPUT_LIMIT_CUT_BOUND`` consecutive cut replies.
         """
         tool_authority_digest = self._tool_authority_digest(
             toolset,
@@ -1582,6 +2935,19 @@ class OpenAIBackend:
         source_edit_failure_recovery_used = False
         length_write_continuation_used = False
         write_only_continuation_pending = False
+        # Opt-in (single-call path only): a tool-less reply cut at the output
+        # limit costs one turn instead of ending the call, up to
+        # OUTPUT_LIMIT_CUT_BOUND consecutive cut replies.
+        continue_after_cut = _OUTPUT_LIMIT_CONTINUATION.get()
+        consecutive_cut_replies = 0
+        # Opt-in (single-call path only): the first denial at the limit of
+        # consecutive reads gives the call one write-only turn instead of
+        # ending it. ``read_limit_denial`` keeps that denial once the turn is
+        # granted; a call gets at most one.
+        write_turn_at_read_limit = _READ_LIMIT_WRITE_TURN.get()
+        read_limit_denial: ToolDispatchBudgetExceeded | None = None
+        read_limit_turn_pending = False
+        turns_taken = 0
         implementation_phase_announced = False
         # Mutation-capable invocations promise the model a bounded
         # investigation window.  Enforce that boundary in the transport
@@ -1594,11 +2960,57 @@ class OpenAIBackend:
         context_result_bytes = 0
         saw_response = False
         all_usage_complete = True
+        # ``all_usage_complete`` but for attempts booked at a server-error
+        # bound: every served reply reported its usage and no other attempt
+        # was discarded.
+        served_usage_complete = True
+        control.served_usage_complete = False
         served_model: str | None = None
         provider_request_id: str | None = None
         next_request_phase = "tool"
 
-        def stopped_result(stopped: str) -> InvocationResult:
+        def usage_complete_now() -> bool:
+            """The result's usage completeness; also notes the served one."""
+
+            control.served_usage_complete = (
+                saw_response and served_usage_complete
+            )
+            return saw_response and all_usage_complete
+
+        def book_reported_usage(reported: tuple[int, int, bool]) -> None:
+            """Book usage a server-error reply carried; never bounded."""
+
+            nonlocal all_usage_complete
+            nonlocal served_usage_complete
+            nonlocal total_cost_usd
+            nonlocal total_in
+            nonlocal total_out
+
+            input_tokens, output_tokens, both_reported = reported
+            cost_usd = compute_cost(
+                self.model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            total_in += input_tokens
+            total_out += output_tokens
+            total_cost_usd += cost_usd
+            pricing_segments.extend(
+                _pricing_segments(
+                    both_reported,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost_usd=cost_usd,
+                )
+            )
+            all_usage_complete = False
+            served_usage_complete = False
+
+        def stopped_result(
+            stopped: str,
+            *,
+            call_wall_refusal: str | None = "not_in_flight",
+        ) -> InvocationResult:
             return self._control_result(
                 stopped,
                 policy,
@@ -1614,6 +3026,63 @@ class OpenAIBackend:
                 provider_request_id=provider_request_id,
                 tool_authority_digest=tool_authority_digest,
                 control=control,
+                call_wall_refusal=call_wall_refusal,
+            )
+
+        def in_flight_at_wall_refusal(exc: BaseException) -> str | None:
+            """Why the request in flight at the wall is not recorded, or None.
+
+            Only the client giving up on its timeout leaves the request
+            unanswered; at least one reply was served; and nothing else of
+            the call is unknown, by the rule a spent 429 allowance is booked
+            on.
+            """
+
+            if not _is_client_timeout(exc):
+                return "not_a_client_timeout"
+            if not saw_response:
+                return "no_served_reply"
+            if not _nothing_unknown_in_call(
+                all_usage_complete=all_usage_complete,
+                served_usage_complete=served_usage_complete,
+                control=control,
+            ):
+                return "unknown_in_call"
+            return None
+
+        def read_limit_result(
+            denial: ToolDispatchBudgetExceeded,
+            turns_used: int,
+        ) -> InvocationResult:
+            """The ending of a call stopped at the consecutive-read limit.
+
+            The same result a denied read returns without the opt-in; the
+            caller has recorded the limit event once, at the denial.
+            """
+
+            return self._result_with_evidence(
+                pricing_segments=tuple(pricing_segments),
+                final_message=final_text,
+                transcript=tuple(transcript),
+                usage=self._usage(
+                    total_in,
+                    total_out,
+                    cost_usd=total_cost_usd,
+                ),
+                stop_reason="tool_budget_exhausted",
+                error=MaxTurnsExceeded(
+                    turns_used=turns_used,
+                    turns_limit=max_turns,
+                    message=(
+                        "OpenAI tool loop stopped at a terminal dispatch "
+                        f"boundary: {denial}"
+                    ),
+                ),
+                usage_complete=usage_complete_now(),
+                served_model=served_model,
+                provider_request_id=provider_request_id,
+                events=control.events,
+                tool_authority_digest=tool_authority_digest,
             )
 
         def retain_forced_evidence(
@@ -1625,10 +3094,14 @@ class OpenAIBackend:
             nonlocal all_usage_complete
             nonlocal provider_request_id
             nonlocal served_model
+            nonlocal served_usage_complete
             nonlocal total_cost_usd
             nonlocal total_in
             nonlocal total_out
 
+            # Usage a server-error reply of the finalization carried.
+            while control.reported_error_usage:
+                book_reported_usage(control.reported_error_usage.pop(0))
             if outcome is None:
                 # A classified failure can occur after the provider accepted
                 # and billed the request but before its response envelope
@@ -1637,6 +3110,7 @@ class OpenAIBackend:
                 # and therefore does not poison evidence.
                 if error is not None:
                     all_usage_complete = False
+                    served_usage_complete = False
                 return
             # The finalization is one more provider response: the aggregate
             # stays complete only if its reply reported its usage and no
@@ -1645,6 +3119,9 @@ class OpenAIBackend:
                 all_usage_complete
                 and outcome.usage_complete
                 and not outcome.retried
+            )
+            served_usage_complete = (
+                served_usage_complete and outcome.usage_complete
             )
             outcome_cost_usd = compute_cost(
                 self.model,
@@ -1673,6 +3150,26 @@ class OpenAIBackend:
             ):
                 provider_request_id = outcome.provider_request_id
 
+        def spent_allowance_refusals(
+            outcome: _ForcedFinalOutcome | None,
+            error: ClassifiedError | None,
+        ) -> int:
+            """The 429 replies of a no-tools request whose allowance was spent
+            with nothing else of the call unknown (its request is then a typed
+            zero), else 0. Read before ``retain_forced_evidence``."""
+
+            return (
+                control.finalization_unserved_refusals
+                if outcome is None
+                and error is not None
+                and _nothing_unknown_in_call(
+                    all_usage_complete=all_usage_complete,
+                    served_usage_complete=served_usage_complete,
+                    control=control,
+                )
+                else 0
+            )
+
         for turn in range(max_turns + 1):
             stopped = control.stopped()
             if stopped is not None:
@@ -1680,6 +3177,7 @@ class OpenAIBackend:
             if turn == max_turns and not write_only_continuation_pending:
                 loop_exhausted = True
                 break
+            turns_taken = min(turn + 1, max_turns)
             # A generic no-tools finalization can summarize an analytical
             # answer, but it cannot rescue an implementation that spent every
             # turn reading. Reserve the final in-budget tool turn for scoped
@@ -1688,6 +3186,13 @@ class OpenAIBackend:
             # answer below.
             write_only_continuation_turn = write_only_continuation_pending
             write_only_continuation_pending = False
+            # The opted-in write-only turn at the read limit (or its single
+            # rejected-write recovery); also a write-only continuation turn.
+            read_limit_turn = read_limit_turn_pending
+            read_limit_turn_pending = False
+            read_limit_denied_in_reply = False
+            read_limit_reply_wrote = False
+            turn_source_edit_calls = 0
             request_phase = next_request_phase
             next_request_phase = "tool"
             require_tool_call = write_only_continuation_turn
@@ -1771,7 +3276,10 @@ class OpenAIBackend:
             # A wait on an HTTP 429 refusal uses the request's own allowance:
             # it neither spends an attempt nor marks the usage incomplete,
             # because the provider refused the request before serving it.
-            rate_limits = _RateLimitWaits(policy.retry_budget)
+            rate_limits = _RateLimitWaits(
+                policy.retry_budget, control.rate_limit_replies,
+            )
+            request_key = control.new_request_key()
             attempt = 1
             request_number = 0
             while attempt <= max(1, policy.retry_budget):
@@ -1785,16 +3293,33 @@ class OpenAIBackend:
                     f"{request_number}"
                 )
                 control.record("request", name=request_name)
+                control.arm_server_error_bound(
+                    self.model, request_kwargs, request_kwargs["max_tokens"],
+                )
                 try:
                     response = client.chat.completions.create(**request_kwargs)
+                    control.pending_server_error_bound = None
                     break
                 except BaseException as exc:  # noqa: BLE001
                     stopped = control.stopped()
                     if stopped is not None:
-                        return stopped_result(stopped)
+                        # The only exit with a request in flight.
+                        return stopped_result(
+                            stopped,
+                            call_wall_refusal=in_flight_at_wall_refusal(exc),
+                        )
                     err = self._classify(exc)
                     if err is None:
                         raise
+                    pending = control.take_server_error_bound()
+                    server_error_status = _server_error_status(exc, err)
+                    reported_usage = (
+                        None
+                        if server_error_status is None
+                        else _reported_error_usage(exc)
+                    )
+                    if reported_usage is not None:
+                        book_reported_usage(reported_usage)
                     refused = _is_rate_limit_refusal(exc, err)
                     delay = rate_limits.next_wait(exc) if refused else None
                     if delay is not None:
@@ -1825,6 +3350,26 @@ class OpenAIBackend:
                             getattr(err, "kind", type(exc).__name__),
                             backoff, len(messages),
                         )
+                        if (
+                            server_error_status is not None
+                            and reported_usage is None
+                            and pending is not None
+                        ):
+                            control.record_server_error(
+                                server_error_status,
+                                pending,
+                                request_key=request_key,
+                                served_segments_before=len(pricing_segments),
+                            )
+                        elif _transport_loss_eligible(exc, err, pending, control):
+                            control.record_transport_loss(
+                                pending,
+                                request_key=request_key,
+                                served_segments_before=len(pricing_segments),
+                            )
+                        else:
+                            served_usage_complete = False
+                        _record_retried_transport_error(control, exc, err)
                         control.record(
                             "retry",
                             name=getattr(err, "kind", type(exc).__name__),
@@ -1834,6 +3379,15 @@ class OpenAIBackend:
                             return stopped_result(stopped)
                         attempt += 1
                         continue
+                    # A spent 429 allowance books the refused request as a
+                    # typed zero when nothing else of the call is unknown.
+                    unserved = refused and _nothing_unknown_in_call(
+                        all_usage_complete=all_usage_complete,
+                        served_usage_complete=served_usage_complete,
+                        control=control,
+                    )
+                    if unserved:
+                        control.book_unserved_refusal(rate_limits.refusals)
                     return self._result_with_evidence(
                         pricing_segments=tuple(pricing_segments),
                         final_message=final_text,
@@ -1845,15 +3399,19 @@ class OpenAIBackend:
                         ),
                         stop_reason="error",
                         error=err,
-                        usage_complete=False,
+                        usage_complete=unserved,
                         served_model=served_model,
                         provider_request_id=provider_request_id,
                         events=control.events,
                         tool_authority_digest=tool_authority_digest,
                     )
             saw_response = True
+            control.check_served(request_key, response)
             all_usage_complete = (
                 all_usage_complete and _usage_is_complete(response)
+            )
+            served_usage_complete = (
+                served_usage_complete and _usage_is_complete(response)
             )
             observed_served_model, model_identity_error = (
                 self._served_model_identity(response)
@@ -1894,6 +3452,7 @@ class OpenAIBackend:
                     else "incomplete"
                 ),
             )
+            control.finish_reasons.append(_response_finish_reason(response))
             stopped = control.stopped()
             if stopped is not None:
                 return stopped_result(stopped)
@@ -1933,7 +3492,17 @@ class OpenAIBackend:
                 transcript.append(Message(role="assistant", content=text))
 
             tool_calls = getattr(msg, "tool_calls", None) or []
+            consecutive_cut_replies = (
+                consecutive_cut_replies + 1
+                if finish_reason == "length" and not tool_calls
+                else 0
+            )
             if not tool_calls:
+                if read_limit_turn:
+                    # The write-only turn at the read limit made no write: the
+                    # call ends as it would have at the denial.
+                    assert read_limit_denial is not None
+                    return read_limit_result(read_limit_denial, turn + 1)
                 if require_tool_call:
                     # Some compatible gateways ignore ``tool_choice=required``.
                     # Preserve their prose for causal context, but do not
@@ -2034,6 +3603,36 @@ class OpenAIBackend:
                     next_request_phase = "length_write_recovery"
                     stop_reason = "max_turns"
                     continue
+                if (
+                    continue_after_cut
+                    and finish_reason == "length"
+                    and consecutive_cut_replies < OUTPUT_LIMIT_CUT_BOUND
+                    and turn < max_turns - 1
+                ):
+                    if (
+                        invocation.budget_usd is not None
+                        and total_cost_usd >= invocation.budget_usd
+                    ):
+                        stop_reason = "budget_exhausted"
+                        control.record("limit", name="budget_usd")
+                        logger.info(
+                            "OpenAIBackend output-limit continuation skipped "
+                            "at budget cap $%.4f >= $%.4f on turn %d",
+                            total_cost_usd,
+                            invocation.budget_usd,
+                            turn,
+                        )
+                        break
+                    # Opted in: the cut reply costs this turn and the call
+                    # goes on in the same conversation with all its tools.
+                    messages.append(_assistant_text_message(msg, text))
+                    messages.append({
+                        "role": "user",
+                        "content": _OUTPUT_LIMIT_CONTINUATION_NUDGE,
+                    })
+                    next_request_phase = "output_limit_continuation"
+                    stop_reason = "max_turns"
+                    continue
                 if write_only_continuation_turn:
                     # The sole same-context completion did not write. Keep the
                     # causal max-turn signal so a workflow may use its own
@@ -2078,13 +3677,14 @@ class OpenAIBackend:
                         budget_usd=invocation.budget_usd,
                         response_schema=invocation.response_schema,
                         max_response_tokens=response_token_limit,
-                        nudge=(
-                            "Tool exploration is complete. Produce the final "
-                            "answer now in the exact structured format the "
-                            "system prompt requires. Return only that final "
-                            "structured response."
-                        ),
+                        served_segments_before=len(pricing_segments),
+                        nudge=_FORCED_AFTER_LOOP_NUDGE,
                         control=control,
+                    )
+                    # A spent 429 allowance of the finalization, with nothing
+                    # else of the call unknown: its request is a typed zero.
+                    unserved_refusals = spent_allowance_refusals(
+                        forced, final_error,
                     )
                     retain_forced_evidence(forced, final_error)
                     if draft_opt_in is not None:
@@ -2097,6 +3697,8 @@ class OpenAIBackend:
                         stopped = control.stopped()
                         if stopped is not None:
                             return stopped_result(stopped)
+                        if unserved_refusals:
+                            control.book_unserved_refusal(unserved_refusals)
                         return self._result_with_evidence(
                             pricing_segments=tuple(pricing_segments),
                             final_message=final_text,
@@ -2108,7 +3710,7 @@ class OpenAIBackend:
                             ),
                             stop_reason="error",
                             error=final_error,
-                            usage_complete=False,
+                            usage_complete=bool(unserved_refusals),
                             served_model=served_model,
                             provider_request_id=provider_request_id,
                             events=control.events,
@@ -2145,6 +3747,169 @@ class OpenAIBackend:
                             transcript.append(Message(
                                 role="assistant", content=forced.text,
                             ))
+                    if finish_reason == "length" and draft_opt_in is not None:
+                        # An opted-in planner draft whose reply was cut and
+                        # whose forced reply finished keeps that reply, if its
+                        # check accepts it, as its answer; a refusal its check
+                        # names is asked once more, below.
+                        offered = (
+                            invocation.budget_usd is None
+                            or total_cost_usd <= invocation.budget_usd
+                        ) and _offered_after_cut(draft_opt_in, forced)
+                        _record_cut_draft(draft_opt_in, forced, offered)
+                        verdict = (
+                            _draft_verdict_after_cut(draft_opt_in, forced)
+                            if offered and forced is not None
+                            else False
+                        )
+                        if verdict is True:
+                            stop_reason = "end_turn"
+                        elif (
+                            isinstance(verdict, PlannerDraftRefusal)
+                            and forced is not None
+                        ):
+                            reask_nudge = _reask_nudge(verdict)
+                            stopped = control.stopped()
+                            reask_input = (
+                                forced.input_tokens + forced.output_tokens
+                                + len(reask_nudge) + _REASK_INPUT_OVERHEAD_TOKENS
+                            )
+                            if stopped is not None:
+                                # Nothing is sent; the draft ends as before.
+                                _draft_keeps_after_reask(
+                                    draft_opt_in, f"not_sent_{stopped}", None, None,
+                                )
+                            elif invocation.budget_usd is not None and compute_cost(
+                                self.model,
+                                input_tokens=reask_input,
+                                output_tokens=response_token_limit,
+                            ) > invocation.budget_usd - total_cost_usd:
+                                # A full-size reply would not fit what is
+                                # left: nothing is sent.
+                                _draft_keeps_after_reask(
+                                    draft_opt_in, "not_sent_budget", None, None,
+                                )
+                            else:
+                                try:
+                                    reask, reask_error = self._force_final_answer(
+                                        client,
+                                        final_messages + [
+                                            {
+                                                "role": "user",
+                                                "content": _FORCED_AFTER_LOOP_NUDGE,
+                                            },
+                                            # The forced reply, with any
+                                            # reasoning it carried.
+                                            _assistant_text_message(
+                                                forced, forced.text
+                                            ),
+                                        ],
+                                        policy,
+                                        total_cost_usd,
+                                        budget_usd=invocation.budget_usd,
+                                        response_schema=invocation.response_schema,
+                                        max_response_tokens=response_token_limit,
+                                        served_segments_before=len(pricing_segments),
+                                        nudge=reask_nudge,
+                                        control=control,
+                                        request_label="planner_draft_reask",
+                                    )
+                                except BaseException:
+                                    _draft_keeps_after_reask(
+                                        draft_opt_in, "raised", None, None,
+                                    )
+                                    raise
+                                reask_unserved = spent_allowance_refusals(
+                                    reask, reask_error,
+                                )
+                                retain_forced_evidence(reask, reask_error)
+                                # As the forced call's: a fault, a stop or a
+                                # substituted model ends the call, and a spent
+                                # 429 allowance with nothing else unknown is
+                                # booked complete, the re-ask a typed zero.
+                                identity = (
+                                    reask.model_identity_error
+                                    if reask is not None and reask_error is None
+                                    else None
+                                )
+                                if reask_error is not None or identity is not None:
+                                    stopped = (
+                                        control.stopped() if identity is None
+                                        else None
+                                    )
+                                    _draft_keeps_after_reask(
+                                        draft_opt_in,
+                                        "identity_rejected" if identity is not None
+                                        else "stopped" if stopped is not None
+                                        else "http_429_unserved" if reask_unserved
+                                        else "transport_error",
+                                        None,
+                                        None,
+                                    )
+                                    if stopped is not None:
+                                        return stopped_result(stopped)
+                                    if identity is not None:
+                                        control.record(
+                                            "limit", name="served_model_identity"
+                                        )
+                                    if reask_unserved:
+                                        control.book_unserved_refusal(reask_unserved)
+                                    reask_model = (
+                                        reask.served_model
+                                        if identity is not None and reask is not None
+                                        else served_model
+                                    )
+                                    return self._result_with_evidence(
+                                        pricing_segments=tuple(pricing_segments),
+                                        final_message=(
+                                            final_text if identity is None else ""
+                                        ),
+                                        transcript=tuple(transcript),
+                                        usage=self._usage(
+                                            total_in,
+                                            total_out,
+                                            cost_usd=total_cost_usd,
+                                        ),
+                                        stop_reason=(
+                                            "error" if identity is None
+                                            else "missing_model_identity"
+                                            if reask_model is None
+                                            else "model_mismatch"
+                                        ),
+                                        error=reask_error or identity,
+                                        usage_complete=bool(reask_unserved),
+                                        served_model=reask_model,
+                                        provider_request_id=provider_request_id,
+                                        events=control.events,
+                                        tool_authority_digest=tool_authority_digest,
+                                    )
+                                if reask is None:
+                                    _draft_keeps_after_reask(
+                                        draft_opt_in, "not_sent_budget", None, None,
+                                    )
+                                else:
+                                    if reask.text:
+                                        # The re-ask's text as written: never
+                                        # joined to an earlier text.
+                                        final_text = reask.text
+                                        transcript.append(Message(
+                                            role="assistant", content=reask.text,
+                                        ))
+                                    if (
+                                        _draft_keeps_after_reask(
+                                            draft_opt_in,
+                                            "replied",
+                                            reask.text,
+                                            reask.finish_reason,
+                                        )
+                                        and _offered_after_cut(draft_opt_in, reask)
+                                        and (
+                                            invocation.budget_usd is None
+                                            or total_cost_usd
+                                            <= invocation.budget_usd
+                                        )
+                                    ):
+                                        stop_reason = "end_turn"
                 break
 
             # Echo the assistant's tool-call turn back verbatim so the
@@ -2180,9 +3945,33 @@ class OpenAIBackend:
                         f"ERROR tool {name!r} is unavailable in the current "
                         "workflow phase; use one of the exposed tools"
                     )
+                elif read_limit_denied_in_reply and name not in write_names:
+                    # After the granted denial the rest of the reply runs:
+                    # its reads are refused, its writes are dispatched.
+                    result_str = _READ_LIMIT_DENIED_READ
                 else:
                     try:
                         result_str = toolset.dispatch(name, args)
+                    except ToolDispatchBudgetExceeded as exc:
+                        control.record(
+                            "limit",
+                            name="tool_dispatch_budget",
+                        )
+                        if not (
+                            write_turn_at_read_limit
+                            and read_limit_denial is None
+                            and write_tools
+                            and not write_only_continuation_turn
+                            and turn < max_turns - 1
+                            and (
+                                invocation.budget_usd is None
+                                or total_cost_usd < invocation.budget_usd
+                            )
+                        ):
+                            return read_limit_result(exc, turn + 1)
+                        read_limit_denial = exc
+                        read_limit_denied_in_reply = True
+                        result_str = _READ_LIMIT_DENIED_READ
                     except TerminalToolDispatchError as exc:
                         mutation_indeterminate = isinstance(
                             exc,
@@ -2235,9 +4024,7 @@ class OpenAIBackend:
                                     retriable=False,
                                 )
                             ),
-                            usage_complete=(
-                                saw_response and all_usage_complete
-                            ),
+                            usage_complete=usage_complete_now(),
                             served_model=served_model,
                             provider_request_id=provider_request_id,
                             events=control.events,
@@ -2271,7 +4058,7 @@ class OpenAIBackend:
                             ),
                             retriable=False,
                         ),
-                        usage_complete=saw_response and all_usage_complete,
+                        usage_complete=usage_complete_now(),
                         served_model=served_model,
                         provider_request_id=provider_request_id,
                         events=control.events,
@@ -2283,6 +4070,9 @@ class OpenAIBackend:
                         "error"
                     )
                     source_edit_unresolved = edit_failed
+                    turn_source_edit_calls += 1
+                    if read_limit_denied_in_reply and not edit_failed:
+                        read_limit_reply_wrote = True
                 transcript.append(
                     Message(role="assistant", content=f"[tool_call] {name}({args})")
                 )
@@ -2303,6 +4093,47 @@ class OpenAIBackend:
                 stopped = control.stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
+
+            if read_limit_turn:
+                assert read_limit_denial is not None
+                if not turn_source_edit_calls:
+                    # No write was called in the write-only turn.
+                    return read_limit_result(read_limit_denial, turn + 1)
+                if source_edit_unresolved:
+                    # The write was refused: the single rejected-write
+                    # recovery, inside max_turns and the budget, if unused.
+                    if (
+                        source_edit_failure_recovery_used
+                        or turn >= max_turns - 1
+                        or (
+                            invocation.budget_usd is not None
+                            and total_cost_usd >= invocation.budget_usd
+                        )
+                    ):
+                        return read_limit_result(read_limit_denial, turn + 1)
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Bounded source-edit recovery: the scoped write "
+                            "was rejected by the tool's safety contract. "
+                            "Follow the exact tool error and use one "
+                            "available write tool NOW. Do not read, test, or "
+                            "return planning prose."
+                        ),
+                    })
+                    source_edit_failure_recovery_used = True
+                    write_only_continuation_pending = True
+                    read_limit_turn_pending = True
+                    next_request_phase = "rejected_write_recovery"
+            elif read_limit_denied_in_reply and not read_limit_reply_wrote:
+                # The granted denial: the next turn is the one write-only turn.
+                messages.append({
+                    "role": "user",
+                    "content": _READ_LIMIT_WRITE_TURN_NUDGE,
+                })
+                write_only_continuation_pending = True
+                read_limit_turn_pending = True
+                next_request_phase = "read_limit_write_turn"
 
             if (
                 not write_only_continuation_turn
@@ -2362,6 +4193,28 @@ class OpenAIBackend:
             if (
                 write_only_continuation_turn
                 and not write_only_continuation_pending
+                and continue_after_cut
+                and length_write_continuation_used
+                and not source_edit_unresolved
+                and turn < max_turns - 1
+            ):
+                # Opted in: the write after an output-limit cut succeeded, so
+                # the call returns to its normal loop with the turns it has
+                # left instead of ending.
+                continue
+            if (
+                read_limit_turn
+                and not write_only_continuation_pending
+                and not source_edit_unresolved
+                and turn < max_turns - 1
+            ):
+                # The write-only turn at the read limit wrote: the call goes
+                # on in its normal loop with the turns it has left. Its read
+                # counter was reset by the write; a later denial ends it.
+                continue
+            if (
+                write_only_continuation_turn
+                and not write_only_continuation_pending
             ):
                 # Exactly one same-conversation write-only completion is
                 # permitted. Its tool calls have been dispatched and retained
@@ -2392,8 +4245,12 @@ class OpenAIBackend:
                 budget_usd=invocation.budget_usd,
                 response_schema=invocation.response_schema,
                 max_response_tokens=response_token_limit,
+                served_segments_before=len(pricing_segments),
                 control=control,
             )
+            # As after a schema finalization: a spent 429 allowance with
+            # nothing else of the call unknown ends the call on that error.
+            unserved_refusals = spent_allowance_refusals(forced, final_error)
             retain_forced_evidence(forced, final_error)
             draft_opt_in = _PLANNER_DRAFT_FINALIZATION.get()
             if draft_opt_in is not None:
@@ -2406,6 +4263,25 @@ class OpenAIBackend:
                 stopped = control.stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
+                if unserved_refusals:
+                    control.book_unserved_refusal(unserved_refusals)
+                    return self._result_with_evidence(
+                        pricing_segments=tuple(pricing_segments),
+                        final_message=final_text,
+                        transcript=tuple(transcript),
+                        usage=self._usage(
+                            total_in,
+                            total_out,
+                            cost_usd=total_cost_usd,
+                        ),
+                        stop_reason="error",
+                        error=final_error,
+                        usage_complete=True,
+                        served_model=served_model,
+                        provider_request_id=provider_request_id,
+                        events=control.events,
+                        tool_authority_digest=tool_authority_digest,
+                    )
             if forced is not None:
                 if forced.model_identity_error is not None:
                     control.record("limit", name="served_model_identity")
@@ -2471,7 +4347,8 @@ class OpenAIBackend:
             ):
                 control.record("limit", name="max_turns")
             result_error = MaxTurnsExceeded(
-                turns_used=max_turns,
+                # An opted-in call reports the turns it really used.
+                turns_used=turns_taken if continue_after_cut else max_turns,
                 turns_limit=max_turns,
                 message=(
                     "OpenAI-compatible tool loop exhausted its turn budget"
@@ -2485,7 +4362,7 @@ class OpenAIBackend:
             usage=final_usage,
             stop_reason=stop_reason,
             error=result_error,
-            usage_complete=saw_response and all_usage_complete,
+            usage_complete=usage_complete_now(),
             trace_complete=True,
             served_model=served_model,
             provider_request_id=provider_request_id,
@@ -2504,7 +4381,9 @@ class OpenAIBackend:
         response_schema: Any = None,
         nudge: str | None = None,
         max_response_tokens: int | None = None,
+        served_segments_before: int = 0,
         control: _InvocationControl,
+        request_label: str = "forced_finalization",
     ) -> tuple[_ForcedFinalOutcome | None, ClassifiedError | None]:
         """One final completion with NO tools after the loop maxes out.
 
@@ -2537,7 +4416,16 @@ class OpenAIBackend:
         )
         # As in the tool loop, an HTTP 429 refusal is waited on from its own
         # allowance and does not make the finalization's accounting partial.
-        rate_limits = _RateLimitWaits(policy.retry_budget)
+        rate_limits = _RateLimitWaits(
+            policy.retry_budget, control.rate_limit_replies,
+        )
+        control.finalization_unserved_refusals = 0
+        max_tokens = (
+            self._max_tokens
+            if max_response_tokens is None
+            else min(self._max_tokens, max_response_tokens)
+        )
+        request_key = control.new_request_key()
         attempt = 1
         request_number = 0
         while attempt <= max(1, policy.retry_budget):
@@ -2549,21 +4437,21 @@ class OpenAIBackend:
             self._record_schema_omissions(control, omitted_keywords)
             control.record(
                 "request",
-                name=f"forced_finalization_attempt_{request_number}",
+                name=f"{request_label}_attempt_{request_number}",
             )
+            # One keyword set, bound and sent.
+            final_kwargs: dict[str, Any] = {
+                "model": self.model,
+                "messages": final_messages,
+                "max_tokens": max_tokens,
+                "timeout": control.request_timeout(),
+                **self._reasoning_kwargs(),
+                **deepcopy(structured_kwargs),
+            }
+            control.arm_server_error_bound(self.model, final_kwargs, max_tokens)
             try:
-                response = client.chat.completions.create(
-                    model=self.model,
-                    messages=final_messages,
-                    max_tokens=(
-                        self._max_tokens
-                        if max_response_tokens is None
-                        else min(self._max_tokens, max_response_tokens)
-                    ),
-                    timeout=control.request_timeout(),
-                    **self._reasoning_kwargs(),
-                    **deepcopy(structured_kwargs),
-                )
+                response = client.chat.completions.create(**final_kwargs)
+                control.pending_server_error_bound = None
                 break
             except BaseException as exc:  # noqa: BLE001
                 stopped = control.stopped()
@@ -2578,6 +4466,16 @@ class OpenAIBackend:
                     # boundary instead of returning a plausibly complete
                     # lower-bound accounting result.
                     raise
+                pending = control.take_server_error_bound()
+                server_error_status = _server_error_status(exc, err)
+                reported_usage = (
+                    None
+                    if server_error_status is None
+                    else _reported_error_usage(exc)
+                )
+                if reported_usage is not None:
+                    # Booked by the caller with the finalization's evidence.
+                    control.reported_error_usage.append(reported_usage)
                 refused = _is_rate_limit_refusal(exc, err)
                 delay = rate_limits.next_wait(exc) if refused else None
                 if delay is not None:
@@ -2601,6 +4499,26 @@ class OpenAIBackend:
                         type(exc).__name__,
                         backoff,
                     )
+                    if (
+                        server_error_status is not None
+                        and reported_usage is None
+                        and pending is not None
+                    ):
+                        control.record_server_error(
+                            server_error_status,
+                            pending,
+                            request_key=request_key,
+                            served_segments_before=served_segments_before,
+                        )
+                    elif _transport_loss_eligible(exc, err, pending, control):
+                        control.record_transport_loss(
+                            pending,
+                            request_key=request_key,
+                            served_segments_before=served_segments_before,
+                        )
+                    else:
+                        control.unbounded_unknowns += 1
+                    _record_retried_transport_error(control, exc, err)
                     control.record(
                         "retry",
                         name=getattr(err, "kind", type(exc).__name__),
@@ -2617,8 +4535,12 @@ class OpenAIBackend:
                 logger.warning(
                     "OpenAIBackend: forced finalization turn faulted: %s", exc,
                 )
+                if refused and not retried and control.nothing_unknown():
+                    # Spent allowance: the caller may book it as a zero.
+                    control.finalization_unserved_refusals = rate_limits.refusals
                 return None, err
         assert response is not None
+        control.check_served(request_key, response)
         fin_tok, fout_tok = _usage_tokens(response)
         served_model, model_identity_error = self._served_model_identity(
             response
@@ -2629,6 +4551,8 @@ class OpenAIBackend:
             "usage",
             name="complete" if usage_complete else "incomplete",
         )
+        finish_reason = _response_finish_reason(response)
+        control.finish_reasons.append(finish_reason)
         evidence = _ForcedFinalOutcome(
             text="",
             input_tokens=fin_tok,
@@ -2638,6 +4562,7 @@ class OpenAIBackend:
             model_identity_error=model_identity_error,
             usage_complete=usage_complete,
             retried=retried,
+            finish_reason=finish_reason,
         )
         stopped = control.stopped()
         if stopped is not None:
@@ -2660,6 +4585,8 @@ class OpenAIBackend:
             model_identity_error=model_identity_error,
             usage_complete=usage_complete,
             retried=retried,
+            finish_reason=finish_reason,
+            reasoning_content=_message_reasoning_content(choice.message),
         ), None
 
     def _usage(
@@ -2902,6 +4829,26 @@ def _message_text(message: Any) -> str:
 
     content = getattr(message, "content", None)
     return content if isinstance(content, str) else ""
+
+
+def _visible_length_readable(message: Any) -> bool:
+    """Return whether a reply's visible text is exactly its ``content``.
+
+    ``None`` content is the provider's "no text"; a string is counted as it
+    is. Any other content, a non-empty refusal text or any tool call means
+    the visible length cannot be read from the content alone, and so does a
+    missing message or one that is not a message object (no ``content``).
+    """
+
+    if not hasattr(message, "content"):
+        return False
+    content = getattr(message, "content", None)
+    refusal = getattr(message, "refusal", None)
+    return bool(
+        (content is None or isinstance(content, str))
+        and not (isinstance(refusal, str) and refusal)
+        and not getattr(message, "tool_calls", None)
+    )
 
 
 def _assistant_tool_call_message(msg: Any, tool_calls: Any) -> dict[str, Any]:

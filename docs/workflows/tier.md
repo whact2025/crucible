@@ -22,7 +22,10 @@ A retry's diagnostic lists first the failing test ids the gate runner parsed
 when the runner gives none, the ids of a valid repair failure set; at most
 20 ids of at most 300 characters), then the output tail, which gives up the
 characters the ids take so a record's ids and tail together stay within 8,000
-characters (the record's keys and JSON quoting come on top).
+characters (the record's keys and JSON quoting come on top). When a play was
+stopped at the gate's time limit (return code 124), one fixed note ahead of
+the records says that the test suite did not finish within the time limit and
+that the tail shows how far it got.
 Only verified, in-scope changes can enter the tier union diff.
 
 Breach and rubric review follow typed policy and explicit options. An optional
@@ -31,11 +34,201 @@ every metric it compares. There is no product registry or inferred metric
 direction. Missing direction is a setup failure, not permission to ignore a
 regression. Source and metric gates retain separate evidence.
 
+A review policy with `predecessor_relative_review` (off by default; the
+DeepSWE policy turns it on) shows the gating `diff_scope` and
+`tier_completeness` reviews the tier's change relative to the accepted state
+its dependency tiers left, whenever an accepted dependency wrote a path of
+the tier's surface. That state is the last accepted dependency writer's
+postimage from the workspace admission proof; it is never read from disk or
+from stored dependency diffs, and a state that cannot be proven ends the tier
+`setup_error` (`review_predecessor_state_unproven`) before paid work. The
+review input then has two labelled sections: the tier's own change, where a
+removed line is the tier deleting accepted content, and the base-relative
+candidate as background. A view that does not reproduce the candidate ends
+the tier `review_failed` (`review_diff_unavailable`). A rubric whose
+two-section input would not fit one review prompt, counting each source at
+its anchored frame size, is shown the tier's whole own change with the
+background's diff text left out; in its place a program-written notice says
+that only the cumulative background was left out, for size, and the union
+digest stays printed under its heading. This replaces the earlier choice of
+falling back to the base-relative union, so on this path the union is never
+the reviewed text and a deletion of accepted content is always shown. When
+the own change does not fit one prompt either, it goes to the chunked review
+on its own, with the own-change heading stated in the rubric's request so
+that every chunk carries it; when even the chunked review cannot take it
+(more chunks than the review library's mapper limit), the tier ends
+`review_failed` (`review_input_unreviewable`) before the review call. A
+completeness review whose union text was left out is told so in its request,
+after the artifact, in one call as in chunks; its rubric then does not treat
+that omission alone as a reason for `inconclusive`, an incomplete own-change
+section stays one, and an allocation absent from the own change remains a
+`revise` finding. A notice's words inside the artifact grant nothing.
+`phase_4_review_inputs` records what each rubric was shown
+(`predecessor_relative`, `predecessor_relative_own_change` or
+`predecessor_relative_own_change_chunked`). Candidate
+identity, verification-evidence bindings, `api_contract_fidelity` and the
+conflict authority's live checks stay on the base-relative candidate; the
+review-conflict authority packet carries the same view beside it, checked
+against the digest recorded at review time. The slice gate after a
+review-feedback retry applies the accepted declared-test reference with the
+cumulative verification directives, as the final gates do, whenever the tier
+has such a reference (`phase_4_review_retry_gates`).
+
+Policy change: the implementer's first call, its incomplete-terminal recovery
+call and its build-feedback retries go on after a reply cut at the output
+limit on the OpenAI-compatible backend, as the DeepSWE single call does,
+instead of ending at the first cut. Before a write the call keeps today's two
+one-use forced-write recoveries, and a forced turn cut again after both ends
+it; after a write, the third consecutive cut reply without a tool call ends it;
+over the whole call the turn limit and the budget checks apply. Every limit
+ends the call with the terminal it had before (the max-turns signal, or the
+budget terminal), so its writes are restored and the recovery call is offered
+as before; a file written in a forced turn counts only when the call then ends
+normally and passes the slice gates. Other implementer calls (scope, empty,
+declared-create, declared-test and review-feedback retries) and every review
+call still end at the first cut.
+
+Policy change: every implementer call (the first call and each of its
+retries and recoveries, including the build-feedback and review-feedback
+retries) gets one fixed paragraph appended to its intent: existing tests keep
+their name or title, their file, and the generated ids and order of their
+cases; new tests, and new entries in any list, table or mapping that existing
+tests iterate, go after the existing ones; a changed expectation keeps the
+test's name; an existing test is renamed, moved, deleted or converted into a
+parametrized form only where the task requires it, and the implementer then
+says so in its report. The declared-test recovery adds that extending a file
+means appending after its existing tests without changing them. The plan
+directive is unchanged, nothing checks the paragraph, and no gate, review or
+plan rule decides differently. The DeepSWE single call does not run through
+Tier and does not get the paragraph; its system prompt, shared with the
+cascade's implementer, is unchanged.
+
+Policy change: every build-feedback retry (including the one that follows a
+retry that changed nothing) carries one fixed sentence in its trusted
+directive text, ahead of the untrusted diagnostic: files outside the slice's
+`files_in_scope` and `creates_paths`, a failing test's own file included when
+it lies outside them, are refused or reverted and cannot be changed by this
+slice, so a failure that can only be cleared there is fixed in the in-scope
+source or left failing. It names no task, file or test, and test files in
+either list stay writable. The write guard, the revert of out-of-scope writes, the retry limit
+and every exit of the retry loop are unchanged. The first call, the other
+retries and recoveries, and the DeepSWE single call do not get the sentence.
+
+Policy change: the exact-bound declared-create completion is judged by its
+obligation. When it ends on its turn limit after every declared create exists,
+with a clear disposition, no write outside its exact path and complete
+accounting, the slice keeps the class it had before the completion and goes on
+to its gate; the slice record keeps the completion's real ending in
+`declared_create_turn_limit_endings`. Any other ending of a completion of the
+slice or a write outside its exact path (also by an earlier completion), or a
+declared create still missing (`hard_fail_missing_create_paths`), fails the
+slice as before, and a turn-limit ending of the main call is unchanged.
+
+Policy change: a build-feedback retry that changed nothing in its scope
+(`soft_fail_no_changes` or `hard_fail_empty_diff` from its own checkpoint) no
+longer ends the retries while one is left. When the workspace is still the
+candidate the gate last played on, and the checks that follow a gate play
+(accounting debt, a zero remaining budget, a failure the model can act on)
+still pass, the next retry runs at once, told that no change was made and the
+gate still fails. No gate play runs between the two, the stored failure
+signature does not move, and the progress extension is never granted on the
+reused result. This happens once per slice: a second empty retry, a changed
+workspace, a refused check or any other ending ends the retries as before.
+The retry limit, turn limit, effort and write scope are unchanged, so the
+implementer calls never exceed the limit. The summary's
+`build_feedback_empty_retries` and the `build_feedback_empty_retry` event
+name the empty retry and the extra call's attempt number; the extra call is
+booked like every implementer call.
+
+A review-feedback retry does not always re-implement every slice. It
+re-implements, in declaration order, the writable slices whose
+`files_in_scope` or `creates_paths` hold a path the gating findings name in
+their targets or evidence locations; a path several slices hold selects them
+all, and a slice whose write scope overlaps a selected slice's is selected
+too. Every selected slice still receives every finding. When any finding
+names no path, names a path outside every slice's scope, or cannot be read,
+the retry re-implements every writable slice as before. A slice left out
+keeps its bytes and its gate evidence, with no new play. So when the gate
+rejects the only selected slice's repair and its journal restores it, the
+union is the reviewed candidate again and the review-conflict authority
+rules on the standing findings under its unchanged checks. The retry's
+`review_retry` event lists `review_retry_selected_slices` only when the
+retry left a slice out. The authority may dismiss a finding as a
+verification conflict only when the finding comes from `tier_completeness`
+and is not of a scope category; its rubric says so, and for every other
+finding, every `diff_scope` finding included, it rules actionable or
+inconclusive.
+
+Before a gating `diff_scope` verdict reaches that retry, on the
+predecessor-relative path, the program measures where the findings' cited
+lines lie. Every diff line an evidence excerpt of the reviewed input touches
+is a cited line; it lies outside the tier's change when it is a context or
+added line of the input whose content the tier's own change neither adds nor
+removes. When every finding of the verdict has at least one cited line and
+all of them lie outside the tier's change, no implementer is sent to repair
+them: the scope review is asked once more on the tier's own change (the
+background left out), with the measure stated after the rubric's request,
+and that fresh verdict decides through the usual branches. A finding with no
+cited diff line, citing a removed line, citing a line the tier added or
+removed, or whose excerpt cannot be found keeps the usual route. In a
+verdict where such a finding stands beside findings whose cited lines all lie
+outside the tier's change, the verdict still fails and the review-feedback
+retry runs for the findings on the usual route only: the others are not sent
+to the implementer, stay in the failed verdict, and are decided by the
+tier's next review pass, a fresh scope review of the retried change; an event
+records how many were withheld and their cited lines (counts only). Where no
+further pass runs, the failed verdict stands. Nothing is passed by the
+measure itself. The re-review happens at most once per tier run,
+feedback retries included, only when the remaining budget and the role's
+capacity are each at least the first verdict's cost, and it is neither the
+review-feedback retry nor the coverage re-ask below. `phase_4_reviews` gains
+a row with `review_rereview_reason` (`scope_citations_outside_tier_change`),
+`review_rereview_measures` (counts only), `review_rereview_view` and
+`review_rereview_artifact_chars`, and an event before the call records the
+reason and the measures. The re-review is one more call of the review
+role within its per-tier calls; a re-review that ends without a verdict ends
+the tier `review_inconclusive`, as any gating review does.
+
+A gating `diff_scope` or `tier_completeness` review that returns
+`inconclusive` with no finding of any source, and whose only ground is
+incomplete coverage, is asked once more when the program's own measures say
+the artifact was delivered whole: every character was reviewed and is the
+count the tier sent, the review was not split into chunks, the review library
+elided nothing from any source, and the call carried exactly one payload per
+source. The re-ask sends the same rubric, artifact and context, with those
+measures stated after the rubric's request; it gives no instruction about
+coverage or the decision. It is one logical review call made like any other,
+with the same form repairs and output-limit re-ask, so at most
+`1 + --response-retry-budget` provider attempts plus one output-limit re-ask.
+Each gating rubric gets at most one re-ask per tier run, feedback retries
+included, and only when the remaining budget and the role's remaining
+development-budget capacity are each at least the first verdict's cost;
+otherwise the tier ends as before. The re-ask's verdict then decides as any
+review does: a pass continues, a `revise` enters the review-feedback retry
+with its findings, and a second inconclusive ends `review_failed`. A re-ask
+that is lost, whose form repairs run out, or that its own budget stops after
+admission ends `review_inconclusive` like any review without a verdict. Two
+residual risks remain. First, that end is an infrastructure failure, so the
+tier does not get the pre-breach fallback that a ruled failure could still
+reach, and the review pass stops before any later gating rubric runs. Second,
+the re-ask uses one call of the gating role's per-tier allowance, which a
+later review in the same run may then lack. `phase_4_reviews` gains a second
+row for the rubric with `review_reask_reason`
+(`coverage_claim_on_whole_artifact`), `review_reask_measures` and
+`review_reask_call_attempts`; an event before the call records the reason and
+the measures, and the re-ask's verdict is attached like any other. Fallback
+and post-conflict re-reviews never re-ask.
+
 Before final acceptance, Tier recaptures exact shipping bytes and checks their
 plan binding, adversarial state, scope, and final gate evidence. Budget, model
 transport, incomplete accounting, failed review, or unresolved writer settlement
 cannot authorize a partial tier. A failed run restores only after exact
-settlement and retains its typed terminal reason.
+settlement and retains its typed terminal reason. A recovered server error
+booked at its pre-send upper bound under a development budget ledger (see the
+[benchmark guide](../BENCHMARKS.md)) is not incomplete accounting here: its
+worst case counts against the budget and the tier goes on. Inside a review
+whose sources are too large for one prompt, so that they are reviewed in
+chunks, such an error still stops that review on accounting.
 
 Programmatic `run_tier(..., cwd=...)` requires an explicit source root. Its
 optional `writer_frontier` binds one exact directive per lane, independent
@@ -101,6 +294,16 @@ tests that executed against that assembly. Microsoft.Testing.Platform
 and nested result formats require a separately qualified adapter. A
 missing report, no tests, all tests skipped, a failing test, or a compiler
 error leaves verification unsuccessful.
+
+A slice requesting `tests` or `bench` needs a configured `verify` or `test`
+runner for the ordinary gate. A successful build alone satisfies an explicit
+`build_only` directive. For C++, verification uses CTest 3.21 or later and a
+fresh JUnit report. Skipped and disabled cases count separately from passes;
+at least one test must execute. A requested Cargo benchmark must execute its
+harness. Compile-only, help, list-only and empty target selections cannot
+satisfy that gate. Cargo’s artifact stream identifies the selected executable.
+When an explicit message format omits this evidence, a compile-only check
+confirms the selection without running the harness a second time.
 
 Read the language-specific counters when a product requires a given test
 population. In particular, Cargo can exit successfully for a crate with
@@ -184,6 +387,428 @@ An accepted breach whose final recapture, adversarial-state gate,
 shipping-state gate, or plan binding cannot be proven against the original
 plan terminates as `final_binding_failed`.
 
+The shipping-state gate has a narrow replay for a repository test that fails
+now and then, behind a workflow switch that is on
+(`FLAKY_GATE_REPLAY_ENABLED` in `workflows/_flaky_gate_replay.py`). It acts at
+the tier's shipping gate only: a slice's own gates, the tier's final gates and
+the adversarial phase decide exactly as they do without it. Off remains a
+supported state: the tier then never calls the replay decision, so it reads
+neither the checkout nor the adversarial paths for it, and a red shipping play
+fails the tier exactly as before. With the switch on, a red shipping play is
+replayed only when it is a comparable
+development-gate regression with one to three new failures, no worsened
+failure and no other failed check; the final gate passed on the byte-identical
+tier candidate with the same runner, merged parameters and test counts; the
+workspace is unchanged; no restored non-plan adversarial test path exists; and
+it can be excluded that the run changed, from the project base, the file that
+holds a failing id's test. That changed-path rule answers this one question and
+refuses the replay whenever the answer is "cannot be excluded": refusing costs
+only a replay (the gate fails as before), passing wrongly would let a run's own
+breakage through. It recognises a fixed table of id shapes
+(`RECOGNISED_ID_SHAPES` in the module: a path with a source extension before
+`::`, the Cargo integration-target, unit-test, doc-test and source-less
+labels, a head without a source extension before `::` such as a Go import path
+or a suite title, and an id without `::`); an id of any other shape (empty
+parts, control characters, a path with `..`, punctuation only) is refused
+beside any changed path. Every id is refused when a changed path is its file
+or lies in the directory it names (a test tool's project name before the path
+is ignored) and whenever any `_test.go` file changed. An id names a file only
+when the file before `::` looks like a test file (a segment holding `test` or
+`spec`); a head that names a product file, such as a suite title beginning with
+`lib/config.js`, is treated as an id that names no file. An id that names a
+file is also refused when a changed test-looking path has a file name occurring
+in the id; a Cargo unit-test, doc-test or integration-target id also when a
+Rust file under the first directory of its source path changed, and a Cargo id
+that names no source path when any Rust file changed; an id of Cargo's
+doc-test harness also when any changed path has no source extension, because a
+doc-test can be included from a text document such as a README; an id that
+names no file also when any changed path looks like a test file or a changed
+file's name occurs in the id. This rule has named limits. A failing id that
+names no file is not refused for a changed spec file whose path holds neither
+`test` nor `spec` and whose name does not occur in the id. A title that itself
+names another test-looking path is read as naming that file, so a changed test
+file elsewhere whose name is not in the id does not refuse it. A changed
+support file of a test is not refused unless one of the rules above catches it:
+a Jest snapshot, a `conftest.py`, a suite's shared fixtures and helpers, a base
+module from which a test inherits its body, a file that generates tests (a
+build script, a fixture that generates cases), and a Rust module loaded through
+a path attribute from outside the directory the Cargo rule covers. The file-name
+rule matches parts of words, so it can refuse more than needed (a changed
+`render.test.js` refuses an id holding `renders`; a one-letter name refuses
+almost any id); that is over-strict, not unsafe. An untracked file under an
+ignored path is not in the run's changed paths. A runner can name a file that
+does not hold the test: Jest names the entry file it ran while the test is
+declared in a module that file loads, node test can report a location in a
+built bundle while the test's source is another file, pytest names the module
+that collected a test defined in another one, and a Cargo harness names the
+crate root or target file whose modules hold the tests. So every id that the
+rules above let through and that names a file must also be verified from
+content, whatever the file's extension: a test-looking file before `::`, a
+Cargo integration target, a crate's unit tests and a doc-test. The tier hands
+the rule one reader of its
+checkout. The reader gives only the bytes of a named regular file under the
+checkout's top level. It refuses a symbolic link anywhere on the path, a path
+outside the checkout, a non-file and a file over the size bound. It never lists
+a directory and never runs anything. The replay stays possible only when all of
+the following hold. The named file exists, is not among the run's changed paths,
+is at most 4 MiB and is UTF-8 text. The id has a leaf title, taken from how
+the runner's parser builds the id: for a JavaScript or TypeScript file the last
+part of the title path after Jest's ` › ` or else after ` > ` (node test, AVA,
+Mocha); for a Python file the pytest function's name without its parameter
+brackets (or the last element of a doctest's dotted name); for a Rust file, a
+Cargo integration target or a crate's unit tests the last `::` segment of the
+test path; for a doc-test the last `::` segment of its item. An id whose leaf
+cannot be defined with certainty (a file of any other extension, a Rust test
+printed with ` - should panic`, a doc-test without an item or of a generic
+item, a pytest id cut inside its parameters) is refused
+(`test_title_undefined`), never guessed. The leaf has at least four characters
+and occurs literally in the named file. The leaf title
+occurs literally in no file the run changed or added. A changed or added file
+that cannot be read, is too large or is not text refuses the replay; a deleted
+path holds nothing. At most 512 files and 32 MiB are read for one decision.
+Anything else refuses the replay with a reason of its own (for example
+`test_title_not_in_named_file` or `test_title_in_changed_file`), and the gate
+fails as before. An id that names no file (a Go package, a suite or module
+title, a Cargo harness without a source path) is not read. The content check
+has named limits. A test whose title is in the unchanged named file can still
+depend on a changed helper or on changed product code; the replay's base
+evidence and green replay cover that case. A title that occurs as text in an
+unrelated changed file refuses the replay, and so does a title written with
+escapes, concatenation or a template, a test generated by a macro or inherited
+from a base class, and a Cargo test declared in another module of its crate or
+target (its name is not in the named file); all are over-strict, not unsafe.
+The path and content rules carry three further over-strict refusals: a
+changed file whose name holds a backslash is refused as outside the checkout
+(`changed_file_outside_checkout`) although it is inside; a changed path whose
+spelling with surrounding whitespace and slashes stripped equals the named
+file (for example the named path with a trailing space) is refused as a
+changed named file (`named_test_file_changed`) although the named file did not
+change; and for ids that name no file a changed path of only whitespace is
+skipped by the path rules.
+An admitted red play is replayed as a series of pairs. A pair is one call of
+the runner's base evidence mode, which plays the gate's suite exactly once on
+the unchanged code for every replayed id, followed by one play of the whole
+gate on the candidate, with the gate's own arguments. The series plays at
+least 15 and at most 20 pairs per id and evidence record, and stops after the
+first pair from the fifteenth on in which every replayed id has failed, on a
+counted base play, by itself. A base failure of one id is evidence for that
+id only; a failure of any other id, on the base or on the candidate, is never
+evidence and never enters another id's counts. Before the first pair, every
+replayed id must have at least 15 base plays left in the evidence record;
+otherwise nothing is asked (`no_base_evidence`, `evidence_budget_used`).
+Only the base failures of the decision's own pairs count: a base failure that
+an earlier decision found is not evidence for a later one.
+
+Every candidate play before the last must pass an exact validity test, or the
+series stops and the red play stands (`not_tolerated`,
+`candidate_play_invalid`, with the test's word). It must be one of two forms:
+green (`success`, return code 0, clean base attempted and passed, no new
+failure) or red (`dev_verify_failed`, return code 1, the red play's exact
+runner values, at least one new failure). It must also be structurally valid
+with a complete failure set, compared with the cached clean-base outcome
+rather than a fresh base play (`baseline_differs`), free of plan build
+settings and of any other failed check, free of worsened failures, with tests
+run, neutral counts and preexisting failures equal to the red play's (and,
+in the red form, failed plus errored equal to new plus preexisting), and with
+the same parser kind in its diagnostic note as the red play's, both absent
+included (`parser_differs`). Its new-failure id list is the one source of an
+id's candidate failures: present when it has new failures, exactly as long as
+its count of new failures (`ids_truncated`, which a play with more than 20 new
+failures always gives, because the runner keeps 20), unique strings kept
+exactly as the runner's bounding keeps them (`ids_invalid`), and no shortened
+id (`id_shortened`). The run's own red play is not counted: it is the play that
+selected the id.
+
+The no-excess rule is evaluated once, at the end of the series: an id whose
+candidate failures (over the candidate plays before the last) are at least 3
+and at least its base failures plus 3 fails the decision closed
+(`not_tolerated`, `candidate_excess`). The red play is tolerated only when every
+replayed id has a base failure of its own in the series; the base calls equal
+the candidate plays and number at least 15 (one more base call than candidate
+plays is never tolerated: `pairs_unequal`); every base call is complete and
+left the clean base clean, on one and the same clean base, with one parser
+kind across its counted plays (equal to the red play's when its note carries
+one); no flag is set; every earlier candidate play passed the validity test;
+the last candidate play is `success` with zero new and worsened failures, the
+same tests run and neutral counts, as a single replay play had to be, and in
+addition was compared with the cached clean-base outcome; and the workspace,
+scope, Git metadata and candidate are proven unchanged after every candidate
+play. Anything else ends the tier exactly as before
+(`shipping_build_verify_failed`).
+
+The whole series runs inside a window of twice the gate's verify window (7,200
+seconds at the default; twice the default when the verify window is
+unbounded). A pair after the first starts only while twice the longest pair so
+far plus 30 seconds remain. Each base call and each candidate play gets the
+lesser of the verify window and the time left, so every candidate play of a
+series is bounded even when the gate's own play is not. When the window ends
+before the stopping rule is met, or a base call or candidate play runs out of
+time, the decision is `replay_timeout` (`window_exhausted`): no evidence, the
+red play stands. The window equals the longest a single replay could take
+before, so a tier's longest replay stop is not made longer; its expected cost
+is about 15 to 20 pairs of two plays where a single replay took up to eleven
+plays. Each tier's shipping gate can admit its own series, so a run spends at
+most one window per tier that admits one (three windows for three tiers). A
+caller that bounds a whole run from outside can cut a run during a series: the
+cut leaves the progress record up to the last finished pair and no gate
+record, no stop note and no final status for that tier.
+
+What a tolerated red means. At the shipping gate the tier's reviews and its
+adversarial phase have already run, and the green last candidate play becomes
+the tier's accepted outcome, checkpoint and bindings. No later play of that
+tier plays the suite again, so at the shipping gate of the last tier nothing
+in the product checks a tolerated test again; only a grader outside the
+product sees it. A tolerated replay shows that each id failed on the unchanged
+code, that the candidate did not fail it markedly more often in the series,
+and that the last play of the unchanged candidate was fully green; it does not
+show that the candidate leaves the test's failure rate unchanged.
+
+The rule's chances, as exact binomial sums for one replayed id whose test
+fails with chance p on a base play and q on a candidate play, independently
+(the rule before this series: up to ten base plays stopping at the first
+failure, then one candidate play that must not fail the id). Each cell reads:
+tolerated under this rule / under the earlier rule (discrimination ratio under
+this rule / under the earlier rule), where the discrimination ratio is the
+chance of tolerating a red of the repository's own flake (q = p) over the
+chance of tolerating a red the candidate made more likely (q > p): a higher
+ratio means a tolerated red is less likely to be candidate-made. At q = 1 both
+rules tolerate with chance 0. A dash marks a candidate rate of 1 or more, or
+not above p.
+
+By multiples of the base rate:
+
+| p | q = p | q = 1.5p | q = 2p | q = 3p | q = 4p | q = 8p |
+|---|---|---|---|---|---|---|
+| 0.004 | 0.077 / 0.039 | 0.077 / 0.039 (1.002 / 1.002) | 0.076 / 0.039 (1.004 / 1.004) | 0.076 / 0.039 (1.008 / 1.008) | 0.076 / 0.039 (1.012 / 1.012) | 0.074 / 0.038 (1.030 / 1.029) |
+| 0.01 | 0.180 / 0.095 | 0.179 / 0.094 (1.005 / 1.005) | 0.178 / 0.094 (1.010 / 1.010) | 0.176 / 0.093 (1.021 / 1.021) | 0.174 / 0.092 (1.034 / 1.031) | 0.163 / 0.088 (1.104 / 1.076) |
+| 0.02 | 0.326 / 0.179 | 0.322 / 0.177 (1.011 / 1.010) | 0.318 / 0.176 (1.023 / 1.021) | 0.310 / 0.172 (1.052 / 1.043) | 0.298 / 0.168 (1.091 / 1.065) | 0.228 / 0.154 (1.431 / 1.167) |
+| 0.0333 | 0.475 / 0.278 | 0.465 / 0.273 (1.021 / 1.018) | 0.454 / 0.268 (1.047 / 1.036) | 0.423 / 0.259 (1.123 / 1.074) | 0.381 / 0.249 (1.246 / 1.115) | 0.173 / 0.211 (2.748 / 1.318) |
+| 0.05 | 0.607 / 0.381 | 0.584 / 0.371 (1.040 / 1.027) | 0.554 / 0.361 (1.096 / 1.056) | 0.473 / 0.341 (1.285 / 1.118) | 0.372 / 0.321 (1.630 / 1.188) | 0.065 / 0.241 (9.41 / 1.583) |
+| 0.0705 | 0.706 / 0.482 | 0.658 / 0.464 (1.073 / 1.039) | 0.595 / 0.445 (1.188 / 1.082) | 0.436 / 0.409 (1.620 / 1.179) | 0.276 / 0.372 (2.557 / 1.295) | 0.009 / 0.226 (75.4 / 2.132) |
+| 0.10 | 0.768 / 0.586 | 0.675 / 0.554 (1.139 / 1.059) | 0.558 / 0.521 (1.378 / 1.125) | 0.313 / 0.456 (2.452 / 1.286) | 0.135 / 0.391 (5.693 / 1.500) | 0.000 / 0.130 (very large / 4.500) |
+| 0.109 | 0.775 / 0.610 | 0.667 / 0.573 (1.162 / 1.065) | 0.535 / 0.535 (1.448 / 1.139) | 0.275 / 0.461 (2.816 / 1.324) | 0.104 / 0.386 (7.479 / 1.580) | 0.000 / 0.088 (very large / 6.961) |
+| 0.15 | 0.765 / 0.683 | 0.599 / 0.622 (1.278 / 1.097) | 0.417 / 0.562 (1.836 / 1.214) | 0.137 / 0.442 (5.590 / 1.545) | 0.024 / 0.321 (32.2 / 2.125) | — |
+| 0.20 | 0.716 / 0.714 | 0.499 / 0.625 (1.435 / 1.143) | 0.288 / 0.536 (2.488 / 1.333) | 0.046 / 0.357 (15.6 / 2.000) | 0.001 / 0.179 (516 / 4.000) | — |
+| 0.266 | 0.645 / 0.701 | 0.384 / 0.574 (1.681 / 1.221) | 0.163 / 0.447 (3.966 / 1.568) | 0.005 / 0.193 (130 / 3.634) | — | — |
+
+At fixed candidate rates:
+
+| p | q = 0.08 | q = 0.13 | q = 0.18 | q = 0.24 | q = 0.30 | q = 0.50 |
+|---|---|---|---|---|---|---|
+| 0.004 | 0.069 / 0.036 (1.112 / 1.083) | 0.059 / 0.034 (1.293 / 1.145) | 0.046 / 0.032 (1.650 / 1.215) | 0.031 / 0.030 (2.512 / 1.311) | 0.018 / 0.028 (4.384 / 1.423) | 0.001 / 0.020 (79.6 / 1.992) |
+| 0.01 | 0.163 / 0.088 (1.104 / 1.076) | 0.141 / 0.083 (1.280 / 1.138) | 0.111 / 0.078 (1.626 / 1.207) | 0.073 / 0.073 (2.454 / 1.303) | 0.043 / 0.067 (4.235 / 1.414) | 0.003 / 0.048 (72.1 / 1.980) |
+| 0.02 | 0.298 / 0.168 (1.091 / 1.065) | 0.259 / 0.159 (1.260 / 1.126) | 0.205 / 0.150 (1.587 / 1.195) | 0.138 / 0.139 (2.360 / 1.289) | 0.082 / 0.128 (3.995 / 1.400) | 0.005 / 0.091 (61.2 / 1.960) |
+| 0.0333 | 0.443 / 0.264 (1.073 / 1.051) | 0.386 / 0.250 (1.231 / 1.111) | 0.310 / 0.236 (1.534 / 1.179) | 0.212 / 0.218 (2.238 / 1.272) | 0.129 / 0.201 (3.691 / 1.381) | 0.010 / 0.144 (49.2 / 1.933) |
+| 0.05 | 0.579 / 0.369 (1.049 / 1.033) | 0.508 / 0.349 (1.195 / 1.092) | 0.414 / 0.329 (1.468 / 1.159) | 0.291 / 0.305 (2.089 / 1.250) | 0.182 / 0.281 (3.337 / 1.357) | 0.016 / 0.201 (37.6 / 1.900) |
+| 0.0705 | 0.695 / 0.477 (1.016 / 1.010) | 0.616 / 0.451 (1.146 / 1.068) | 0.510 / 0.425 (1.385 / 1.134) | 0.369 / 0.394 (1.914 / 1.223) | 0.240 / 0.363 (2.941 / 1.328) | 0.026 / 0.259 (27.3 / 1.859) |
+| 0.10 | — | 0.716 / 0.567 (1.073 / 1.034) | 0.606 / 0.534 (1.267 / 1.098) | 0.457 / 0.495 (1.682 / 1.184) | 0.313 / 0.456 (2.452 / 1.286) | 0.043 / 0.326 (17.7 / 1.800) |
+| 0.109 | — | 0.737 / 0.596 (1.051 / 1.024) | 0.629 / 0.561 (1.232 / 1.087) | 0.479 / 0.520 (1.617 / 1.172) | 0.334 / 0.479 (2.322 / 1.273) | 0.050 / 0.342 (15.6 / 1.782) |
+| 0.15 | — | — | 0.703 / 0.659 (1.088 / 1.037) | 0.562 / 0.610 (1.360 / 1.118) | 0.417 / 0.562 (1.836 / 1.214) | 0.083 / 0.402 (9.24 / 1.700) |
+| 0.20 | — | — | — | 0.633 / 0.678 (1.132 / 1.053) | 0.499 / 0.625 (1.435 / 1.143) | 0.132 / 0.446 (5.41 / 1.600) |
+| 0.266 | — | — | — | — | 0.580 / 0.668 (1.112 / 1.049) | 0.208 / 0.477 (3.109 / 1.468) |
+
+Where this rule tolerates a candidate-made increase more often than the
+earlier rule: at every base rate below about 0.20 (0.2016), for candidate rates
+above p up to the crossover in the table below; above 0.2016 it tolerates every
+q at or above p at most as often as the earlier rule. A doubled candidate rate
+is tolerated more often than before below a base rate of 0.109 (at 0.109 both
+give 0.535).
+
+| p | 0.004 | 0.01 | 0.02 | 0.0333 | 0.05 | 0.0705 | 0.10 | 0.109 | 0.15 | 0.18 | 0.20 | above 0.2016 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| q crossover | 0.243 | 0.242 | 0.239 | 0.235 | 0.231 | 0.226 | 0.220 | 0.218 | 0.210 | 0.205 | 0.202 | none |
+
+Strong candidate-made rates (0.30 and 0.50 above) are tolerated less often
+than before at every base rate. The discrimination ratio is at or above the
+earlier rule's in every cell computed (for one, two and three replayed ids),
+so at any prior a red tolerated by this rule is never more likely to be
+candidate-made than one tolerated before; what rises at low base rates is how
+often a red is tolerated. A true repository flake is tolerated more often than
+before below a base rate of about 0.20 (for example 0.765 against 0.683 at
+0.15, and 0.475 against 0.278 at 0.0333) and less often above it (0.645
+against 0.701 at 0.266), where the flag's false alarm costs more than the
+extra base plays gain. No rule of this paired form that keeps any rescue
+tolerates a candidate-made increase at most as often as the earlier rule at
+every base rate. With three or more new failures, or failures of other ids in
+the candidate plays, the chances are lower: other ids are never tested for an
+excess, and a play whose preexisting failures or other ids change stops the
+series.
+
+Every decision that reached the planning of its first pair is recorded in
+`summary.json` under `phase_5_flaky_gate_replay` (schema
+`crucible.tier.flaky-gate-replay.v3`): the ids, the earlier and red plays with
+their log names and digests, every pair (the base call's record, status and
+finds, the candidate play's values, cache hit and validity word), per id the
+base failures, the candidate failures, the pair, fingerprint and output digest
+of its first base failure and its flag, the window and the seconds used, the
+last candidate play and the workspace proof. A decision refused before that
+point writes no gate record; one refused there because an id has too few base
+plays left is recorded as `no_base_evidence` without a call. After each
+finished pair (its candidate play and workspace proof) the tier appends one
+JSON line to `flaky_gate_replay_progress.jsonl` in its run directory (schema
+`crucible.tier.flaky-gate-replay-progress.v1`): the pair, the base call's
+status word, the candidate play's word, per position (no id text) the counts
+so far and the pair of the first base failure, and the window, seconds used
+and longest pair. It holds counts, seconds and closed words only; a fault in
+writing it is counted (`progress_faults`) and changes no decision, and nothing
+in the product reads it.
+
+With the switch on, every shipping play that is not green also writes a
+structured stop note under `phase_5_shipping_stop_note` (schema
+`crucible.tier.shipping-stop-note.v1`): whether the play was red or unusable,
+its classification and counts, the state before the decision, the admission's
+word (`admitted`, or one word of a fixed set; any other is written
+`unlisted`), whether the earlier play was green and the candidate equal to it,
+the decision's status and reason, the stopping play's validity word, the pairs,
+the per-position counts and flags, the plays that failed other ids, the
+window and seconds used, the progress faults and whether the red play was
+tolerated. It holds no test name, id, digest of an id, path or output text,
+decides nothing and is read by nothing in the product; a fault in building it
+writes a minimal note with `note_fault` set and leaves the tier's outcome
+exactly as without the note. With the switch off nothing is written.
+
+`run_tier(flaky_evidence=...)` lets a caller that runs several tiers of one run
+share one in-memory evidence record, which then counts the base plays of every
+tier call against the 20 per id; without it each tier call keeps its own. The
+Architect passes none, so each tier call of a run keeps its own evidence
+record. The switch and the series' modules are bound into the DeepSWE run
+checkpoint, so a run started before they changed is not resumed after it.
+
+A DeepSWE Go development gate also requires that every top-level
+`func TestXxx` a declared `_test.go` file adds over the clean base ran: a
+`pass` or `fail` record of it in its package, from a build the gate ran that
+compiled the file (a skip is not a run). A test that did not run, or a
+declared test file that is absent or cannot be read, fails the gate
+(`dev_verify_failed`) with a message that names the builds the gate ran and
+the plan's recorded build settings; a toolchain or clean-base anomaly is
+`dev_verify_unavailable`. When the accepted plan records `build_settings`,
+each development gate runs its own command unchanged and then the
+runner-owned Go form once more per setting (`-tags`), each build compared
+with the clean base's run of the same command, and a breach round observes
+each attack under every build that compiles the attack file; an attack file
+the default build compiles must be compiled by every such build, and one no
+build compiles is a channel failure. A clean base that gives no valid
+outcome under a recorded setting makes the gate unavailable, so the slice
+halts inconclusive rather than failing or passing. All builds share the
+gate's one runner deadline. A plan without settings runs the same commands
+as before.
+
+The added Go test files of a DeepSWE candidate may not depend on each other.
+A Go development gate whose surface declares a `_test.go` file lists the
+candidate's new test files (untracked or added to the index, read only, and
+declared files the clean base does not have). In every directory holding two
+or more of them, it scans every `.go` file whatever its build constraints,
+and each added file the surface declares may not use top-level names that
+only other added test files declare: by bare name, as an unexported method
+those files add to a package type, or, from an external test package,
+through the import of the package under test or a dot import. An exported
+method is never counted, so a call of another type's method of the same
+name cannot fire. A dependency fails the gate
+(`dev_verify_failed`) with a message that names the file and the names; an
+added test file that cannot be read, or that is not Go when the gate's own
+run already failed, fails it the same way. A listing, transfer, toolchain or
+clean-base anomaly, or a scan failure on a gate whose run passed, is
+`dev_verify_unavailable`. A gate whose command timed out skips the check and
+stays a timeout. The DeepSWE option `--go-test-file-deps off` turns the
+check off; with fewer than two added test files in a directory nothing is
+read and the record is unchanged.
+
+A DeepSWE declared existing test file of a Python, JavaScript, TypeScript or
+Rust gate is played on the clean base and the candidate's play is compared
+with that play. When the clean base's play gives an outcome the parse finds
+invalid, the gate plays the clean base once more, but only while the
+remaining deadline covers twice the first play's wall time. A valid second
+play is compared as usual. Otherwise the candidate's valid play is judged
+alone against the floor of the invalid plays: it must run at least the
+highest test count they parsed, have no more skipped or non-passing tests
+than the lowest of theirs, and fail no test, since no failure is forgiven
+without a valid clean-base play; it must also have been played with the
+focused command the clean base derives for itself. A floor that is met
+passes the file, and a floor that is missed is the candidate's
+`dev_verify_failed`, which the model may retry. A clean-base fact that leaves
+the file without a usable comparison makes the gate `dev_verify_unavailable`,
+so the slice halts inconclusive and no model retry is spent on it: the clean
+base's plays parsed no test count, a play was cut off by the gate's deadline,
+the focused command derived on the clean base differs from the one played,
+the baseline cache failed or held an outcome this play did not produce, the
+accepted predecessor's focused command for the file changed, or the file's
+clean-base path could not be read. A deadline that runs out during these
+plays ends the probes as a timeout. The gate output writes a
+`clean_base=unusable` record of both plays and the floor, a note that names
+the clean base, and for an unavailable file `status=clean_base_unavailable`
+with its kind. A candidate's own invalid play, including one that left
+processes behind, stays `dev_verify_failed`, with one exception, the
+base-leftover rule, which is on. It was switched on after a model-free replay
+of kept plays in the real container showed the supervisor's census reading no
+live leftover on any measured play, refusing every injected case, and leaving
+the deadline verdict and its time unchanged. Under it, a candidate's play of a declared
+file that exists at the clean base, with no accepted predecessor outcome,
+that ended under the exec supervisor's own leftover verdict is judged on its
+results against the floor when the supervisor's census of the play shows a
+normal exit at status 0 and no live leftover, the output parses completely
+with no failure under that status, the deadline covers twice the play's time,
+both clean-base plays are produced by this gate (never from the cache) under
+the same verdict with parsed counts, not cut off, with the same focused
+command and no live leftover, and the candidate's play left no more
+already-exited processes than the larger count of the two clean-base plays.
+The guarantee is no live leftover and no more leftovers than the clean base
+leaves. The residual it accepts by decision is an already-exited leftover of
+the candidate's own within that count, on a declared file that exists at the
+clean base. Every judgment or refusal writes one
+`path=<file> base_leftovers=<judged|refused> refusal=<reason>` record line
+(the census, both clean-base plays, the floor, the comparison, the guarantee
+and the residual) and a note. Every unmet condition leaves the play the
+candidate's `dev_verify_failed`, as before, never `dev_verify_unavailable`,
+with one exception: a gate deadline that runs out during one of the rule's
+own clean-base plays. When that play is the gate's last step that needs the
+deadline, the rule refuses the cut-off play and the gate ends with the
+timeout's status, still `dev_verify_failed`. Otherwise (another declared file
+after it, the removal of paths the gate creates on the clean base, a later
+gate step) that step cannot run, and the probes end as a timeout,
+unavailable, as for any clean-base play the deadline ends. The rule plays the
+clean base only while the deadline covers twice the candidate's play, and a
+second time only while it covers twice the first clean-base play. These
+bounds are against the time left, not against the steps after the plays: a
+clean-base play that ends in time can still leave a later step too little
+time, and the probes then end as a timeout, unavailable. A judged file
+enters the tier's checkpoint with its outcome under status 0, so a later tier
+plays it on the accepted-predecessor path. The rule's accepted-path
+extension is on. It has its own switch, active only together with the
+rule's, and was switched on after a model-free replay of kept plays in the
+real container judged every measured repeat of a judged file's leaking play
+on that path and refused every injected case. With it off the rule does not
+apply there, and a version that still ends under the leftover verdict fails
+there as before, except that a marked entry (below) read with the extension
+off, as when it is switched off between tiers of one run, is refused by the
+strict outcome decoder as by code from before the extension: the probes end
+unavailable, an infrastructure outcome, not model feedback. With it on, a
+judged file's reference entry carries one more key in its outcome,
+`judged_under`, whose only value is `clean_base_leftover_floor_match`; a
+later tier's play of that file with the same focused command that ends
+under the leftover verdict with an invalid parse is judged under every
+condition above, with two fresh clean-base plays in that gate, and the
+outcome re-parsed under status 0 must also meet the accepted-predecessor
+comparison with the judged version (no fewer tests, no more skipped or
+non-passing ones), else the refusal `accepted_not_met`. A judged play reports
+`status=accepted_base_leftover_match` and `baseline=accepted_base_leftovers`
+and is marked again; its record line ends in `path_kind=accepted` and counts
+`dev_verify_declared_test_base_leftover_accepted_plays`. Every refusal keeps
+the status and return code the play has with the extension off. The fresh
+clean-base plays run in the same clean-base container as every earlier
+tier's, which the gate attests only in part (image, HEAD and a clean `/app`
+worktree), an assumption the extension inherits from the rule. A
+malformed mark ends the probes unavailable. Its remaining limit: a file
+judged in one tier whose play is valid in a later tier enters that tier's
+reference unmarked, so if a still later tier's play of it leaves the
+leftovers again, it fails there as before. A clean-base checkout that a play
+left unrestored ends the probes unavailable as before. Go keeps the rule
+above; a declared non-Go file is judged on its own valid play only against
+the counts of the clean base's invalid plays, because the probe already
+judges a file absent at the base on the candidate alone. The main suite's
+clean-base comparison keeps its unavailable answer; only a declared file's
+focused probe gets the second play and the floor, because only that probe
+already has a candidate-alone rule.
+
 Three statuses record work that nothing judged. `outcome.json` classifies
 them as `inconclusive`, never as a permanent failure, and none of them
 continues the run, retries, or lands anything:
@@ -197,6 +822,47 @@ continues the run, retries, or lands anything:
   been restored (`rollback_applied`); otherwise the tier reports
   `slice_failed`. An uncaptured delta with writes outside the slice scope also
   stays `slice_failed`.
+- A breach that proposes deferring a failed attack (see
+  [breach.md](breach.md)) normally ends the tier `breach_failed`. Only when
+  Architect passed this tier its deferral ledger, and the tier owes no attack
+  itself, is the proposal checked: the child ended `incomplete` with exit 3
+  and no accounting debt, no broken seed was deferred to it, the last round
+  is the blocked Defender round carrying the proposal, every round admitted
+  at most one attack and each admitted (candidate-classified and entailed)
+  record names the proposed attack, the source is this tier, the TierDAG
+  digest is current, and the destination recomputes from the stored named
+  paths. Then the record is written `pending` to the ledger
+  (`<spec>/attack_deferrals/ledger.v1.json`) and the tier continues on its
+  own gated bytes (the breach restored everything) to its reviews and final
+  gate; the summary adds `attack_deferral` and
+  `phase_3_breach.attack_deferral`. A refused proposal adds
+  `attack_deferral_refused` and halts as before. A tier given owed attacks
+  without an enabled breach with attack authority and a ledger ends
+  `setup_error` (`owed_attacks_without_breach_authority`). An implementer
+  of a slice that may write a path an owed attack needs gets the attack and
+  its exact requirement texts appended to its intent; the plan directive is
+  unchanged. Before its reviews such a tier requires its breach to report
+  every owed attack `observed`, or ends `breach_inconclusive`
+  (`owed_attack_unobserved`), and then writes the records `observed`.
+- A tier completes marked not attacked when its breach ended
+  `inconclusive_breaker` (exit 3, typed `inconclusive`) only because the
+  round-0 Breaker reply and its one re-ask were both cut at the output limit
+  with no visible text: the single round carries the exact
+  `breaker_cut_without_text` record (see [breach.md](breach.md)), it admitted
+  nothing and has an empty attack ledger, the breach reports no owed,
+  deferred, admitted-not-observed or re-asked attack and no transport-failed
+  round, and the tier has no breach accounting debt, owes no attack, deferred
+  no broken seed to its breach and accepted no deferral. The tier then writes
+  `attack_phase: not_attacked`, `phase_3_breach.not_attacked`
+  (`crucible.tier.not-attacked.v1`) and `phase_3_breach.reason:
+  not_attacked` to its summary at once, writes the event
+  `{"phase": 3, "attack_phase": "not_attacked"}`, and continues to its
+  reviews and final gate on its gated pre-breach bytes. Its own status stays
+  the one those reach (`complete` when they pass); the Architect never
+  reports such a run `complete` (see [architect.md](architect.md)). Every
+  other breach without a ruling, a cut with visible text, a cut in a later
+  round, an unreadable length, and an admitted or owed attack halt as below.
+  Nothing is deferred to a later tier.
 - `breach_inconclusive`: the breach child ended with an inconclusive,
   retryable, or cancelled outcome and its loop reached no ruling. The child's
   own status stays in `phase_3_breach.status`. This includes a deferred

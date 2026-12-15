@@ -2994,3 +2994,327 @@ def test_run_implement_one_budgeted_call_settles_directory_roots(
     assert child_summary["classification"].startswith("success")
     assert child_summary["costs"]["total_usd"] == pytest.approx(0.25)
     assert ledger.to_summary()["roles"]["implementer"]["usage"]["calls"] == 1
+
+
+# ---------- output-limit continuation opt-in (single-call path only) ----------
+
+
+class _OptInProbeBackend(_DirectoryScopeBackend):
+    """Record whether the backend call runs inside the output-limit opt-in."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.opt_in_seen: list[bool] = []
+
+    def invoke(self, invocation):
+        from crucible.backends import openai_compat
+
+        self.opt_in_seen.append(openai_compat._OUTPUT_LIMIT_CONTINUATION.get())
+        return super().invoke(invocation)
+
+
+def _run_single_call_entry(tmp_path: Path, monkeypatch, args_for) -> list[bool]:
+    repo, corpus = _plan_less_setup(tmp_path)
+    backend = _OptInProbeBackend(repo, raise_after_write=False, cost_usd=0.25)
+    _patch_backend(monkeypatch, backend)
+    monkeypatch.chdir(tmp_path)
+
+    from crucible.backends import openai_compat
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.workflows import _outcome, deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+
+    parent = tmp_path / "parent-run"
+    parent.mkdir()
+    _outcome.begin_run(parent, workflow="deepswe")
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    operation_id = deepswe._single_call_operation_id("task")
+    with _outcome.child_operation(
+        parent,
+        operation_id=operation_id,
+        workflow="implement",
+    ):
+        rc = implement_workflow.run_implement(
+            args_for(corpus),
+            cwd=repo,
+            directive=_plan_less_directive(),
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+    assert rc == 0
+    assert openai_compat._OUTPUT_LIMIT_CONTINUATION.get() is False
+    return backend.opt_in_seen
+
+
+def test_single_call_args_carry_the_output_limit_opt_in_to_the_backend(
+    tmp_path: Path,
+    monkeypatch,
+):
+    import argparse
+
+    from crucible.workflows import deepswe
+
+    def _single_call_args(corpus: Corpus):
+        sweep = argparse.Namespace(
+            backend_config=None,
+            max_turns=7,
+            backend_limit_mode=None,
+            backend_limit_deadline_seconds=None,
+        )
+        args = deepswe._single_call_implement_args(
+            sweep, instance_spec_dir=corpus.spec_dir, budget_usd=5.0,
+        )
+        assert args.output_limit_continuation is True
+        return args
+
+    assert _run_single_call_entry(
+        tmp_path, monkeypatch, _single_call_args,
+    ) == [True]
+
+
+def test_implement_sets_no_output_limit_opt_in_of_its_own(
+    tmp_path: Path,
+    monkeypatch,
+):
+    seen = _run_single_call_entry(
+        tmp_path,
+        monkeypatch,
+        lambda corpus: _entry_args(corpus, slice_id="single-call"),
+    )
+    assert seen == [False]
+
+
+def test_output_limit_opt_in_starts_only_at_the_named_sites():
+    """Only the single call and the cascade's writing calls set the opt-in.
+
+    This test first pinned that no tier or breach module could set it. A later
+    decision extended the continuation to the cascade's roles that write files
+    (the tier implementer's first, recovery and build-feedback calls; the
+    breach Test Author and Defender), so the tier and breach observing proxies
+    are now sites as well. No planner, review or other module sets it.
+    """
+
+    import ast
+
+    from crucible.workflows import deepswe
+    from crucible.workflows import implement as implement_workflow
+
+    import os
+
+    root = Path(implement_workflow.__file__).resolve().parents[1]
+    users = []
+    for top in ("backends", "common", "products", "tools", "workflows"):
+        for directory, subdirs, files in os.walk(root / top):
+            subdirs[:] = [
+                name for name in subdirs
+                if not name.startswith(".") and name != "__pycache__"
+            ]
+            for name in files:
+                path = Path(directory) / name
+                if name.endswith(".py") and "output_limit_continuation" in (
+                    path.read_text(encoding="utf-8")
+                ):
+                    users.append(path.relative_to(root).as_posix())
+    users.sort()
+    assert users == [
+        "backends/openai_compat.py",
+        "workflows/breach.py",
+        "workflows/deepswe.py",
+        "workflows/implement.py",
+        "workflows/tier.py",
+    ]
+
+    def _entered_opt_ins(path: Path) -> list[ast.With]:
+        return [
+            node for node in ast.walk(
+                ast.parse(path.read_text(encoding="utf-8"))
+            )
+            if isinstance(node, ast.With)
+            and any(
+                isinstance(item.context_expr, ast.Call)
+                and getattr(item.context_expr.func, "id", None)
+                == "output_limit_continuation"
+                for item in node.items
+            )
+        ]
+
+    from crucible.workflows import breach as breach_workflow
+    from crucible.workflows import tier as tier_workflow
+
+    # Tier and breach each enter the opt-in once, inside their observing
+    # proxy's invoke, gated on the proxy's flag.
+    for module in (tier_workflow, breach_workflow):
+        path = Path(module.__file__)
+        assert len(_entered_opt_ins(path)) == 1
+        invoke_source = inspect.getsource(
+            module._MutationTerminalObservingBackend.invoke
+        )
+        assert "if self._output_limit_continuation:" in invoke_source
+        assert "with output_limit_continuation():" in invoke_source
+    # Breach gates the flag on the role value, and only writing roles name it.
+    assert breach_workflow._OUTPUT_LIMIT_CONTINUATION_ROLES == frozenset({
+        "breach_test_author",
+        "breach_defender",
+    })
+    # Tier passes it as true at exactly three call sites: the first call,
+    # the incomplete-terminal recovery call and the build-feedback retry.
+    tier_source = Path(tier_workflow.__file__).read_text(encoding="utf-8")
+    assert tier_source.count("output_limit_continuation=True") == 3
+    for anchor in (
+        'phase="initial_implementer"',
+        '__incomplete_terminal_retry_1"',
+        '__build_retry_{build_attempt}"',
+    ):
+        assert tier_source.count(anchor) == 1
+        start = tier_source.index(anchor)
+        # The flag is among the remaining keyword arguments of that call.
+        call_rest = tier_source[start:tier_source.index("\n", start + 350)]
+        assert "output_limit_continuation=True" in call_rest
+    # deepswe sets it in exactly one place: the single-call implement args.
+    deepswe_source = Path(deepswe.__file__).read_text(encoding="utf-8")
+    assert deepswe_source.count("output_limit_continuation") == 1
+    assert "output_limit_continuation=True" in inspect.getsource(
+        deepswe._single_call_implement_args
+    )
+    # implement forwards only what its caller's arguments say, and enters the
+    # backend opt-in in exactly one place.
+    tree = ast.parse(
+        Path(implement_workflow.__file__).read_text(encoding="utf-8")
+    )
+    entered = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and getattr(item.context_expr.func, "id", None)
+            == "output_limit_continuation"
+            for item in node.items
+        )
+    ]
+    assert len(entered) == 1
+    assert (
+        'getattr(args, "output_limit_continuation", False) is True'
+        in inspect.getsource(implement_workflow.run_implement)
+    )
+
+
+# ---------- the cascade's existing-test rule stays out of the single call ----
+
+
+class _SentPromptBackend(_DirectoryScopeBackend):
+    """Record the system and user text of every backend call."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.sent: list[tuple[str, str]] = []
+
+    def invoke(self, invocation):
+        self.sent.append((invocation.system or "", invocation.user or ""))
+        return super().invoke(invocation)
+
+
+def test_single_call_sends_neither_the_cascade_test_rule_nor_a_new_prompt(
+    tmp_path: Path,
+    monkeypatch,
+):
+    import hashlib
+
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.workflows import _outcome, deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+    from crucible.workflows.tier import _EXISTING_TEST_IDENTITY_BLOCK
+
+    # The shared system prompt is byte-identical to the one the single call
+    # and the cascade have always shared.
+    assert hashlib.sha256(DEEPSWE_SYSTEM_PROMPT.encode()).hexdigest() == (
+        "d357148bf5a35fa5d4792f5e8383e51cda35619d9b71862d2802c23445774089"
+    )
+    rule = _EXISTING_TEST_IDENTITY_BLOCK.strip()
+    heading = rule.splitlines()[0]
+    assert rule not in DEEPSWE_SYSTEM_PROMPT
+    assert heading not in DEEPSWE_SYSTEM_PROMPT
+
+    repo, corpus = _plan_less_setup(tmp_path)
+    backend = _SentPromptBackend(repo, raise_after_write=False, cost_usd=0.25)
+    _patch_backend(monkeypatch, backend)
+    monkeypatch.chdir(tmp_path)
+    parent = tmp_path / "parent-run"
+    parent.mkdir()
+    _outcome.begin_run(parent, workflow="deepswe")
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    operation_id = deepswe._single_call_operation_id("task")
+    with _outcome.child_operation(
+        parent,
+        operation_id=operation_id,
+        workflow="implement",
+    ):
+        rc = implement_workflow.run_implement(
+            _entry_args(corpus, slice_id="single-call"),
+            cwd=repo,
+            directive=_plan_less_directive(),
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+
+    assert rc == 0
+    assert len(backend.sent) == 1
+    for system, user in backend.sent:
+        assert DEEPSWE_SYSTEM_PROMPT in system
+        for text in (system, user):
+            assert heading not in text
+            assert rule not in text
+
+
+def test_single_call_does_not_send_the_out_of_scope_retry_rule(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
+    from crucible.workflows import _outcome, deepswe
+    from crucible.workflows import implement as implement_workflow
+    from crucible.workflows._development_budget import DevelopmentBudgetLedger
+    from crucible.workflows.tier import _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE
+
+    sentence = _OUT_OF_SCOPE_BUILD_RETRY_SENTENCE.strip()
+    assert sentence not in DEEPSWE_SYSTEM_PROMPT
+
+    repo, corpus = _plan_less_setup(tmp_path)
+    backend = _SentPromptBackend(repo, raise_after_write=False, cost_usd=0.25)
+    _patch_backend(monkeypatch, backend)
+    monkeypatch.chdir(tmp_path)
+    parent = tmp_path / "parent-run"
+    parent.mkdir()
+    _outcome.begin_run(parent, workflow="deepswe")
+    ledger = DevelopmentBudgetLedger(
+        deepswe._single_call_development_budget_policy(5.0)
+    )
+    with _outcome.child_operation(
+        parent,
+        operation_id=deepswe._single_call_operation_id("task"),
+        workflow="implement",
+    ):
+        rc = implement_workflow.run_implement(
+            _entry_args(corpus, slice_id="single-call"),
+            cwd=repo,
+            directive=_plan_less_directive(),
+            system_prompt=DEEPSWE_SYSTEM_PROMPT,
+            development_budget_ledger=ledger,
+            container_id="authoring-cid",
+            read_call_limit=deepswe.SINGLE_CALL_READ_CALL_LIMIT,
+        )
+
+    assert rc == 0
+    assert len(backend.sent) == 1
+    for system, user in backend.sent:
+        assert sentence not in system
+        assert sentence not in user

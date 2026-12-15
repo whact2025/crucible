@@ -155,6 +155,31 @@ reconciliation, and exact journal recovery require settled writer generations.
 A dead PID or caught timeout does not establish quiescence. Armed or malformed
 settlement evidence blocks capture, restore, commit, and cleanup.
 
+A full rollback restores every dirty path of the checkout, not only its own
+scope. A regular file that already holds its snapshot bytes (hashed through an
+open descriptor), mode, owner, extended attributes and a single link stays in
+place as the same file object, so an enclosing journal that recorded it still
+finds it; any difference or doubt replaces it as before. Directories,
+symlinks and other entries are always replaced, and a scoped rollback
+replaces each of its roots.
+
+On Linux 5.17 or later, on an ext4 or XFS filesystem, the snapshot's content
+blobs and a rollback's restored file data are made durable by one filesystem
+sync each, not a sync per file: the blobs before the manifest that names them
+is published, the restored data before each restored root counts as done. The
+sync goes through a descriptor opened just before the first such write, and
+any writeback error it reports fails the capture or the rollback. A restored
+file on another filesystem than its checkout root (a mount inside the
+checkout) keeps its own sync. Elsewhere every file is synced as it is
+written, exactly as before.
+
+A rollback that installs a restored root's files and symlinks syncs each
+folder they are linked into once, after its last such link, through the very
+descriptor they were linked through, instead of once per entry; every folder
+is synced before the root counts as done. A restored folder is still synced
+into its parent as soon as it is published, before anything is put in it.
+Every other install keeps a sync per entry.
+
 Supervised runners prove READY before the controller arms an exact epoch and
 sends START. Cancellation and terminal receipts bind the same launch/epoch.
 Unknown or incomplete settlement stays blocking. Storage bounds apply to

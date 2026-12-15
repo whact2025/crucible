@@ -1999,36 +1999,23 @@ def main(argv: list[str] | None = None) -> int:
                 # An uncapturable live candidate cannot prove it matches the
                 # prior record. The scoped capture below owns the terminal.
                 prior_candidate_matches = False
-            prior_verification_admitted = bool(
-                already is not None
-                and (args.skip_verify or bool(scope))
-                and (
-                    (
-                        conditional_mode
-                        and sl.id in _partition.partition_for_required_verification(
-                            corpus,
-                            tiers_by_id[tier_id],
-                            spec=spec,
-                        ).verified_retained
-                    )
-                    or not _partition._is_handoff_candidate(  # noqa: SLF001
-                        already
-                    )
-                    or (
-                        _partition._verification_matches_handoff_authority(  # noqa: SLF001
-                            corpus,
-                            already,
-                            spec=spec,
-                            tier_id=tier_id,
-                            slice_id=sl.id,
-                            spec_execution_authority_hash=(
-                                expected_structure_hash
-                            ),
-                            require_gate=not args.skip_verify,
+            prior_verification_admitted = False
+            if already is not None and (args.skip_verify or scope):
+                if args.skip_verify:
+                    prior_verification_admitted = (
+                        not _partition._is_handoff_candidate(already)  # noqa: SLF001
+                        or _partition._verification_matches_handoff_authority(  # noqa: SLF001
+                            corpus, already, spec=spec, tier_id=tier_id, slice_id=sl.id,
+                            spec_execution_authority_hash=expected_structure_hash,
+                            require_gate=False,
                         )
                     )
-                )
-            )
+                else:
+                    verified = _partition.partition_for_required_verification(
+                        corpus, tiers_by_id[tier_id], spec=spec,
+                        gate=getattr(authoring_finalizations.get(sl.id), "gate", "verify"),
+                    ).verified_retained
+                    prior_verification_admitted = verified.get(sl.id) == already
             prior_requested_gates_admitted = bool(
                 already is not None
                 and handoff_gate_ledger_matches(
@@ -2237,7 +2224,11 @@ def main(argv: list[str] | None = None) -> int:
                         "deterministic Handoff gate returned no outcome"
                     )
                 verify_summary = verify_outcome.classification
-                if verify_outcome.classification == "runner_missing":
+                if (
+                    verify_outcome.classification == "runner_missing"
+                    and d.verify_mode not in {"tests", "bench"}
+                    and authoring_finalization is None
+                ):
                     # Spec declares no build/verify runners (docs-only
                     # specs, external-runner setups). Verification is
                     # unavailable rather than failed — warn + record.
@@ -2879,8 +2870,11 @@ def main(argv: list[str] | None = None) -> int:
                             post_breach_ready = (
                                 post_breach_integrity_error is None
                                 and (
-                                    post_breach_verify == "runner_missing"
-                                    or post_breach_verify.startswith("success")
+                                    post_breach_verify.startswith("success")
+                                    or (
+                                        post_breach_verify == "runner_missing"
+                                        and selected_slice.directive.verify_mode not in {"tests", "bench"}
+                                    )
                                 )
                             )
                             gate_rows.append(
@@ -3419,6 +3413,7 @@ def main(argv: list[str] | None = None) -> int:
                             corpus,
                             tiers_by_id[tier_id_by_slice[slice_id]],
                             spec=latest_for_land,
+                            gate="verify",
                         ).verified_retained
                     ):
                         verification_landing_blockers.append(slice_id)

@@ -56,8 +56,44 @@ fence, and a cut fence are not unwrapped, whatever the reply's finish reason
 correction, a synthesis and `--review-candidate` are decoded strictly as
 before; a fenced text is refused there. This covers every OpenAI-compatible
 competition draft, benchmark or not; other routes never consult it.
-Otherwise the forced call runs unchanged, and its
-record keeps the slice ids of the text the planner ended with and of the
+When the planner's reply was cut at its output limit, the forced call still
+runs, and the call ends with the max-turns signal as before unless the forced
+reply finished with a reported reason other than that limit, kept within the
+call's budget, and that same strict decoder accepts it as written (no fence is
+unwrapped); the draft is then that reply, and it is noted, reviewed, compared
+and corrected like any other draft. When the decoder refuses that finished
+reply with its own error, the draft is asked once more, at most once per
+draft over all its adapter attempts: the forced request's messages, the
+forced reply as the assistant's turn, and one fixed user turn naming the
+decoder's error message (up to 1,000 characters; any other exception of the
+check is never named and the draft fails as before), with the same response
+schema, output limit, retries and no tools. The re-ask is sent only while the
+call's wall has not run out and the cost of a full-size reply (the forced
+call's input and output tokens, the added turn's characters and 64 tokens of
+framing as input, the output limit as output) fits the call's remaining
+budget; otherwise nothing is sent and the draft fails as before. Its reply is
+the draft only when it finished with a reported reason other than the output
+limit, the booked cost stays within the call's budget, and the same strict
+decoder accepts it as written; nothing is unwrapped, joined to an earlier
+text or repaired. A transport fault, a stop or a substituted model of the
+re-ask ends the call as the forced call's would: a re-ask that ends because
+its HTTP 429 wait allowance is spent, with nothing else of the call unknown,
+is booked as a forced request in that case is, complete with the re-ask as a
+typed zero, so the draft is a lost call and the competition is not stopped on
+accounting and goes on with any other drafts. Every other such draft, and one
+whose re-ask reply came without usage or needed a retried attempt, lacks
+complete accounting, and the competition then stops as it does for any such
+draft, where without the re-ask the draft alone would have failed. The re-ask
+adds
+up to one output limit to the planner role's cumulative output allowance,
+which a later correction or revision then finds spent sooner. A forced reply
+that is cut again, fenced or refused by the decoder (after the re-ask, when
+one was sent) still ends with the max-turns signal; an end at the turn limit,
+a tool limit or the budget, and every other role, keep their ending as
+before. Planning still never goes on after a cut reply: the re-ask asks for
+the whole plan again after a finished reply.
+Whenever the ended-with text is not taken, the forced call runs unchanged, and
+its record keeps the slice ids of the text the planner ended with and of the
 forced reply, the reference ids the ended-with text declared, and the slice
 ids the reply lost. The record covers every adapter attempt of the draft, a
 retried one included; a lost id that the reviewed plan still holds is not
@@ -78,7 +114,12 @@ id/digest, abstain, or propose a full synthesis. Its evidence must ground the
 root Spec, every compared DAG, and each draft's final Critic and Judge record,
 each by a cited span wholly inside that field. It is offered JSON-path evidence
 only, never source anchors; a reply that cites an anchor is refused and retried
-within the comparison's bounded retries, never dropped. A synthesis must pass
+within the comparison's bounded retries, never dropped. A deterministic
+validator verdict with a Low finding enters the comparison packet as a
+`validator_summary` in its review entry, under the same record ref: its
+decision, coverage, finding counts by category and by severity, and every
+finding at Medium or above, whole and in order; the stored record and the
+acceptance checks keep the full verdict. A synthesis must pass
 fresh Critic, Judge, and deterministic gates. Only a draft whose latest Critic and
 latest Judge verdicts (after its correction, when it had one) are both
 rulings enters the comparison: complete coverage, and not a review
@@ -409,7 +450,9 @@ may write 32768 output tokens instead of the adapter's 16384; a call that uses
 its whole limit is estimated at about 190 s on that route. A plain
 `crucible plan`, whose reviewers are `plan_critic` and `plan_judge`, keeps
 16384 there, as do planner calls, their forced finalization included; the
-Claude and Codex routes set no output limit.
+Claude and Codex routes set no output limit. The tool-less judging roles of
+the build (the Breaker, the breach Judge and the tier review rubrics) have the
+same 32768 there.
 
 The status is not always the one single-track planning reports for the same
 events. A run in which every planner stopped on its turn limit or a content
@@ -453,6 +496,19 @@ overlaps an opaque span, or reaches an unclosed run, an escaped or unpaired
 backtick or any text after one, counts as a match and is not repaired; a
 backslash, a changed word or letter case, an addition, or a dropped quote
 outside a code span is never repaired.
+Only where that markup-only repair gives none, a second class is tried: a
+reference that is one root span with only its quote runs substituted. Each
+maximal run of the straight double or single quote, the backtick, the
+typographic quotes U+2018, U+2019, U+201C and U+201D, or the double low-9
+quotation mark U+201E must stand where the span has a non-empty run of those
+characters, of any length or kind, and every other character must be equal
+after whitespace collapse (Assay's `quote_class_requirement_repair`). A
+dropped quote run is never mapped, the match must be unique across all root
+sources, no single-backtick code span may be cut by the span's edges, a
+placement that touches a fence or multi-backtick span or reaches backtick
+markup the parser does not read fails closed, any backslash fails closed, and
+a reference made only of quote characters never qualifies. A reference the
+markup-only repair maps is never also given a quote-class repair.
 Assay's exact check then runs unchanged on the result, so a reference that is
 still not an excerpt fails as before. A candidate with nothing to repair is
 unchanged and records nothing. Within Assay's `plan` a replacement hint still
@@ -464,30 +520,47 @@ repaired and recorded without a correction call, and a fixed candidate or
 competition draft with such a slip now reaches review instead of ending before
 it.
 
-Every Planner request (a single-track reply or correction, each independent
-draft) states, before any product guidance, the Crucible rules whose
-Critical or High findings reject a plan before review and that a Planner can
-break: a slice intent names no file outside that slice's write scope in any
-form, other slices only by slice id and evidence only by `reference_id`, and
-for that rule a file inside a directory of the write scope counts as outside
-unless it is listed itself, while no file of the write scope, listed or inside
-a listed directory, may be a read-only reference of that slice; write-scope
-existence (a file, or a directory for a recursive scope) and creation; for a
-slice that has read-only references, each write path in this exact
-project-relative form, which the check accepts (relative, with no backslash, no
-empty, `.` or `..` part, no repeated or trailing separator, `src` and not
-`src/`, and neither equal to the name of the project's own root directory nor
-starting with that name followed by a separator); unique creations; disjoint
-siblings; an acyclic DAG; the verify mode; the allowed edit area; and the
-read-only reference limits (never a link of any kind, symbolic or hard, nor a
-file inside a version-control or credential directory, an agent instruction
-file or an environment file, and never a path that contains `*`, `?`, `[`,
-`]`, a backslash or a control character). It then states, separately and as
-flagged for review
-rather than rejected, that a slice's `max_files` covers its write paths. The
-rules are stated as what a slice may say and declare, not as the shape of each
-check, and the checks are unchanged. The root Spec and its plan policy are not
-changed by this text.
+Every Planner request states the blocking validation rules before product
+guidance. A slice can name files in its write scope, including files beneath
+its declared recursive directories. Directory scopes cover real
+subdirectories. Name other slices by slice id and outside evidence by
+`reference_id`. Read-only evidence must stay outside the slice's write scope.
+
+For a slice with read-only evidence, use exact project-relative write paths.
+Use forward slashes and omit empty, `.` and `..` components, repeated
+separators and trailing slashes. A real package may share the checkout's
+name. For a path beneath that package, its literal parent directory must
+already exist so that the in-process writer and journal agree on its
+location. Omit redundant checkout prefixes. Execution also checks the
+selected writer. An isolated host writer that cannot distinguish the
+package from the checkout refuses an ambiguous root at setup. For a
+project-relative plan, Tier and Architect support a separate worktree.
+
+The request also states the rules for existing write paths, new file
+creation, disjoint sibling scopes, acyclic dependencies, verification mode
+and the allowed edit area. Read-only references must be regular, unaliased
+files outside version-control and credential directories. Agent
+instructions, environment files, and paths containing `*`, `?`, `[`, `]`,
+a backslash or a control character cannot serve as reference evidence.
+The request describes a slice's `max_files` coverage as advisory. These
+instructions leave the root Spec and its plan policy intact.
+
+A plan may record `build_settings` beside `tiers`: the compile-time build
+settings (Go build tags) under which the root intent requires new code to be
+built. The `build_settings` rule admits a setting only when it is one tag
+token (letters, digits, `_` and `.`, at most 64 characters, not starting
+with `.`, and not a word the Go toolchain itself sets, such as an operating
+system, an architecture, `cgo`, `ignore` or a release tag like `go1.21`)
+that appears in the root intent as a whole token (a sentence's closing dot
+does not join it to a longer token), each at most once and at most eight;
+each refusal is a High finding at `tier_dag.build_settings[<i>]`. The
+context-aware `build_settings_project` rule refuses recorded settings when
+the project root holds neither `go.mod` nor `go.work`. A plan without
+settings omits the key and keeps its review bytes and record hash. Because a
+plan can be accepted without the full rule set (`--no-validate-gate`, an
+architect run that skips validation), every development gate checks the
+recorded settings against the root intent again and refuses an inadmissible
+one before it runs.
 
 A `scope_omits_referenced_path` finding names the offending path in its
 `targets` when the intent spells it canonically, so a correction of that slice
@@ -546,7 +619,11 @@ success. Normal Corpus runs retain manifest, saga, summary, result, and outcome
 files; events, traces, and domain artifacts are conditional. A competition also
 retains `plan_competition.json`, content-addressed physical call receipts and
 prompts, every candidate and review, the comparison packet/decision, synthesis
-gates, source identity, policy, and implementation digests. A draft's `raw_ref`
+gates, source identity, policy, and implementation digests. A winner published
+while an admitted recovered server error leaves `accounting_complete` false also
+gets a `server_error_publication` block in `plan_competition.json` (`policy`,
+`admitted_calls`, `lost_attempts`, `excess_usd`, `cost_upper_usd`, counted over
+the admitted calls); no other report carries it. A draft's `raw_ref`
 (an unwrapped natural end: its body, see below) and the comparison response
 keep the model's text as written; candidate
 artifacts, digests, reviews, the comparison packet, and the published DAG hold
@@ -561,7 +638,15 @@ the candidate label, every substitution
 candidate as it entered the repair (after any caller transform, the language
 projection and, in a competition, canonical scope paths; recorded under
 `raw_candidate_ref` as a `plan_candidates` artifact with its digest), and the
-digest of the repaired candidate. A draft's text as the model wrote it is its
+digest of the repaired candidate. A quote-class repair is recorded apart, in
+one `plan_quote_class_reference_repairs` artifact per repaired candidate,
+with its own policy name (`runner_quote_class_reference_repair_v1`) and the
+same fields: every quote-class substitution with its original reference text,
+the candidate as it entered the quote-class stage (after any markup-only
+repair of the same candidate; with none, the same `raw_candidate_ref` as
+above) with its digest, and the digest of the candidate after both stages; a
+markup-only record of a candidate that has both classes holds the digest of
+the markup-only stage. A draft's text as the model wrote it is its
 row's `raw_ref`, except for an unwrapped natural end: its `raw_ref` is the
 unwrapped body, and the text as written is kept as its own `plan_candidates`
 artifact under the row's `finalization` (see below). The label is for reading only (a call without one numbers its
@@ -569,19 +654,57 @@ candidates from `candidate_1`; an Architect validation repair re-plan labels
 both its reply and its one correction `validation_repair_<n>`); the record's
 ref identifies it. Every slipped reference counts, also one whose repair
 duplicates another reference of the same slice; that duplicate is not removed
-and stays in the published plan. `summary.json` counts the substitutions
-under `reference_repairs`, also on a failure terminal;
+and stays in the published plan. `summary.json` counts the markup-only
+substitutions under `reference_repairs` and the quote-class ones under
+`quote_class_reference_repairs` (each `count` and `records`), also on a
+failure terminal;
 `plan_competition.json` counts them per candidate
-row (zero for a draft that was not reviewed, and for one whose review raised:
-its repair is then only in `reference_repair_count` and the run summary), for
-a synthesis, and in `reference_repair_count`. A draft row holds `finalization`
+row (`reference_repairs` with `reference_repair_refs`, `quote_class_repairs`
+with `quote_class_repair_refs`; zero for a draft that was not reviewed, and
+for one whose review raised: its repair is then only in the run's totals and
+the run summary), for a synthesis, and in `reference_repair_count` and
+`quote_class_repair_count`. `unmapped_reference_findings` in
+`plan_competition.json` counts, under `forced`, `correction` and `revision`,
+the requirement-reference findings of Assay's exact check that are left
+after both repair classes on a candidate whose text is a forced draft reply
+(a draft whose adapter consulted the opt-in above and kept no natural end), a
+draft or synthesis correction, or a revision, once per reference position;
+the run summary carries the same three counts under
+`unmapped_reference_findings` with one record per such candidate. They are
+counts only; no check reads them. A draft row holds `finalization`
 when its adapter consulted the opt-in above (`natural_end_kept`,
 `natural_end_unwrapped`, and per forced call `natural_slice_ids`,
 `natural_reference_ids`, `forced_slice_ids` and `lost_slice_ids`; an
 unreadable text records `null` ids and no lost ids; an unwrapped natural end
 adds `natural_end_chars_outside`, `natural_end_as_written_sha256`,
-`natural_end_body_sha256` and `natural_end_as_written_ref`), and
-`draft_notes` (id, category, location) when a decoded draft has notes.
+`natural_end_body_sha256` and `natural_end_as_written_ref`; a forced call
+after a cut reply adds `after_output_cut`, `forced_finish_reason` and
+`kept_after_cut`, and `keep_offered` false when the forced reply was not
+offered to the keep: cut again, empty, without a finish reason or past the
+budget; a refused offer adds `keep_refusal_kind` (`strict_json`,
+`closed_schema`, `topology`, `scope_path`, `internal` for an exception that
+is not the decoder's refusal, `other` for every other refusal) and, except
+for `internal`, the length and digest of the decoder's message
+(`keep_refusal_chars`, `keep_refusal_sha256`; never its text); a re-asked
+call adds `reask_offered`, `reask_outcome` (`kept`, `refused`, `cut`,
+`no_finish`, `no_text`, `not_sent_budget`, `not_sent_deadline`,
+`not_sent_cancellation`, `transport_error`, `http_429_unserved` for a re-ask
+booked as a typed zero, `stopped`, `identity_rejected`, `raised`),
+`reask_finish_reason`, `kept_after_reask`, `reask_refusal_kind`
+for a refused reply, and for a reply with text `reask_slice_ids` and
+`reask_lost_slice_ids`, the slices of the cut text the reply lacks, which are
+noted to the reviewers like lost slices; the record then also holds
+`reask_offered_count`), and
+`draft_notes` (id, category, location) when a decoded draft has notes. A
+draft that failed holds `finalization` too when its forced reply after a cut
+was not kept as written. `kept_after_cut_count` counts the drafts kept after
+a cut reply and is present only in a run that has one;
+`kept_after_reask_count` counts the drafts that succeeded with a reply kept
+after a re-ask (`kept_after_cut` stays false for them), and `reask_count`
+the drafts whose re-ask was sent, failed ones included; each is present only
+when not zero. `draft_finalization` maps each draft whose forced reply after
+a cut was not kept as written to its record, whatever the competition's
+status; it is absent otherwise.
 `natural_end_unwrap_count` counts the unwrapped drafts of the run, so per
 route; it is 0 on a route that never consults the opt-in. Like
 `forced_calls`, the unwrap keys cover every attempt of the draft: if the

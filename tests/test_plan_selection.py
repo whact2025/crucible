@@ -17,7 +17,7 @@ from assay import (
     ExecutionCompleteness, Invocation, InvocationResult, Message, ProjectContext,
     ReviewCoverage, Spec, Usage, UsagePricingEvidence, UsagePricingSegment, Verdict,
 )
-from assay.canonical import hash_record, serialize
+from assay.canonical import hash_record, parse, serialize
 from assay.corpus.store import Corpus
 from assay.primitives.plan import _serialize_tier_dag
 
@@ -147,7 +147,7 @@ class _Backend:
             for role in ("critic", "judge"):
                 review_index = max(
                     i for i, entry in enumerate(item["reviews"])
-                    if entry["verdict"]["kind"] == role
+                    if "verdict" in entry and entry["verdict"]["kind"] == role
                 )
                 evidence.append({
                     "source_id": "artifact", "kind": "source_quote",
@@ -785,3 +785,238 @@ def test_anchor_citation_is_refused_on_every_attempt_and_never_dropped(
     )
     persisted = json.loads(corpus.get_artifact(result.selection_ref))
     assert persisted["mode"] == "none" and persisted["response"] is None
+
+
+def _finding(name: str, severity: str, category: str, *, excerpt: str = "x") -> Any:
+    from assay import Evidence, Finding
+
+    return Finding(
+        id=name, severity=severity, category=category,  # type: ignore[arg-type]
+        evidence=(Evidence(
+            kind="source_quote", location=f"tiers[0].slices[0].{name}", excerpt=excerpt,
+        ),),
+        suggested_action=f"check {name}", source="deterministic",
+    )
+
+
+_MIXED = (
+    ("n1", "Low", "unknown_symbol"), ("n2", "High", "scope_gap"),
+    ("n3", "Low", "unknown_symbol"), ("n4", "Medium", "declared_path"),
+    ("n5", "Critical", "scope_gap"), ("n6", "Low", "missing_anchor"),
+    ("n7", "Medium", "declared_path"),
+)
+
+
+def _with_validator(
+    corpus: Corpus, name: str, findings: tuple[Any, ...], *,
+    decision: str = "pass", accepted: bool = True, later_critic: bool = False,
+) -> PlanSelectionCandidate:
+    """A candidate whose validator verdict comes first and carries ``findings``.
+
+    The record order is validator, Critic, Judge (and a later Critic), so a
+    removed or reordered validator entry moves every review index.
+    """
+
+    base = _candidate(corpus, name, accepted=accepted)
+    critic_ref, judge_ref, validate_ref = base.verdict_refs
+    validator = corpus.get_record(validate_ref, as_type=Verdict)
+    validator_ref = corpus.put_record(
+        replace(validator, findings=findings, decision=decision), kind="verdicts",
+    )
+    refs: tuple[str, ...] = (validator_ref, critic_ref, judge_ref)
+    if later_critic:
+        critic = corpus.get_record(critic_ref, as_type=Verdict)
+        refs = (*refs, corpus.put_record(
+            replace(critic, reasoning=f"{name} later critic evidence"), kind="verdicts",
+        ))
+    return replace(base, verdict_refs=refs)
+
+
+def _full_entries(corpus: Corpus, candidate: PlanSelectionCandidate) -> list[dict[str, Any]]:
+    """The review list as a bundle stored it before validator compaction."""
+
+    return [
+        {"ref": ref, "verdict": parse(serialize(corpus.get_record(ref, as_type=Verdict)))}
+        for ref in candidate.verdict_refs
+    ]
+
+
+def test_validator_entry_is_compacted_in_place_and_other_entries_are_unchanged(
+    tmp_path,
+) -> None:
+    corpus = Corpus(tmp_path)
+    findings = tuple(_finding(*item) for item in _MIXED)
+    candidate = _with_validator(corpus, "a", findings, later_critic=True)
+
+    reviews = _plan_selection._review_evidence(candidate, corpus)
+
+    # One entry per verdict ref, in record order: no index moves.
+    assert [item["ref"] for item in reviews] == list(candidate.verdict_refs)
+    full = _full_entries(corpus, candidate)
+    for item, before in zip(reviews[1:], full[1:], strict=True):
+        assert set(item) == {"ref", "verdict"}
+        assert serialize(item) == serialize(before)
+    entry = reviews[0]
+    assert set(entry) == {"ref", "validator_summary"}
+    # The ref still names the full stored record.
+    stored = corpus.get_record(entry["ref"], as_type=Verdict)
+    assert stored.findings == findings
+    summary = entry["validator_summary"]
+    assert summary["kind"] == "validate" and summary["decision"] == "pass"
+    assert summary["coverage"] == full[0]["verdict"]["coverage"]
+    assert summary["finding_count"] == 7
+    assert summary["findings_by_category"] == {
+        "unknown_symbol": 2, "scope_gap": 2, "declared_path": 2, "missing_anchor": 1,
+    }
+    assert summary["findings_by_severity"] == {
+        "Low": 3, "High": 1, "Medium": 2, "Critical": 1,
+    }
+    # Every finding at Medium or above, whole and in its original order.
+    kept = [item for item in findings if item.severity != "Low"]
+    assert [item["id"] for item in summary["findings_medium_and_above"]] == [
+        "n2", "n4", "n5", "n7",
+    ]
+    assert serialize(summary["findings_medium_and_above"]) == serialize(kept)
+
+
+def test_validator_verdict_without_low_findings_is_carried_whole(tmp_path) -> None:
+    corpus = Corpus(tmp_path)
+    findings = tuple(_finding(*item) for item in _MIXED if item[1] != "Low")
+    candidate = _with_validator(corpus, "a", findings)
+
+    reviews = _plan_selection._review_evidence(candidate, corpus)
+
+    assert serialize(reviews) == serialize(_full_entries(corpus, candidate))
+
+
+def test_low_findings_of_critic_and_judge_are_never_compacted(tmp_path) -> None:
+    corpus = Corpus(tmp_path)
+    candidate = _candidate(corpus, "a")
+    critic_ref, judge_ref, validate_ref = candidate.verdict_refs
+    low = (_finding("n1", "Low", "unknown_symbol"),)
+    refs = [validate_ref]
+    for ref in (critic_ref, judge_ref):
+        verdict = corpus.get_record(ref, as_type=Verdict)
+        refs.append(corpus.put_record(replace(verdict, findings=low), kind="verdicts"))
+    candidate = replace(candidate, verdict_refs=tuple(refs))
+
+    reviews = _plan_selection._review_evidence(candidate, corpus)
+
+    assert serialize(reviews) == serialize(_full_entries(corpus, candidate))
+
+
+def test_gate_checks_read_the_full_validator_verdict_before_compaction(
+    tmp_path, monkeypatch,
+) -> None:
+    corpus = Corpus(tmp_path)
+    low = tuple(_finding(f"n{i}", "Low", "unknown_symbol") for i in range(3))
+    calls: list[str] = []
+    real = _plan_selection._compact_validator_verdict
+
+    def forged(verdict: dict[str, Any]) -> dict[str, Any] | None:
+        # A summary that claims a clean pass, whatever the record says.
+        calls.append(verdict["decision"])
+        compact = real(verdict)
+        return None if compact is None else {**compact, "decision": "pass"}
+
+    monkeypatch.setattr(_plan_selection, "_compact_validator_verdict", forged)
+
+    # The gating fault exists only in the full record: the latest validator
+    # rejected the accepted draft. The gate acts on it, before any compaction.
+    rejected = _with_validator(corpus, "a", low, decision="reject")
+    with pytest.raises(ValueError, match="marked accepted without current pass gates"):
+        _plan_selection._review_evidence(rejected, corpus)
+    assert calls == []
+    backend = _Backend()
+    result = select_plan_candidate(_spec(), (rejected,), backend=backend, corpus=corpus)
+    assert result.error is not None and not backend.invocations
+
+    # A passing validator with Low findings passes the gate and only then is
+    # compacted, once.
+    passing = _with_validator(corpus, "b", low)
+    reviews = _plan_selection._review_evidence(passing, corpus)
+    assert calls == ["pass"]
+    assert "validator_summary" in reviews[0]
+
+
+def test_rejected_validator_of_an_unaccepted_draft_keeps_its_decision(tmp_path) -> None:
+    corpus = Corpus(tmp_path)
+    low = (_finding("n1", "Low", "unknown_symbol"),)
+    candidate = _with_validator(corpus, "a", low, decision="reject", accepted=False)
+
+    reviews = _plan_selection._review_evidence(candidate, corpus)
+
+    assert reviews[0]["validator_summary"]["decision"] == "reject"
+
+
+def test_pure_compaction_of_a_stored_review_list_matches_the_packet(tmp_path) -> None:
+    corpus = Corpus(tmp_path)
+    findings = tuple(_finding(*item) for item in _MIXED)
+    candidate = _with_validator(corpus, "a", findings, later_critic=True)
+    stored = _full_entries(corpus, candidate)
+    before = serialize(stored)
+
+    compact = _plan_selection.compact_comparison_reviews(stored)
+
+    assert serialize(stored) == before
+    assert serialize(compact) == serialize(
+        _plan_selection._review_evidence(candidate, corpus)
+    )
+    # Applying it twice changes nothing more.
+    assert serialize(_plan_selection.compact_comparison_reviews(compact)) == serialize(
+        compact
+    )
+
+
+def test_many_low_findings_keep_the_comparison_a_single_prompt(
+    tmp_path, monkeypatch,
+) -> None:
+    from assay.primitives.review import _MAX_ARTIFACT_CHARS
+
+    corpus = Corpus(tmp_path)
+    packets: list[bytes] = []
+    real_review = _plan_selection.review
+
+    def recording_review(artifact: bytes, *args: Any, **kwargs: Any) -> Verdict:
+        packets.append(artifact)
+        return real_review(artifact, *args, **kwargs)
+
+    monkeypatch.setattr(_plan_selection, "review", recording_review)
+    candidates = []
+    for name in ("a", "b", "c"):
+        findings = (
+            _finding(f"{name}_keep_1", "Medium", "declared_path"),
+            *(
+                _finding(
+                    f"{name}_low_{i}", "Low", "unknown_symbol",
+                    excerpt=f"`made_up_symbol_{i}` " + "plain slice intent text " * 12,
+                )
+                for i in range(160)
+            ),
+            _finding(f"{name}_keep_2", "High", "scope_gap"),
+        )
+        candidates.append(_with_validator(corpus, name, findings, later_critic=True))
+    backend = _Backend()
+
+    result = select_plan_candidate(
+        _spec(), tuple(candidates), backend=backend, corpus=corpus,
+    )
+
+    assert result.error is None and result.mode == "select"
+    assert len(backend.invocations) == 1 and len(packets) == 1
+    packet = json.loads(packets[0])
+    compact_chars = len(packets[0].decode("utf-8"))
+    # The same packet with every validator verdict whole, as before.
+    for item, candidate in zip(packet["bundle"]["candidates"], candidates, strict=True):
+        item["reviews"] = _full_entries(corpus, candidate)
+    full_chars = len(serialize(packet).decode("utf-8"))
+    assert full_chars > _MAX_ARTIFACT_CHARS > compact_chars
+    bundle = json.loads(corpus.get_artifact(result.bundle_ref))
+    for item, candidate in zip(bundle["candidates"], candidates, strict=True):
+        assert item["verdict_refs"] == list(candidate.verdict_refs)
+        assert [entry["ref"] for entry in item["reviews"]] == list(candidate.verdict_refs)
+        summary = item["reviews"][0]["validator_summary"]
+        assert [entry["id"] for entry in summary["findings_medium_and_above"]] == [
+            f"{candidate.id}_keep_1", f"{candidate.id}_keep_2",
+        ]
+        assert summary["findings_by_severity"] == {"Medium": 1, "Low": 160, "High": 1}

@@ -17,8 +17,10 @@ uv run crucible validate --spec /path/to/corpus \
 Pure rules accept one Spec. Context-aware rules also require a RuleContext;
 selecting them without usable context fails setup before checks execute. When
 the Spec declares `project_context.submodule_path`, pass its outer workspace
-so the path is composed once. Exceptions in rule execution become blocking
-rule-error findings; malformed rule wiring remains an error.
+so the path is composed once. The effective project directory must exist and
+be accessible. An explicitly supplied rule list must contain at least one
+rule identifier. A setup failure leaves the Spec without a new verdict.
+Exceptions in rule execution become blocking rule-error findings.
 
 The summary and attached validation verdict retain findings and severity.
 Critical or High findings block the gate. Validation makes no model calls and
@@ -34,7 +36,7 @@ exclusions, and the precise invocation scope.
 | `--rules` | Comma-separated subset of rule_ids. Default: all bundled rules. |
 | `--ruleset-name` | Name embedded in the Verdict.rubric field. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
-| `--workspace-root` | Workspace root for context-aware rules (e.g. cited_path_exists). When set, context-aware rules fire against the local working tree. Default: the spec's grandparent dir (<workspace>/.crucible/specs/<target>/<spec>/ → <workspace>). |
+| `--workspace-root` | Workspace root for context-aware rules (e.g. cited_path_exists). When set, context-aware rules fire against the local working tree. Default: the workspace containing the canonical <workspace>/.crucible/specs/<target>/<spec>/ layout. |
 
 ## Evidence
 

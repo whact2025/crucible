@@ -3354,6 +3354,21 @@ def test_architect_ended_unjudged_needs_a_failed_return_and_no_accounting_termin
     ) is expected
 
 
+def test_architect_walk_with_unattacked_tiers_is_a_failed_return_here():
+    """This product records the Architect's word and rc only. A walk with a
+    tier completed without an attack phase returns 1 and is a permanent
+    failure, never a pass and never an unjudged partial."""
+
+    from crucible.workflows import _outcome
+    from crucible.workflows import swebench as wf
+
+    terminal_class = _outcome.classify_terminal_status("tiers_not_attacked")
+    assert terminal_class is _outcome.TerminalClass.PERMANENT_FAILURE
+    assert wf._architect_ended_unjudged(
+        1, "tiers_not_attacked", terminal_class.value,
+    ) is False
+
+
 def test_resumability_retries_hard_failed_instances_by_default(
     tmp_path: Path, monkeypatch,
 ):

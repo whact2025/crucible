@@ -166,6 +166,41 @@ rubrics:
       cases: []
     consumers:
     - workflows/breach.py
+  breach_defender_block_reason:
+    family: breach
+    role: reviewer
+    status: active
+    artifact_kind: hash_bound_defender_block_reason_bundle
+    coverage_completeness: artifact_attested
+    artifact_finding_id_closure:
+      schema_version: crucible.breach.defender-block-reason-input.v1
+      collection_path:
+      - attacks
+      id_field: attack_id
+    required_context: []
+    allowed_decisions:
+    - pass
+    - inconclusive
+    severity_floor: Low
+    completeness: full_required
+    tools: none
+    evidence_sources:
+    - artifact
+    criterion_categories:
+      defender_block_reason:
+      - cannot_fix
+      - disputes_attack
+    output:
+      proposal: forbidden
+      attack_spec: forbidden
+      replacement_default: forbidden
+      replacement_rules: []
+    target_closure: none
+    outcome:
+      cardinality: any
+      cases: []
+    consumers:
+    - workflows/breach.py
   review_conflict_authority:
     family: core_review
     role: reviewer

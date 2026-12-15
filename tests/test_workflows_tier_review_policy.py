@@ -132,10 +132,18 @@ def test_swebench_policy_carries_only_consumed_fields():
     kwargs, not on the policy. Verify the SWE-bench instance doesn't
     accidentally regrow that field via a future ``replace`` call. The
     set is the consumed-field whitelist: ``rubrics`` (which rubrics run),
-    ``advisory_rubrics`` (which run non-gating), and ``retry_budget`` (the
-    review-feedback retry count) — all read in workflows/tier.py Phase 4."""
+    ``advisory_rubrics`` (which run non-gating), ``retry_budget`` (the
+    review-feedback retry count) and ``predecessor_relative_review`` (the
+    gating reviews' predecessor-relative input, off for SWE-bench) — all
+    read in workflows/tier.py."""
     field_names = {f.name for f in __import__("dataclasses").fields(SWEBENCH_REVIEW_POLICY)}
-    assert field_names == {"rubrics", "advisory_rubrics", "retry_budget"}
+    assert field_names == {
+        "rubrics",
+        "advisory_rubrics",
+        "retry_budget",
+        "predecessor_relative_review",
+    }
+    assert SWEBENCH_REVIEW_POLICY.predecessor_relative_review is False
 
 
 # ----------------------------------------------------------------------
@@ -181,7 +189,7 @@ def test_phase4_artifacts_dict_renders_only_policy_rubrics():
     import crucible.workflows.tier as tier_mod
     from ._source_invariants import assert_source_invariant
 
-    for name in ("diff_scope", "spec_clarity", "tier_completeness"):
+    for name in ("spec_clarity",):
         assert_source_invariant(
             tier_mod,
             scope=f"Phase 4 conditional render of {name}",
@@ -190,3 +198,43 @@ def test_phase4_artifacts_dict_renders_only_policy_rubrics():
                 rf"""['"]{name}['"] in policy_rubrics""",
             ),
         )
+    # ``diff_scope`` and ``tier_completeness`` render through one builder
+    # that receives the policy's rubric list and renders only those names.
+    assert_source_invariant(
+        tier_mod,
+        scope="Phase 4 gating review inputs",
+        must_contain=("rubric_names=policy_rubrics,",),
+    )
+    from assay.types.dag import ImplementationDirective, Slice, Tier
+
+    tier = Tier(
+        tier_id="t0",
+        depends_on=(),
+        slices=(Slice(
+            id="s0",
+            directive=ImplementationDirective(
+                slice_id="s0",
+                intent="change one file",
+                files_in_scope=("a.py",),
+                creates_paths=(),
+                verify_mode="skip",
+                blast_radius={"max_files": 1},
+            ),
+        ),),
+    )
+    for names, expected in (
+        (("spec_clarity",), set()),
+        (("diff_scope",), {"diff_scope"}),
+        (("tier_completeness",), {"tier_completeness"}),
+        (("diff_scope", "tier_completeness"), {"diff_scope", "tier_completeness"}),
+    ):
+        artifacts, shown = tier_mod._gating_review_artifacts(
+            names,
+            tier=tier,
+            candidate_diff=b"diff --git a/a.py b/a.py\n",
+            review_view=None,
+            verification_evidence=(),
+            diff_scope_context={},
+        )
+        assert set(artifacts) == expected
+        assert shown == {}

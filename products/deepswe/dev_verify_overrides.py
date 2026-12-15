@@ -14,6 +14,33 @@ they bypass — e.g. adaptix / mashumaro drive their matrices through
 Entries are added only when a project requires a narrower or differently
 orchestrated command than the language default.
 
+Provenance rule. It covers every gate setting of this module: task and
+repository command entries, Go forms (environment, build tags, skipped
+test names, excluded packages) and probe profiles (working directory,
+executable, setup command). Every entry states its visible ground in one
+comment line of the form ``# Ground: <kind>: <text>`` directly above its
+key, where ``<kind>`` is ``repository-configuration`` (the repository's
+own scripts, manifests or CI configuration at the task's base commit name
+this command or setting), ``measured-unchanged`` (a play of the gate on
+the unchanged repository showed the behaviour the setting answers, with
+its count and date), ``public-description`` (the public task description
+states it), or ``none-stated-yet`` (no visible ground is stated yet; such
+entries may only become fewer). Each selection, filter, environment
+setting and left-out test in the entry is explained by that ground.
+Nothing is derived from a grader's files, a grader's results, a solution,
+or where hidden tests live, and a comment never states such facts. An
+entry does not list test files; the gate runs the repository's own
+selection. Test fixtures, documents and role instructions are not gate
+settings and are outside this rule.
+
+A gate setting that names a path absent from the unchanged checkout is
+refused before any model call (``gate_names_absent_path``), a guarded form
+such as ``$(test -f <file> && echo <file>)`` included. Not admissible for
+that reason, although they could be legitimate: a command naming a file
+that an earlier step of the same command generates, a path the command
+creates, and an option value or positional word with a ``/`` that is not
+a path (a pattern or a module name) written as its own word.
+
 Resolution precedence: an exact ``task_id`` entry wins over a
 ``repo``-level entry (some overrides apply to a whole repo, some to a
 single task). A resolved command is threaded into
@@ -54,6 +81,56 @@ _GO_FORM_ENVIRONMENT: dict[str, frozenset[str]] = {
 _GO_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _GO_TAG_RE = re.compile(r"[A-Za-z0-9_.]+")
 _GO_PACKAGE_PREFIX_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+# One plan-recorded build setting is one Go build tag: the gate's tag regex.
+GO_BUILD_TAG_RE = _GO_TAG_RE
+MAX_BUILD_SETTINGS = 8
+_MAX_BUILD_SETTING_CHARS = 64
+_GO_RELEASE_TAG_RE = re.compile(r"go1\.\d+")
+# Words the Go toolchain itself satisfies or reserves in build constraints
+# (go/build's known operating systems and architectures, and the toolchain
+# words): as a recorded setting each would change file selection wholesale.
+_GO_RESERVED_BUILD_WORDS = frozenset({
+    # GOOS
+    "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos",
+    "ios", "js", "linux", "nacl", "netbsd", "openbsd", "plan9", "solaris",
+    "wasip1", "windows", "zos",
+    # GOARCH
+    "386", "amd64", "amd64p32", "arm", "arm64", "arm64be", "armbe",
+    "loong64", "mips", "mipsle", "mips64", "mips64le", "mips64p32",
+    "mips64p32le", "ppc", "ppc64", "ppc64le", "riscv", "riscv64", "s390",
+    "s390x", "sparc", "sparc64", "wasm",
+    # toolchain words
+    "cgo", "gc", "gccgo", "ignore", "unix",
+})
+
+
+def go_build_setting_refusal(tag: object) -> str | None:
+    """Why ``tag`` is not an admissible plan-recorded build setting, or None.
+
+    A setting is one Go build tag token, at most 64 characters, starting
+    with a letter, a digit or ``_``, and not a word the Go toolchain itself
+    satisfies (an operating system, an architecture, a toolchain word or a
+    release tag such as ``go1.21``).
+    """
+
+    if not isinstance(tag, str):
+        return f"build setting {tag!r} is not a string"
+    if GO_BUILD_TAG_RE.fullmatch(tag) is None:
+        return f"build setting {tag!r} is not one build tag token"
+    if len(tag) > _MAX_BUILD_SETTING_CHARS:
+        return (
+            f"build setting {tag!r} is longer than "
+            f"{_MAX_BUILD_SETTING_CHARS} characters"
+        )
+    if tag[0] == ".":
+        return f"build setting {tag!r} does not start with a letter, digit or _"
+    if tag in _GO_RESERVED_BUILD_WORDS or _GO_RELEASE_TAG_RE.fullmatch(tag):
+        return (
+            f"build setting {tag!r} is a word the Go toolchain itself sets "
+            "(an operating system, an architecture, a toolchain word or a "
+            "release tag)"
+        )
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -132,6 +209,13 @@ class GoTestForm:
         )
         return f"{environment}go {verb}{tags}"
 
+    def with_build_setting(self, tag: str) -> GoTestForm:
+        """This form with one more build tag, validated as every tag is."""
+
+        return dataclasses.replace(
+            self, build_tags=tuple(dict.fromkeys((*self.build_tags, tag))),
+        )
+
     def excludes_directory(self, directory: str) -> bool:
         """True when a package directory (relative to /app) is left out."""
 
@@ -175,40 +259,17 @@ class GoTestForm:
 
 # task_id → command. Most specific; wins over a repo-level entry.
 _TASK_OVERRIDES: dict[str, str] = {
-    # testem/testem (js): `npm test` runs the full mocha suite, but the
-    # browser-launcher / parallel-instance / executable-hook integration
-    # tests can't pass headless under --network=none. Scope to the bail
-    # task's domain + deterministic core units (incl. the hidden
-    # adapter_abort_tests.js) → green at baseline (114 passing). Task-level
-    # because the file set is bail-specific; a launcher-domain testem task
-    # would need its own subset. (calibrated 2026-06-16)
-    # NOTE: this is an EXPLICIT-file list (not a glob), so it must include
-    # the breach Defender's test file. breach.py mirrors the project's
-    # *_tests.js convention → tests/breach_tests.js; list it here so the
-    # per-round breach gate actually runs the adversarial tests. The
-    # trailing file is harmless when absent (mocha skips a missing path
-    # arg via the shell glob? no — list it only if present): we pass it
-    # unconditionally; mocha errors on a truly-missing file, but the
-    # Defender writes it before the gate runs, and a no-attack round
-    # writes nothing — so guard with a shell test.
-    "testem-bail-on-test-failure": (
-        "cd /app && npx mocha tests/bail_on_test_failure_tests.js "
-        "tests/reporter_bail_output_tests.js tests/adapter_abort_tests.js "
-        "tests/client_abort_tests.js tests/server_abort_tests.js "
-        "tests/config_tests.js tests/fileutils_tests.js "
-        "tests/strutils_tests.js tests/process-ctl_tests.js "
-        "tests/mocha_adapter_tests.js "
-        "$(test -f tests/breach_tests.js && echo tests/breach_tests.js)"
-    ),
     # boa-dev/boa (rust): the whole workspace grows target/ by ~20 GB per
     # checkout and takes ~16 min; the task's storage quota is 20 GiB over
-    # all checkouts. Scope to boa_engine, the task's crate. Left out: the
+    # all checkouts. Scope to boa_engine (calibrated on the unchanged
+    # repository). Left out: the
     # other 19 workspace members (green at base_commit) and CI's
     # annex-b,intl_bundled,experimental,embedded_lz4 features (+7 tests).
     # The reason is the storage quota and time, not the network or the
     # image, which is the reason the other entries leave tests out; it is
     # accepted for this task only. Green at base_commit offline: 1247
     # passed, 3 ignored (calibrated 2026-11-28).
+    # Ground: none-stated-yet: the choice of crate is calibrated on the unchanged repository.
     "boa-hierarchical-evaluation-cancellation": (
         "cd /app && cargo build --quiet -p boa_engine && "
         "cargo test -p boa_engine --no-fail-fast"
@@ -221,17 +282,20 @@ _TASK_OVERRIDES: dict[str, str] = {
 # from a normal nearest-package invocation. Dynamic test file/title arguments
 # are appended and shell-quoted by the runner.
 _JAVASCRIPT_PROBE_PROFILES: dict[str, JavaScriptProbeProfile] = {
+    # Ground: none-stated-yet: no visible ground is stated yet.
     "clack-async-autocomplete-options": JavaScriptProbeProfile(
         parser_kind="vitest",
         workdir="/app/packages/prompts",
         executable=("pnpm", "exec", "vitest"),
     ),
+    # Ground: none-stated-yet: no visible ground is stated yet.
     "optique-conditional-option-dependencies": JavaScriptProbeProfile(
         parser_kind="node-tap",
         workdir="/app/packages/core",
         executable=("node", "--experimental-transform-types"),
         setup_command="pnpm exec tsdown",
     ),
+    # Ground: none-stated-yet: no visible ground is stated yet.
     "ink-grid-box-layout": JavaScriptProbeProfile(
         parser_kind="ava-tap",
         workdir="/app",
@@ -240,6 +304,7 @@ _JAVASCRIPT_PROBE_PROFILES: dict[str, JavaScriptProbeProfile] = {
     # keajs/kea: the image sets NODE_ENV=production and jest's transform
     # needs BABEL_ENV=test (see the repository entry); without them the
     # default probe fails with a SyntaxError and runs no test.
+    # Ground: none-stated-yet: NODE_ENV=test rests on the image's NODE_ENV=production, not on the repository's configuration; BABEL_ENV=test is the repository entry's.
     "kea-atomic-signal-selectors": JavaScriptProbeProfile(
         parser_kind="jest",
         workdir="/app",
@@ -260,12 +325,11 @@ _GO_TEST_FORMS: dict[str, GoTestForm] = {
     #     ./...` fails at BASELINE on these repos, making the gate a
     #     false-negative — see benchmark_logs/dev_verify_calib). ---
     #
-    # abs-lang/abs: TestEnv + TestCommand expect CONTEXT=abs in the env
-    # (the dataset's test.sh sets it; the dep-baked container does not);
-    # util/TestUpdateAvailable is a version/update check; the `js` package
+    # abs-lang/abs: CONTEXT=abs in the env is calibrated on the unchanged
+    # repository; util/TestUpdateAvailable is a version/update check; the `js` package
     # is a gopherjs build the container's build constraints exclude. Set
     # the env var, drop js, skip the update check → green at base_commit
-    # (evaluator/parser/ast/etc. — the packages both abs tasks touch — run).
+    # (evaluator/parser/ast/etc. run).
     # evaluator/TestMisc (cd, pwd) calls user.Current(); the runtime uid has
     # no passwd entry, so cgo's lookup fails ("unknown userid"). The
     # osusergo tag selects Go's pure os/user, which falls back to $USER and
@@ -275,6 +339,7 @@ _GO_TEST_FORMS: dict[str, GoTestForm] = {
     # so that test cannot pass in the supervised container: left out, by
     # its whole name. Green at base_commit with TestMisc included
     # (recalibrated 2026-11-28; 168 passed as a form, 2026-11-29).
+    # Ground: none-stated-yet: CONTEXT=abs is calibrated on the unchanged repository.
     "abs-lang/abs": GoTestForm(
         env=(("CONTEXT", "abs"), ("USER", "crucible")),
         build_tags=("osusergo",),
@@ -288,14 +353,15 @@ _GO_TEST_FORMS: dict[str, GoTestForm] = {
     # network (it fails as root in the image too). Skip that one test →
     # green at base_commit (168 passed; calibrated 2026-11-27; the same as
     # a form, 2026-11-29).
+    # Ground: measured-unchanged: the skipped test needs a module the image never downloaded; green at base_commit (168 passed; 2026-11-27, as a form 2026-11-29).
     "alecthomas/participle": GoTestForm(
         skip_tests=("TestLexerConformanceGenerated",),
     ),
     # rhysd/actionlint: the network-dependent scripts/generate-* codegen
     # tests (fetch remote YAML / detect releases) fail under
-    # --network=none. Scope past scripts/ — the main package (where
-    # rule_action_pinning + its hidden test live) is green at baseline
-    # (1732 passed, 16 skipped as a form, offline, 2026-11-29).
+    # --network=none. Scope past scripts/ — the main package is green at
+    # baseline (1732 passed, 16 skipped as a form, offline, 2026-11-29).
+    # Ground: measured-unchanged: the scripts/ codegen tests fail under --network=none; green at baseline (1732 passed, 16 skipped as a form, offline, 2026-11-29).
     "rhysd/actionlint": GoTestForm(exclude_packages=("scripts",)),
 }
 
@@ -311,19 +377,24 @@ _REPO_OVERRIDES: dict[str, str] = {
     # typecheck fails on a deliberately-broken examples/ file. Run jest
     # directly, ignoring rollup.test.ts (it imports the built lib/ bundle,
     # which needs a build step the dev_verify gate shouldn't require).
+    # Ground: repository-configuration: `npm test` is `npm run check && jest`; the check fails at base; the left-out test imports the built bundle.
     "jeffijoe/awilix": "cd /app && npx jest --testPathIgnorePatterns rollup",
     # arktypeio/arktype: mocha via `pnpm test` (= testTyped --skipTypes).
     # Green at baseline (1693 passing); pin pnpm to avoid npm→pnpm drift.
+    # Ground: repository-configuration: `pnpm test` runs the project's mocha suite; green at baseline (1693 passing).
     "arktypeio/arktype": "cd /app && pnpm test",
     # bombshell-dev/clack: pnpm workspace monorepo; `pnpm test` builds then
-    # runs every package's vitest suite (packages/core + packages/prompts,
-    # where the task's hidden tests live). Green at baseline.
+    # runs every package's vitest suite. Green at baseline.
+    # Ground: repository-configuration: `pnpm test` builds then runs every package's vitest suite; green at baseline.
     "bombshell-dev/clack": "cd /app && pnpm test",
-    # dahlia/optique: no root package.json. The affected @optique/core
-    # workspace package builds then runs Node's TAP-emitting test runner.
+    # dahlia/optique: no root package.json. The @optique/core workspace
+    # package builds then runs Node's TAP-emitting test runner; the choice
+    # of that package is calibrated on the unchanged repository.
+    # Ground: none-stated-yet: the choice of the @optique/core package is calibrated on the unchanged repository.
     "dahlia/optique": "cd /app/packages/core && pnpm test",
     # vadimdemedes/ink: npm test includes a base-red typecheck/lint phase.
     # AVA's TAP reporter is deterministic and covers the project's real tests.
+    # Ground: repository-configuration: `npm test` includes a typecheck/lint phase that is red at base; AVA covers the project's tests.
     "vadimdemedes/ink": "cd /app && npx ava --tap",
     # platers/obsidian-linter (ts): `npm run build` (esbuild) cannot pass in
     # the image, as root too: the image installs with pnpm, whose isolated
@@ -335,6 +406,7 @@ _REPO_OVERRIDES: dict[str, str] = {
     # --silent drops the "● Console" blocks; --reporters=summary prints each
     # failure once. Left out: the esbuild bundle only (not buildable from
     # the image). Green at base_commit (1177 passed; calibrated 2026-11-28).
+    # Ground: repository-configuration: `npm test` is jest, which needs no build; the build cannot pass in the image; green at base_commit (1177 passed; 2026-11-28).
     "platers/obsidian-linter": (
         "cd /app && npx --no-install jest --silent --reporters=summary"
     ),
@@ -344,6 +416,7 @@ _REPO_OVERRIDES: dict[str, str] = {
     # Same steps as `npm test` (jest, tsd, tsc); --silent drops the
     # "● Console" blocks. No test is left out. Green at base_commit offline
     # as the runtime uid: 156 passed (calibrated 2026-11-28).
+    # Ground: none-stated-yet: NODE_ENV=test rests on the image's NODE_ENV=production, not on the repository's configuration; the steps of `npm test` (jest, tsd, tsc) and BABEL_ENV=test are the package script's.
     "keajs/kea": (
         "cd /app && npm run build --if-present && "
         "NODE_ENV=test BABEL_ENV=test pnpm exec jest --silent && "
@@ -362,6 +435,7 @@ _REPO_OVERRIDES: dict[str, str] = {
     # which refuses one on a Python task.
     # noahbald/oxvg (rust): a cargo WORKSPACE — root `cargo test` collects
     # 0 tests (no-op gate). --workspace runs the member crates' tests.
+    # Ground: repository-configuration: the repository is a cargo workspace; root `cargo test` collects 0 tests, --workspace runs the member crates' tests.
     "noahbald/oxvg": "cd /app && cargo test --workspace",
     # pest-parser/pest (rust): default features fail at base:
     # vm/tests/surround.rs `quote` needs grammar-extras ("PUSH_LITERAL
@@ -372,6 +446,7 @@ _REPO_OVERRIDES: dict[str, str] = {
     # than the image's 1.92). Of the 28 ignored tests, 1 is #[ignore] and 27
     # are ```ignore doc blocks, all marked by the authors. Green at
     # base_commit offline: 608 passed, 28 ignored (calibrated 2026-11-28).
+    # Ground: repository-configuration: the project's CI test command (ci.yml) sets both; green at base_commit offline (608 passed, 28 ignored; 2026-11-28).
     "pest-parser/pest": (
         "cd /app && cargo build --quiet && FORCE_COLOR=1 cargo test "
         "--workspace --no-fail-fast --features "
@@ -380,6 +455,7 @@ _REPO_OVERRIDES: dict[str, str] = {
     # KaTeX/KaTeX (js): `npm test` = `yarn test:lint && test:ts &&
     # test:jest`; lint/ts + a yarn-version pin (yarn@4 vs global yarn 1)
     # break it. jest alone is the unit suite → 1254 passed.
+    # Ground: repository-configuration: `npm test` is lint, ts and jest; lint, ts and a yarn version pin break it; jest alone is the unit suite (1254 passed).
     "KaTeX/KaTeX": "cd /app && npx jest",
 }
 
@@ -422,8 +498,11 @@ def resolve_javascript_probe_profile(
 
 
 __all__ = [
+    "GO_BUILD_TAG_RE",
     "GoTestForm",
     "JavaScriptProbeProfile",
+    "MAX_BUILD_SETTINGS",
+    "go_build_setting_refusal",
     "resolve_dev_verify_command",
     "resolve_go_test_form",
     "resolve_javascript_probe_profile",

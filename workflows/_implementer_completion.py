@@ -128,6 +128,7 @@ def normalize_implementer_completion(
     impl: Implementation,
     *,
     diagnostic_cost_policy: str | None = None,
+    server_error_admission: bool = False,
 ) -> tuple[Implementation, ImplementerCompletionDisposition]:
     """Bind completion evidence to classification and a halt disposition.
 
@@ -135,15 +136,25 @@ def normalize_implementer_completion(
     evidence is blocked or incomplete. Stronger provider, accounting, scope,
     and workflow classifications remain primary; the content-addressed
     disposition artifact retains the independent completion attribution.
+
+    ``server_error_admission`` admits a record whose only debt is a recovered
+    server-error bound. The record has no trace, so a caller sets it only when
+    a budget ledger replayed every call of the run against the price row.
     """
 
     observed_classification = impl.classification
     # Accounting completeness is already present on the typed Assay record at
     # this boundary. It outranks a Git-only success/no-change/empty result,
     # while causally stronger provider and scope failures remain intact.
-    from ._diagnostic_cost import diagnostic_call_covered
+    from ._diagnostic_cost import call_accounting_covered, diagnostic_call_covered
 
-    covered = diagnostic_call_covered(impl, policy=diagnostic_cost_policy)
+    covered = (
+        call_accounting_covered(
+            impl, policy=diagnostic_cost_policy, require_replay=False,
+        )
+        if server_error_admission is True
+        else diagnostic_call_covered(impl, policy=diagnostic_cost_policy)
+    )
     if impl.accounting_debt and not covered and (
         impl.classification.startswith("success")
         or impl.classification in _RECLASSIFIABLE_GIT_OUTCOMES

@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 
 # Rubric contracts
 
-Crucible ships 18 active prompt bodies and one executable inventory:
+Crucible ships 19 active prompt bodies and one executable inventory:
 [_manifest.yaml](_manifest.yaml). Load prompts through
 `crucible.rubrics.load()` so the shared trust boundary and generated
 `assay.review.v2` contract apply.
@@ -14,7 +14,7 @@ Crucible ships 18 active prompt bodies and one executable inventory:
 |---|---|
 | Goal refinement | `goal_red`, `goal_blue`, `goal_judge` |
 | Planning | `plan_critic`, `plan_judge`, `plan_selection`, `swebench_plan_critic`, `deepswe_plan_critic` |
-| Adversarial gates | `impl_breaker`, `swebench_impl_breaker`, `breach_attack_authority`, `breach_attack_entailment`, `breach_judge` |
+| Adversarial gates | `impl_breaker`, `swebench_impl_breaker`, `breach_attack_authority`, `breach_attack_entailment`, `breach_defender_block_reason`, `breach_judge` |
 | Implementation review | `api_contract_fidelity`, `diff_scope`, `spec_clarity`, `tier_completeness`, `review_conflict_authority` |
 
 The manifest owns consumer, role, context, artifact, capability, completeness,

@@ -387,6 +387,10 @@ DEEPSWE_REVIEW_POLICY = ReviewPolicy(
     advisory_rubrics=("api_contract_fidelity",),
     # Allow two repairs for gating findings before abandoning the tier.
     retry_budget=2,
+    # Tiers share one persistent workspace and often rewrite files an earlier
+    # tier wrote; the gating reviews see each tier's own change against the
+    # accepted predecessor state, with the cumulative diff as background.
+    predecessor_relative_review=True,
 )
 
 

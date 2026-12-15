@@ -60,6 +60,12 @@ class PlanWorkspaceEvidence:
     selected_implementation_hashes: tuple[tuple[str, str, str], ...]
     rows: tuple[dict[str, object], ...]
     errors: tuple[str, ...]
+    # With an ``admission_tier`` only: per path written by an accepted
+    # dependency record, the exact postimage of its last dependency writer,
+    # sorted by path. The admission tier's own records are excluded. ``None``
+    # when no admission tier was given. Admission never reads these fields.
+    predecessor_postimages: tuple[tuple[str, object], ...] | None = None
+    predecessor_errors: tuple[str, ...] = ()
 
 
 _ADMISSION_BOUNDARY_REASON = (
@@ -686,6 +692,42 @@ def _reconstruct_selection(
                     expected_states.update(base_states)
                     chain_valid_paths.update(base_states)
 
+    # The accepted state left by the admission tier's dependencies: per path,
+    # the postimage of the last dependency writer in the proven chain. It is
+    # read from the maps the proof above built and changes no admission value.
+    predecessor_postimages: tuple[tuple[str, object], ...] | None = None
+    predecessor_errors: list[str] = []
+    if (
+        admission_tier is not None
+        and project_base is not None
+        and surface_valid
+    ):
+        predecessor: dict[str, object] = {}
+        for path in sorted(planned_surface):
+            dependency_writers = [
+                record
+                for record in successful_records
+                if record.tier_id != admission_tier.tier_id
+                and path in evidence_touched_paths.get(
+                    (record.tier_id, record.slice_id),
+                    (),
+                )
+            ]
+            if not dependency_writers:
+                continue
+            last = dependency_writers[-1]
+            dependency_postimage = evidence_states.get(
+                (last.tier_id, last.slice_id),
+                {},
+            ).get(path)
+            if dependency_postimage is None or path not in chain_valid_paths:
+                predecessor_errors.append(
+                    f"{path}: accepted predecessor postimage unavailable"
+                )
+                continue
+            predecessor[path] = dependency_postimage
+        predecessor_postimages = tuple(sorted(predecessor.items()))
+
     expected_plan_surface_paths = frozenset(planned_surface)
     verified_plan_surface_paths = frozenset(
         path
@@ -748,6 +790,8 @@ def _reconstruct_selection(
         selected_implementation_hashes=tuple(selected_hashes),
         rows=tuple(rows),
         errors=tuple(errors),
+        predecessor_postimages=predecessor_postimages,
+        predecessor_errors=tuple(predecessor_errors),
     )
 
 

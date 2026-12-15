@@ -19,12 +19,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import tempfile
-from typing import Callable
+import unicodedata
+from typing import Callable, Iterable
 
 
-PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v5"
+PARSER_SCHEMA = "crucible.deepswe.dev-verify-outcome.v6"
 BASELINE_CACHE_SCHEMA = "crucible.deepswe.dev-verify-baseline.v1"
 _CACHE_ENV = "CRUCIBLE_DEEPSWE_BASELINE_CACHE"
 _MAX_FAILURES = 2_048
@@ -34,6 +36,26 @@ _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # "thread 'quote' (8368) panicked at vm/tests/surround.rs:22:44:".
 _VOLATILE_RE = re.compile(
     r"(?:0x[0-9a-fA-F]+|\b\d+(?:\.\d+)?(?:ms|s)\b|\(\d+\)(?= panicked at\b))"
+)
+# Source positions move with every edit above a failing line, so a failure
+# that is otherwise unchanged is compared without them. Only three forms are
+# masked, and only their numbers; the path, the function and the message stay.
+# A file reference "path.ext:L" or "path.ext:L:C", for these extensions only:
+_SOURCE_EXTENSIONS = (
+    "c", "cc", "cjs", "coffee", "cpp", "cs", "cts", "cxx", "go", "h", "hpp",
+    "java", "js", "jsx", "kt", "mjs", "mts", "php", "py", "pyi", "rb", "rs",
+    "scala", "svelte", "swift", "ts", "tsx", "vue",
+)
+_FILE_POSITION_RE = re.compile(
+    r"(?<=\w)(?P<ext>\.(?:" + "|".join(_SOURCE_EXTENSIONS) + r"))"
+    r":\d+(?P<column>:\d+)?"
+)
+# A Python frame: 'File "tests/test_api.py", line 12, in test_contract'.
+_PYTHON_FRAME_LINE_RE = re.compile(r'(?P<frame>\bFile "[^"\n]*", line )\d+')
+# The Rust test harness: "panicked at src/parse.rs:22:44:". A quoted message
+# after the words is the older form and stays in whole.
+_RUST_PANIC_POSITION_RE = re.compile(
+    r"(?P<site>\bpanicked at (?![\"'])\S+?):\d+:\d+"
 )
 _COUNT_RE = re.compile(
     r"(?P<count>\d{1,9})\s+"
@@ -126,6 +148,16 @@ _TAP_SUMMARY_RE = re.compile(
 _TAP_TYPE_RE = re.compile(r"^\s*type:\s*['\"]?(?P<type>test|suite)['\"]?\s*$")
 _TAP_LOCATION_RE = re.compile(
     r"^\s*location:\s*['\"]?(?P<location>.+?)['\"]?\s*$"
+)
+# The ava-tap runner prints its plan once, at column 0, after its results.
+_AVA_TAP_PLAN_RE = re.compile(r"^1\.\.(?P<count>\d{1,9})\s*$")
+_TAP_BAIL_OUT_RE = re.compile(r"^\s*Bail out!")
+# The only directive forms the runner was seen to print: the last token, in
+# upper case, with nothing after it. Used with fullmatch.
+_AVA_TAP_EXACT_DIRECTIVE_RE = re.compile(r"\s+# (?P<directive>SKIP|TODO)")
+# Directive-shaped text on a line that is not a result line.
+_AVA_TAP_STRAY_DIRECTIVE_RE = re.compile(
+    r"\s+#\s*(?P<directive>SKIP|TODO)\b.*$", re.IGNORECASE
 )
 # lib0/testing names a test by its module key and its uncamelized function
 # name, which holds no colon.
@@ -298,8 +330,19 @@ def _tuple_failures(raw: object) -> tuple[tuple[str, str, str], ...]:
     return tuple(failures)
 
 
+def _mask_source_positions(text: str) -> str:
+    text = _RUST_PANIC_POSITION_RE.sub(r"\g<site>:<line>:<column>", text)
+    text = _PYTHON_FRAME_LINE_RE.sub(r"\g<frame><line>", text)
+    return _FILE_POSITION_RE.sub(
+        lambda match: match.group("ext")
+        + (":<line>:<column>" if match.group("column") else ":<line>"),
+        text,
+    )
+
+
 def _normalize(text: str) -> str:
-    return " ".join(_VOLATILE_RE.sub("<volatile>", text).split())
+    masked = _mask_source_positions(text)
+    return " ".join(_VOLATILE_RE.sub("<volatile>", masked).split())
 
 
 def _fingerprint(text: str) -> str:
@@ -662,6 +705,813 @@ def _go_json_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOu
     )
 
 
+# The go-json parser names a failure "<Package>::<Test>" (above).  Go names a
+# sub-test "<parent>/<name>", and a top-level test is a Go identifier, so the
+# part of <Test> before its first "/" is the top-level test every sub-test
+# belongs to.  The id is split at its FIRST "::" (a Go import path holds no
+# ":"), never on "/" as a whole: package paths hold "/" too.
+def go_json_failure_parent(failure_id: str) -> str | None:
+    """The top-level test a go-json sub-test failure belongs to, or ``None``.
+
+    ``None`` for a top-level test and for any id this naming does not cover,
+    so such an id counts alone.
+    """
+
+    package, separator, test = failure_id.partition("::")
+    if not separator or not package or not test:
+        return None
+    top, slash, rest = test.partition("/")
+    if not slash or not rest or not top.isidentifier():
+        return None
+    return f"{package}::{top}"
+
+
+def failure_parents(
+    parser_kind: str, failure_ids: Iterable[str],
+) -> list[str | None] | None:
+    """Each failure's top-level parent from the parser kind's own naming.
+
+    Only go-json names sub-tests in a way that guarantees their parent;
+    every other kind records none (``None``).
+    """
+
+    if parser_kind != "go-json":
+        return None
+    return [go_json_failure_parent(failure_id) for failure_id in failure_ids]
+
+
+_GO_TEST_FUNCTION_RE = re.compile(r"(?<![\w.])func\s+(Test\w*)\s*[\[(]")
+
+
+def _go_blank_comments_and_literals(source: str) -> str:
+    """Replace Go comments and string/rune literals with spaces.
+
+    Newlines are kept, so a declaration after a literal stays where it was.
+    """
+
+    out: list[str] = []
+    index = 0
+    length = len(source)
+
+    def blank(end: int) -> None:
+        nonlocal index
+        out.extend("\n" if char == "\n" else " " for char in source[index:end])
+        index = end
+
+    while index < length:
+        char = source[index]
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            blank(length if end < 0 else end)
+        elif source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            blank(length if end < 0 else end + 2)
+        elif char == "`":
+            end = source.find("`", index + 1)
+            blank(length if end < 0 else end + 1)
+        elif char in {'"', "'"}:
+            end = index + 1
+            while end < length and source[end] not in {char, "\n"}:
+                end += 2 if source[end] == "\\" else 1
+            blank(min(length, end + 1))
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
+def go_top_level_test_names(source: str) -> tuple[str, ...]:
+    """Top-level ``func TestXxx`` names of one Go test file, in source order.
+
+    A lexical scan: comments and literals are blanked first, a method never
+    matches, and a name counts when ``go test`` treats it as a test (``Test``
+    alone, or ``Test`` followed by a character that is not a lowercase letter
+    in Go's sense).  ``TestMain`` is not a test.  The signature is not read:
+    a misnamed helper fails ``go test`` itself.
+    """
+
+    names: dict[str, None] = {}
+    for match in _GO_TEST_FUNCTION_RE.finditer(
+        _go_blank_comments_and_literals(source)
+    ):
+        name = match.group(1)
+        if name == "TestMain":
+            continue
+        if name == "Test" or unicodedata.category(name[4]) != "Ll":
+            names.setdefault(name, None)
+    return tuple(names)
+
+
+class GoScanError(ValueError):
+    """The scanner could not read a file as Go source."""
+
+
+class GoPackageClauseError(ValueError):
+    """The added internal test files of one directory declare two packages."""
+
+
+_GO_KEYWORDS = frozenset({
+    "break", "case", "chan", "const", "continue", "default", "defer",
+    "else", "fallthrough", "for", "func", "go", "goto", "if", "import",
+    "interface", "map", "package", "range", "return", "select", "struct",
+    "switch", "type", "var",
+})
+_GO_OPERATORS = tuple(sorted(
+    {
+        "<<=", ">>=", "&^=", "...", "&&", "||", "<-", "++", "--", "==",
+        "!=", "<=", ">=", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+        "^=", "<<", ">>", "&^", "~", "+", "-", "*", "/", "%", "&", "|",
+        "^", "<", ">", "=", "!", "(", ")", "[", "]", "{", "}", ",", ";",
+        ".", ":",
+    },
+    key=len,
+    reverse=True,
+))
+_GO_SEMICOLON_KEYWORDS = frozenset({
+    "break", "continue", "fallthrough", "return",
+})
+_GO_SEMICOLON_OPERATORS = frozenset({"++", "--", ")", "]", "}"})
+_GO_OPEN_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+_GO_CLOSE_BRACKETS = frozenset({")", "]", "}"})
+
+
+def _go_letter(char: str) -> bool:
+    return char == "_" or unicodedata.category(char).startswith("L")
+
+
+def _go_letter_or_digit(char: str) -> bool:
+    return _go_letter(char) or unicodedata.category(char) == "Nd"
+
+
+def _go_number_end(source: str, index: int) -> int:
+    """End of the number literal at ``index``; its form is not validated."""
+
+    exponents = "pP" if source.startswith(("0x", "0X"), index) else "eE"
+    end = index
+    while end < len(source):
+        char = source[end]
+        if char in exponents and source[end + 1:end + 2] in {"+", "-"}:
+            end += 2
+        elif char == "." and source.startswith("..", end):
+            break
+        elif char == "." or char == "_" or (char.isascii() and char.isalnum()):
+            end += 1
+        else:
+            break
+    return end
+
+
+def _go_quoted_end(source: str, index: int, quote: str) -> int:
+    """Index after the interpreted string or rune literal at ``index``."""
+
+    end = index + 1
+    while True:
+        if end >= len(source) or source[end] == "\n":
+            kind = "string" if quote == '"' else "rune"
+            raise GoScanError(f"unterminated {kind} literal at offset {index}")
+        if source[end] == "\\":
+            if source[end + 1:end + 2] in {"", "\n"}:
+                raise GoScanError(f"unterminated escape at offset {end}")
+            end += 2
+            continue
+        if source[end] == quote:
+            if quote == "'" and end == index + 1:
+                raise GoScanError(f"empty rune literal at offset {index}")
+            return end + 1
+        end += 1
+
+
+def _go_tokens(source: str) -> list[tuple[str, str, int]]:
+    """Tokens ``(kind, text, offset)`` of Go source, semicolons inserted.
+
+    Kinds are ``ident``, ``keyword``, ``lit`` (a number, string, raw string
+    or rune), ``op`` and ``;``.  A semicolon is inserted at a newline or at
+    the end of the file after an identifier, a literal, one of the keywords
+    ``break continue fallthrough return`` or one of ``++ -- ) ] }``, as the
+    Go specification says; a block comment that spans a newline counts as
+    one.  Text that is not Go raises ``GoScanError``.
+    """
+
+    tokens: list[tuple[str, str, int]] = []
+    index = 1 if source.startswith("﻿") else 0
+    length = len(source)
+
+    def newline(offset: int) -> None:
+        if not tokens:
+            return
+        kind, text, _offset = tokens[-1]
+        if (
+            kind in {"ident", "lit"}
+            or (kind == "keyword" and text in _GO_SEMICOLON_KEYWORDS)
+            or (kind == "op" and text in _GO_SEMICOLON_OPERATORS)
+        ):
+            tokens.append((";", "\n", offset))
+
+    while index < length:
+        char = source[index]
+        if char == "\n":
+            newline(index)
+            index += 1
+        elif char in {" ", "\t", "\r"}:
+            index += 1
+        elif source.startswith("//", index):
+            end = source.find("\n", index)
+            index = length if end < 0 else end
+        elif source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end < 0:
+                raise GoScanError(
+                    f"unterminated block comment at offset {index}"
+                )
+            if "\n" in source[index:end]:
+                newline(index)
+            index = end + 2
+        elif _go_letter(char):
+            end = index + 1
+            while end < length and _go_letter_or_digit(source[end]):
+                end += 1
+            word = source[index:end]
+            tokens.append(
+                ("keyword" if word in _GO_KEYWORDS else "ident", word, index)
+            )
+            index = end
+        elif "0" <= char <= "9" or (
+            char == "." and source[index + 1:index + 2] in set("0123456789")
+        ):
+            end = _go_number_end(source, index)
+            tokens.append(("lit", source[index:end], index))
+            index = end
+        elif char in {'"', "'"}:
+            end = _go_quoted_end(source, index, char)
+            tokens.append(("lit", source[index:end], index))
+            index = end
+        elif char == "`":
+            end = source.find("`", index + 1)
+            if end < 0:
+                raise GoScanError(
+                    f"unterminated raw string literal at offset {index}"
+                )
+            tokens.append(("lit", source[index:end + 1], index))
+            index = end + 1
+        else:
+            operator = next(
+                (op for op in _GO_OPERATORS if source.startswith(op, index)),
+                None,
+            )
+            if operator is None:
+                raise GoScanError(
+                    f"unexpected character {char!r} at offset {index}"
+                )
+            tokens.append(
+                (";" if operator == ";" else "op", operator, index)
+            )
+            index += len(operator)
+    newline(length)
+    return tokens
+
+
+@dataclasses.dataclass(frozen=True)
+class GoFileFacts:
+    """What one Go file declares and uses, read without type information.
+
+    ``top_level`` holds the package-level names (functions, types, variables
+    and constants; not methods, not ``_``).  ``members`` holds method names,
+    struct field names and interface method names; ``methods`` holds each
+    method as ``(receiver base type, name)``.  ``own_names`` is
+    ``top_level`` and every local declaration (``:=``, local ``var``,
+    ``const`` and ``type``, parameters, results, receivers and type
+    parameters), whatever its scope.  ``bare_uses`` are identifiers used as
+    names; ``selector_uses`` are ``(qualifier, name)`` of every ``x.name``,
+    the qualifier ``""`` when the token before the dot is not an identifier.
+    ``imports`` are ``(local, path)``, local being the alias, ``.``, ``_``
+    or ``""``.
+    """
+
+    package: str
+    top_level: frozenset[str]
+    members: frozenset[str]
+    methods: frozenset[tuple[str, str]]
+    own_names: frozenset[str]
+    bare_uses: frozenset[str]
+    selector_uses: frozenset[tuple[str, str]]
+    imports: tuple[tuple[str, str], ...]
+
+
+def go_file_facts(source: str) -> GoFileFacts:
+    """Read the declarations and uses of one Go file (see ``GoFileFacts``).
+
+    A token scan with Go's semicolon rule; build constraints are not read,
+    so a file is scanned whatever its ``//go:build`` line.  A file that is
+    not Go (no package clause, a malformed import, unbalanced brackets, an
+    unterminated literal or comment) raises ``GoScanError``.
+    """
+
+    tokens = _go_tokens(source)
+    count = len(tokens)
+    kinds = [token[0] for token in tokens]
+    texts = [token[1] for token in tokens]
+    match: dict[int, int] = {}
+    depth = [0] * count
+    stack: list[int] = []
+    for index, (kind, text, offset) in enumerate(tokens):
+        depth[index] = len(stack)
+        if kind != "op":
+            continue
+        if text in _GO_OPEN_BRACKETS:
+            stack.append(index)
+        elif text in _GO_CLOSE_BRACKETS:
+            if not stack or _GO_OPEN_BRACKETS[texts[stack[-1]]] != text:
+                raise GoScanError(f"unbalanced {text!r} at offset {offset}")
+            match[stack.pop()] = index
+    if stack:
+        raise GoScanError(f"unclosed bracket at offset {tokens[stack[-1]][2]}")
+
+    def is_op(index: int, text: str) -> bool:
+        return 0 <= index < count and kinds[index] == "op" and texts[index] == text
+
+    def is_ident(index: int) -> bool:
+        return 0 <= index < count and kinds[index] == "ident"
+
+    def is_keyword(index: int, *words: str) -> bool:
+        return (
+            0 <= index < count
+            and kinds[index] == "keyword"
+            and texts[index] in words
+        )
+
+    if not (
+        is_keyword(0, "package") and is_ident(1) and count > 2
+        and kinds[2] == ";"
+    ):
+        raise GoScanError("the file does not start with a package clause")
+    package = texts[1]
+    marks: dict[int, str] = {1: "skip"}
+    methods: set[tuple[str, str]] = set()
+
+    def mark(index: int, kind: str) -> None:
+        if is_ident(index):
+            marks.setdefault(index, "skip" if texts[index] == "_" else kind)
+
+    def entries(open_index: int, separator: str) -> list[tuple[int, int]]:
+        """Non-empty ``[start, end)`` ranges between separators at one depth."""
+
+        close = match[open_index]
+        inner = depth[open_index] + 1
+        ranges: list[tuple[int, int]] = []
+        start = open_index + 1
+        for index in range(open_index + 1, close + 1):
+            at_separator = index == close or (
+                depth[index] == inner
+                and (
+                    kinds[index] == ";" if separator == ";"
+                    else kinds[index] == "op" and texts[index] == separator
+                )
+            )
+            if at_separator:
+                if index > start:
+                    ranges.append((start, index))
+                start = index + 1
+        return ranges
+
+    imports: list[tuple[str, str]] = []
+
+    def import_spec(start: int, end: int) -> None:
+        if end - start == 1 and kinds[start] == "lit":
+            local, literal = "", texts[start]
+        elif (
+            end - start == 2
+            and (is_ident(start) or is_op(start, "."))
+            and kinds[start + 1] == "lit"
+        ):
+            local, literal = texts[start], texts[start + 1]
+        else:
+            raise GoScanError(
+                f"malformed import at offset {tokens[start][2]}"
+            )
+        if literal[0] not in {'"', "`"}:
+            raise GoScanError(
+                f"malformed import path at offset {tokens[start][2]}"
+            )
+        value = literal[1:-1]
+        imports.append((local, "" if literal[0] == '"' and "\\" in value
+                        else value))
+        for index in range(start, end):
+            marks.setdefault(index, "skip")
+
+    index = 3
+    while is_keyword(index, "import"):
+        if is_op(index + 1, "("):
+            for start, end in entries(index + 1, ";"):
+                import_spec(start, end)
+            index = match[index + 1] + 1
+        else:
+            end = index + 1
+            while end < count and kinds[end] != ";":
+                end += 1
+            import_spec(index + 1, end)
+            index = end
+        if index >= count or kinds[index] != ";":
+            raise GoScanError("an import declaration is not terminated")
+        index += 1
+    declarations_start = index
+
+    def mark_parameters(open_index: int, *, always_named: bool = False) -> None:
+        groups = entries(open_index, ",")
+
+        def named(start: int, end: int) -> bool:
+            if end - start < 2 or not is_ident(start):
+                return False
+            if is_op(start + 1, "."):
+                return False
+            if is_op(start + 1, "["):
+                # ``a []T`` and ``a [N]T`` name a parameter; ``T[int]``
+                # alone is an instantiated generic type.
+                return match[start + 1] != end - 1
+            return True
+
+        if always_named or any(named(start, end) for start, end in groups):
+            for start, _end in groups:
+                mark(start, "own")
+
+    def mark_signature(open_index: int) -> None:
+        if not is_op(open_index, "("):
+            return
+        mark_parameters(open_index)
+        results = match[open_index] + 1
+        if is_op(results, "("):
+            mark_parameters(results)
+
+    def mark_identifier_list(start: int, kind: str) -> None:
+        index = start
+        while is_ident(index):
+            mark(index, kind)
+            if not is_op(index + 1, ","):
+                return
+            index += 2
+
+    def mark_type_spec(start: int, kind: str) -> None:
+        if not is_ident(start):
+            return
+        mark(start, kind)
+        bracket = start + 1
+        if (
+            is_op(bracket, "[")
+            and is_ident(bracket + 1)
+            and bracket + 2 < match[bracket]
+            and not is_op(bracket + 2, ".")
+        ):
+            # ``type T[P any]``: a type parameter list, not ``type A [N]T``.
+            mark_parameters(bracket, always_named=True)
+
+    def spec_starts(keyword: int) -> list[int]:
+        if is_op(keyword + 1, "("):
+            return [start for start, _end in entries(keyword + 1, ";")]
+        return [keyword + 1]
+
+    def mark_receiver(open_index: int) -> str:
+        mark_parameters(open_index)
+        groups = entries(open_index, ",")
+        if len(groups) != 1:
+            return ""
+        start, end = groups[0]
+        if (
+            end - start >= 2 and is_ident(start)
+            and not is_op(start + 1, "[") and not is_op(start + 1, ".")
+        ):
+            start += 1
+        while start < end and (is_op(start, "*") or is_op(start, "(")):
+            start += 1
+        if not is_ident(start):
+            return ""
+        if is_op(start + 1, "["):
+            mark_parameters(start + 1, always_named=True)
+        return texts[start]
+
+    def field_entries(open_index: int) -> list[tuple[int, int]]:
+        return entries(open_index, ";")
+
+    for index in range(declarations_start, count):
+        kind = kinds[index]
+        text = texts[index]
+        scope = "top" if depth[index] == 0 else "own"
+        # A declaration starts a top-level statement; ``var f = func(...)``
+        # at top level is a function literal.
+        declaration = depth[index] == 0 and (
+            index == declarations_start or kinds[index - 1] == ";"
+        )
+        if kind == "keyword" and text == "func":
+            if declaration and is_op(index + 1, "("):
+                base = mark_receiver(index + 1)
+                name = match[index + 1] + 1
+                if is_ident(name):
+                    mark(name, "member")
+                    methods.add((base, texts[name]))
+                    mark_signature(name + 1)
+            elif declaration and is_ident(index + 1):
+                mark(index + 1, "top")
+                parameters = index + 2
+                if is_op(parameters, "["):
+                    mark_parameters(parameters, always_named=True)
+                    parameters = match[parameters] + 1
+                mark_signature(parameters)
+            else:
+                mark_signature(index + 1)
+        elif kind == "keyword" and text == "type":
+            for start in spec_starts(index):
+                mark_type_spec(start, scope)
+        elif kind == "keyword" and text in {"var", "const"}:
+            for start in spec_starts(index):
+                mark_identifier_list(start, scope)
+        elif kind == "op" and text == ":=":
+            back = index - 1
+            while is_ident(back) and not is_op(back - 1, "."):
+                mark(back, "own")
+                if not is_op(back - 1, ","):
+                    break
+                back -= 2
+        elif kind == "keyword" and text == "struct" and is_op(index + 1, "{"):
+            for start, end in field_entries(index + 1):
+                if not is_ident(start):
+                    continue
+                after = start + 1
+                if is_op(after, ","):
+                    mark_identifier_list(start, "member")
+                elif after >= end or is_op(after, ".") or kinds[after] == "lit":
+                    continue  # an embedded field, a use
+                elif is_op(after, "["):
+                    closing = match[after]
+                    if closing + 1 < end and kinds[closing + 1] != "lit":
+                        mark(start, "member")
+                else:
+                    mark(start, "member")
+        elif (
+            kind == "keyword" and text == "interface"
+            and is_op(index + 1, "{")
+        ):
+            for start, _end in field_entries(index + 1):
+                if is_ident(start) and is_op(start + 1, "("):
+                    mark(start, "member")
+                    mark_signature(start + 1)
+
+    top_level: set[str] = set()
+    members: set[str] = set()
+    own_names: set[str] = set()
+    for index, mark_kind in marks.items():
+        if mark_kind == "top":
+            top_level.add(texts[index])
+            own_names.add(texts[index])
+        elif mark_kind == "own":
+            own_names.add(texts[index])
+        elif mark_kind == "member":
+            members.add(texts[index])
+
+    bare_uses: set[str] = set()
+    selector_uses: set[tuple[str, str]] = set()
+    # Each open bracket, and whether a ``case`` or ``default`` clause has
+    # opened in it and not yet reached its ``:``.
+    open_brackets: list[str] = []
+    case_open: list[bool] = []
+    for index in range(count):
+        kind = kinds[index]
+        text = texts[index]
+        if kind == "op" and text in _GO_OPEN_BRACKETS:
+            open_brackets.append(text)
+            case_open.append(False)
+            continue
+        if kind == "op" and text in _GO_CLOSE_BRACKETS:
+            open_brackets.pop()
+            case_open.pop()
+            continue
+        if kind == "keyword" and text in {"case", "default"}:
+            if case_open:
+                case_open[-1] = True
+            continue
+        if kind == "op" and text == ":":
+            if case_open:
+                case_open[-1] = False
+            continue
+        if kind != "ident" or index in marks or index < declarations_start:
+            continue
+        if is_op(index - 1, "."):
+            qualifier = texts[index - 2] if is_ident(index - 2) else ""
+            selector_uses.add((qualifier, text))
+            continue
+        if is_keyword(index - 1, "break", "continue", "goto"):
+            continue  # a label
+        if (
+            is_op(index + 1, ":")
+            and open_brackets
+            and open_brackets[-1] == "{"
+            and not case_open[-1]
+        ):
+            continue  # a composite-literal key or a label
+        bare_uses.add(text)
+    return GoFileFacts(
+        package=package,
+        top_level=frozenset(top_level - {"_"}),
+        members=frozenset(members),
+        methods=frozenset(methods),
+        own_names=frozenset(own_names),
+        bare_uses=frozenset(bare_uses),
+        selector_uses=frozenset(selector_uses),
+        imports=tuple(imports),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class GoTestFileDependency:
+    """A checked file that uses names only other added test files declare."""
+
+    user: str
+    declarers: tuple[str, ...]
+    names: tuple[str, ...]
+    kind: str
+
+
+def _go_exported(name: str) -> bool:
+    return unicodedata.category(name[0]) == "Lu"
+
+
+def go_internal_package_clause(
+    facts: dict[str, GoFileFacts],
+    added_tests: frozenset[str],
+) -> str | None:
+    """The package clause of the added internal test files of a directory.
+
+    ``None`` when no added test file is internal.  Two clauses raise
+    ``GoPackageClauseError``: such files cannot build as one package.
+    """
+
+    clauses = sorted({
+        facts[name].package for name in added_tests
+        if name in facts and not facts[name].package.endswith("_test")
+    })
+    if len(clauses) > 1:
+        raise GoPackageClauseError(
+            "added internal test files declare different packages: "
+            + ", ".join(clauses)
+        )
+    return clauses[0] if clauses else None
+
+
+def go_test_file_dependencies(
+    facts: dict[str, GoFileFacts],
+    *,
+    added_tests: frozenset[str],
+    users: frozenset[str],
+    package_import_path: str | None,
+) -> tuple[GoTestFileDependency, ...]:
+    """Names each user takes only from other added test files of its directory.
+
+    ``facts`` holds every readable ``.go`` file of one directory by base
+    name; ``added_tests`` are the added test files (the declarers) and
+    ``users`` the files checked.  A name counts when every file that could
+    supply it is an added test file:
+
+    - ``same_package``: a bare use declared at top level by a file of the
+      user's own package clause;
+    - ``dot_import``: from an external test package that dot-imports the
+      package under test, an exported bare use declared at top level only by
+      added internal test files;
+    - ``selector``: from an external test package, ``q.Name`` through the
+      import of the package under test, ``Name`` declared at top level only
+      by added internal test files (the ``export_test.go`` pattern);
+    - ``method``: ``x.m`` with an unexported ``m`` where an added test file
+      of the user's package declares a method ``m`` on a type that a file
+      other than an added test file declares, and no such file declares a
+      member ``m``.  An exported ``m`` never counts: the receiver of a
+      selector is not typed here, and every method of an imported type is
+      exported.  A method on a type an added test file declares is reached
+      through that type's name.
+
+    The user's own names (top level and local) are never counted.  The
+    internal package is the clause of the added internal test files (see
+    ``go_internal_package_clause``); an external package is that clause with
+    ``_test``.
+    """
+
+    internal = go_internal_package_clause(facts, added_tests)
+
+    def clause(name: str) -> str:
+        return facts[name].package
+
+    def declarers(
+        name: str, package: str | None, *, other_than: str = "",
+    ) -> set[str]:
+        return {
+            file for file in facts
+            if file != other_than
+            and clause(file) == package
+            and name in facts[file].top_level
+        }
+
+    outside_members: set[str] = set()
+    outside_types: dict[str, set[str]] = {}
+    for file, file_facts in facts.items():
+        if file in added_tests:
+            continue
+        outside_members |= file_facts.members
+        outside_types.setdefault(file_facts.package, set()).update(
+            file_facts.top_level
+        )
+    found: dict[tuple[str, str, tuple[str, ...]], set[str]] = {}
+
+    def add(user: str, kind: str, files: set[str], name: str) -> None:
+        found.setdefault((user, kind, tuple(sorted(files))), set()).add(name)
+
+    for user in sorted(users):
+        user_facts = facts[user]
+        own = user_facts.own_names
+        external = internal is not None and clause(user) == internal + "_test"
+        locals_of_package = (
+            [local for local, path in user_facts.imports
+             if path == package_import_path]
+            if external and package_import_path is not None else []
+        )
+        dot_import = "." in locals_of_package
+        qualifiers = {
+            local or str(internal) for local in locals_of_package
+            if local not in {".", "_"}
+        }
+        for name in sorted(user_facts.bare_uses - own):
+            files = declarers(name, clause(user), other_than=user)
+            if files:
+                if files <= added_tests:
+                    add(user, "same_package", files, name)
+                continue
+            if dot_import and _go_exported(name):
+                files = declarers(name, internal)
+                if files and files <= added_tests:
+                    add(user, "dot_import", files, name)
+        through_import: set[tuple[str, str]] = set()
+        for qualifier, name in sorted(user_facts.selector_uses):
+            if qualifier in qualifiers and qualifier not in own:
+                through_import.add((qualifier, name))
+                files = declarers(name, internal)
+                if files and files <= added_tests:
+                    add(user, "selector", files, name)
+        for qualifier, name in sorted(user_facts.selector_uses):
+            if (
+                (qualifier, name) in through_import
+                or name in own
+                or name in user_facts.members
+                or name in outside_members
+            ):
+                continue
+            if _go_exported(name):
+                # A selector's receiver type is unknown here, and every
+                # method of an imported type is exported: an exported name
+                # never counts, so an ordinary call cannot fire.
+                continue
+            files = set()
+            for file in added_tests:
+                if file == user or file not in facts:
+                    continue
+                if clause(file) != clause(user):
+                    continue
+                if any(
+                    method == name
+                    and base in outside_types.get(clause(file), set())
+                    for base, method in facts[file].methods
+                ):
+                    files.add(file)
+            if files:
+                add(user, "method", files, name)
+    return tuple(
+        GoTestFileDependency(
+            user=user, declarers=files, names=tuple(sorted(names)), kind=kind,
+        )
+        for (user, kind, files), names in sorted(found.items())
+    )
+
+
+def go_json_top_level_test_ids(stdout: str) -> frozenset[tuple[str, str]]:
+    """``(Package, Test)`` of every top-level test that passed or failed.
+
+    A skipped test did not run its body and is left out, as are subtests,
+    package records and lines that are not JSON objects.
+    """
+
+    ids: set[tuple[str, str]] = set()
+    for raw_line in stdout.splitlines():
+        try:
+            record = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        package = record.get("Package")
+        test_id = record.get("Test")
+        if (
+            record.get("Action") in {"pass", "fail"}
+            and isinstance(package, str)
+            and isinstance(test_id, str)
+            and "/" not in test_id
+        ):
+            ids.add((package, test_id))
+    return frozenset(ids)
+
+
 def _jest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutcome:
     combined = _ANSI_RE.sub("", stdout + stderr)
     matches = [
@@ -736,6 +1586,590 @@ def _jest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutco
         summary=summary,
         failures=tuple(failures),
     )
+
+
+# Jest's whole output, and nothing else, when a file named with
+# ``--runTestsByPath`` falls outside its test pattern: it takes no test from
+# the file and exits 1.  Each line must appear once; the root line names the
+# configured root directory and the last line the path that was named.
+_JEST_NO_TESTS_FIXED_LINES = (
+    "No tests found, exiting with code 1",
+    "Run with `--passWithNoTests` to exit with code 0",
+    "Make sure Jest's configuration does not exclude this directory.",
+    "To set up Jest, make sure a package.json file exists.",
+    "Jest Documentation: https://jestjs.io/docs/configuration",
+)
+_JEST_NO_TESTS_ROOT_RE = re.compile(r"^No files found in /\S*\.$")
+
+
+def jest_reported_no_tests(
+    stdout: str,
+    stderr: str,
+    actual_returncode: int,
+    played_path: str,
+) -> bool:
+    """Return whether one Jest play printed exactly its no-tests message.
+
+    True only for process status 1 and an output whose non-empty lines are
+    exactly the message's seven lines, once each, the last naming
+    ``played_path``.  A missing summary alone, a crash (also one that prints
+    the message beside a stack), a configuration error, a suite that ran and
+    any other output are False.  The outcome of the play is not changed.
+    """
+
+    if actual_returncode != 1:
+        return False
+    lines = [
+        line.strip()
+        for line in _ANSI_RE.sub("", stdout + stderr).splitlines()
+        if line.strip()
+    ]
+    expected = [*_JEST_NO_TESTS_FIXED_LINES, f'Files: "{played_path}"']
+    roots = [line for line in lines if _JEST_NO_TESTS_ROOT_RE.match(line)]
+    return (
+        len(lines) == len(expected) + 1
+        and len(roots) == 1
+        and sorted(line for line in lines if line not in roots)
+        == sorted(expected)
+    )
+
+
+# A ``/`` after one of these starts a regular expression literal.
+_JS_REGEX_AFTER_PUNCTUATORS = frozenset("(,=:[!&|?{;+-*/%<>~^")
+# A ``/`` after one of these may be a division or a regular expression; the
+# scanner does not guess (``)`` ends a call or an ``if (...)`` head, ``}`` a
+# block or an object, ``!`` after an operand is a TypeScript non-null mark).
+_JS_SLASH_UNDECIDED_AFTER = frozenset({")", "}", "++", "--", "postfix!"})
+_JS_REGEX_AFTER_WORDS = frozenset({
+    "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+    "throw", "case", "do", "else", "yield", "await",
+})
+
+
+def _js_identifier_char(char: str) -> bool:
+    return char.isalnum() or char in "_$" or ord(char) > 0x7F
+
+
+def js_mask_source(text: str) -> str | None:
+    """Blank comments, string and template text and regular expressions.
+
+    Returns a text of the same length with the contents replaced by spaces
+    (newlines and delimiters kept; a template substitution is code), or
+    ``None`` when the text cannot be settled: an unterminated comment,
+    string, template, substitution or regular expression, a newline inside a
+    quoted string, or a ``/`` that is not a comment after ``)``, ``}``,
+    ``++``/``--`` or a ``!`` that follows an operand (where a division and a
+    regular expression cannot be told apart without parsing).
+    """
+
+    out = list(text)
+    length = len(text)
+
+    def blank(start: int, end: int) -> None:
+        for index in range(start, end):
+            if out[index] != "\n":
+                out[index] = " "
+
+    def template_text(start: int) -> tuple[int, bool] | None:
+        index = start
+        while index < length:
+            char = text[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char == "`":
+                blank(start, index)
+                return index + 1, False
+            if char == "$" and text[index + 1 : index + 2] == "{":
+                blank(start, index)
+                return index + 2, True
+            index += 1
+        return None
+
+    previous = ""
+    substitutions: list[int] = []
+    index = 0
+    while index < length:
+        char = text[index]
+        following = text[index + 1 : index + 2]
+        if char.isspace():
+            index += 1
+            continue
+        if char == "/" and following == "/":
+            end = text.find("\n", index)
+            end = length if end < 0 else end
+            blank(index + 2, end)
+            index = end
+            continue
+        if char == "/" and following == "*":
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return None
+            blank(index + 2, end)
+            index = end + 2
+            continue
+        if char in "'\"":
+            end = index + 1
+            while end < length and text[end] != char:
+                if text[end] == "\n":
+                    return None
+                end += 2 if text[end] == "\\" else 1
+            if end >= length or "\n" in text[index:end]:
+                return None
+            blank(index + 1, end)
+            index = end + 1
+            previous = "literal"
+            continue
+        if char == "`":
+            scanned = template_text(index + 1)
+            if scanned is None:
+                return None
+            index, opened = scanned
+            if opened:
+                substitutions.append(0)
+                previous = "{"
+            else:
+                previous = "literal"
+            continue
+        if char == "/":
+            if previous in _JS_SLASH_UNDECIDED_AFTER:
+                return None
+            if (
+                previous == ""
+                or previous in _JS_REGEX_AFTER_PUNCTUATORS
+                or previous in _JS_REGEX_AFTER_WORDS
+            ):
+                end = index + 1
+                in_class = False
+                while end < length:
+                    current = text[end]
+                    if current == "\n":
+                        return None
+                    if current == "\\":
+                        end += 2
+                        continue
+                    if in_class:
+                        in_class = current != "]"
+                    elif current == "[":
+                        in_class = True
+                    elif current == "/":
+                        break
+                    end += 1
+                if end >= length or "\n" in text[index:end]:
+                    return None
+                blank(index + 1, end)
+                end += 1
+                while end < length and _js_identifier_char(text[end]):
+                    end += 1
+                index = end
+                previous = "literal"
+                continue
+            previous = "/"
+            index += 1
+            continue
+        if char == "{":
+            if substitutions:
+                substitutions[-1] += 1
+            previous = "{"
+            index += 1
+            continue
+        if char == "}":
+            if substitutions and substitutions[-1] == 0:
+                substitutions.pop()
+                scanned = template_text(index + 1)
+                if scanned is None:
+                    return None
+                index, opened = scanned
+                if opened:
+                    substitutions.append(0)
+                    previous = "{"
+                else:
+                    previous = "literal"
+                continue
+            if substitutions:
+                substitutions[-1] -= 1
+            previous = "}"
+            index += 1
+            continue
+        if _js_identifier_char(char):
+            end = index + 1
+            while end < length and _js_identifier_char(text[end]):
+                end += 1
+            word = text[index:end]
+            previous = (
+                word if word in _JS_REGEX_AFTER_WORDS
+                else "literal" if char.isdigit()
+                else "name"
+            )
+            index = end
+            continue
+        if char in "+-" and following == char:
+            previous = char * 2
+            index += 2
+            continue
+        if char == "!" and following != "=" and previous in {
+            "name", "literal", ")", "]",
+        }:
+            previous = "postfix!"
+            index += 1
+            continue
+        previous = char
+        index += 1
+    if substitutions:
+        return None
+    return "".join(out)
+
+
+# The import header of a JS/TS file is read token by token, one line at a
+# time (lines split on LF alone).  A header line holds only these tokens; any
+# other character ends the header.  No pattern here crosses a line end.
+_JS_HEADER_TOKEN_RE = re.compile(
+    r"[ \t]*(?:"
+    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)"
+    r"|(?P<punct>[{},*;])"
+    r"|(?P<string>'[^'\\\n]*'|\"[^\"\\\n]*\")"
+    r"|(?P<comment>//[^\n]*)"
+    r")"
+)
+# A default binding of one of these names is another form of import
+# (``import type X``, ``import defer``, ``import source``) or a misreading.
+_JS_NOT_A_DEFAULT_NAME = frozenset({"type", "typeof", "defer", "source", "from"})
+# A header line, or the line that ends the header, starting with one of these
+# refuses the whole file: a hashbang (read by the language only at offset 0)
+# and the HTML-like comments, which hide the rest of a line in a script.
+_JS_HEADER_REFUSED_STARTS = ("#", "<!--", "-->")
+# An attribute clause that continues the import above it.
+_JS_ATTRIBUTE_CLAUSE_RE = re.compile(r"(?:with|assert)[ \t]*\{")
+# A module-mock call of the runner, up to its first argument.
+_JS_MODULE_MOCK_RE = re.compile(
+    r"(?<![\w$])(?:mock|doMock|unstable_mockModule|setMock)\s*\(\s*"
+)
+_JS_SPECIFIER_EXTENSIONS = frozenset(
+    {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
+)
+
+_JsToken = tuple[str, str]
+_JsHeaderImport = tuple[str, tuple[str, ...]]
+
+
+def _js_header_tokens(line: str) -> list[_JsToken] | None:
+    """Split one header line into tokens; ``None`` on any other character."""
+
+    tokens: list[_JsToken] = []
+    index = 0
+    while line[index:].strip(" \t"):
+        match = _JS_HEADER_TOKEN_RE.match(line, index)
+        if match is None or match.lastgroup is None:
+            return None
+        tokens.append((match.lastgroup, match.group(match.lastgroup)))
+        index = match.end()
+    return tokens
+
+
+def _js_import_clause_bindings(clause: list[_JsToken]) -> tuple[str, ...] | None:
+    """Return the value names an import clause binds, ``None`` if not a clause.
+
+    A clause is ``<default>``, ``{named}``, ``* as <name>``, or a default
+    followed by ``, {named}`` or ``, * as <name>``.  A named entry is
+    ``<name>``, ``<name> as <local>``, or either after ``type``.  A namespace
+    and a ``type`` entry bind no name here.
+    """
+
+    names: list[str] = []
+    rest = clause
+    if rest and rest[0][0] == "name":
+        if rest[0][1] in _JS_NOT_A_DEFAULT_NAME:
+            return None
+        names.append(rest[0][1])
+        if len(rest) == 1:
+            return tuple(names)
+        if rest[1] != ("punct", ",") or len(rest) == 2:
+            return None
+        rest = rest[2:]
+    if (
+        len(rest) == 3
+        and rest[0] == ("punct", "*")
+        and rest[1] == ("name", "as")
+        and rest[2][0] == "name"
+    ):
+        return tuple(names)
+    if len(rest) < 2 or rest[0] != ("punct", "{") or rest[-1] != ("punct", "}"):
+        return None
+    entries: list[list[str]] = []
+    current: list[str] = []
+    for kind, word in rest[1:-1]:
+        if kind == "name":
+            current.append(word)
+        elif (kind, word) == ("punct", ",") and current:
+            entries.append(current)
+            current = []
+        else:
+            return None
+    if current:
+        entries.append(current)
+    for entry in entries:
+        if len(entry) == 1 or (len(entry) == 3 and entry[1] == "as"):
+            if entry[0] != "type":
+                names.append(entry[-1])
+        elif entry[0] != "type" or not (
+            len(entry) == 2 or (len(entry) == 4 and entry[2] == "as")
+        ):
+            return None
+    return tuple(names)
+
+
+def _js_header_import(tokens: list[_JsToken]) -> _JsHeaderImport | None:
+    """Parse one whole import declaration of the header.
+
+    ``import <clause> from '<s>'``, ``import type <clause> from '<s>'`` (binds
+    nothing) or ``import '<s>'`` (binds nothing), then nothing but an optional
+    ``;`` and an optional ``//`` comment.  The specifier holds no backslash
+    (the token does not admit one).  Returns the specifier and the value names
+    bound, or ``None`` for anything else: ``import(``, ``import.meta``,
+    ``import x = require(...)``, ``import defer``, ``import source``, a quoted
+    or commented clause entry, or any code after the declaration.
+    """
+
+    rest = list(tokens)
+    if rest and rest[-1][0] == "comment":
+        rest.pop()
+    if rest and rest[-1] == ("punct", ";"):
+        rest.pop()
+    if len(rest) < 2 or rest[0] != ("name", "import") or rest[-1][0] != "string":
+        return None
+    specifier = rest[-1][1][1:-1]
+    middle = rest[1:-1]
+    if not specifier:
+        return None
+    if not middle:
+        return specifier, ()
+    if middle[-1] != ("name", "from"):
+        return None
+    clause = middle[:-1]
+    type_only = (
+        len(clause) > 1
+        and clause[0] == ("name", "type")
+        and clause[1] != ("punct", ",")
+    )
+    if type_only:
+        if _js_import_clause_bindings(clause[1:]) is None:
+            return None
+        return specifier, ()
+    bindings = _js_import_clause_bindings(clause)
+    return None if bindings is None else (specifier, bindings)
+
+
+def _js_multi_line_import(
+    lines: list[str], index: int, tokens: list[_JsToken],
+) -> tuple[list[_JsToken], int] | None:
+    """Join an import whose ``{}`` clause opens on line ``index``.
+
+    The lines after it up to the one that holds ``}`` may hold only names
+    (``as`` among them) and commas; the first line may hold no comment.
+    Returns the joined tokens and the index of the closing line, or ``None``.
+    """
+
+    if tokens[-1][0] == "comment":
+        return None
+    joined = list(tokens)
+    for later in range(index + 1, len(lines)):
+        more = _js_header_tokens(lines[later].removesuffix("\r"))
+        if more is None:
+            return None
+        joined.extend(more)
+        if ("punct", "}") in more:
+            return joined, later
+        if any(
+            kind != "name" and (kind, word) != ("punct", ",")
+            for kind, word in more
+        ):
+            return None
+    return None
+
+
+def js_import_header(
+    text: str,
+) -> tuple[tuple[_JsHeaderImport, ...], int] | None:
+    """Read the import header of a JS/TS file: its leading lines.
+
+    Nothing can be open at the start of a file: no comment, string, template,
+    regular expression, bracket or template substitution precedes offset 0.
+    Each element the grammar accepts is consumed to the end of its line and
+    leaves nothing open there, so every line the grammar reaches starts in
+    the state of the file's start, and the tokens it reads are those the
+    language reads.  Lines are split on LF alone (never ``splitlines()``,
+    which also splits on characters that end no line in the language); a
+    file holding any other line terminator is refused, so an LF is the only
+    line end.
+
+    A header line is, after spaces and tabs: blank; a whole-line ``//``
+    comment; a block comment that starts the line and whose ``*/`` is
+    followed by nothing on its line; a directive (a quoted string with no
+    backslash, then at most ``;``); or an import declaration
+    (``_js_header_import``; its ``{}`` clause may span lines holding only
+    names, ``as`` and commas).  The header ends at the first other line, or
+    at an element that does not end where its line ends.
+
+    Returns the header's imports (specifier and value names bound, in order)
+    and the offset where the header ends; ``None`` refuses the whole file: a
+    byte order mark, a CR not followed by LF, U+2028 or U+2029 anywhere; a
+    header block comment that does not close; a header line, or the line
+    that ends the header, that starts with ``#``, ``<!--`` or ``-->``, or
+    with ``with {`` or ``assert {``.
+    """
+
+    if (
+        "\ufeff" in text
+        or "\u2028" in text
+        or "\u2029" in text
+        or re.search(r"\r(?!\n)", text)
+    ):
+        return None
+    lines = text.split("\n")
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    imports: list[_JsHeaderImport] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index].removesuffix("\r")
+        stripped = line.lstrip(" \t")
+        if stripped.startswith(_JS_HEADER_REFUSED_STARTS) or (
+            _JS_ATTRIBUTE_CLAUSE_RE.match(stripped)
+        ):
+            return None
+        if not stripped:
+            index += 1
+            continue
+        if stripped.startswith("/*"):
+            opened = starts[index] + len(line) - len(stripped)
+            closed = text.find("*/", opened + 2)
+            if closed < 0:
+                return None
+            last = text.count("\n", 0, closed)
+            closing_line = lines[last].removesuffix("\r")
+            if closing_line[closed + 2 - starts[last] :].strip(" \t"):
+                break
+            index = last + 1
+            continue
+        tokens = _js_header_tokens(line)
+        if tokens is None:
+            break
+        if len(tokens) == 1 and tokens[0][0] == "comment":
+            index += 1
+            continue
+        if tokens[0][0] == "string":
+            if tokens[1:] not in ([], [("punct", ";")]):
+                break
+            index += 1
+            continue
+        if tokens[0] != ("name", "import"):
+            break
+        end = index
+        if ("punct", "{") in tokens and ("punct", "}") not in tokens:
+            joined = _js_multi_line_import(lines, index, tokens)
+            if joined is None:
+                break
+            tokens, end = joined
+        parsed = _js_header_import(tokens)
+        if parsed is None:
+            break
+        imports.append(parsed)
+        index = end + 1
+    return tuple(imports), min(starts[index], len(text))
+
+
+def _js_module_key(specifier: str) -> str:
+    """A specifier normalised, without a JavaScript or TypeScript extension."""
+
+    stem, extension = posixpath.splitext(posixpath.normpath(specifier))
+    return stem if extension in _JS_SPECIFIER_EXTENSIONS else stem + extension
+
+
+def _js_mocked_modules(body: str, masked: str) -> frozenset[str] | None:
+    """Return the keys of the modules a module-mock call names.
+
+    ``None`` when a mock call's first argument is not a string or a template
+    without substitutions, so the module it names cannot be read.
+    """
+
+    keys: set[str] = set()
+    for match in _JS_MODULE_MOCK_RE.finditer(masked):
+        start = match.end()
+        delimiter = masked[start : start + 1]
+        if delimiter not in {"'", '"', "`"}:
+            return None
+        close = masked.find(delimiter, start + 1)
+        if close < 0 or "${" in masked[start + 1 : close]:
+            return None
+        keys.add(_js_module_key(body[start + 1 : close]))
+    return frozenset(keys)
+
+
+def _js_calls_any(masked: str, names: tuple[str, ...]) -> bool:
+    """Whether masked code calls one of ``names``.
+
+    A call is the name not after a word character, ``$`` or ``.``, not
+    followed by a word character, then optional space and ``(``; a name
+    after ``function`` is its declaration, not a call.  Nothing else is
+    read: a member, type member or split member call of the same name also
+    counts (a residual named in ``js_called_relative_import_specifiers``).
+    """
+
+    for name in names:
+        for call in re.finditer(
+            rf"(?<![\w$.]){re.escape(name)}(?![\w$])\s*\(", masked,
+        ):
+            before = masked[: call.start()]
+            if not re.search(r"(?<![\w$])function\s*\*?\s*$", before):
+                return True
+    return False
+
+
+def js_called_relative_import_specifiers(text: str) -> tuple[str, ...]:
+    """Return the relative specifiers whose imported binding is called.
+
+    The import is read only from the file's import header
+    (``js_import_header``): an import anywhere else, also one inside a
+    comment, string or template, is never read.  A header import counts when
+    its specifier starts with ``./`` or ``../`` and a value name it binds is
+    called in the text after the header: the name not after a word
+    character, ``$`` or ``.``, then optional space and ``(``, and not after
+    ``function`` (``_js_calls_any``).  The call is looked for in that text
+    masked by ``js_mask_source``; a text the masker cannot settle gives no
+    specifier, nor does a module-mock call (``mock``, ``doMock``,
+    ``unstable_mockModule``, ``setMock``) whose first argument names the same
+    module, or whose first argument cannot be read.
+
+    The call is an honest-case check, not a proof that the module's tests
+    ran.  Not caught (residuals): a call in dead code; a skipped block; a
+    nested declaration that shadows the bound name; a mapping in the
+    runner's configuration that loads another file; only one of several
+    test-holding exports of the module being called; a call misread inside
+    deliberately constructed text; a name of the import also used in the
+    same file as an object or class member, a type member, or a member call
+    split from its dot, while the import itself is not otherwise called.
+    """
+
+    header = js_import_header(text)
+    if header is None:
+        return ()
+    imports, end = header
+    body = text[end:]
+    masked = js_mask_source(body)
+    if masked is None:
+        return ()
+    mocked = _js_mocked_modules(body, masked)
+    if mocked is None:
+        return ()
+    found = [
+        specifier
+        for specifier, names in imports
+        if specifier.startswith(("./", "../"))
+        and _js_module_key(specifier) not in mocked
+        and _js_calls_any(masked, names)
+    ]
+    return tuple(dict.fromkeys(found))
 
 
 def _vitest_outcome(actual_returncode: int, stdout: str, stderr: str) -> TestOutcome:
@@ -891,6 +2325,99 @@ def strict_tap_test_records(
     return tuple(records)
 
 
+def _ava_tap_todo_summary(lines: list[str]) -> dict[str, int] | None:
+    """Count an ava-tap stream that holds a to-do under the runner's totals.
+
+    The runner leaves a to-do out of its ``# tests`` figure and counts it in
+    its ``# fail`` figure, so such a stream never meets the generic sum. This
+    returns the summary when, and only when, the stream holds at least one
+    to-do and every figure the runner printed matches the counted result
+    lines: the one plan equals all result lines and comes after them;
+    ``# tests`` equals plain ok, plain not ok and skip; ``# fail`` equals
+    plain not ok and to-do; ``# pass`` equals plain ok; ``# skip`` is printed
+    exactly when a skip exists and equals the skips. Every to-do and skip
+    must be in the exact form the runner prints (``not ok N - title # TODO``,
+    ``ok N - title # SKIP``). Any other shape (a subtest, an indented result,
+    a bail-out, another summary kind, a repeated summary or plan, a
+    directive-shaped text off a result line) returns ``None``: the stream
+    stays refused. Lines are classified exactly as
+    :func:`strict_tap_test_records` classifies them, so plain not ok equals
+    the failed records.
+    """
+
+    plain_ok = plain_not_ok = todo = skip = 0
+    plans: list[tuple[int, int]] = []
+    kinds: dict[str, int] = {}
+    values: dict[str, int] = {}
+    last_result = -1
+    for index, line in enumerate(lines):
+        if _TAP_SUBTEST_RE.match(line) or _TAP_BAIL_OUT_RE.match(line):
+            return None
+        if plan := _AVA_TAP_PLAN_RE.match(line):
+            plans.append((index, int(plan.group("count"))))
+            continue
+        if summary_line := _TAP_SUMMARY_RE.match(line):
+            kind = summary_line.group("kind").lower()
+            kinds[kind] = kinds.get(kind, 0) + 1
+            values[kind] = int(summary_line.group("count"))
+            continue
+        result = _TAP_RESULT_RE.match(line)
+        if result is None:
+            if _AVA_TAP_STRAY_DIRECTIVE_RE.search(line) is not None:
+                return None
+            continue
+        if result.group("indent"):
+            return None
+        word = result.group("result").lower()
+        title = (result.group("title") or "").strip()
+        directive_match = _TAP_DIRECTIVE_RE.search(title)
+        directive = ""
+        if directive_match is not None:
+            if _AVA_TAP_EXACT_DIRECTIVE_RE.fullmatch(directive_match.group(0)) is None:
+                return None
+            directive = directive_match.group("directive").upper()
+        if not directive:
+            if word == "ok":
+                plain_ok += 1
+            else:
+                plain_not_ok += 1
+        elif directive == "TODO" and word == "not ok":
+            todo += 1
+        elif directive == "SKIP" and word == "ok":
+            skip += 1
+        else:
+            return None
+        last_result = index
+
+    if todo < 1:
+        return None
+    if not set(kinds) <= {"tests", "pass", "fail", "skip"}:
+        return None
+    if not (kinds.get("tests") == kinds.get("pass") == kinds.get("fail") == 1):
+        return None
+    if kinds.get("skip", 0) != (1 if skip > 0 else 0):
+        return None
+    if len(plans) != 1 or plans[0][0] <= last_result:
+        return None
+    if plans[0][1] != plain_ok + plain_not_ok + todo + skip:
+        return None
+    if values["tests"] != plain_ok + plain_not_ok + skip:
+        return None
+    if values["fail"] != plain_not_ok + todo:
+        return None
+    if values["pass"] != plain_ok:
+        return None
+    if skip and values["skip"] != skip:
+        return None
+    return {
+        "tests_passed": plain_ok,
+        "tests_failed": plain_not_ok,
+        "tests_errored": 0,
+        "tests_skipped": skip,
+        "tests_expected_failed": todo,
+    }
+
+
 def _tap_outcome(
     actual_returncode: int,
     stdout: str,
@@ -926,20 +2453,28 @@ def _tap_outcome(
         terminal.get(key, 0)
         for key in ("pass", "fail", "cancelled", "skipped", "todo")
     )
-    if accounted != terminal["tests"]:
-        return _invalid(
-            parser_kind,
-            actual_returncode,
-            combined,
-            "TAP terminal accounting did not equal its test total",
+    if accounted == terminal["tests"]:
+        summary = {
+            "tests_passed": terminal.get("pass", 0),
+            "tests_failed": terminal.get("fail", 0),
+            "tests_errored": terminal.get("cancelled", 0),
+            "tests_skipped": terminal.get("skipped", 0),
+            "tests_expected_failed": terminal.get("todo", 0),
+        }
+    else:
+        # The ava-tap runner counts a to-do in its fail figure and not in its
+        # test total; only that arithmetic, checked line by line, is fitted.
+        fitted = (
+            _ava_tap_todo_summary(lines) if parser_kind == "ava-tap" else None
         )
-    summary = {
-        "tests_passed": terminal.get("pass", 0),
-        "tests_failed": terminal.get("fail", 0),
-        "tests_errored": terminal.get("cancelled", 0),
-        "tests_skipped": terminal.get("skipped", 0),
-        "tests_expected_failed": terminal.get("todo", 0),
-    }
+        if fitted is None:
+            return _invalid(
+                parser_kind,
+                actual_returncode,
+                combined,
+                "TAP terminal accounting did not equal its test total",
+            )
+        summary = fitted
     records = strict_tap_test_records(stdout, stderr, node_style=node_style)
     failures = tuple(
         (
@@ -1602,6 +3137,149 @@ def _failure_total(outcome: TestOutcome) -> int:
     return summary.get("tests_failed", 0) + summary.get("tests_errored", 0)
 
 
+# The skipped and non-passing summary counts a candidate may not raise above
+# the clean base's.
+NON_PASSING_SUMMARY_KEYS = (
+    "tests_skipped",
+    "tests_expected_failed",
+    "tests_unexpected_successes",
+    "tests_deselected",
+    "tests_rerun",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class CleanBaseFloor:
+    """The counts the clean base's invalid plays of one file parsed.
+
+    ``tests_run`` is the highest count parsed; ``non_passing`` holds, per
+    ``NON_PASSING_SUMMARY_KEYS``, the lowest count among the parsed plays.
+    """
+
+    parser_kind: str
+    tests_run: int
+    non_passing: tuple[tuple[str, int], ...]
+    plays_parsed: int
+
+
+def clean_base_floor(outcomes: Iterable[TestOutcome]) -> CleanBaseFloor | None:
+    """Return the floor of the parsed clean-base plays, or ``None``.
+
+    Only a play whose own summary parsed a test count counts; without one
+    there is no floor.  The plays share one command and so one parser kind;
+    plays of different kinds give no floor.
+    """
+
+    parsed = [item for item in outcomes if item.tests_run is not None]
+    if not parsed or len({item.parser_kind for item in parsed}) != 1:
+        return None
+    return CleanBaseFloor(
+        parser_kind=parsed[0].parser_kind,
+        tests_run=max(item.tests_run or 0 for item in parsed),
+        non_passing=tuple(
+            (key, min(dict(item.summary).get(key, 0) for item in parsed))
+            for key in NON_PASSING_SUMMARY_KEYS
+        ),
+        plays_parsed=len(parsed),
+    )
+
+
+def compare_to_clean_base_floor(
+    candidate: TestOutcome,
+    floor: CleanBaseFloor,
+    *,
+    cache_key: str = "",
+) -> BaselineComparison:
+    """Judge a candidate's play of a file whose clean base gave no valid play.
+
+    The rules of ``compare_outcomes`` against the floor: the same parser
+    kind, at least the floor's test count, and no skipped or non-passing
+    count above it.  No candidate failure is forgiven.
+    """
+
+    common = {"cache_key": cache_key}
+    blocking_rc = max(1, candidate.returncode)
+    if not candidate.structurally_valid:
+        return BaselineComparison(
+            "incomparable",
+            blocking_rc,
+            "candidate outcome was structurally invalid",
+            **common,
+        )
+    if candidate.parser_kind != floor.parser_kind:
+        return BaselineComparison(
+            "incomparable",
+            blocking_rc,
+            "candidate and clean-base parser kinds differ",
+            **common,
+        )
+    if (candidate.tests_run or 0) < floor.tests_run:
+        return BaselineComparison(
+            "incomparable",
+            blocking_rc,
+            "candidate did not execute every test the clean base's invalid "
+            "plays ran",
+            **common,
+        )
+    candidate_summary = dict(candidate.summary)
+    for key, bound in floor.non_passing:
+        if candidate_summary.get(key, 0) > bound:
+            return BaselineComparison(
+                "regressed",
+                blocking_rc,
+                "candidate increased skipped or non-passing outcomes",
+                worsened_failures=1,
+                **common,
+            )
+    if candidate.returncode != 0:
+        return BaselineComparison(
+            "regressed",
+            1,
+            "candidate failed tests of a file whose clean base gave no valid "
+            "play; no failure is forgiven",
+            new_failures=_failure_total(candidate),
+            regressed_failure_ids=tuple(
+                node_id for node_id, _status, _reason in candidate.failures
+            ),
+            **common,
+        )
+    return BaselineComparison(
+        "clean_base_floor_match",
+        0,
+        "candidate passed every test and met the floor of the clean base's "
+        "invalid plays",
+        **common,
+    )
+
+
+def check_leftovers_against_base(
+    candidate_leftovers: int,
+    candidate_live: bool,
+    base_plays: Iterable[tuple[int, bool]],
+) -> str:
+    """Bound a candidate's leftovers by the clean base's own plays.
+
+    Each argument comes from the exec supervisor's plain census: how many
+    already-exited children it reaped after the command, and whether any
+    descendant was still there after the foreground ended.  The guarantee:
+    no live leftover on any play, and no more leftovers on the candidate's
+    play than the larger count of the clean base's plays of the same file.
+    The accepted residual: an already-exited leftover of the candidate's
+    own within that count.  Returns ``"none"`` or the refusal reason.
+    """
+
+    plays = tuple(base_plays)
+    if candidate_live:
+        return "live_leftover"
+    if not plays:
+        raise ValueError("no clean-base play to bound the leftovers by")
+    if any(live for _count, live in plays):
+        return "base_live_leftover"
+    if candidate_leftovers > max(count for count, _live in plays):
+        return "leftovers_above_base"
+    return "none"
+
+
 def compare_outcomes(
     candidate: TestOutcome,
     baseline: TestOutcome,
@@ -1658,13 +3336,7 @@ def compare_outcomes(
         )
     candidate_summary = dict(candidate.summary)
     baseline_summary = dict(baseline.summary)
-    for key in (
-        "tests_skipped",
-        "tests_expected_failed",
-        "tests_unexpected_successes",
-        "tests_deselected",
-        "tests_rerun",
-    ):
+    for key in NON_PASSING_SUMMARY_KEYS:
         if candidate_summary.get(key, 0) > baseline_summary.get(key, 0):
             return BaselineComparison(
                 "regressed",
@@ -1860,14 +3532,28 @@ def cached_baseline_outcome(
 
 __all__ = [
     "BASELINE_CACHE_SCHEMA",
+    "NON_PASSING_SUMMARY_KEYS",
     "PARSER_SCHEMA",
     "BaselineComparison",
+    "CleanBaseFloor",
+    "GoFileFacts",
+    "GoPackageClauseError",
+    "GoScanError",
+    "GoTestFileDependency",
     "TapTestRecord",
     "TestOutcome",
     "baseline_identity",
     "cached_baseline_outcome",
+    "check_leftovers_against_base",
+    "clean_base_floor",
     "compare_lib0_breach_outcomes",
     "compare_outcomes",
+    "compare_to_clean_base_floor",
+    "go_file_facts",
+    "go_internal_package_clause",
+    "go_json_top_level_test_ids",
+    "go_test_file_dependencies",
+    "go_top_level_test_names",
     "identity_key",
     "lib0_frame_modules",
     "lib0_frame_tests",

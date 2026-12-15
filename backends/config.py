@@ -8,7 +8,7 @@ route is Codex with GPT-6 Astra and Max reasoning for every role; operator
 YAML may replace that default or pin individual roles. Backend and model are
 configuration concerns rather than independent workflow CLI flags.
 
-Discovery order (first hit wins):
+Discovery order (a named CLI or environment file is required to exist):
 
 1. ``--backend-config`` CLI flag (passed by workflows to ``load_routing``).
 2. ``CRUCIBLE_BACKEND_CONFIG`` env var — absolute path to a YAML file.
@@ -413,24 +413,22 @@ DEFAULT_ROUTING: BackendRouting = BackendRouting(
 # ----------------------------------------------------------------------
 
 
-def _candidate_paths(
-    *,
-    config_path: Path | str | None,
-    spec_dir: Path | str | None,
-) -> list[Path]:
-    out: list[Path] = []
+def _routing_file(
+    config_path: Path | str | None, spec_dir: Path | str | None,
+) -> Path | None:
+    if config_path is None:
+        config_path = os.environ.get("CRUCIBLE_BACKEND_CONFIG", "").strip() or None
     if config_path is not None:
-        # An explicit workflow/CLI route is authoritative.  In particular,
-        # an ambient CRUCIBLE_BACKEND_CONFIG must not be able to redirect a
-        # frozen provider arm after the operator supplied --backend-config.
-        out.append(Path(config_path))
-    env = os.environ.get("CRUCIBLE_BACKEND_CONFIG", "").strip()
-    if env:
-        out.append(Path(env))
+        path = Path(config_path)
+        if not path.is_file():
+            raise ValueError(f"explicit backend routing config is not a file: {path}")
+        return path
     if spec_dir is not None:
-        out.append(Path(spec_dir) / ".crucible" / "backends.yaml")
-    out.append(workspace_root() / ".crucible" / "backends.yaml")
-    return out
+        path = Path(spec_dir) / ".crucible" / "backends.yaml"
+        if path.is_file():
+            return path
+    path = workspace_root() / ".crucible" / "backends.yaml"
+    return path if path.is_file() else None
 
 
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -1013,9 +1011,8 @@ def load_routing(
     """Discover + parse a routing config, with fall-through to defaults.
 
     Logs (at INFO) which path was used. Returns the built-in
-    ``DEFAULT_ROUTING`` when no config file is found (no error). A
-    malformed file raises ``ValueError`` — operators want to know,
-    not have it silently ignored.
+    ``DEFAULT_ROUTING`` when no route was named and local discovery found
+    no file. A missing named file or malformed route raises ``ValueError``.
     """
     import yaml  # type: ignore[import-untyped]
 
@@ -1023,36 +1020,27 @@ def load_routing(
     if snapshot is not None:
         return snapshot
 
-    if config_path is not None and not Path(config_path).is_file():
-        # Missing explicit input is configuration drift, not discovery.
-        # Falling through to an ambient/spec/workspace route (or the Codex
-        # default) would silently change a named provider arm.
+    path = _routing_file(config_path, spec_dir)
+    if path is None:
+        logger.debug("crucible: no backend routing config found; using defaults")
+        return DEFAULT_ROUTING
+    try:
+        payload, _source = _routing_payload(path)
+        doc = yaml.safe_load(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
         raise ValueError(
-            f"explicit backend routing config is not a file: {Path(config_path)}"
-        )
-
-    for path in _candidate_paths(config_path=config_path, spec_dir=spec_dir):
-        if not path.is_file():
-            continue
-        try:
-            payload, _source = _routing_payload(path)
-            doc = yaml.safe_load(payload.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
-            raise ValueError(
-                f"backend routing config {path} is not valid YAML: {exc}"
-            ) from exc
-        routing = _parse_routing_doc(doc or {})
-        merged = BackendRouting(
-            default=routing.default,
-            roles=routing.roles,
-            schema_version=_ROUTING_SCHEMA,
-            source_sha256=hashlib.sha256(payload).hexdigest(),
-        )
-        _validate_routing(merged)
-        logger.info("crucible: loaded backend routing from %s", path)
-        return merged
-    logger.debug("crucible: no backend routing config found; using defaults")
-    return DEFAULT_ROUTING
+            f"backend routing config {path} is not valid YAML: {exc}"
+        ) from exc
+    routing = _parse_routing_doc(doc or {})
+    merged = BackendRouting(
+        default=routing.default,
+        roles=routing.roles,
+        schema_version=_ROUTING_SCHEMA,
+        source_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    _validate_routing(merged)
+    logger.info("crucible: loaded backend routing from %s", path)
+    return merged
 
 
 # ----------------------------------------------------------------------

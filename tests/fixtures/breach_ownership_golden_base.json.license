@@ -1,0 +1,5 @@
+Four renderings of the fixtures in tests/test_breach_testsonly_ownership.py
+captured from the code before a tests-only later slice stopped counting as a
+completion owner.
+SPDX-FileCopyrightText: 2026 Whact Inc.
+SPDX-License-Identifier: MIT

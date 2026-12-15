@@ -109,7 +109,7 @@ def test_pytest_outcome_schema_tracks_failure_set_completeness():
         rc=1,
     )
 
-    assert outcome.PARSER_SCHEMA == "crucible.deepswe.dev-verify-outcome.v5"
+    assert outcome.PARSER_SCHEMA == "crucible.deepswe.dev-verify-outcome.v6"
     assert complete.failure_set_complete
     assert not truncated.failure_set_complete
     assert truncated.structurally_valid
@@ -138,7 +138,7 @@ def test_outcomes_parsed_before_file_scoped_jest_ids_are_refused():
         command="npx jest",
         language="typescript",
         parser_hint=None,
-    )["parser_schema"] == "crucible.deepswe.dev-verify-outcome.v5"
+    )["parser_schema"] == "crucible.deepswe.dev-verify-outcome.v6"
 
 
 @pytest.mark.parametrize(
@@ -238,6 +238,24 @@ def test_clean_base_rejects_test_count_loss_but_allows_proved_breach_delta():
     )
     assert comparison.mode == "baseline_match"
     assert comparison.effective_returncode == 0
+
+
+def test_clean_base_refuses_one_skip_above_the_base_and_matches_an_equal_count():
+    # A skipped test left in a shipped generated file is one skip above the
+    # clean base: refused. The same skips as the base with one more passing
+    # test match the base.
+    baseline = _parse("python", "3 passed, 3 skipped in 0.10s")
+    one_more_skip = _parse("python", "3 passed, 4 skipped in 0.10s")
+    equal_skips = _parse("python", "4 passed, 3 skipped in 0.10s")
+    assert baseline.structurally_valid
+
+    refused = outcome.compare_outcomes(one_more_skip, baseline)
+    assert refused.mode == "regressed"
+    assert refused.worsened_failures == 1
+    assert refused.effective_returncode == 1
+    matched = outcome.compare_outcomes(equal_skips, baseline)
+    assert matched.mode == "baseline_match"
+    assert matched.effective_returncode == 0
 
 
 def test_libtest_requires_nonzero_observed_tests_and_consistent_result():
@@ -847,7 +865,7 @@ def test_mocha_replays_observed_testem_119_pass_1_failure_frame():
     )
     stderr = (
         "Warning: Cannot find any files matching pattern "
-        '"tests/reporter_bail_output_tests.js"\n'
+        '"tests/example_absent_listing_tests.js"\n'
         "info Seeking for config file...\n"
     )
 
@@ -2384,6 +2402,47 @@ def test_accepted_predecessor_reference_blocks_exact_later_tier_regressions(
     assert baseline_focused_calls == 0
 
 
+def test_accepted_predecessor_reference_admits_kept_and_added_tests(
+    tmp_path,
+    monkeypatch,
+):
+    """A later gate that keeps every accepted test and adds more passes.
+
+    The review-feedback retry gate applies this same reference; a correct
+    retry that extends the shared test file must not fail it.
+    """
+
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    test_file = "tests/test_declared.py"
+
+    def fake_exec(container_id, command, **_kwargs):
+        if "readlink -f" in command:
+            return 0, "safe\n", ""
+        if test_file in command and container_id != "baseline":
+            return 0, "5 passed in 0.10s", ""
+        return 0, _PYTEST_PASS, ""
+
+    monkeypatch.setattr(runner, "_run_docker_exec", fake_exec)
+    monkeypatch.setattr(
+        runner,
+        "_probe_clean_baseline_container",
+        lambda _baseline, **_kwargs: "",
+    )
+    parameters = _baseline_parameters()
+    parameters["declared_verification_surface"] = _declared_surface(test_file)
+    parameters["accepted_declared_verification_reference"] = (
+        _accepted_python_reference(test_file, "3 passed in 0.10s")
+    )
+
+    rc, payload = _run_runner(parameters)
+
+    assert rc == 0, payload["raw_output"]
+    assert payload["values"][
+        "dev_verify_declared_test_accepted_files_compared"
+    ] == 1.0
+    assert "baseline=accepted_predecessor" in payload["raw_output"]
+
+
 def test_accepted_predecessor_reference_fails_closed_on_missing_outcome(
     monkeypatch,
 ):
@@ -2914,7 +2973,7 @@ def test_absolute_runner_deadline_stops_later_probes_and_breach_execs(
         ("tests/qunit_adapter_tests.js", "javascript", True),
         ("tests/adapter_contract.js", "javascript", True),
         ("test/browser_abort.js", "javascript", True),
-        ("testing/client_abort.ts", "typescript", True),
+        ("testing/session_close.ts", "typescript", True),
         ("tests/fixtures/processes/echo.js", "javascript", False),
         ("tests/fixtures/processes/ignore_sigterm.js", "javascript", False),
         ("tests/helpers/browser_abort.js", "javascript", False),
@@ -3017,6 +3076,58 @@ def test_clean_probe_infrastructure_cannot_be_forgiven_as_preexisting(
     assert payload["values"]["dev_verify_clean_probe_unavailable"] == 1.0
     assert payload["values"]["returncode"] == 2.0
     assert rc == 2
+
+
+def test_clean_probe_judges_go_play_with_phrases_only_in_test_output(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    go_failure = "\n".join((
+        json.dumps({
+            "Action": "output",
+            "Package": "example.invalid/project",
+            "Test": "TestDependency",
+            "Output": (
+                "github.com/acme/module/@v/v1.0.0.mod: "
+                "Get https://proxy.golang.org/acme: dial tcp: lookup "
+                "proxy.golang.org: network is unreachable\n"
+            ),
+        }),
+        json.dumps({
+            "Action": "fail",
+            "Package": "example.invalid/project",
+            "Test": "TestDependency",
+        }),
+        json.dumps({
+            "Action": "fail",
+            "Package": "example.invalid/project",
+        }),
+    ))
+
+    monkeypatch.setattr(
+        runner,
+        "_run_docker_exec",
+        lambda *_args, **_kwargs: (1, go_failure, ""),
+    )
+    monkeypatch.setattr(
+        runner,
+        "_probe_clean_baseline_container",
+        lambda _baseline, **_kwargs: "",
+    )
+    parameters = _baseline_parameters()
+    parameters["deepswe_metadata"]["language"] = "go"
+    parameters["deepswe_metadata"]["dev_verify_clean_probe"] = True
+
+    rc, payload = _run_runner(parameters)
+
+    assert "mode=preexisting_only" in payload["raw_output"]
+    assert payload["values"]["dev_verify_preexisting_failures"] == 1.0
+    assert payload["values"]["dev_verify_dependency_signature"] == 0.0
+    assert payload["values"]["dev_verify_dependency_unavailable"] == 0.0
+    assert payload["values"].get("dev_verify_clean_probe_unavailable", 0.0) == 0.0
+    assert payload["values"]["returncode"] == 0.0
+    assert rc == 0
 
 
 def test_runner_blocks_later_seventeenth_failure_hidden_by_maxfail(
@@ -3323,6 +3434,10 @@ def test_baseline_checkout_that_cannot_be_restored_is_unavailable(
     assert values["dev_verify_infrastructure_unavailable"] == 1.0
     if declared:
         assert values["dev_verify_declared_probe_unavailable"] == 1.0
+        # Residue keeps its own path: one clean-base play, no per-file
+        # clean-base booking.
+        assert checkouts.kinds("baseline").count("focused") == 1
+        assert "status=clean_base_unavailable" not in payload["raw_output"]
     else:
         assert values["dev_verify_baseline_unavailable"] == 1.0
     assert "clean-base checkout was not restored" in payload["raw_output"]
@@ -3880,3 +3995,1389 @@ def test_lib0_breach_frames_merge_only_two_valid_frames():
     assert not outcome.merge_lib0_frames(suite, invalid).structurally_valid
     jest = dataclasses.replace(suite, parser_kind="jest")
     assert not outcome.merge_lib0_frames(jest, attack).structurally_valid
+
+
+# --- the ava-tap reader fitted to the runner's own totals -------------------
+#
+# The runner leaves a to-do out of its "# tests" figure and counts it in its
+# "# fail" figure, so a stream that holds a to-do never meets the generic
+# sum.  The fitted path accepts such a stream only when the plan and every
+# printed figure match the counted result lines.  All titles are made up.
+
+_AVA_COMMAND = "cd /app && npx ava --tap"
+_ACCOUNTING = "TAP terminal accounting did not equal its test total"
+_VACUOUS = "test output was vacuous or inconsistent with process status"
+
+
+def _ava_yaml(title: str) -> list[str]:
+    return [
+        "  ---",
+        "    name: AssertionError",
+        f"    message: {title} differs",
+        "    at: 'test/zz.js:3:1'",
+        "  ...",
+    ]
+
+
+def _ava_stream(
+    results: list[str],
+    *,
+    plan: int | None,
+    tests: int,
+    passed: int,
+    fail: int,
+    skip: int | None = None,
+) -> str:
+    body = "".join(line + "\n" for line in results)
+    plan_line = f"1..{plan}\n" if plan is not None else ""
+    skip_line = f"# skip {skip}\n" if skip is not None else ""
+    return (
+        f"TAP version 13\n{body}\n{plan_line}# tests {tests}\n"
+        f"# pass {passed}\n{skip_line}# fail {fail}\n"
+    )
+
+
+def _ava_parse(
+    stdout: str,
+    rc: int,
+    *,
+    stderr: str = "",
+    parser_hint: str | None = "ava-tap",
+) -> outcome.TestOutcome:
+    return outcome.parse_test_outcome(
+        language="javascript",
+        command=_AVA_COMMAND,
+        actual_returncode=rc,
+        stdout=stdout,
+        stderr=stderr,
+        parser_hint=parser_hint,
+    )
+
+
+def _unfitted(monkeypatch) -> None:
+    """Make the fitted path refuse every stream: the reader as before it."""
+
+    monkeypatch.setattr(outcome, "_ava_tap_todo_summary", lambda _lines: None)
+
+
+def _helper_must_not_run(monkeypatch) -> None:
+    def refuse(_lines):
+        raise AssertionError("the fitted path was entered")
+
+    monkeypatch.setattr(outcome, "_ava_tap_todo_summary", refuse)
+
+
+# Two ok, one plain failure (not last), one to-do.
+_A1_RESULTS = [
+    "ok 1 - zz alpha",
+    "not ok 2 - zz beta",
+    *_ava_yaml("zz beta"),
+    "not ok 3 - zz gamma # TODO",
+    "ok 4 - zz delta",
+]
+_A1 = _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=2, fail=2)
+# A skip, a to-do, an ok and a plain failure, in the runner's own form.
+_A5_RESULTS = [
+    "ok 1 - zz a # SKIP",
+    "not ok 2 - zz b # TODO",
+    "ok 3 - zz c",
+    "not ok 4 - zz d",
+    *_ava_yaml("zz d"),
+]
+_A5 = _ava_stream(_A5_RESULTS, plan=4, tests=3, passed=1, fail=2, skip=1)
+
+
+def _assert_accounting_refusal(parsed: outcome.TestOutcome) -> None:
+    assert not parsed.structurally_valid
+    assert parsed.returncode == 2
+    assert parsed.tests_run is None
+    assert parsed.summary == ()
+    assert parsed.structural_error.startswith(_ACCOUNTING)
+
+
+def test_ava_tap_todo_stream_with_a_plain_failure_is_valid():
+    parsed = _ava_parse(_A1, 1)
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.parser_kind == "ava-tap"
+    assert parsed.returncode == 1
+    assert parsed.tests_run == 4
+    assert dict(parsed.summary) == {
+        "tests_passed": 2,
+        "tests_failed": 1,
+        "tests_errored": 0,
+        "tests_skipped": 0,
+        "tests_expected_failed": 1,
+    }
+    assert [failure[0] for failure in parsed.failures] == ["zz beta"]
+    assert parsed.failure_set_complete
+
+
+def test_ava_tap_todo_stream_of_a_large_suite_at_the_supervisor_status_is_valid():
+    results: list[str] = []
+    failing = {100: "zz fail one", 250: "zz fail two", 400: "zz fail three"}
+    number = 0
+    for index in range(1, 501):
+        number += 1
+        results.append(f"ok {number} - zz case {index}")
+        if index in failing:
+            number += 1
+            results.append(f"not ok {number} - {failing[index]}")
+            results.extend(_ava_yaml(failing[index]))
+        if index == 300:
+            number += 1
+            results.append(f"not ok {number} - zz later # TODO")
+    assert number == 504
+    stream = _ava_stream(results, plan=504, tests=503, passed=500, fail=4)
+
+    parsed = _ava_parse(stream, 125)
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.returncode == 1
+    assert parsed.tests_run == 504
+    assert sorted(failure[0] for failure in parsed.failures) == sorted(
+        failing.values()
+    )
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+
+
+def test_ava_tap_todo_stream_without_a_plain_failure_follows_the_status():
+    stream = _ava_stream(
+        [
+            "ok 1 - zz alpha",
+            "ok 2 - zz beta",
+            "not ok 3 - zz gamma # TODO",
+            "ok 4 - zz delta",
+        ],
+        plan=4, tests=3, passed=3, fail=1,
+    )
+
+    green = _ava_parse(stream, 0)
+    red = _ava_parse(stream, 1)
+
+    assert green.structurally_valid and green.returncode == 0
+    assert green.tests_run == 4
+    assert green.failures == ()
+    assert dict(green.summary)["tests_expected_failed"] == 1
+    # A failing status with no plain failure is the counted invalid outcome.
+    assert not red.structurally_valid
+    assert red.returncode == 2
+    assert red.tests_run == 4
+    assert red.structural_error.startswith(_VACUOUS)
+    assert dict(red.summary)["tests_expected_failed"] == 1
+    assert dict(red.summary)["tests_passed"] == 3
+
+
+def test_ava_tap_stream_with_a_failure_a_todo_and_a_skip_counts_only_plain_failures():
+    parsed = _ava_parse(_A5, 1)
+
+    assert parsed.structurally_valid, parsed.structural_error
+    assert parsed.returncode == 1
+    assert parsed.tests_run == 4
+    assert dict(parsed.summary) == {
+        "tests_passed": 1,
+        "tests_failed": 1,
+        "tests_errored": 0,
+        "tests_skipped": 1,
+        "tests_expected_failed": 1,
+    }
+    assert [failure[0] for failure in parsed.failures] == ["zz d"]
+
+
+def test_ava_tap_fitted_stream_keeps_the_status_rules():
+    lenient = _ava_parse(_A5, 125)
+    green_with_failure = _ava_parse(_A5, 0)
+
+    assert lenient.structurally_valid and lenient.returncode == 1
+    assert [failure[0] for failure in lenient.failures] == ["zz d"]
+    assert not green_with_failure.structurally_valid
+    assert green_with_failure.returncode == 2
+    assert green_with_failure.tests_run == 4
+    assert green_with_failure.structural_error.startswith(_VACUOUS)
+
+
+def test_ava_tap_fitted_stream_with_a_skip_and_a_todo_passes():
+    stream = _ava_stream(
+        ["ok 1 - zz a", "ok 2 - zz s # SKIP", "not ok 3 - zz t # TODO"],
+        plan=3, tests=2, passed=1, fail=1, skip=1,
+    )
+
+    parsed = _ava_parse(stream, 0)
+
+    assert parsed.structurally_valid and parsed.returncode == 0
+    assert parsed.tests_run == 3
+    assert dict(parsed.summary)["tests_skipped"] == 1
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+    assert parsed.failures == ()
+
+
+@pytest.mark.parametrize("rc", [0, 125])
+def test_ava_tap_todo_only_stream_is_counted_but_invalid(rc):
+    stream = _ava_stream(
+        ["not ok 1 - zz t # TODO"], plan=1, tests=0, passed=0, fail=1,
+    )
+
+    parsed = _ava_parse(stream, rc)
+
+    assert not parsed.structurally_valid
+    assert parsed.returncode == 2
+    assert parsed.tests_run == 1
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+    assert parsed.structural_error.startswith(_VACUOUS)
+
+
+def test_ava_tap_skip_line_must_match_the_counted_skips():
+    # Without its skip line the stream meets the generic sum, and the
+    # runner's fail figure then disagrees with the failure records.
+    no_skip_line = _ava_parse(
+        _ava_stream(_A5_RESULTS, plan=4, tests=3, passed=1, fail=2), 1,
+    )
+    assert not no_skip_line.structurally_valid
+    assert no_skip_line.returncode == 2
+    assert no_skip_line.tests_run == 3
+    assert no_skip_line.structural_error.startswith(_VACUOUS)
+
+    for stream in (
+        _ava_stream(_A5_RESULTS, plan=4, tests=3, passed=1, fail=2, skip=2),
+        _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=2, fail=2, skip=0),
+        _A5.replace("# skip 1\n", "# skipped 1\n"),
+    ):
+        _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+@pytest.mark.parametrize("after_the_plan", [False, True])
+def test_ava_tap_crash_lines_stay_invalid(after_the_plan):
+    head = ["ok 1 - zz a", "not ok 2 - zz t # TODO"]
+    crash = ["not ok 3 - zz crash", "not ok 4 - zz more"]
+    if after_the_plan:
+        stream = _ava_stream(head, plan=3, tests=2, passed=1, fail=4).replace(
+            "1..3\n", "1..3\n" + "".join(line + "\n" for line in crash),
+        )
+    else:
+        stream = _ava_stream(head + crash, plan=3, tests=2, passed=1, fail=4)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_crash_without_a_todo_stays_invalid_as_before():
+    stream = _ava_stream(
+        ["ok 1 - zz a", "not ok 2 - zz b", "not ok 3 - zz crash"],
+        plan=2, tests=2, passed=1, fail=3,
+    )
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_unrun_test_stays_invalid():
+    stream = _ava_stream(_A1_RESULTS, plan=5, tests=4, passed=2, fail=3)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_failure_mislabelled_as_todo_stays_invalid(monkeypatch):
+    # A failing test whose title ends "# todo-list": the runner counts it as
+    # a plain failure.
+    results = [*_A1_RESULTS, "not ok 5 - zz list # todo-list"]
+    stream = _ava_stream(results, plan=5, tests=4, passed=2, fail=3)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+    # Without the directive-form check the runner's test total refuses it.
+    monkeypatch.setattr(
+        outcome, "_AVA_TAP_EXACT_DIRECTIVE_RE", re.compile(r"(?s).*"),
+    )
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_plan_must_be_one_line_after_every_result():
+    above = _ava_stream(_A1_RESULTS, plan=5, tests=3, passed=2, fail=2)
+    missing = _ava_stream(_A1_RESULTS, plan=None, tests=3, passed=2, fail=2)
+    twice = _A1.replace("1..4\n", "1..4\n1..4\n")
+    late = _ava_stream(
+        _A1_RESULTS, plan=5, tests=4, passed=3, fail=2,
+    ).replace("1..5\n", "1..5\nok 5 - zz late\n")
+
+    for stream in (above, missing, twice, late):
+        _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_truncated_streams_stay_invalid():
+    cut = _A1.split("\n1..4")[0] + "\n"
+    gap = _ava_stream(
+        [line for line in _A1_RESULTS if line != "ok 4 - zz delta"],
+        plan=4, tests=3, passed=2, fail=2,
+    )
+
+    cut_parsed = _ava_parse(cut, 1)
+    assert not cut_parsed.structurally_valid
+    assert cut_parsed.structural_error.startswith(
+        "TAP stream lacked terminal tests/pass/fail accounting"
+    )
+    _assert_accounting_refusal(_ava_parse(gap, 1))
+
+
+def test_ava_tap_second_summary_line_stays_invalid():
+    _assert_accounting_refusal(_ava_parse(_A1 + "# tests 3\n", 1))
+
+
+@pytest.mark.parametrize(
+    "line", ["ok 5 - zz x # TODO", "not ok 5 - zz x # SKIP"],
+)
+def test_ava_tap_refused_directive_classes_stay_invalid(line):
+    stream = _ava_stream(
+        [*_A1_RESULTS, line], plan=5, tests=3, passed=2, fail=2,
+    )
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+@pytest.mark.parametrize("line", ["# todo 1", "# cancelled 0", "# suites 0"])
+def test_ava_tap_summary_kinds_the_runner_never_prints_stay_invalid(line):
+    _assert_accounting_refusal(_ava_parse(_A1 + line + "\n", 1))
+
+
+@pytest.mark.parametrize(
+    "line", ["  ok 5 - zz x", "# Subtest: zz x", "Bail out! zz reason"],
+)
+def test_ava_tap_shapes_the_runner_never_prints_stay_invalid(line):
+    results = [*_A1_RESULTS[:-1], line, _A1_RESULTS[-1]]
+    stream = _ava_stream(results, plan=4, tests=3, passed=2, fail=2)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+def test_ava_tap_reclassified_and_split_titles_stay_invalid(monkeypatch):
+    base = _ava_parse(
+        _ava_stream(
+            [
+                "ok 1 - zz p1",
+                "not ok 2 - zz y",
+                *_ava_yaml("zz y"),
+                "not ok 3 - zz t # TODO",
+                "ok 4 - zz p2",
+            ],
+            plan=4, tests=3, passed=2, fail=2,
+        ),
+        1,
+    )
+    # A failing title printed as a lower-case to-do, the base failure moved
+    # behind a split title, the base to-do deleted, one more passing test.
+    candidate_stream = _ava_stream(
+        [
+            "ok 1 - zz p1",
+            "not ok 2 - zz x # todo",
+            "ok 3 - zz p2",
+            "not ok 4 - zz y",
+            "zz rest # TODO",
+            "ok 5 - zz p3",
+        ],
+        plan=5, tests=4, passed=3, fail=2,
+    )
+    assert base.structurally_valid
+
+    _assert_accounting_refusal(_ava_parse(candidate_stream, 1))
+    # The split-title guard refuses it alone.
+    monkeypatch.setattr(
+        outcome, "_AVA_TAP_EXACT_DIRECTIVE_RE", re.compile(r"(?s).*"),
+    )
+    _assert_accounting_refusal(_ava_parse(candidate_stream, 1))
+    # With both guards off the sums balance, and the comparison still stops
+    # it on the changed failure of the same title.
+    monkeypatch.setattr(
+        outcome, "_AVA_TAP_STRAY_DIRECTIVE_RE", re.compile(r"(?!)"),
+    )
+    candidate = _ava_parse(candidate_stream, 1)
+    assert candidate.structurally_valid and candidate.returncode == 1
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "regressed"
+    assert comparison.worsened_failures == 1
+    assert comparison.regressed_failure_ids == ("zz y",)
+
+
+@pytest.mark.parametrize(
+    "todo", ["# todo", "# TODO not yet", "#TODO", "# TODO # TODO"],
+)
+def test_ava_tap_directive_forms_the_runner_never_prints_stay_invalid(todo):
+    results = [
+        line.replace("# TODO", todo) if line.endswith("# TODO") else line
+        for line in _A1_RESULTS
+    ]
+    stream = _ava_stream(results, plan=4, tests=3, passed=2, fail=2)
+
+    _assert_accounting_refusal(_ava_parse(stream, 1))
+
+
+@pytest.mark.parametrize("rc", [1, 125])
+@pytest.mark.parametrize(
+    "stream",
+    [
+        # The pass figure disagrees, every other figure matches.
+        _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=3, fail=2),
+        # The fail figure disagrees, every other figure matches.
+        _ava_stream(_A1_RESULTS, plan=4, tests=3, passed=2, fail=3),
+        # A skip with a reason after the directive.
+        _ava_stream(
+            [
+                line.replace("# SKIP", "# SKIP zz reason")
+                for line in _A5_RESULTS
+            ],
+            plan=4, tests=3, passed=1, fail=2, skip=1,
+        ),
+        # A line that is not a result carries the skip directive.
+        _ava_stream(
+            [*_A1_RESULTS[:1], "zz note # SKIP", *_A1_RESULTS[1:]],
+            plan=4, tests=3, passed=2, fail=2,
+        ),
+        # A line that is not a result carries the to-do directive in lower
+        # case.
+        _ava_stream(
+            [*_A1_RESULTS[:1], "zz note # todo", *_A1_RESULTS[1:]],
+            plan=4, tests=3, passed=2, fail=2,
+        ),
+        # An indented result whose figures would otherwise balance.
+        _ava_stream(
+            [*_A1_RESULTS, "  ok 5 - zz e"],
+            plan=5, tests=4, passed=3, fail=2,
+        ),
+        # A passing result marked as a to-do, figures counted as a failure.
+        _ava_stream(
+            [*_A1_RESULTS, "ok 5 - zz e # TODO"],
+            plan=5, tests=4, passed=2, fail=3,
+        ),
+    ],
+    ids=[
+        "pass-figure",
+        "fail-figure",
+        "skip-with-reason",
+        "stray-skip",
+        "stray-lower-case-todo",
+        "indented-result",
+        "ok-marked-todo",
+    ],
+)
+def test_ava_tap_streams_off_the_runner_figures_or_forms_stay_invalid(
+    stream, rc,
+):
+    _assert_accounting_refusal(_ava_parse(stream, rc))
+
+
+def test_a_skip_reason_on_a_balanced_stream_is_unchanged(monkeypatch):
+    ava = _ava_stream(
+        ["ok 1 - zz a", "ok 2 - zz s # SKIP SAFETY: zz reason"],
+        plan=2, tests=2, passed=1, fail=0, skip=1,
+    )
+    _helper_must_not_run(monkeypatch)
+
+    node = _parse("javascript", _NODE_TAP_FAILURE, rc=1, parser_hint="node-tap")
+    parsed = _ava_parse(ava, 0)
+
+    assert node.structurally_valid
+    assert parsed.structurally_valid
+    assert dict(parsed.summary)["tests_skipped"] == 1
+
+
+@pytest.mark.parametrize("stderr", ["ok 9 - zz forged\n", "zz log # TODO\n"])
+def test_ava_tap_lines_printed_on_standard_error_are_refused_on_the_fitted_path(
+    stderr,
+):
+    _assert_accounting_refusal(_ava_parse(_A5, 1, stderr=stderr))
+
+
+def test_a_printed_fail_line_can_route_a_todo_stream_to_the_balanced_path(
+    monkeypatch,
+):
+    # Today's residual, unchanged: the last summary line wins, so a printed
+    # "# fail 1" balances the sum and the fitted path is never entered.
+    _helper_must_not_run(monkeypatch)
+
+    parsed = _ava_parse(_A5, 1, stderr="# fail 1\n")
+
+    assert parsed.structurally_valid and parsed.returncode == 1
+    assert parsed.tests_run == 3
+    assert dict(parsed.summary) == {
+        "tests_passed": 1,
+        "tests_failed": 1,
+        "tests_errored": 0,
+        "tests_skipped": 1,
+        "tests_expected_failed": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    "stderr", ["ok 9 - zz forged\n", "# fail 1\n", "zz log # TODO\n"],
+)
+def test_printed_lines_beside_a_balanced_ava_stream_keep_todays_outcome(
+    monkeypatch, stderr,
+):
+    balanced = _ava_stream(
+        ["ok 1 - zz p", "ok 2 - zz q"], plan=2, tests=2, passed=2, fail=0,
+    )
+    fitted = _ava_parse(balanced, 0, stderr=stderr)
+    _unfitted(monkeypatch)
+
+    assert fitted == _ava_parse(balanced, 0, stderr=stderr)
+
+
+def test_node_tap_keeps_the_generic_sum():
+    for stream in (_A1, _A5):
+        _assert_accounting_refusal(
+            _ava_parse(stream, 1, parser_hint="node-tap")
+        )
+    node = (
+        "TAP version 13\n"
+        "# Subtest: zz a\nok 1 - zz a\n  ---\n  type: 'test'\n  ...\n"
+        "# Subtest: zz b\nnot ok 2 - zz b\n  ---\n  type: 'test'\n"
+        "  location: '/app/test/zz.test.js:5:3'\n  ...\n"
+        "# Subtest: zz c\nok 3 - zz c\n  ---\n  type: 'test'\n  ...\n"
+        "# Subtest: zz t\nnot ok 4 - zz t # TODO\n  ---\n  type: 'test'\n"
+        "  ...\n"
+        "1..4\n# tests 4\n# suites 0\n# pass 2\n# fail 1\n# cancelled 0\n"
+        "# skipped 0\n# todo 1\n"
+    )
+
+    parsed = _ava_parse(node, 1, parser_hint="node-tap")
+
+    assert parsed.structurally_valid and parsed.parser_kind == "node-tap"
+    assert dict(parsed.summary)["tests_expected_failed"] == 1
+    assert [failure[0] for failure in parsed.failures] == [
+        "test/zz.test.js::zz b"
+    ]
+
+
+def test_ava_tap_skip_without_a_todo_meets_the_generic_sum(monkeypatch):
+    stream = _ava_stream(
+        ["ok 1 - zz s # SKIP", "ok 2 - zz p"],
+        plan=2, tests=2, passed=1, fail=0, skip=1,
+    )
+    _helper_must_not_run(monkeypatch)
+
+    parsed = _ava_parse(stream, 0)
+
+    assert parsed.structurally_valid and parsed.returncode == 0
+    assert parsed.tests_run == 2
+    assert dict(parsed.summary)["tests_skipped"] == 1
+
+
+def _balanced_tap_streams() -> list[tuple[str, str, int]]:
+    from tests.test_deepswe_dev_verify_clean_base import _tap_ava, _tap_node
+
+    named_skip = (
+        "TAP version 13\n"
+        "# Subtest: attack title\n"
+        "ok 1 - attack title # SKIP SAFETY: unavailable\n"
+        "  ---\n"
+        "  type: 'test'\n"
+        "  ...\n"
+        "1..1\n# tests 1\n# pass 0\n# fail 0\n# skipped 1\n"
+    )
+    node_pass = (
+        "TAP version 13\n"
+        "# Subtest: attack title\n"
+        "ok 1 - attack title\n"
+        "  ---\n"
+        "  type: 'test'\n"
+        "  ...\n"
+        "1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n"
+        "# cancelled 0\n# skipped 0\n# todo 0\n"
+    )
+    ava_pass = (
+        "TAP version 13\n"
+        "ok 1 - attack title\n\n"
+        "1..1\n# tests 1\n# pass 1\n# fail 0\n"
+    )
+    one_test = (
+        "TAP version 13\n"
+        "ok 1 - visible contract\n\n"
+        "1..1\n# tests 1\n# pass 1\n# fail 0\n"
+    )
+    streams = [
+        ("node-tap", _NODE_TAP_FAILURE, 1),
+        ("ava-tap", one_test, 0),
+        ("node-tap", named_skip, 0),
+        ("ava-tap", named_skip, 0),
+        ("node-tap", node_pass, 0),
+        ("ava-tap", ava_pass, 0),
+    ]
+    for count in (1, 2, 3, 5):
+        for rc in (0, 125):
+            streams.append(("ava-tap", _tap_ava(count), rc))
+            streams.append(("node-tap", _tap_node(count), rc))
+    fixture = (
+        Path(__file__).parent / "fixtures"
+        / "deepswe_declared_leftover_verdict_before_rule.json"
+    )
+    for scenario in json.loads(fixture.read_text()).values():
+        raw = scenario["payload"]["raw_output"]
+        if raw.startswith("TAP version 13\n"):
+            stream = raw.split("[crucible ", 1)[0]
+            for kind in ("ava-tap", "node-tap"):
+                streams.append((kind, stream, 0))
+    return streams
+
+
+def test_every_balanced_tap_stream_parses_as_before(monkeypatch):
+    streams = _balanced_tap_streams()
+    before = [
+        _ava_parse(stream, rc, parser_hint=kind) for kind, stream, rc in streams
+    ]
+    _helper_must_not_run(monkeypatch)
+
+    after = [
+        _ava_parse(stream, rc, parser_hint=kind) for kind, stream, rc in streams
+    ]
+
+    assert after == before
+    assert any(item.structurally_valid for item in after)
+
+
+def _floor_of(*plays: outcome.TestOutcome) -> outcome.CleanBaseFloor:
+    floor = outcome.clean_base_floor(plays)
+    assert floor is not None
+    return floor
+
+
+def test_a_failure_turned_todo_is_never_a_pass():
+    base = _ava_parse(_A1, 1)
+    assert base.structurally_valid
+    stream = _ava_stream(
+        [
+            "ok 1 - zz alpha",
+            "not ok 2 - zz beta # TODO",
+            "not ok 3 - zz gamma # TODO",
+            "ok 4 - zz delta",
+        ],
+        plan=4, tests=2, passed=2, fail=2,
+    )
+
+    green = _ava_parse(stream, 0)
+    red = _ava_parse(stream, 1)
+
+    assert green.structurally_valid and green.returncode == 0
+    for comparison in (
+        outcome.compare_outcomes(green, base),
+        outcome.compare_to_clean_base_floor(green, _floor_of(base)),
+    ):
+        assert comparison.mode == "regressed"
+        assert comparison.reason == (
+            "candidate increased skipped or non-passing outcomes"
+        )
+    assert not red.structurally_valid
+    assert outcome.compare_outcomes(red, base).mode == "incomparable"
+    assert outcome.compare_to_clean_base_floor(
+        red, _floor_of(base),
+    ).mode == "incomparable"
+
+
+def test_a_failure_turned_skip_is_never_a_pass():
+    base = _ava_parse(_A5, 1)
+    assert base.structurally_valid
+    stream = _ava_stream(
+        [
+            "ok 1 - zz a # SKIP",
+            "not ok 2 - zz b # TODO",
+            "ok 3 - zz c",
+            "ok 4 - zz d # SKIP",
+        ],
+        plan=4, tests=3, passed=1, fail=1, skip=2,
+    )
+
+    candidate = _ava_parse(stream, 0)
+
+    assert candidate.structurally_valid
+    assert outcome.compare_outcomes(candidate, base).mode == "regressed"
+
+
+def test_an_unchanged_or_implemented_todo_is_compared_as_usual():
+    base = _ava_parse(_A1, 1)
+    same = _ava_parse(_A1, 1)
+    # The plain failure is followed by another result line in both plays,
+    # so its fingerprint does not hold the changed summary figures.
+    implemented = _ava_parse(
+        _ava_stream(
+            [
+                "ok 1 - zz alpha",
+                "not ok 2 - zz beta",
+                *_ava_yaml("zz beta"),
+                "ok 3 - zz gamma",
+                "ok 4 - zz delta",
+            ],
+            plan=4, tests=4, passed=3, fail=1,
+        ),
+        1,
+    )
+
+    assert base.structurally_valid and implemented.structurally_valid
+    assert outcome.compare_outcomes(same, base).mode == "preexisting_only"
+    assert outcome.compare_outcomes(implemented, base).mode == "preexisting_only"
+
+
+def test_a_deleted_todo_with_a_failure_turned_todo_is_incomparable():
+    base = _ava_parse(_A1, 1)
+    candidate = _ava_parse(
+        _ava_stream(
+            ["ok 1 - zz alpha", "not ok 2 - zz beta # TODO", "ok 3 - zz delta"],
+            plan=3, tests=2, passed=2, fail=1,
+        ),
+        0,
+    )
+
+    assert base.structurally_valid and candidate.structurally_valid
+    assert outcome.compare_outcomes(candidate, base).mode == "incomparable"
+
+
+def test_a_fitted_outcome_round_trips_through_its_payload():
+    parsed = _ava_parse(_A5, 1)
+
+    assert parsed.structurally_valid
+    assert outcome.TestOutcome.from_payload(parsed.to_payload()) == parsed
+
+
+# --- source positions in failure fingerprints --------------------------------
+#
+# A test that fails on the clean base and fails again with the same id and
+# status is compared without the line and column numbers of its failure text:
+# an edit above it moves them. Only three forms are masked (a file reference
+# with a source extension, a Python frame's line, a Rust panic site); every
+# other difference is charged as before.
+
+
+def _forgiven(candidate, base) -> None:
+    assert base.structurally_valid, base.structural_error
+    assert candidate.structurally_valid, candidate.structural_error
+    assert [item[:2] for item in candidate.failures] == [
+        item[:2] for item in base.failures
+    ]
+    assert candidate.failures == base.failures
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "preexisting_only"
+    assert comparison.effective_returncode == 0
+    assert comparison.preexisting_failures == len(base.failures)
+    assert comparison.new_failures == 0
+    assert comparison.worsened_failures == 0
+    assert comparison.regressed_failure_ids == ()
+
+
+def _charged_as_worsened(candidate, base, failure_id: str) -> None:
+    assert base.structurally_valid, base.structural_error
+    assert candidate.structurally_valid, candidate.structural_error
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison == outcome.BaselineComparison(
+        "regressed",
+        1,
+        "candidate introduced or worsened clean-base failures",
+        baseline_returncode=1,
+        preexisting_failures=0,
+        new_failures=0,
+        worsened_failures=1,
+        regressed_failure_ids=(failure_id,),
+    )
+
+
+def _mocha_failure(number: int, title: str, body: tuple[str, ...]) -> str:
+    return (
+        f"\n  {number}) widget panel\n       {title}:\n"
+        + "".join(f"     {line}\n" for line in body)
+    )
+
+
+def _mocha(
+    *body: str,
+    passing: int = 1,
+    pending: int = 0,
+    extra: tuple[str, ...] = (),
+):
+    summary = [f"  {passing} passing (5ms)"]
+    if pending:
+        summary.append(f"  {pending} pending")
+    summary.append(f"  {1 + bool(extra)} failing")
+    text = "\n".join(summary) + "\n" + _mocha_failure(
+        1, "renders the label", body,
+    )
+    if extra:
+        text += _mocha_failure(2, "renders the icon", extra)
+    return _parse("javascript", text, rc=1, command="npx mocha")
+
+
+_MOCHA_ID = "widget panel > renders the label"
+_MOCHA_MESSAGE = "AssertionError: expected 'a' to equal 'b'"
+
+
+def _mocha_stack(
+    line: int,
+    column: int,
+    *,
+    file: str = "tests/panel_tests.js",
+    function: str = "Context.<anonymous>",
+    message: str = _MOCHA_MESSAGE,
+) -> tuple[str, ...]:
+    return (
+        message,
+        f"  at {function} ({file}:{line}:{column})",
+        "  at process.processImmediate (node:internal/timers:476:21)",
+    )
+
+
+def test_mocha_failure_moved_by_an_edit_above_it_is_preexisting():
+    base = _mocha(*_mocha_stack(42, 17))
+    moved = _mocha(*_mocha_stack(44, 9))
+
+    assert base.failures[0][0] == _MOCHA_ID
+    _forgiven(moved, base)
+
+
+def test_mocha_line_only_file_reference_moved_is_preexisting():
+    base = _mocha("Error: boom", "  at render (/srv/lib/panel.mjs:120)")
+    moved = _mocha("Error: boom", "  at render (/srv/lib/panel.mjs:131)")
+
+    _forgiven(moved, base)
+
+
+@pytest.mark.parametrize(
+    ("base_change", "candidate_change"),
+    [
+        ({}, {"file": "tests/other_tests.js"}),
+        ({}, {"function": "Context.layout"}),
+        ({}, {"message": "AssertionError: expected 'a' to equal 'c'"}),
+        (
+            {"message": "Error: connect ECONNREFUSED 127.0.0.1:5432"},
+            {"message": "Error: connect ECONNREFUSED 127.0.0.1:5433"},
+        ),
+        (
+            {"message": "Error: request to http://localhost:8080/ failed"},
+            {"message": "Error: request to http://localhost:8081/ failed"},
+        ),
+        (
+            {"message": "AssertionError: expected 4 rows, got 3"},
+            {"message": "AssertionError: expected 4 rows, got 5"},
+        ),
+        (
+            {"message": "AssertionError: expected 12:40 to equal 12:30"},
+            {"message": "AssertionError: expected 12:45 to equal 12:30"},
+        ),
+    ],
+    ids=[
+        "frame-file", "function", "message", "port", "address", "count",
+        "colon-numbers",
+    ],
+)
+def test_mocha_failure_text_beyond_positions_is_still_worsened(
+    base_change, candidate_change,
+):
+    base = _mocha(*_mocha_stack(42, 17, **base_change))
+    candidate = _mocha(*_mocha_stack(42, 17, **candidate_change))
+
+    _charged_as_worsened(candidate, base, _MOCHA_ID)
+
+
+def test_mocha_new_failing_id_is_still_charged():
+    base = _mocha(*_mocha_stack(42, 17))
+    candidate = _mocha(*_mocha_stack(42, 17), extra=_mocha_stack(60, 5))
+
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison == outcome.BaselineComparison(
+        "regressed",
+        1,
+        "candidate introduced or worsened clean-base failures",
+        baseline_returncode=1,
+        preexisting_failures=1,
+        new_failures=1,
+        worsened_failures=0,
+        regressed_failure_ids=("widget panel > renders the icon",),
+    )
+
+
+def test_mocha_fewer_tests_run_is_still_charged():
+    base = _mocha(*_mocha_stack(42, 17), passing=2)
+    candidate = _mocha(*_mocha_stack(42, 17), passing=1)
+
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "incomparable"
+    assert comparison.effective_returncode == 1
+    assert comparison.reason == (
+        "candidate did not execute every clean-base and expected attack test"
+    )
+
+
+def test_mocha_more_skipped_tests_is_still_charged():
+    base = _mocha(*_mocha_stack(42, 17), passing=2)
+    candidate = _mocha(*_mocha_stack(42, 17), passing=2, pending=1)
+
+    comparison = outcome.compare_outcomes(candidate, base)
+    assert comparison.mode == "regressed"
+    assert comparison.effective_returncode == 1
+    assert comparison.reason == (
+        "candidate increased skipped or non-passing outcomes"
+    )
+    assert comparison.worsened_failures == 1
+
+
+def _node_tap(text: str = _NODE_TAP_FAILURE):
+    return _parse(
+        "javascript", text, rc=1, command="node --test --test-reporter=tap",
+    )
+
+
+def test_node_tap_failure_location_moved_is_preexisting():
+    base = _node_tap()
+    moved = _node_tap(_NODE_TAP_FAILURE.replace(
+        "/app/test/breach.test.js:5:3", "/app/test/breach.test.js:11:7",
+    ))
+
+    assert base.parser_kind == "node-tap"
+    _forgiven(moved, base)
+
+
+def test_node_tap_failure_message_changed_is_still_worsened():
+    base = _node_tap()
+    changed = _node_tap(
+        _NODE_TAP_FAILURE.replace("error: 'boom'", "error: 'boom at 3:4'")
+    )
+
+    _charged_as_worsened(changed, base, base.failures[0][0])
+
+
+def _libtest(panic_site: str, message: str = "left: 1, right: 2"):
+    return _parse(
+        "rust",
+        "running 2 tests\n"
+        "test parse::accepts_empty ... ok\n"
+        "test parse::quotes ... FAILED\n\n"
+        "failures:\n\n"
+        "---- parse::quotes stdout ----\n\n"
+        f"thread 'parse::quotes' (4242) panicked at {panic_site}:\n"
+        "assertion `left == right` failed\n"
+        f"  {message}\n"
+        "note: run with `RUST_BACKTRACE=1` environment variable to display "
+        "a backtrace\n\n\n"
+        "failures:\n"
+        "    parse::quotes\n\n"
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; "
+        "0 filtered out; finished in 0.01s\n",
+        rc=1,
+        command="cargo test",
+    )
+
+
+def test_libtest_panic_site_moved_is_preexisting():
+    base = _libtest("src/parse.rs:22:44")
+    moved = _libtest("src/parse.rs:31:9")
+
+    assert base.parser_kind == "rust-libtest"
+    _forgiven(moved, base)
+
+
+def test_libtest_panic_in_another_file_or_message_is_still_worsened():
+    base = _libtest("src/parse.rs:22:44")
+
+    _charged_as_worsened(
+        _libtest("src/lex.rs:22:44"), base, base.failures[0][0],
+    )
+    _charged_as_worsened(
+        _libtest("src/parse.rs:22:44", "left: 1, right: 3"),
+        base,
+        base.failures[0][0],
+    )
+
+
+def _go(*output: str):
+    package = "example.test/widget"
+    events = [{"Action": "run", "Package": package, "Test": "TestRender"}]
+    events.extend(
+        {
+            "Action": "output",
+            "Package": package,
+            "Test": "TestRender",
+            "Output": line + "\n",
+        }
+        for line in output
+    )
+    events.append({"Action": "fail", "Package": package, "Test": "TestRender"})
+    events.append({"Action": "pass", "Package": package, "Test": "TestLayout"})
+    return _parse(
+        "go",
+        "".join(json.dumps(event) + "\n" for event in events),
+        rc=1,
+        command="go test -json ./...",
+    )
+
+
+def test_go_failure_line_moved_is_preexisting():
+    base = _go(
+        "=== RUN   TestRender",
+        "    render_test.go:12: expected 3 rows, got 4",
+        "--- FAIL: TestRender (0.00s)",
+    )
+    moved = _go(
+        "=== RUN   TestRender",
+        "    render_test.go:19: expected 3 rows, got 4",
+        "--- FAIL: TestRender (0.00s)",
+    )
+
+    assert base.parser_kind == "go-json"
+    _forgiven(moved, base)
+
+
+def test_go_failure_count_changed_is_still_worsened():
+    base = _go("    render_test.go:12: expected 3 rows, got 4")
+    changed = _go("    render_test.go:12: expected 3 rows, got 5")
+
+    _charged_as_worsened(changed, base, "example.test/widget::TestRender")
+
+
+def _pytest(status: str, reason: str):
+    word = "error" if status == "ERROR" else "failed"
+    return _parse(
+        "python",
+        "================ short test summary info ================\n"
+        f"{status} tests/test_panel.py::test_render - {reason}\n"
+        f"================ 1 {word} in 0.10s ================\n",
+        rc=1,
+    )
+
+
+_PANEL_ID = "tests/test_panel.py::test_render"
+_PANEL_FRAME = 'File "/app/src/panel.py", line 31, in render'
+
+
+def test_python_frame_line_moved_is_preexisting():
+    base = _pytest("FAILED", _PANEL_FRAME)
+    moved = _pytest("FAILED", 'File "/app/src/panel.py", line 37, in render')
+
+    assert base.parser_kind == "pytest"
+    _forgiven(moved, base)
+
+
+def test_python_file_reference_moved_is_preexisting():
+    base = _pytest("FAILED", "src/panel.py:31: ValueError: bad size")
+    moved = _pytest("FAILED", "src/panel.py:40: ValueError: bad size")
+
+    _forgiven(moved, base)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        'File "/app/src/layout.py", line 31, in render',
+        'File "/app/src/panel.py", line 31, in layout',
+    ],
+    ids=["frame-file", "function"],
+)
+def test_python_frame_file_or_function_changed_is_still_worsened(changed):
+    base = _pytest("FAILED", _PANEL_FRAME)
+
+    _charged_as_worsened(_pytest("FAILED", changed), base, _PANEL_ID)
+
+
+def test_python_status_changed_is_still_worsened():
+    base = _pytest("FAILED", _PANEL_FRAME)
+
+    _charged_as_worsened(_pytest("ERROR", _PANEL_FRAME), base, _PANEL_ID)
+
+
+def test_lib0_failure_log_with_a_moved_file_reference_is_preexisting():
+    def lib0(line: int):
+        return _parse("javascript", _lib0(
+            ("widget", "resizes", "Failure",
+             f"X Values 1 and 2 don't match (tests/y-widget.tests.js:{line}:7)"),
+            ("widget", "renders", "Success", ""),
+        ), rc=1, parser_hint="lib0")
+
+    _forgiven(lib0(52), lib0(40))
+
+
+def test_jest_code_frame_gutter_numbers_are_not_masked():
+    # Jest and vitest print a code frame whose gutter numbers are not a file
+    # reference; they are outside the masked forms and stay charged.
+    def jest(first: int):
+        return _parse(
+            "typescript",
+            "FAIL src/panel.test.js\n"
+            "  ● panel › renders\n\n"
+            "    expect(received).toBe(expected)\n\n"
+            f"      {first} |   const panel = build();\n"
+            f"    > {first + 1} |   expect(panel.rows).toBe(3);\n"
+            "        |                      ^\n\n"
+            "      at Object.<anonymous> (src/panel.test.js:7:22)\n\n"
+            "Tests:       1 failed, 1 passed, 2 total\n",
+            rc=1,
+            command="npx jest",
+        )
+
+    base = jest(6)
+
+    _charged_as_worsened(jest(8), base, base.failures[0][0])
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("at run (lib/panel.ts:12:5)", "at run (lib/panel.ts:19:2)"),
+        ("at run (lib/panel.tsx:12)", "at run (lib/panel.tsx:30)"),
+        (
+            'File "lib/panel.py", line 3, in run',
+            'File "lib/panel.py", line 9, in run',
+        ),
+        # The panic form holds whatever path the harness names.
+        (
+            "panicked at generated/table.in:3:7:",
+            "panicked at generated/table.in:8:1:",
+        ),
+        # The older panic form quotes the message and names the location
+        # after it as a file reference, which is masked as one.
+        (
+            "panicked at 'row 3 missing', src/table.rs:3:7",
+            "panicked at 'row 3 missing', src/table.rs:8:1",
+        ),
+    ],
+)
+def test_source_positions_are_masked_in_the_fingerprint(before, after):
+    assert outcome._fingerprint(before) == outcome._fingerprint(after)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # Not an extension in the fixed list.
+        ("read data/rows.json:3:1", "read data/rows.json:4:1"),
+        ("see notes.txt:3", "see notes.txt:4"),
+        # Ports and addresses.
+        ("listening on 127.0.0.1:8080", "listening on 127.0.0.1:8081"),
+        (
+            "GET http://api.example.test:8080/",
+            "GET http://api.example.test:9090/",
+        ),
+        # Numbers in a message, with or without a colon.
+        ("expected 3:4", "expected 3:5"),
+        ("3 of 4 rows", "3 of 5 rows"),
+        # A line number outside a Python frame is message text.
+        ("parse error at line 12", "parse error at line 13"),
+        # A quoted panic message is message text, even shaped like a site.
+        (
+            "panicked at '10:15:30', src/clock.rs:3:7",
+            "panicked at '10:15:31', src/clock.rs:3:7",
+        ),
+        (
+            'panicked at "10:15:30", src/clock.rs:3:7',
+            'panicked at "10:15:31", src/clock.rs:3:7',
+        ),
+        # The path and the function of a frame stay.
+        ("at run (lib/panel.ts:12:5)", "at run (lib/other.ts:12:5)"),
+        ("at run (lib/panel.ts:12:5)", "at walk (lib/panel.ts:12:5)"),
+        ('File "a.py", line 3, in run', 'File "b.py", line 3, in run'),
+        ('File "a.py", line 3, in run', 'File "a.py", line 3, in walk'),
+        ("panicked at src/a.rs:3:7:", "panicked at src/b.rs:3:7:"),
+    ],
+)
+def test_text_beyond_source_positions_stays_in_the_fingerprint(before, after):
+    assert outcome._fingerprint(before) != outcome._fingerprint(after)
+
+
+def test_outcomes_with_position_sensitive_fingerprints_are_refused():
+    # v5 fingerprints kept source positions; an outcome stored under v5
+    # cannot be compared with one parsed now.
+    stored = _parse("python", _PYTEST_FAILURE, rc=1).to_payload()
+    stored["schema"] = "crucible.deepswe.dev-verify-outcome.v5"
+
+    with pytest.raises(ValueError, match="unsupported.*schema"):
+        outcome.TestOutcome.from_payload(stored)
+
+
+def test_a_cached_base_outcome_of_the_previous_schema_is_played_again(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("CRUCIBLE_DEEPSWE_BASELINE_CACHE", str(tmp_path))
+    identity = outcome.baseline_identity(
+        image_digest="registry.test/image@sha256:" + "1" * 64,
+        base_commit="2" * 40,
+        command="cd /app && pytest -q",
+        language="python",
+        parser_hint="pytest",
+    )
+    previous_identity = {
+        **identity,
+        "parser_schema": "crucible.deepswe.dev-verify-outcome.v5",
+    }
+    stale = _parse("python", _PYTEST_FAILURE, rc=1).to_payload()
+    stale["schema"] = "crucible.deepswe.dev-verify-outcome.v5"
+    key = outcome.identity_key(identity)
+    previous_key = outcome.identity_key(previous_identity)
+    # An entry written before the raise sits under its own key; one under
+    # the current key that holds an old outcome is refused as well.
+    for name, written in ((previous_key, previous_identity), (key, identity)):
+        (tmp_path / f"{name}.json").write_text(
+            json.dumps({"identity": written, "outcome": stale}),
+            encoding="utf-8",
+        )
+    calls = 0
+
+    def produce():
+        nonlocal calls
+        calls += 1
+        return _parse("python", _PYTEST_WORSENED, rc=1)
+
+    baseline, cache_hit, observed_key, error = (
+        outcome.cached_baseline_outcome(identity, produce)
+    )
+
+    assert previous_key != key
+    assert observed_key == key
+    assert cache_hit is False
+    assert error == ""
+    assert calls == 1
+    assert baseline == _parse("python", _PYTEST_WORSENED, rc=1)
+    rewritten = json.loads((tmp_path / f"{key}.json").read_text("utf-8"))
+    assert rewritten["outcome"]["schema"] == outcome.PARSER_SCHEMA
+
+
+def test_an_accepted_outcome_of_the_previous_schema_is_refused():
+    test_file = "tests/test_declared.py"
+    reference = _accepted_python_reference(test_file, _PYTEST_PASS)
+    parameters = {"accepted_declared_verification_reference": reference}
+
+    accepted, _judged = runner._accepted_predecessor_outcomes(
+        parameters,
+        language="python",
+        parser_kind="pytest",
+        cumulative_test_files=(test_file,),
+    )
+    assert set(accepted) == {test_file}
+
+    reference["outcomes"][0]["outcome"]["schema"] = (
+        "crucible.deepswe.dev-verify-outcome.v5"
+    )
+    with pytest.raises(ValueError, match="unsupported.*schema"):
+        runner._accepted_predecessor_outcomes(
+            parameters,
+            language="python",
+            parser_kind="pytest",
+            cumulative_test_files=(test_file,),
+        )
+
+
+def test_a_judged_leftover_outcome_of_the_previous_schema_is_refused(
+    monkeypatch,
+):
+    # An entry judged under the base-leftover rule carries the rule's mark;
+    # with the mark stripped it meets the same strict decoder.
+    monkeypatch.setattr(runner, "_BASE_LEFTOVER_RULE_ENABLED", True)
+    monkeypatch.setattr(runner, "_BASE_LEFTOVER_ACCEPTED_PATH_ENABLED", True)
+    test_file = "tests/test_declared.py"
+    reference = _accepted_python_reference(test_file, _PYTEST_PASS)
+    reference["outcomes"][0]["outcome"][
+        runner._BASE_LEFTOVER_REFERENCE_MARK_KEY
+    ] = runner._BASE_LEFTOVER_MODE
+    parameters = {"accepted_declared_verification_reference": reference}
+
+    accepted, judged = runner._accepted_predecessor_outcomes(
+        parameters,
+        language="python",
+        parser_kind="pytest",
+        cumulative_test_files=(test_file,),
+    )
+    assert set(accepted) == {test_file}
+    assert judged == frozenset({test_file})
+
+    reference["outcomes"][0]["outcome"]["schema"] = (
+        "crucible.deepswe.dev-verify-outcome.v5"
+    )
+    with pytest.raises(ValueError, match="unsupported.*schema"):
+        runner._accepted_predecessor_outcomes(
+            parameters,
+            language="python",
+            parser_kind="pytest",
+            cumulative_test_files=(test_file,),
+        )
+
+
+def test_the_repair_roster_refuses_an_accepted_outcome_of_the_previous_schema():
+    test_file = "tests/test_declared.py"
+    reference = _accepted_python_reference(
+        test_file, _PYTEST_FAILURE, returncode=1,
+    )
+    candidate = _parse("python", _PYTEST_PASS)
+    values = {
+        "tests_passed": 1.0,
+        "tests_failed": 0.0,
+        "tests_errored": 0.0,
+        "dev_verify_tests_run": 1.0,
+        "dev_verify_structurally_valid": 1.0,
+        "dev_verify_declared_test_files_required": 1.0,
+        "dev_verify_declared_test_files_executed": 1.0,
+        "dev_verify_declared_test_files_passed": 0.0,
+        "dev_verify_declared_test_files_failed": 1.0,
+        "dev_verify_declared_test_files_structural_failures": 0.0,
+    }
+
+    def roster(declared_reference: dict) -> dict | None:
+        return runner._repair_failure_set_payload(
+            effective_rc=1,
+            values=values,
+            candidate=candidate,
+            command="python -m pytest -q",
+            declared_reference=declared_reference,
+        )
+
+    current = roster(reference)
+    assert current is not None
+    failure_set = parse_repair_failure_set(current)
+    assert len(failure_set.failures) == 1
+    assert failure_set.failures[0].failure_id.endswith(
+        '"tests/test_api.py::test_contract"]'
+    )
+
+    reference["outcomes"][0]["outcome"]["schema"] = (
+        "crucible.deepswe.dev-verify-outcome.v5"
+    )
+    assert roster(reference) is None
+
+
+# ---------- the go-json parent of a failing sub-test ----------
+# Made-up package paths (they hold "/") and tests.
+
+
+@pytest.mark.parametrize(
+    ("failure_id", "parent"),
+    [
+        pytest.param("example.test/kit/alpha::TestOne", None, id="top_level"),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/Case_A",
+            "example.test/kit/alpha::TestOne",
+            id="sub_test",
+        ),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/Case_A/Inner",
+            "example.test/kit/alpha::TestOne",
+            id="nested_sub_test",
+        ),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/a/b",
+            "example.test/kit/alpha::TestOne",
+            id="sub_test_name_with_a_slash",
+        ),
+        pytest.param(
+            "example.test/kit/alpha::TestOne/x::y",
+            "example.test/kit/alpha::TestOne",
+            id="sub_test_name_with_the_package_separator",
+        ),
+        pytest.param("example.test/kit/alpha/TestOne/Case_A", None, id="no_separator"),
+        pytest.param("::TestOne/Case_A", None, id="empty_package"),
+        pytest.param("example.test/kit/alpha::", None, id="empty_test"),
+        pytest.param("example.test/kit/alpha::TestOne/", None, id="empty_sub_test"),
+        pytest.param(
+            "example.test/kit/alpha::Test-One/Case_A", None, id="not_an_identifier",
+        ),
+    ],
+)
+def test_go_json_failure_parent(failure_id, parent):
+    assert outcome.go_json_failure_parent(failure_id) == parent
+
+
+def test_failure_parents_only_for_go_json():
+    ids = [
+        "example.test/kit/alpha::TestOne",
+        "example.test/kit/alpha::TestOne/Case_A",
+    ]
+    assert outcome.failure_parents("go-json", ids) == [
+        None, "example.test/kit/alpha::TestOne",
+    ]
+    for kind in ("pytest", "jest", "cargo"):
+        assert outcome.failure_parents(kind, ids) is None

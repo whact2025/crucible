@@ -1,0 +1,693 @@
+{
+ "cap_error": "cumulative cost $0.0200 exceeds cap $0.0150 (last call: role='a', backend='backend-c', cost=$0.0100)",
+ "capped": {
+  "accounting_debt": false,
+  "accounting_debt_by_role": {},
+  "by_backend": {
+   "backend-c": 0.02
+  },
+  "by_model": {
+   "model-c": 0.02
+  },
+  "by_role": {
+   "a": {
+    "backends": [
+     "backend-c"
+    ],
+    "calls": 2,
+    "cost_usd": 0.02,
+    "input_tokens": 2,
+    "models": [
+     "model-c"
+    ],
+    "output_tokens": 2
+   }
+  },
+  "max_cost_usd": 0.015,
+  "remaining_usd": 0.0,
+  "rollup_incomplete": false,
+  "total_input_tokens": 2,
+  "total_output_tokens": 2,
+  "total_usd": 0.02,
+  "unloaded_refs": 0
+ },
+ "diagnostic": {
+  "accounting_debt": true,
+  "accounting_debt_by_role": {
+   "planner": [
+    "cost_complete",
+    "token_usage_complete"
+   ]
+  },
+  "budget_cost_usd": 0.003,
+  "by_backend": {
+   "backend-d": 0.0012000000000000001
+  },
+  "by_model": {
+   "model-d": 0.0012000000000000001
+  },
+  "by_role": {
+   "planner": {
+    "backends": [
+     "backend-d"
+    ],
+    "calls": 1,
+    "cost_usd": 0.0012000000000000001,
+    "input_tokens": 1000,
+    "models": [
+     "model-d"
+    ],
+    "output_tokens": 100
+   }
+  },
+  "cost_bounds_by_call": [
+   {
+    "backend": "backend-d",
+    "budget_debit_usd": 0.003,
+    "cost_bounds": {
+     "coverage_complete": true,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": null,
+       "input_tokens": 1000,
+       "lower_bound_usd": 0.0012000000000000001,
+       "output_tokens": 100,
+       "policy": "kimi-k3.1-pro-cache-read-upper-bound-v1",
+       "upper_bound_usd": 0.003
+      }
+     ]
+    },
+    "coverage_complete": true,
+    "model": "model-d",
+    "role": "planner"
+   }
+  ],
+  "cost_upper_bound_usd": 0.003,
+  "diagnostic_budget_covered": true,
+  "diagnostic_cost_policy": "kimi-k3.1-pro-cache-read-upper-bound-v1",
+  "max_cost_usd": 1.0,
+  "pricing_evidence_schema": "crucible.usage-pricing-ledger.v1",
+  "promotion_evidence": false,
+  "remaining_usd": 0.997,
+  "rollup_incomplete": true,
+  "total_cache_creation_tokens": 0,
+  "total_cache_read_tokens": 0,
+  "total_input_tokens": 1000,
+  "total_output_tokens": 100,
+  "total_usd": 0.0012000000000000001,
+  "unloaded_refs": 0
+ },
+ "diagnostic_budget_cost_usd": 0.003,
+ "diagnostic_remaining": 0.997,
+ "strict_after_debt_and_zero_rate": {
+  "accounting_debt": true,
+  "accounting_debt_by_role": {
+   "judge": [
+    "cost_complete"
+   ]
+  },
+  "by_backend": {
+   "backend-b": 0.03,
+   "openai_compat": 0.03
+  },
+  "by_model": {
+   "model-a": 0.03,
+   "model-b": 0.03,
+   "model-free": 0.0
+  },
+  "by_role": {
+   "critic": {
+    "backends": [
+     "openai_compat"
+    ],
+    "calls": 1,
+    "cost_usd": 0.02,
+    "input_tokens": 200,
+    "models": [
+     "model-a"
+    ],
+    "output_tokens": 20
+   },
+   "judge": {
+    "backends": [
+     "backend-b"
+    ],
+    "calls": 1,
+    "cost_usd": 0.03,
+    "input_tokens": 10,
+    "models": [
+     "model-b"
+    ],
+    "output_tokens": 5
+   },
+   "planner": {
+    "backends": [
+     "openai_compat"
+    ],
+    "calls": 2,
+    "cost_usd": 0.01,
+    "input_tokens": 400,
+    "models": [
+     "model-a",
+     "model-free"
+    ],
+    "output_tokens": 80
+   }
+  },
+  "max_cost_usd": 5.0,
+  "pricing_evidence": {
+   "complete": false,
+   "segments": [
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    },
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.02,
+     "input_tokens": 200,
+     "output_tokens": 20
+    },
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.0,
+     "input_tokens": 300,
+     "output_tokens": 30
+    }
+   ]
+  },
+  "pricing_evidence_by_call": [
+   {
+    "backend": "openai_compat",
+    "model": "model-a",
+    "pricing_evidence": {
+     "complete": true,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.01,
+       "input_tokens": 100,
+       "output_tokens": 50
+      }
+     ]
+    },
+    "role": "planner",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    }
+   },
+   {
+    "backend": "openai_compat",
+    "model": "model-a",
+    "pricing_evidence": {
+     "complete": false,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.02,
+       "input_tokens": 200,
+       "output_tokens": 20
+      }
+     ]
+    },
+    "role": "critic",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.02,
+     "input_tokens": 200,
+     "output_tokens": 20
+    }
+   },
+   {
+    "backend": "backend-b",
+    "model": "model-b",
+    "pricing_evidence": {
+     "complete": false,
+     "segments": []
+    },
+    "role": "judge",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.03,
+     "input_tokens": 10,
+     "output_tokens": 5
+    }
+   },
+   {
+    "backend": "openai_compat",
+    "model": "model-free",
+    "pricing_evidence": {
+     "complete": true,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.0,
+       "input_tokens": 300,
+       "output_tokens": 30
+      }
+     ]
+    },
+    "role": "planner",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.0,
+     "input_tokens": 300,
+     "output_tokens": 30
+    }
+   }
+  ],
+  "pricing_evidence_schema": "crucible.usage-pricing-ledger.v1",
+  "remaining_usd": 0.0,
+  "rollup_incomplete": true,
+  "total_cache_creation_tokens": 0,
+  "total_cache_read_tokens": 0,
+  "total_input_tokens": 610,
+  "total_output_tokens": 105,
+  "total_usd": 0.06,
+  "unloaded_refs": 0
+ },
+ "strict_after_exact": {
+  "accounting_debt": false,
+  "accounting_debt_by_role": {},
+  "by_backend": {
+   "openai_compat": 0.01
+  },
+  "by_model": {
+   "model-a": 0.01
+  },
+  "by_role": {
+   "planner": {
+    "backends": [
+     "openai_compat"
+    ],
+    "calls": 1,
+    "cost_usd": 0.01,
+    "input_tokens": 100,
+    "models": [
+     "model-a"
+    ],
+    "output_tokens": 50
+   }
+  },
+  "max_cost_usd": 5.0,
+  "pricing_evidence": {
+   "complete": true,
+   "segments": [
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    }
+   ]
+  },
+  "pricing_evidence_by_call": [
+   {
+    "backend": "openai_compat",
+    "model": "model-a",
+    "pricing_evidence": {
+     "complete": true,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.01,
+       "input_tokens": 100,
+       "output_tokens": 50
+      }
+     ]
+    },
+    "role": "planner",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    }
+   }
+  ],
+  "pricing_evidence_schema": "crucible.usage-pricing-ledger.v1",
+  "remaining_usd": 4.99,
+  "rollup_incomplete": false,
+  "total_cache_creation_tokens": 0,
+  "total_cache_read_tokens": 0,
+  "total_input_tokens": 100,
+  "total_output_tokens": 50,
+  "total_usd": 0.01,
+  "unloaded_refs": 0
+ },
+ "strict_after_incomplete_result": {
+  "accounting_debt": false,
+  "accounting_debt_by_role": {},
+  "by_backend": {
+   "openai_compat": 0.03
+  },
+  "by_model": {
+   "model-a": 0.03
+  },
+  "by_role": {
+   "critic": {
+    "backends": [
+     "openai_compat"
+    ],
+    "calls": 1,
+    "cost_usd": 0.02,
+    "input_tokens": 200,
+    "models": [
+     "model-a"
+    ],
+    "output_tokens": 20
+   },
+   "planner": {
+    "backends": [
+     "openai_compat"
+    ],
+    "calls": 1,
+    "cost_usd": 0.01,
+    "input_tokens": 100,
+    "models": [
+     "model-a"
+    ],
+    "output_tokens": 50
+   }
+  },
+  "max_cost_usd": 5.0,
+  "pricing_evidence": {
+   "complete": false,
+   "segments": [
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    },
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.02,
+     "input_tokens": 200,
+     "output_tokens": 20
+    }
+   ]
+  },
+  "pricing_evidence_by_call": [
+   {
+    "backend": "openai_compat",
+    "model": "model-a",
+    "pricing_evidence": {
+     "complete": true,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.01,
+       "input_tokens": 100,
+       "output_tokens": 50
+      }
+     ]
+    },
+    "role": "planner",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    }
+   },
+   {
+    "backend": "openai_compat",
+    "model": "model-a",
+    "pricing_evidence": {
+     "complete": false,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.02,
+       "input_tokens": 200,
+       "output_tokens": 20
+      }
+     ]
+    },
+    "role": "critic",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.02,
+     "input_tokens": 200,
+     "output_tokens": 20
+    }
+   }
+  ],
+  "pricing_evidence_schema": "crucible.usage-pricing-ledger.v1",
+  "remaining_usd": 4.97,
+  "rollup_incomplete": false,
+  "total_cache_creation_tokens": 0,
+  "total_cache_read_tokens": 0,
+  "total_input_tokens": 300,
+  "total_output_tokens": 70,
+  "total_usd": 0.03,
+  "unloaded_refs": 0
+ },
+ "strict_after_note": {
+  "accounting_debt": true,
+  "accounting_debt_by_role": {
+   "judge": [
+    "cost_complete"
+   ],
+   "planner": [
+    "token_usage_complete"
+   ]
+  },
+  "by_backend": {
+   "backend-b": 0.03,
+   "openai_compat": 0.03
+  },
+  "by_model": {
+   "model-a": 0.03,
+   "model-b": 0.03,
+   "model-free": 0.0
+  },
+  "by_role": {
+   "critic": {
+    "backends": [
+     "openai_compat"
+    ],
+    "calls": 1,
+    "cost_usd": 0.02,
+    "input_tokens": 200,
+    "models": [
+     "model-a"
+    ],
+    "output_tokens": 20
+   },
+   "judge": {
+    "backends": [
+     "backend-b"
+    ],
+    "calls": 1,
+    "cost_usd": 0.03,
+    "input_tokens": 10,
+    "models": [
+     "model-b"
+    ],
+    "output_tokens": 5
+   },
+   "planner": {
+    "backends": [
+     "openai_compat"
+    ],
+    "calls": 2,
+    "cost_usd": 0.01,
+    "input_tokens": 400,
+    "models": [
+     "model-a",
+     "model-free"
+    ],
+    "output_tokens": 80
+   }
+  },
+  "max_cost_usd": 5.0,
+  "pricing_evidence": {
+   "complete": false,
+   "segments": [
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    },
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.02,
+     "input_tokens": 200,
+     "output_tokens": 20
+    },
+    {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.0,
+     "input_tokens": 300,
+     "output_tokens": 30
+    }
+   ]
+  },
+  "pricing_evidence_by_call": [
+   {
+    "backend": "openai_compat",
+    "model": "model-a",
+    "pricing_evidence": {
+     "complete": true,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.01,
+       "input_tokens": 100,
+       "output_tokens": 50
+      }
+     ]
+    },
+    "role": "planner",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.01,
+     "input_tokens": 100,
+     "output_tokens": 50
+    }
+   },
+   {
+    "backend": "openai_compat",
+    "model": "model-a",
+    "pricing_evidence": {
+     "complete": false,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.02,
+       "input_tokens": 200,
+       "output_tokens": 20
+      }
+     ]
+    },
+    "role": "critic",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.02,
+     "input_tokens": 200,
+     "output_tokens": 20
+    }
+   },
+   {
+    "backend": "backend-b",
+    "model": "model-b",
+    "pricing_evidence": {
+     "complete": false,
+     "segments": []
+    },
+    "role": "judge",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.03,
+     "input_tokens": 10,
+     "output_tokens": 5
+    }
+   },
+   {
+    "backend": "openai_compat",
+    "model": "model-free",
+    "pricing_evidence": {
+     "complete": true,
+     "segments": [
+      {
+       "cache_creation_tokens": 0,
+       "cache_read_tokens": 0,
+       "cost_usd": 0.0,
+       "input_tokens": 300,
+       "output_tokens": 30
+      }
+     ]
+    },
+    "role": "planner",
+    "usage": {
+     "cache_creation_tokens": 0,
+     "cache_read_tokens": 0,
+     "cost_usd": 0.0,
+     "input_tokens": 300,
+     "output_tokens": 30
+    }
+   }
+  ],
+  "pricing_evidence_schema": "crucible.usage-pricing-ledger.v1",
+  "remaining_usd": 0.0,
+  "rollup_incomplete": true,
+  "total_cache_creation_tokens": 0,
+  "total_cache_read_tokens": 0,
+  "total_input_tokens": 610,
+  "total_output_tokens": 105,
+  "total_usd": 0.06,
+  "unloaded_refs": 0
+ },
+ "strict_budget_cost_usd": 0.06,
+ "strict_remaining_after_exact": 4.99,
+ "strict_remaining_after_incomplete_result": 4.97,
+ "strict_remaining_final": 0.0,
+ "uncapped": {
+  "accounting_debt": false,
+  "accounting_debt_by_role": {},
+  "by_backend": {
+   "backend-c": 0.5
+  },
+  "by_model": {
+   "model-c": 0.5
+  },
+  "by_role": {
+   "implementer": {
+    "backends": [
+     "backend-c"
+    ],
+    "calls": 1,
+    "cost_usd": 0.5,
+    "input_tokens": 7,
+    "models": [
+     "model-c"
+    ],
+    "output_tokens": 3
+   }
+  },
+  "max_cost_usd": null,
+  "remaining_usd": null,
+  "rollup_incomplete": false,
+  "total_input_tokens": 7,
+  "total_output_tokens": 3,
+  "total_usd": 0.5,
+  "unloaded_refs": 0
+ },
+ "uncapped_remaining": null
+}

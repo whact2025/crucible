@@ -344,6 +344,15 @@ def plan_contract_component_digests(
             workflow_plan_path.parent.parent / "rules" / "read_only_references.py",
             label="Crucible source reference rule",
         ),
+        "planner.build_settings_rule": _file_digest(
+            workflow_plan_path.parent.parent / "rules" / "build_settings.py",
+            label="Crucible build settings rule",
+        ),
+        "planner.build_settings_project_rule": _file_digest(
+            workflow_plan_path.parent.parent / "rules"
+            / "build_settings_project.py",
+            label="Crucible build settings project rule",
+        ),
         "planner.candidate_transform": _component_digest(
             _callable_identity(candidate_transform)
         ),
