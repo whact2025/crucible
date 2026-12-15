@@ -325,6 +325,7 @@ def _executable_version_probe(
 def _astra_chatgpt_backend(
     monkeypatch,
     cli: Path,
+    model: str = "gpt-6-astra",
 ) -> CodexBackend:
     monkeypatch.setattr(
         codex_mod,
@@ -332,7 +333,7 @@ def _astra_chatgpt_backend(
         lambda _value: str(cli),
     )
     return CodexBackend(
-        model="gpt-6-astra",
+        model=model,
         credential_source=CODEX_CHATGPT_CREDENTIAL_SOURCE,
         cli_path=str(cli),
         native_shell=False,
@@ -441,6 +442,83 @@ def test_chatgpt_astra_rejects_unqualified_cli_probe(
 
     with pytest.raises(codex_mod.CodexSessionIdentityError, match=message):
         backend.invoke(_version_probe_invocation())
+
+
+def test_chatgpt_session_cli_map_binds_astra62_to_one_version():
+    versions = codex_mod._CODEX_CHATGPT_SESSION_CLI_VERSIONS_BY_MODEL
+
+    assert codex_mod._CODEX_CHATGPT_SESSION_MODELS == frozenset(
+        {"gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra"}
+    )
+    assert versions["gpt-6.2-astra"] == frozenset({"0.177.4"})
+    assert versions["gpt-6-astra"] == frozenset({"0.153.4"})
+    assert versions["gpt-5.6-sol"] is None
+    assert codex_mod._DEFAULT_MODEL == "gpt-6-astra"
+    assert codex_mod._DEFAULT_EFFORT == "max"
+
+
+def test_chatgpt_astra62_accepts_its_reviewed_cli_before_provider(
+    tmp_path,
+    monkeypatch,
+):
+    cli = _executable_version_probe(tmp_path, "codex-cli 0.177.4")
+    backend = _astra_chatgpt_backend(monkeypatch, cli, "gpt-6.2-astra")
+    expected = _install_completed_codex_core(monkeypatch, backend)
+
+    assert backend.model == "gpt-6.2-astra"
+    assert backend.invoke(_version_probe_invocation()) is expected
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["0.153.4", "0.171.0", "0.177.3", "0.177.5", "0.178.0"],
+)
+def test_chatgpt_astra62_rejects_every_other_cli_version(
+    tmp_path,
+    monkeypatch,
+    version,
+):
+    cli = _executable_version_probe(tmp_path, f"codex-cli {version}")
+    backend = _astra_chatgpt_backend(monkeypatch, cli, "gpt-6.2-astra")
+    _install_completed_codex_core(monkeypatch, backend)
+
+    with pytest.raises(
+        codex_mod.CodexSessionIdentityError,
+        match=(
+            r"\['0\.177\.4'\] for model 'gpt-6\.2-astra'; "
+            "observed '" + version.replace(".", r"\.") + "'"
+        ),
+    ):
+        backend.invoke(_version_probe_invocation())
+
+
+def test_chatgpt_older_astra_still_rejects_astra62_cli(
+    tmp_path,
+    monkeypatch,
+):
+    cli = _executable_version_probe(tmp_path, "codex-cli 0.177.4")
+    backend = _astra_chatgpt_backend(monkeypatch, cli)
+    _install_completed_codex_core(monkeypatch, backend)
+
+    with pytest.raises(
+        codex_mod.CodexSessionIdentityError,
+        match=r"\['0\.153\.4'\] for model 'gpt-6-astra'; observed '0\.177\.4'",
+    ):
+        backend.invoke(_version_probe_invocation())
+
+
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-sol"])
+def test_chatgpt_session_still_rejects_models_outside_reviewed_set(
+    tmp_path,
+    model,
+):
+    with pytest.raises(ValueError, match="requires exact model"):
+        CodexBackend(
+            model=model,
+            credential_source=CODEX_CHATGPT_CREDENTIAL_SOURCE,
+            cli_path=str(_fake_codex_cli(tmp_path)),
+            native_shell=False,
+        )
 
 
 def test_chatgpt_astra_rejects_version_before_mcp_auth_or_provider(
