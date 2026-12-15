@@ -247,6 +247,24 @@ tokens per second; 9 minutes for output limits up to 32,768 tokens, 13 for
 the wall, with the same result and no retry, and `result.stop_exception.limit`
 reads `request_bound` instead of `call_wall`.
 
+When an OpenAI-compatible request ends on a transport error with no HTTP
+status (a connection or timeout error) and the adapter retries it, in a
+request without tools, a tool loop or a final-answer request, the call's
+`sdk_<seq>_openai_compat.json` record keeps `result.retry_exceptions`: one
+entry for each such retried error of the call, in order, holding only the
+class name of the exception's cause, the request phase (`connect_or_pool`,
+`write`, `read_or_protocol`, or `unknown` when neither the exception nor its
+causes is one of the HTTP client's exception classes for those phases) and
+whether a response had arrived (`false` after a connect or pool failure,
+`null` when the code cannot tell). The phase is never read from an error's
+text, and the entry holds no text of an error. It is there to show where a
+lost attempt failed, for example whether it ever connected. It is record
+only: nothing books, budgets, retries or decides on it, the lost attempt's
+usage stays unknown, the call stays incomplete, and the run stops on
+accounting as before. `result.stop_exception` stays present only when a
+deadline or a stop ends the call. A 429 or server-error reply adds no entry,
+and a call without such a retry writes the same record as before.
+
 Both suites default to three independent complete plans per task. Drafts run
 concurrently, then each proposal receives deterministic checks and adversarial
 review. Comparison selects a plan or proposes a synthesis that must pass fresh

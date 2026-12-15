@@ -773,6 +773,91 @@ def _stop_exception_evidence(
     return evidence
 
 
+# The HTTP client's exception classes, by name in its module, for each phase a
+# retried request's transport error is typed as. A write or protocol failure
+# is never typed as connect: the request may have been sent in part or whole.
+_RETRY_PHASE_CLASS_NAMES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("connect_or_pool", ("ConnectError", "ConnectTimeout", "PoolTimeout")),
+    ("write", ("WriteError", "WriteTimeout")),
+    ("read_or_protocol", ("ReadError", "ReadTimeout", "RemoteProtocolError")),
+)
+
+# What a retried transport error records when nothing could be typed.
+_RETRY_EXCEPTION_UNKNOWN: dict[str, Any] = {
+    "cause_class": None,
+    "phase": "unknown",
+    "response_received": None,
+}
+
+
+def _retry_exception_fields(exc: BaseException) -> dict[str, Any]:
+    """Type a retried request's transport error; see the caller."""
+
+    import httpx
+
+    phase = "unknown"
+    link: BaseException | None = exc
+    for _ in range(_STOP_EXCEPTION_CHAIN_LIMIT):
+        if link is None:
+            break
+        phase = next(
+            (
+                name
+                for name, class_names in _RETRY_PHASE_CLASS_NAMES
+                if isinstance(
+                    link,
+                    tuple(getattr(httpx, class_name) for class_name in class_names),
+                )
+            ),
+            "unknown",
+        )
+        if phase != "unknown":
+            break
+        link = link.__cause__
+    cause = exc.__cause__
+    return {
+        "cause_class": None if cause is None else type(cause).__name__,
+        "phase": phase,
+        "response_received": False if phase == "connect_or_pool" else None,
+    }
+
+
+def _retry_exception_evidence(exc: BaseException) -> dict[str, Any]:
+    """Describe a request's transport error with no status that is retried.
+
+    Record only: it is written to the call's SDK debug record under its own
+    key, never as ``stop_exception``, and nothing books, retries, budgets or
+    decides on it. ``cause_class`` is the class name of the exception's cause
+    (``None`` when it has none). ``phase`` is typed only from the HTTP
+    client's exception classes found on the exception or its chain of
+    causes: ``connect_or_pool`` (``ConnectError``, ``ConnectTimeout``,
+    ``PoolTimeout``), ``write`` (``WriteError``, ``WriteTimeout``),
+    ``read_or_protocol`` (``ReadError``, ``ReadTimeout``,
+    ``RemoteProtocolError``), else ``unknown``; it is never read from a
+    message. ``response_received`` is ``False`` for ``connect_or_pool``,
+    where no connection carried the request, and ``None`` (unknown)
+    otherwise. It holds class names and these words only, never the text of
+    an error. A fault while typing gives the unknown record and never
+    reaches the call.
+    """
+
+    try:
+        return _retry_exception_fields(exc)
+    except Exception:  # noqa: BLE001 - a record fault changes no outcome
+        return dict(_RETRY_EXCEPTION_UNKNOWN)
+
+
+def _record_retried_transport_error(
+    control: _InvocationControl,
+    exc: BaseException,
+    error: ClassifiedError | None,
+) -> None:
+    """Keep the record of a retried transport error that has no status."""
+
+    if isinstance(error, TransportError) and error.http_status is None:
+        control.retry_exceptions.append(_retry_exception_evidence(exc))
+
+
 def _server_error_status(
     exc: BaseException,
     error: ClassifiedError | None,
@@ -906,6 +991,11 @@ class _InvocationControl:
         # ``_rate_limit_reply_record``). Written to the SDK debug record;
         # nothing books, waits, retries or decides on it.
         self.rate_limit_replies: list[dict[str, Any]] = []
+        # Record only: what is typed of each retried transport error with no
+        # status in the call, in order (see ``_retry_exception_evidence``).
+        # Written to the SDK debug record; nothing books, retries or decides
+        # on it.
+        self.retry_exceptions: list[dict[str, Any]] = []
         # Set by the forced finalization when its 429 allowance is spent
         # with no other fault: the number of 429 replies its request got.
         self.finalization_unserved_refusals = 0
@@ -1686,6 +1776,7 @@ class OpenAIBackend:
                             exc, limit=limit,
                         ),
                         rate_limit_replies=control.rate_limit_replies,
+                        retry_exceptions=control.retry_exceptions,
                     )
                     return result
                 err = self._classify(exc)
@@ -1750,6 +1841,7 @@ class OpenAIBackend:
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
                         rate_limit_replies=control.rate_limit_replies,
+                        retry_exceptions=control.retry_exceptions,
                     )
                     if delay is None:
                         return result
@@ -1773,8 +1865,10 @@ class OpenAIBackend:
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
                         rate_limit_replies=control.rate_limit_replies,
+                        retry_exceptions=control.retry_exceptions,
                     )
                     return result
+                _record_retried_transport_error(control, exc, err)
                 self._sdk_sink.dump(
                     invocation=invocation, result=result,
                     started_iso=started_iso,
@@ -1782,6 +1876,7 @@ class OpenAIBackend:
                     attempt=attempt,
                     finish_reasons=control.finish_reasons,
                     rate_limit_replies=control.rate_limit_replies,
+                    retry_exceptions=control.retry_exceptions,
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
                 logger.info(
@@ -1826,6 +1921,7 @@ class OpenAIBackend:
                 finish_reasons=control.finish_reasons,
                 stop_exception=stop_exception,
                 rate_limit_replies=control.rate_limit_replies,
+                retry_exceptions=control.retry_exceptions,
             )
             # Single-shot calls can return a structured retriable error (the
             # empty-completion guard below is the current producer) without
@@ -3191,6 +3287,7 @@ class OpenAIBackend:
                             )
                         else:
                             served_usage_complete = False
+                        _record_retried_transport_error(control, exc, err)
                         control.record(
                             "retry",
                             name=getattr(err, "kind", type(exc).__name__),
@@ -4333,6 +4430,7 @@ class OpenAIBackend:
                         )
                     else:
                         control.unbounded_unknowns += 1
+                    _record_retried_transport_error(control, exc, err)
                     control.record(
                         "retry",
                         name=getattr(err, "kind", type(exc).__name__),
