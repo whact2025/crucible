@@ -1014,6 +1014,10 @@ def test_a_forced_reply_the_decode_accepts_is_kept_as_without_the_reask(
     # not the opt-in carries the re-ask.
     from tests.test_backends_openai_compat import _stub_response, _tool_round
 
+    # The planner prompt carries the workspace's base commit; two commits
+    # made in different seconds differ, so both plays commit at one date.
+    for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+        monkeypatch.setenv(name, "2001-01-01T00:00:00+00:00")
     text = _plan_text()
     played = []
     for index, without_reask in enumerate((False, True)):
