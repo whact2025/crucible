@@ -432,6 +432,20 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         long_context_cache_write_per_mtok=25.00,
         long_context_cache_read_per_mtok=2.00,
     ),
+    # GPT-6.2 Astra — ChatGPT-session route. OpenAI's model page (read
+    # 2026-12-15) lists $8/M input, $0.40/M cached input, $10/M 30-minute
+    # cache write and $40/M output; above 272K input tokens the input and
+    # cache rates double and output is 1.5x for the whole request. Only this
+    # row was read on that date, so LATEST_VERIFIED_AT is unchanged.
+    "gpt-6.2-astra": ModelPricing(
+        input_per_mtok=8.00, output_per_mtok=40.00,
+        cache_write_per_mtok=10.00, cache_read_per_mtok=0.40,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_mtok=16.00,
+        long_context_output_per_mtok=60.00,
+        long_context_cache_write_per_mtok=20.00,
+        long_context_cache_read_per_mtok=0.80,
+    ),
     # GPT-5.5 — prior CodexBackend default; retained for historical runs.
     "gpt-5.5": ModelPricing(
         input_per_mtok=5.00, output_per_mtok=30.00,

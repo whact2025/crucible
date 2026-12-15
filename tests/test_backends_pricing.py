@@ -20,7 +20,12 @@ import pytest
 import yaml
 
 from assay import Usage
-from crucible.backends.config import BackendRouting, DEFAULT_ROUTING, RoleConfig
+from crucible.backends.config import (
+    BackendRouting,
+    DEFAULT_ROUTING,
+    RoleConfig,
+    lint_routing_config,
+)
 from crucible.backends.pricing import (
     DEFAULT_PRICING,
     LATEST_VERIFIED_AT,
@@ -113,6 +118,10 @@ def test_default_pricing_entries_are_explicit_and_nonnegative():
             "gpt-6-astra", 10.00, 50.00, 1.00, 12.50,
             20.00, 75.00, 2.00, 25.00,
         ),
+        (
+            "gpt-6.2-astra", 8.00, 40.00, 0.40, 10.00,
+            16.00, 60.00, 0.80, 20.00,
+        ),
     ],
 )
 def test_openai_session_pricing_rates(
@@ -165,6 +174,11 @@ def test_openai_session_pricing_rates(
             10.00, 50.00, 12.50, 1.00,
             20.00, 75.00, 25.00, 2.00,
         ),
+        (
+            "gpt-6.2-astra",
+            8.00, 40.00, 10.00, 0.40,
+            16.00, 60.00, 20.00, 0.80,
+        ),
     ],
 )
 def test_openai_long_context_prices_entire_request(
@@ -202,6 +216,40 @@ def test_openai_long_context_prices_entire_request(
         + 100_000 * long_cache_read / 1_000_000
         + 10_000 * long_output / 1_000_000
     )
+
+
+def test_astra62_route_roles_price_a_call():
+    routing_path = (
+        Path(__file__).parents[1]
+        / "products"
+        / "deepswe"
+        / "backends_codex_astra62.yaml"
+    )
+    routing = lint_routing_config(routing_path)
+    roles = yaml.safe_load(routing_path.read_text(encoding="utf-8"))["roles"]
+
+    for role in roles:
+        entry, model = lookup_pricing_for_role(
+            role,
+            routing=routing,
+            pricing=DEFAULT_PRICING,
+        )
+        assert model == "gpt-6.2-astra"
+        assert entry is DEFAULT_PRICING["gpt-6.2-astra"]
+
+    # 200K input of which 50K are written to and 100K read from the cache,
+    # plus 50K output, all at the base rates.
+    assert compute_cost(
+        "gpt-6.2-astra",
+        input_tokens=200_000,
+        output_tokens=50_000,
+        cache_creation_tokens=50_000,
+        cache_read_tokens=100_000,
+        pricing=DEFAULT_PRICING,
+    ) == pytest.approx(0.05 * 8.00 + 0.05 * 10.00 + 0.1 * 0.40 + 0.05 * 40.00)
+    # The older model keeps its own row.
+    assert DEFAULT_PRICING["gpt-6-astra"] != DEFAULT_PRICING["gpt-6.2-astra"]
+    assert "gpt-6.3-astra" not in DEFAULT_PRICING
 
 
 def test_gpt_5_5_has_no_separate_cache_write_premium():
