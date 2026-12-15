@@ -29,6 +29,38 @@ project/inode limits. Lease paths must be strict descendants on the same mount.
 Installing or configuring that privileged service is an operator setup step;
 setting the environment variable alone does not establish quota support.
 
+On a host that cannot use project quotas, for example inside a user namespace
+where the kernel refuses project ids, a second helper,
+[crucible_tmpfs_quota_helper.py](../scripts/crucible_tmpfs_quota_helper.py),
+bounds each lease with its own size- and inode-limited tmpfs, bind-mounted over
+every leased directory so that all paths of a lease share one budget. It needs
+root, started always as `sudo -n /usr/bin/python3 -I <helper> --config <file>`
+with the helper and its configuration where no other account can replace them
+(interpreter and loader variables act before the helper's first line, so only
+`-I` and sudo's environment reset keep their code from running as root). It
+also needs a root-owned configuration that names `allowed_root`, an existing
+private `volume_root` and ledger directory outside it on a mount that is not
+shared, the container runtime's process name (its containers must be visible to
+the helper, and its mount namespace must see the leased mounts, which `reserve`
+checks), and a per-lease and total byte ceiling that also charges 1 KiB per
+allowed inode. It differs from the project-quota helper in four ways. The bound
+is memory: pages are charged to the memory limit of the container (or process)
+that writes them, so raise each container's memory limit by the lease size, and
+size the total ceiling for the host. Contents are lost when the host or its
+container restarts; the lease is then reported as lost and the task must be run
+again. `reserve` accepts only existing, empty directories, so a workflow must
+reserve its roots before populating them; the SWE-bench and DeepSWE workflows
+reserve populated checkouts and cannot use it. Workflows keep the data after
+release, copy out what they keep, call `retire_kernel_lease` (which unmounts
+and discards the contents), and only then remove the directories; a released
+lease whose directories are already empty is also collected by the next
+`reconcile`. After a failed reservation, retry on new directories. After a
+failed reserve or release, the lease's memory stays counted until the owning
+process exits, so a long-running workflow process should exit or be restarted
+after such failures. Programs that
+report file or directory sizes can print other numbers on tmpfs than on a disk
+file system.
+
 Place the DeepSWE Corpus under the configured quota root: its task workspaces,
 logs, and private verification state live below run directories. For SWE-bench,
 put `--repo-cache-dir` there as well; isolated authoring checkouts are created

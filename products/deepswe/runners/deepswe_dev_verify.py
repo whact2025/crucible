@@ -187,9 +187,15 @@ from crucible.common.runners.repair_progress import (
 from crucible.common.runners.container_exec import (
     CONTAINMENT_NOT_STARTED_RC,
     CONTAINMENT_UNUSABLE_RC,
+    DEEPSWE_EXEC_PROFILE,
+    PROGRAMBENCH_EXEC_PROFILE,
     CensusSink,
+    ContainerExecProfile,
     run_contained_docker_exec,
     supervisor_census,
+)
+from crucible.products.deepswe.rust_toolchain import (
+    validate_workspace_destination,
 )
 from crucible.products.deepswe.runners.dev_verify_outcome import (
     BaselineComparison,
@@ -1287,12 +1293,25 @@ _CARGO_IGNORED_RE = re.compile(r"(\d+)\s+ignored", re.IGNORECASE)
 # stable (pytest, cargo).
 
 
+def _profile_option(profile: ContainerExecProfile | None) -> dict[str, Any]:
+    """Name a non-default containment profile as a keyword argument.
+
+    The DeepSWE profile is the default of every exec below, so it is not
+    passed at all and those calls stay exactly as they were.
+    """
+
+    if profile is None or profile == DEEPSWE_EXEC_PROFILE:
+        return {}
+    return {"profile": profile}
+
+
 def _run_docker_exec(
     container_id: str,
     command: str,
     *,
     timeout: float = _DEV_VERIFY_TIMEOUT_SEC,
     deadline: _RunnerDeadline | None = None,
+    profile: ContainerExecProfile | None = None,
 ) -> tuple[int, str, str]:
     """Run one contained command and return ``(rc, stdout, stderr)``.
 
@@ -1301,6 +1320,8 @@ def _run_docker_exec(
     survives this call.  Timeout surfaces as returncode 124; missing Docker or
     the static-helper compiler as 127; a command that never started because
     Docker or the supervisor failed first as ``CONTAINMENT_NOT_STARTED_RC``.
+    ``profile`` selects the source container's containment profile; None
+    keeps the DeepSWE profile.
     """
     bounded_timeout = (
         deadline.remaining(cap=float(timeout))
@@ -1315,6 +1336,7 @@ def _run_docker_exec(
         command,
         timeout=bounded_timeout,
         cleanup_timeout=cleanup_grace,
+        **_profile_option(profile),
     )
 
 
@@ -2085,6 +2107,7 @@ def _gate_created_path_states(
     action: str,
     timeout: float,
     deadline: _RunnerDeadline | None,
+    profile: ContainerExecProfile | None = None,
 ) -> tuple[str, ...]:
     """Run one gate-created-path script and read its exact line protocol."""
 
@@ -2093,6 +2116,7 @@ def _gate_created_path_states(
         script,
         timeout=timeout,
         deadline=deadline,
+        **_profile_option(profile),
     )
     observed = tuple(stdout.splitlines())
     if (
@@ -2113,6 +2137,7 @@ def _absent_gate_created_paths(
     *,
     deadline: _RunnerDeadline | None = None,
     workspace_root: str = _CONTAINER_WORKSPACE,
+    profile: ContainerExecProfile | None = None,
 ) -> tuple[str, ...]:
     """Return the recorded paths that do not exist in the checkout now."""
 
@@ -2124,6 +2149,7 @@ def _absent_gate_created_paths(
         action="probe",
         timeout=30,
         deadline=deadline,
+        **_profile_option(profile),
     )
     return tuple(
         path
@@ -2138,6 +2164,7 @@ def _remove_gate_created_paths(
     *,
     deadline: _RunnerDeadline | None = None,
     workspace_root: str = _CONTAINER_WORKSPACE,
+    profile: ContainerExecProfile | None = None,
 ) -> int:
     """Remove the given recorded paths and return how many existed.
 
@@ -2158,6 +2185,7 @@ def _remove_gate_created_paths(
         action="removal",
         timeout=120,
         deadline=deadline,
+        **_profile_option(profile),
     )
     return sum(state == "removed" for state in states)
 
@@ -6474,6 +6502,111 @@ def _unobserved_gate_failure(
     return breach_observation_failure("infrastructure", diagnostic)
 
 
+def _workspace_gate_options(
+    profile: ContainerExecProfile,
+) -> dict[str, Any]:
+    """Return the keyword arguments that bind the gate to ``profile``.
+
+    The DeepSWE profile needs none: its checkout is ``_CONTAINER_WORKSPACE``.
+    Any other profile names its own workspace for the gate-created path
+    scripts and itself for every contained exec.
+    """
+
+    if profile == DEEPSWE_EXEC_PROFILE:
+        return {}
+    return {
+        "workspace_root": profile.workspace_destination,
+        "profile": profile,
+    }
+
+
+def _non_default_workspace_refusal(
+    profile: ContainerExecProfile,
+    parameters: dict[str, Any],
+    metadata: dict[str, Any],
+    override: str,
+) -> str:
+    """Return why a gate on a non-DeepSWE workspace cannot run, or ``""``.
+
+    The per-language default commands, the clean-base probes, the declared
+    test probes, the exact breach observations, the runs a plan's recorded
+    build settings add and the base evidence plays all address ``/app``.  On
+    another workspace only a crucible-owned ``dev_verify_command`` runs, with
+    the gate-created path cleanup, so none of those can address a directory
+    the container does not have.
+
+    A ``workspace_destination`` named in the metadata (the path the
+    workflow's tools map to the checkout) must be the profile's workspace,
+    and only the DeepSWE and ProgramBench authoring exec profiles are
+    accepted: candidate test commands never run in a container of another
+    kind, such as the reference-probe container.
+    """
+
+    named = metadata.get(
+        "workspace_destination", profile.workspace_destination,
+    )
+    if named != profile.workspace_destination:
+        return (
+            f"deepswe_dev_verify: metadata names workspace {named!r}, but "
+            f"the container profile's workspace is "
+            f"{profile.workspace_destination!r}"
+        )
+    if profile == DEEPSWE_EXEC_PROFILE:
+        return ""
+    if profile != PROGRAMBENCH_EXEC_PROFILE:
+        return (
+            f"deepswe_dev_verify: profile {profile.name!r} is not an "
+            "authoring exec profile the gate may run under"
+        )
+    try:
+        validate_workspace_destination(
+            profile.workspace_destination,
+            other_mounts=(
+                profile.logs_destination,
+                profile.build_output_destination,
+            ),
+        )
+    except ValueError as exc:
+        return f"deepswe_dev_verify: {exc}"
+    unsupported = [
+        name
+        for name, present in (
+            ("dev_verify_command absent", not override),
+            ("breach_observations", bool(parameters.get("breach_observations"))),
+            (
+                "clean-base metadata",
+                any(
+                    metadata.get(key) is not None and metadata.get(key) != ""
+                    for key in (
+                        "baseline_container_id", "image_digest", "base_commit",
+                    )
+                ),
+            ),
+            (
+                DECLARED_VERIFICATION_SURFACE_KEY,
+                DECLARED_VERIFICATION_SURFACE_KEY in parameters,
+            ),
+            # Recorded build settings add runs of the runner-owned Go form,
+            # which addresses /app.
+            (PLAN_BUILD_SETTINGS_KEY, PLAN_BUILD_SETTINGS_KEY in parameters),
+            # A base evidence request plays the command on the clean base,
+            # a DeepSWE container at /app.
+            (
+                FLAKY_BASE_EVIDENCE_REQUEST_KEY,
+                FLAKY_BASE_EVIDENCE_REQUEST_KEY in parameters,
+            ),
+        )
+        if present
+    ]
+    if unsupported:
+        return (
+            "deepswe_dev_verify: a gate on workspace "
+            f"{profile.workspace_destination!r} runs only a "
+            "dev_verify_command; unsupported: " + ", ".join(unsupported)
+        )
+    return ""
+
+
 # Base evidence mode: commands that leave a clean-base play without a run.
 _FLAKY_UNRUNNABLE_RCS = frozenset({
     CONTAINMENT_NOT_STARTED_RC,
@@ -6788,7 +6921,12 @@ def _run_flaky_base_evidence(
     )
 
 
-def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
+def _run_dev_verify(
+    parameters: dict[str, Any],
+    stdout: Any,
+    *,
+    profile: ContainerExecProfile = DEEPSWE_EXEC_PROFILE,
+) -> int:
     runner_started = time.monotonic()
     raw_metadata = parameters.get("deepswe_metadata")
     metadata = {} if raw_metadata is None else raw_metadata
@@ -6880,6 +7018,18 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
         return 2
     override = (raw_override or "").strip()
     breach_observations = bool(parameters.get("breach_observations"))
+    workspace_refusal = _non_default_workspace_refusal(
+        profile, parameters, metadata, override,
+    )
+    if workspace_refusal:
+        _emit_runner_unavailable(
+            stdout,
+            diagnostic=workspace_refusal,
+            specific_flag="dev_verify_runner_configuration_unavailable",
+            runner_started=runner_started,
+        )
+        return 2
+    gate_options = _workspace_gate_options(profile)
     if language == "rust" and not override:
         try:
             command = _rust_breach_command(parameters)
@@ -7008,6 +7158,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                     str(container_id),
                     gate_created_paths,
                     deadline=deadline,
+                    **gate_options,
                 )
             except (OSError, ValueError) as exc:
                 diagnostic = f"deepswe_dev_verify: {exc}"
@@ -7028,6 +7179,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
             str(container_id),
             command,
             deadline=deadline,
+            **_profile_option(profile),
         )
         if lib0_gate and rc not in {
             124, CONTAINMENT_NOT_STARTED_RC, CONTAINMENT_UNUSABLE_RC,
@@ -7692,6 +7844,7 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
                 str(container_id),
                 restorable_paths,
                 deadline=deadline,
+                **gate_options,
             )
         except _RunnerDeadlineExceeded as exc:
             # Nothing is removed after the workflow-owned window; the run is
@@ -7819,9 +7972,19 @@ def _run_dev_verify(parameters: dict[str, Any], stdout: Any) -> int:
     return effective_rc
 
 
-def main(stdin: object = None, stdout: object = None) -> int:
+def main(
+    stdin: object = None,
+    stdout: object = None,
+    *,
+    profile: ContainerExecProfile = DEEPSWE_EXEC_PROFILE,
+) -> int:
     """Entry point. Reads BenchConfig JSON on stdin, runs the project's
-    own tests inside the authoring container, writes KPI JSON on stdout."""
+    own tests inside the authoring container, writes KPI JSON on stdout.
+
+    ``profile`` is the authoring container's containment profile, chosen by
+    the calling code and never by BenchConfig; its workspace is the gate's
+    working checkout.  The registered runner keeps the DeepSWE profile.
+    """
     stdin_obj = stdin if stdin is not None else sys.stdin
     stdout_obj = stdout if stdout is not None else sys.stdout
 
@@ -7885,7 +8048,7 @@ def main(stdin: object = None, stdout: object = None) -> int:
         )
         return 2
 
-    return _run_dev_verify(parameters, stdout_obj)
+    return _run_dev_verify(parameters, stdout_obj, profile=profile)
 
 
 if __name__ == "__main__":  # pragma: no cover

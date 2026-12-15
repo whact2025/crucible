@@ -384,6 +384,90 @@ def test_tier_unjudged_status_constants_match_the_taxonomy() -> None:
         assert classify_terminal_status(status) is terminal_class, status
 
 
+_PROGRAMBENCH_RUN_STATUSES: dict[str, TerminalClass] = {
+    # Implement mode.
+    "programbench_complete": TerminalClass.SUCCEEDED,
+    "cleanup_failed": TerminalClass.PERMANENT_FAILURE,
+    "tasks_failed": TerminalClass.PERMANENT_FAILURE,
+    "retryable_tasks_failed": TerminalClass.RETRYABLE_FAILURE,
+    "aggregate_budget_reached": TerminalClass.BUDGET_EXHAUSTED,
+    "cost_incomplete": TerminalClass.INCONCLUSIVE,
+    "task_deadline_expired": TerminalClass.BUDGET_EXHAUSTED,
+    "storage_quota_exceeded": TerminalClass.PERMANENT_FAILURE,
+    "budget_exhausted": TerminalClass.BUDGET_EXHAUSTED,
+    "integrity_held": TerminalClass.PERMANENT_FAILURE,
+    "no_candidate": TerminalClass.PERMANENT_FAILURE,
+    # Other modes.
+    "complete": TerminalClass.SUCCEEDED,
+    "dry_run_complete": TerminalClass.SUCCEEDED,
+    "programbench_ingested": TerminalClass.SUCCEEDED,
+    "programbench_ingest_refused": TerminalClass.PERMANENT_FAILURE,
+    "programbench_freeze_recorded": TerminalClass.SUCCEEDED,
+    "programbench_report_written": TerminalClass.SUCCEEDED,
+    # Early terminals.
+    "dataset_missing": TerminalClass.PERMANENT_FAILURE,
+    "dataset_invalid": TerminalClass.PERMANENT_FAILURE,
+    "no_tasks_matched": TerminalClass.NO_WORK,
+    "programbench_routing_refused": TerminalClass.PERMANENT_FAILURE,
+}
+
+# Task statuses that a run can also end on when it is the first present.
+_PROGRAMBENCH_TASK_STATUSES: dict[str, TerminalClass] = {
+    "cascade_error": TerminalClass.PERMANENT_FAILURE,
+    "setup_failed": TerminalClass.PERMANENT_FAILURE,
+    "storage_quota_unavailable": TerminalClass.RETRYABLE_FAILURE,
+    "task_lease_busy": TerminalClass.RETRYABLE_FAILURE,
+}
+
+
+def test_programbench_statuses_are_classified() -> None:
+    """Every ProgramBench terminal is in a table, never a contract error."""
+
+    for status, terminal_class in {
+        **_PROGRAMBENCH_RUN_STATUSES,
+        **_PROGRAMBENCH_TASK_STATUSES,
+    }.items():
+        assert classify_terminal_status(status) is terminal_class, status
+
+
+def test_programbench_new_statuses_sit_in_exactly_one_table() -> None:
+    tables = {
+        "success": outcome_module._SUCCESS,
+        "no_work": outcome_module._NO_WORK,
+        "inconclusive": outcome_module._INCONCLUSIVE,
+        "budget": outcome_module._BUDGET,
+        "cancelled": outcome_module._CANCELLED,
+        "retryable": outcome_module._RETRYABLE,
+        "permanent": outcome_module._PERMANENT,
+    }
+    expected = {
+        "programbench_complete": "success",
+        "programbench_ingested": "success",
+        "programbench_freeze_recorded": "success",
+        "programbench_report_written": "success",
+        "task_deadline_expired": "budget",
+        "integrity_held": "permanent",
+        "programbench_ingest_refused": "permanent",
+        "programbench_routing_refused": "permanent",
+        "storage_quota_unavailable": "retryable",
+        "task_lease_busy": "retryable",
+    }
+    for status, table in expected.items():
+        holders = [name for name, values in tables.items() if status in values]
+        assert holders == [table], status
+
+
+def test_task_deadline_expiry_is_a_budget_stop_apart_from_a_spending_cap() -> None:
+    from crucible.common.task_deadline import TaskDeadlineExpired
+
+    assert TaskDeadlineExpired.detail_status == "task_deadline_expired"
+    assert TaskDeadlineExpired.detail_status != "budget_exhausted"
+    assert (
+        classify_terminal_status(TaskDeadlineExpired.detail_status)
+        is TerminalClass.BUDGET_EXHAUSTED
+    )
+
+
 def test_unjudged_tier_result_projects_to_an_inconclusive_outcome(
     tmp_path: Path,
 ) -> None:

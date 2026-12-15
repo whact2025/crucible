@@ -22,8 +22,11 @@ private helpers start with `_`. `--help` is the option authority, and every
 current command has a matching reference page.
 
 **L3 — The product scope is explicit.** SWE-bench Verified and DeepSWE are the
-benchmark suites. Reusable goal, plan, implement, breach/review, orchestration,
-verification, and recovery code supports those suites and ordinary solutions.
+benchmark suites. ProgramBench is a third benchmark suite, run by the
+`programbench` command up to a submission that an evaluator on another host
+grades; no result is claimed for it. Reusable goal, plan, implement,
+breach/review, orchestration, verification, and recovery code supports those
+suites and ordinary solutions.
 Optional smoke metrics require explicit runner and direction configuration.
 
 ## Durable authority

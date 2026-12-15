@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 # Crucible public API
 
 Crucible exposes bounded workflows and explicit composition helpers for
-solution building and its SWE-bench/DeepSWE adapters. Assay owns the shared
+solution building and its SWE-bench/DeepSWE/ProgramBench adapters. Assay owns the shared
 types and primitives. Private workflow helpers are implementation details.
 
 ## Commands and reusable composition
@@ -33,8 +33,8 @@ competing draft that fails only deterministic checks may get.
 revision of a plan the reviewers sent back, with a whole fresh review, when the
 competition would otherwise end with no plan; `run_architect` passes the
 default.
-`planner_count=1` selects the single-track refinement loop. SWE-bench and
-DeepSWE also default to three planners, with an explicit count of one available
+`planner_count=1` selects the single-track refinement loop. SWE-bench,
+DeepSWE, and ProgramBench also default to three planners, with an explicit count of one available
 for diagnostics. Reusing a current accepted DAG does not launch a competition.
 Ordinary solution workflows also support exact digest reacceptance without
 planning calls; typed benchmark policy does not admit that override.

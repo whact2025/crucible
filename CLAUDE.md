@@ -6,8 +6,10 @@ SPDX-License-Identifier: MIT
 # Crucible operator guide
 
 Crucible builds and evaluates solutions through a reusable goal, plan,
-implementation, breach, and review workflow. SWE-bench Verified and DeepSWE
-provide its two benchmark adapters.
+implementation, breach, and review workflow. SWE-bench Verified, DeepSWE and
+ProgramBench provide its three benchmark adapters. The `programbench` command
+runs ProgramBench up to a dispatch bundle that an evaluator on another host
+grades; no result is claimed for that suite.
 
 Read [README.md](README.md) for installation, [DESIGN_AXIOMS.md](DESIGN_AXIOMS.md)
 for invariants, and the selected [workflow reference](docs/workflows/README.md)

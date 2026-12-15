@@ -3123,6 +3123,7 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
     users.sort()
     assert users == [
         "backends/openai_compat.py",
+        "workflows/_programbench_cascade.py",
         "workflows/breach.py",
         "workflows/deepswe.py",
         "workflows/implement.py",
@@ -3180,6 +3181,17 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
     assert deepswe_source.count("output_limit_continuation") == 1
     assert "output_limit_continuation=True" in inspect.getsource(
         deepswe._single_call_implement_args
+    )
+    # ProgramBench sets it in exactly one place too: the arguments of its own
+    # single call, never those of its cascade.
+    from crucible.workflows import _programbench_cascade
+
+    cascade_source = Path(_programbench_cascade.__file__).read_text(
+        encoding="utf-8",
+    )
+    assert cascade_source.count("output_limit_continuation") == 1
+    assert "output_limit_continuation=True" in inspect.getsource(
+        _programbench_cascade.run_single_call
     )
     # implement forwards only what its caller's arguments say, and enters the
     # backend opt-in in exactly one place.

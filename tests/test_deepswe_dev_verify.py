@@ -3905,9 +3905,10 @@ def test_evidence_without_clean_base_metadata_is_base_unavailable(monkeypatch):
 
 
 def test_the_runner_reads_the_request_only_from_its_parameters():
-    """The key is read in one place: membership in, or a get from, the
-    runner's top-level ``parameters`` (never metadata, files or the
-    environment)."""
+    """The key is read only as membership in, or a get from, the runner's
+    top-level ``parameters`` (never metadata, files or the environment):
+    the mode's dispatch and its request, and the refusal of the mode for a
+    gate on another workspace."""
 
     tree = ast.parse(Path(dv.__file__).read_text(encoding="utf-8"))
     uses: list[str] = []
@@ -3932,4 +3933,6 @@ def test_the_runner_reads_the_request_only_from_its_parameters():
             assert isinstance(node.func, ast.Attribute)
             assert isinstance(node.func.value, ast.Name)
             uses.append(f"{node.func.value.id}.{node.func.attr}")
-    assert sorted(uses) == ["in parameters", "parameters.get"]
+    assert sorted(uses) == [
+        "in parameters", "in parameters", "parameters.get",
+    ]

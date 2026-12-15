@@ -2555,6 +2555,52 @@ def test_sanitize_workspace_history_returns_full_base_commit_unchanged(
     assert ic._sanitize_workspace_history(workspace, base_commit=base) == base
 
 
+def test_sanitize_workspace_history_takes_the_image_head_when_told_to(
+    tmp_path: Path,
+):
+    """A caller that pins the image itself and has no commit to compare
+    with: the checkout's own HEAD is the base commit, and the history is
+    still reduced to that one commit."""
+
+    workspace, base, descendant = _checkout_with_descendant(tmp_path)
+
+    resolved = ic._sanitize_workspace_history(
+        workspace, base_commit=None, base_commit_from_image=True,
+    )
+
+    assert resolved == base
+    assert subprocess.check_output(
+        ["git", "rev-list", "--count", "HEAD"], cwd=workspace, text=True,
+    ).strip() == "1"
+    assert subprocess.run(
+        ["git", "cat-file", "-e", f"{descendant}^{{commit}}"],
+        cwd=workspace, capture_output=True,
+    ).returncode != 0
+
+
+def test_sanitize_workspace_history_refuses_a_missing_pin_by_default(
+    tmp_path: Path,
+):
+    workspace, _base, _descendant = _checkout_with_descendant(tmp_path)
+
+    with pytest.raises(
+        ic.InstanceContainerSetupError,
+        match="does not match dataset base_commit",
+    ):
+        ic._sanitize_workspace_history(workspace, base_commit=None)
+
+
+def test_sanitize_workspace_history_refuses_a_pin_beside_the_image_head(
+    tmp_path: Path,
+):
+    workspace, base, _descendant = _checkout_with_descendant(tmp_path)
+
+    with pytest.raises(ValueError, match="base_commit"):
+        ic._sanitize_workspace_history(
+            workspace, base_commit=base, base_commit_from_image=True,
+        )
+
+
 def test_sanitize_workspace_history_rejects_abbreviation_of_another_commit(
     tmp_path: Path,
 ):
@@ -2884,6 +2930,80 @@ def test_populate_workspace_returns_resolved_base_commit(
 
     assert resolved == "f" * 40
     assert observed == {"workspace": workspace, "base_commit": "fffffff"}
+
+
+def test_populate_workspace_can_take_the_image_head_as_base_commit(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _fake_subprocess(rc=0, stdout="throwaway_abc123\n"),
+    )
+    observed: dict[str, Any] = {}
+
+    def _sanitize(workspace: Path, **kwargs: Any) -> str:
+        observed.update(kwargs)
+        return "f" * 40
+
+    monkeypatch.setattr(ic, "_sanitize_workspace_history", _sanitize)
+    labels = ic.managed_container_labels(
+        scope=str(tmp_path), task_id="a-task", phase="workspace-population",
+    )
+
+    resolved = ic.populate_workspace_from_image(
+        "myimage:latest", tmp_path / "workspace",
+        base_commit=None, base_commit_from_image=True, labels=labels,
+    )
+
+    assert resolved == "f" * 40
+    assert observed == {"base_commit": None, "base_commit_from_image": True}
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        # Without labels the throwaway would be labelled with the pin.
+        {"base_commit": None, "base_commit_from_image": True},
+        # Empty labels would leave the throwaway without managed labels.
+        {"base_commit": None, "base_commit_from_image": True, "labels": {}},
+        # A pin and the image's own HEAD cannot both be the base commit.
+        {"base_commit": "f" * 40, "base_commit_from_image": True, "labels": {"a": "b"}},
+    ],
+)
+def test_populate_workspace_refuses_an_unclear_base_commit_before_docker(
+    arguments: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _fake_subprocess(rc=0, stdout="throwaway_abc123\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(ValueError, match="base_commit"):
+        ic.populate_workspace_from_image(
+            "myimage:latest", tmp_path / "workspace", **arguments,
+        )
+
+    assert fake.calls == []
+    assert not (tmp_path / "workspace").exists()
+
+
+def test_populate_workspace_refuses_a_missing_pin_without_the_flag_before_docker(
+    tmp_path: Path,
+    monkeypatch,
+):
+    fake = _fake_subprocess(rc=0, stdout="throwaway_abc123\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+
+    with pytest.raises(ic.InstanceContainerSetupError, match="no dataset base_commit"):
+        ic.populate_workspace_from_image(
+            "myimage:latest", tmp_path / "workspace",
+            base_commit=None, labels={"a": "b"},
+        )
+
+    assert fake.calls == []
+    assert not (tmp_path / "workspace").exists()
 
 
 def test_populate_registers_create_before_copy(tmp_path: Path, monkeypatch):

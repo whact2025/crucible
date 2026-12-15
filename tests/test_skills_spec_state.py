@@ -48,6 +48,7 @@ def _load_module():
         # Suite and underscore-bearing workflow names.
         ("20260514T130502Z_swebench_a1b2", "swebench"),
         ("20260514T130502Z_deepswe_a1b2", "deepswe"),
+        ("20260514T130502Z_programbench_a1b2", "programbench"),
         ("20260514T130502Z_journal_recover_ff00", "journal_recover"),
     ],
 )
@@ -129,6 +130,28 @@ def test_full_state_report_counts_stages(tmp_path):
     assert state["runs_benchmark"] == "1"  # swebench
     assert state["runs_recovery"] == "1"  # reconcile
     assert state["runs_design"] == "0"
+
+
+def test_every_benchmark_workflow_run_counts_as_benchmark(tmp_path):
+    mod = _load_module()
+    spec_dir = tmp_path / "bench_spec"
+    runs = spec_dir / "runs"
+    runs.mkdir(parents=True)
+    for name in (
+        "20260514T130502Z_swebench_a1b2",
+        "20260514T140000Z_deepswe_c3d4",
+        "20260515T100000Z_programbench_e5f6",
+    ):
+        (runs / name).mkdir()
+
+    state = mod._spec_state(spec_dir)
+
+    assert mod._WORKFLOWS_BY_STAGE["benchmark"] == {"swebench", "deepswe", "programbench"}
+    assert state["runs_total"] == "3"
+    assert state["runs_benchmark"] == "3"
+    assert state["runs_build"] == "0"
+    assert state["runs_design"] == "0"
+    assert state["runs_recovery"] == "0"
 
 
 def test_state_report_does_not_create_subdirs(tmp_path):

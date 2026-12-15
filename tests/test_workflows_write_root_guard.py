@@ -1073,6 +1073,7 @@ _CONTEXT_MODULES = {
     "workflows/architect.py": "read-only planner context; refused for its tiers",
     "workflows/_writer_scheduler.py": "a fresh worktree root for every lane",
     "workflows/plan.py": "read-only source tools",
+    "workflows/_programbench_probes.py": "read-only source tools for the explorer role",
     "workflows/_readonly_scheduler.py": "validated read-only",
     "workflows/_write_root_guard.py": "read for the name-drop flag only",
 }

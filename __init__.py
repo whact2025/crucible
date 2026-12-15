@@ -5,12 +5,12 @@
 
 Crucible composes goal, plan, validation, implementation, and independent
 adversarial review into bounded workflows with durable execution evidence.
-SWE-bench Verified and DeepSWE adapters evaluate solutions against their
+SWE-bench Verified, DeepSWE and ProgramBench adapters evaluate solutions against their
 separate dataset, authoring, submission, and verifier contracts.
 
-The fifteen public commands are goal, plan, validate, implement, breach,
+The sixteen public commands are goal, plan, validate, implement, breach,
 review, handoff, tier, architect, reconcile, journal_recover, recover_plan,
-swebench, deepswe, and backend_config_bind_deepseek. Both ``crucible`` and
+swebench, deepswe, programbench, and backend_config_bind_deepseek. Both ``crucible`` and
 ``python -m crucible`` discover these commands under ``crucible.workflows``.
 
 Layer map:
@@ -23,7 +23,8 @@ Layer map:
   verification.
 - ``crucible.tools`` owns scoped source, build, and mutation tools and their
   backend-private transport.
-- ``crucible.products`` owns the SWE-bench and DeepSWE integrations.
+- ``crucible.products`` owns the SWE-bench, DeepSWE and ProgramBench
+  integrations; ProgramBench grading runs on an external evaluator.
 
 Assay owns typed records, canonical serialization, Corpus storage, and generic
 primitives. Crucible owns domain policy and workflow composition.

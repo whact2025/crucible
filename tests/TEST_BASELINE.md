@@ -6,7 +6,8 @@ SPDX-License-Identifier: MIT
 # Crucible test guide
 
 The ordinary suite verifies the reusable solution-building workflow and the
-SWE-bench/DeepSWE adapters without paid model calls or a Docker daemon.
+SWE-bench/DeepSWE/ProgramBench adapters without paid model calls or a Docker
+daemon.
 
 ```bash
 uv run python -m pytest -q
@@ -51,7 +52,7 @@ test returns.
 | Current product and docs | `test_axioms.py`, `test_documentation.py`, `test_workflows_dispatcher.py` |
 | Plans and accepted authority | `test_workflows_plan_validation.py`, `test_plan_provenance.py`, `test_plan_source_integrity.py` |
 | Build and adversarial gates | `test_workflows_build_verify.py`, `test_workflows_breach.py`, `test_workflows_tier_breach_policy.py` |
-| Suite behavior | `test_workflows_swebench.py`, `test_workflows_deepswe.py`, suite dataset/container/verifier tests |
+| Suite behavior | `test_workflows_swebench.py`, `test_workflows_deepswe.py`, `test_workflows_programbench.py`, suite dataset/container/verifier tests |
 | Parallel work | `test_workflows_readonly_scheduler.py`, `test_workflows_writer_scheduler.py`, `test_workflow_outcomes.py` |
 | Mutation and recovery | Mutation-journal, writer-epoch, settlement, rollback, reconcile, and journal-recovery tests |
 | Routes and reviews | Backend conformance, config/features/limits, pricing, rubric, and calibration tests |

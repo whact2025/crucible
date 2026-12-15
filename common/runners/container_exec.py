@@ -98,6 +98,36 @@ DEEPSWE_EXEC_PROFILE = ContainerExecProfile(
 )
 
 
+# ProgramBench task images keep the checkout at /workspace, the directory its
+# grader runs programs in.  The authoring and gate container has DeepSWE's
+# authoring shape at that path.
+PROGRAMBENCH_EXEC_PROFILE = ContainerExecProfile(
+    name="programbench",
+    workspace_destination="/workspace",
+    git_destination="/workspace/.git",
+    logs_destination="/logs",
+    allowed_phases=frozenset({"authoring"}),
+    helper_cache_env="CRUCIBLE_PROGRAMBENCH_HELPER_DIR",
+    build_output_destination="/cargo-target",
+)
+
+
+# The reference-probe container runs only a harness-owned driver against the
+# benchmark's reference program, in a disposable read-write copy of the
+# checkout at /workspace.  The contained-exec checks require the workspace
+# and its read-only .git bind in every profile, so the copy keeps its .git;
+# they accept a profile without a logs mount and without a build output
+# mount, and the driver needs neither, so this profile has none.
+PROGRAMBENCH_REF_PROFILE = ContainerExecProfile(
+    name="programbench-reference",
+    workspace_destination="/workspace",
+    git_destination="/workspace/.git",
+    logs_destination=None,
+    allowed_phases=frozenset({"reference-probe"}),
+    helper_cache_env="CRUCIBLE_PROGRAMBENCH_HELPER_DIR",
+)
+
+
 _SUPERVISOR_SOURCE = r'''
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -1969,6 +1999,8 @@ __all__ = [
     "ContainerExecProfile",
     "DEEPSWE_EXEC_PROFILE",
     "ExecContainmentError",
+    "PROGRAMBENCH_EXEC_PROFILE",
+    "PROGRAMBENCH_REF_PROFILE",
     "SupervisorCensus",
     "parse_supervisor_census",
     "run_contained_docker_exec",

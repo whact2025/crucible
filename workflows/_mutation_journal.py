@@ -3472,6 +3472,17 @@ def _open_external_lock_namespace() -> tuple[
             label="private external workspace lock directory",
         )
         if (
+            directory_metadata.st_uid == uid
+            and stat.S_IMODE(directory_metadata.st_mode)
+            == 0o700 | stat.S_ISGID
+        ):
+            # A parent with the set-group-ID bit hands that bit to every
+            # directory made in it. On a directory it only names the group
+            # of new entries and gives nobody access: put this user's own
+            # directory back to exactly 0700 through the held descriptor.
+            os.fchmod(directory_fd, 0o700)
+            directory_metadata = os.fstat(directory_fd)
+        if (
             directory_metadata.st_uid != uid
             or stat.S_IMODE(directory_metadata.st_mode) != 0o700
         ):

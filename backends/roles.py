@@ -41,6 +41,12 @@ _SPECIAL_ROLES: tuple[RoleSpec, ...] = (
     RoleSpec("implementer", "implementer", "workspace_write", "implementation"),
     RoleSpec("breach_defender", "implementer", "workspace_write", "breach"),
     RoleSpec("tier", "orchestrator", "workspace_write", "tier"),
+    # Proposes the probe specs a benchmark task's reference program is run
+    # with, as data only: it reads the documentation and the recorded
+    # observations, and workflow code runs every probe.  A role of its own
+    # keeps its calls out of the planners' allocation and caps it at read-only
+    # tools, so it can never execute a command or write the checkout.
+    RoleSpec("programbench_explorer", "planner", "read_only", "programbench"),
 )
 
 

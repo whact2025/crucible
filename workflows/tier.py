@@ -1733,11 +1733,25 @@ def _authoring_container_id(extra_parameters: dict | None) -> str | None:
 
 
 def _authoring_container_workdir(extra_parameters: dict | None) -> str:
-    """Project root paired with :func:`_authoring_container_id`."""
+    """Project root paired with :func:`_authoring_container_id`.
+
+    DeepSWE metadata may name the container's ``workspace_destination``
+    for a checkout mounted elsewhere than ``/app``; the development gate
+    refuses metadata whose path differs from its container profile's.
+    """
     if extra_parameters and isinstance(
         extra_parameters.get("swebench_metadata"), dict,
     ):
         return "/testbed"
+    metadata = (extra_parameters or {}).get("deepswe_metadata")
+    if isinstance(metadata, dict) and "workspace_destination" in metadata:
+        from crucible.products.deepswe.rust_toolchain import (  # noqa: PLC0415
+            validate_workspace_destination,
+        )
+
+        return validate_workspace_destination(
+            metadata["workspace_destination"],
+        )
     return "/app"
 
 

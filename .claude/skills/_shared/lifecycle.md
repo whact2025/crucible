@@ -16,7 +16,7 @@ flowchart LR
     Plan --> Build[Implement and verify]
     Build --> Breach[Adversarial breach and review]
     Breach --> Evidence[Recorded implementation and terminal evidence]
-    Suites[SWE-bench or DeepSWE task] --> Goal
+    Suites[SWE-bench, DeepSWE or ProgramBench task] --> Goal
     Evidence --> Verify[Suite verifier and result publication]
     Build -. interrupted mutation .-> Recovery[Reconcile or exact journal recovery]
 ```
@@ -25,7 +25,7 @@ flowchart LR
 |---|---|---|
 | Design | `goal`, `plan`, `review`, `validate` | A promoted Spec and each command's explicit source inputs. |
 | Build | `architect`, `tier`, `implement`, `handoff`, `breach` | Accepted directives, current plan provenance, resolved source scope, and configured gates. Architect can establish the plan itself. |
-| Benchmark | `swebench`, `deepswe` | An explicit dataset/cohort, isolated task workspaces, and suite-specific verifier inputs. |
+| Benchmark | `swebench`, `deepswe`, `programbench` | An explicit dataset/cohort, isolated task workspaces, and suite-specific verifier inputs. |
 | Recovery | `reconcile`, `journal_recover` | Exact retained run/journal state and any required operator authorization. |
 
 The provider-free `backend_config_bind_deepseek` command prepares a bound

@@ -37,7 +37,7 @@ from pathlib import Path
 _WORKFLOWS_BY_STAGE = {
     "design": {"goal", "plan", "review", "validate"},
     "build": {"architect", "tier", "implement", "handoff", "breach"},
-    "benchmark": {"swebench", "deepswe"},
+    "benchmark": {"swebench", "deepswe", "programbench"},
     "recovery": {"reconcile", "journal_recover"},
 }
 
@@ -175,7 +175,7 @@ def _spec_state(spec_dir: Path) -> dict[str, str]:
             if best is None or n > best:
                 best = n
                 best_path = p
-        if best is not None:
+        if best is not None and best_path is not None:
             state["spec_version"] = str(best)
             state["manifest_path"] = str(best_path.relative_to(spec_dir))
 

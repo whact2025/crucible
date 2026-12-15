@@ -5,8 +5,8 @@ SPDX-License-Identifier: MIT
 
 # Crucible development guidance
 
-Crucible is a solution-building incubator with SWE-bench Verified and DeepSWE
-benchmark adapters. Assay owns typed records, canonical serialization, Corpus
+Crucible is a solution-building incubator with SWE-bench Verified, DeepSWE and
+ProgramBench benchmark adapters. Assay owns typed records, canonical serialization, Corpus
 storage, and generic primitives. Crucible owns workflow composition, routing,
 backend adapters, scoped tools, rules, rubrics, and suite policy.
 

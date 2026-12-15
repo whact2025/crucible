@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 
 # Workflow reference
 
-The 15 workflows support solution design, implementation, adversarial review,
+The 16 workflows support solution design, implementation, adversarial review,
 benchmark execution, explicit route preparation, and recovery. Each command is
 one module exporting `main(argv) -> int`; the filesystem dispatcher is the
 inventory authority.
@@ -26,6 +26,8 @@ flowchart LR
     handoff --> breach
     swebench --> architect
     deepswe --> architect
+    programbench --> architect
+    programbench --> implement
     plan --> validate
     plan -. retained budget-stopped review .-> recover_plan
     tier -. recovery .-> reconcile
@@ -45,6 +47,7 @@ flowchart LR
 | [implement](implement.md) | Record one implementation attempt. |
 | [journal_recover](journal_recover.md) | Recover one exact retained mutation. |
 | [plan](plan.md) | Derive and adjudicate an executable plan. |
+| [programbench](programbench.md) | Run ProgramBench up to dispatch to its external evaluator. |
 | [reconcile](reconcile.md) | Reconcile durable solution state. |
 | [recover_plan](recover_plan.md) | Verify an authorized, already-paid plan review and publish its linked decision. |
 | [review](review.md) | Review an explicit artifact. |

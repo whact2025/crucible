@@ -17,6 +17,14 @@ reason.
 
 from __future__ import annotations
 
+import posixpath
+import re
+from collections.abc import Iterable
+
+# Where the task checkout is bind-mounted in a container.  DeepSWE images
+# carry it at /app; another benchmark can reuse the same container, Git and
+# toolchain code with its own path, passed as ``workspace_destination``.
+DEFAULT_WORKSPACE_DESTINATION = "/app"
 RUST_IMMUTABLE_ROOT = "/tmp/crucible-rust-immutable"
 RUST_CARGO_BIN = f"{RUST_IMMUTABLE_ROOT}/cargo-bin"
 RUSTUP_HOME = f"{RUST_IMMUTABLE_ROOT}/rustup"
@@ -34,6 +42,91 @@ GO_BIN = f"{GO_IMMUTABLE_ROOT}/bin"
 GO_MODCACHE = "/tmp/crucible-go-mod"
 
 _SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+_WORKSPACE_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_MAX_WORKSPACE_DESTINATION_LENGTH = 255
+# A checkout bound at, inside or around one of these would shadow the
+# image's system files, a fixed container mount, or the private tmpfs that
+# carries the staged toolchains.
+_RESERVED_CONTAINER_ROOTS = (
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/logs",
+    "/opt",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/solution",
+    "/sys",
+    "/tests",
+    "/tmp",
+    "/usr",
+    "/var",
+    RUST_BUILD_TARGET_DIR,
+)
+
+
+def validate_workspace_destination(
+    value: object,
+    *,
+    other_mounts: Iterable[str | None] = (),
+) -> str:
+    """Return ``value`` when it is a safe container path for the checkout.
+
+    The path must be absolute, already normalised POSIX, made of plain
+    segments (letters, digits, ``.``, ``_`` and ``-``, not starting with a
+    dot or dash), and must neither be ``/`` nor equal, lie inside or contain
+    a system directory, a fixed container mount, or any of ``other_mounts``.
+    The value is interpolated into shell text and Docker arguments, so
+    anything else is refused rather than quoted.
+    """
+
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or len(value) > _MAX_WORKSPACE_DESTINATION_LENGTH
+        or posixpath.normpath(value) != value
+        or value == "/"
+        or not all(
+            _WORKSPACE_SEGMENT_RE.fullmatch(segment)
+            for segment in value[1:].split("/")
+        )
+    ):
+        raise ValueError(
+            "workspace destination must be an absolute, normalised path of "
+            f"plain segments: {value!r}"
+        )
+    for root in (*_RESERVED_CONTAINER_ROOTS, *other_mounts):
+        if root is None:
+            continue
+        if (
+            value == root
+            or value.startswith(root.rstrip("/") + "/")
+            or root.startswith(value + "/")
+        ):
+            raise ValueError(
+                f"workspace destination {value!r} overlaps the reserved "
+                f"container path {root!r}"
+            )
+    return value
+
+
+def cargo_target_dir(
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
+) -> str:
+    """Return Cargo's in-checkout target directory for a workspace path.
+
+    For the default workspace this is ``RUST_CARGO_TARGET_DIR``.
+    """
+
+    return f"{workspace_destination}/target"
 
 
 def runtime_environment(
@@ -110,6 +203,7 @@ def go_environment_args() -> tuple[str, ...]:
 
 
 __all__ = [
+    "DEFAULT_WORKSPACE_DESTINATION",
     "GO_BIN",
     "GO_IMMUTABLE_ROOT",
     "GO_MODCACHE",
@@ -119,8 +213,10 @@ __all__ = [
     "RUST_CARGO_TARGET_DIR",
     "RUST_IMMUTABLE_ROOT",
     "RUSTUP_HOME",
+    "cargo_target_dir",
     "environment_args",
     "go_environment_args",
     "go_runtime_environment",
     "runtime_environment",
+    "validate_workspace_destination",
 ]

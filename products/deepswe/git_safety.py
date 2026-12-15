@@ -23,7 +23,13 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from .rust_toolchain import GO_BIN, RUST_BUILD_TARGET_DIR, RUST_CARGO_BIN
+from .rust_toolchain import (
+    DEFAULT_WORKSPACE_DESTINATION,
+    GO_BIN,
+    RUST_BUILD_TARGET_DIR,
+    RUST_CARGO_BIN,
+    validate_workspace_destination,
+)
 
 
 class GitMetadataSafetyError(RuntimeError):
@@ -69,6 +75,20 @@ CONTAINER_GIT_CONFIG: tuple[tuple[str, str], ...] = (
     ("protocol.file.allow", "never"),
     ("protocol.ext.allow", "never"),
 )
+
+
+def container_git_config(
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
+) -> tuple[tuple[str, str], ...]:
+    """Return ``CONTAINER_GIT_CONFIG`` with ``safe.directory`` naming the
+    container path of the checkout; the default reproduces it exactly."""
+
+    validate_workspace_destination(workspace_destination)
+    return tuple(
+        (key, workspace_destination if key == "safe.directory" else value)
+        for key, value in CONTAINER_GIT_CONFIG
+    )
+
 
 _CONTAINER_GIT_COMMAND_ENV: tuple[tuple[str, str], ...] = (
     ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -162,7 +182,15 @@ def runtime_user_environment(*, runtime_uid: int) -> dict[str, str]:
     return {"USER": CONTAINER_USER_NAME, "LOGNAME": CONTAINER_USER_NAME}
 
 
-def _hermetic_container_path(value: str) -> str:
+def _hermetic_container_path(
+    value: str,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
+) -> str:
+    # The checkout is writable by candidate code wherever it is mounted.
+    excluded_roots = (
+        workspace_destination,
+        *_WRITABLE_OR_AUTHORITY_MOUNTS[1:],
+    )
     safe: list[str] = []
     for entry in value.split(":"):
         if not entry.startswith("/"):
@@ -178,7 +206,7 @@ def _hermetic_container_path(value: str) -> str:
             continue
         if any(
             normalized == root or normalized.startswith(root + "/")
-            for root in _WRITABLE_OR_AUTHORITY_MOUNTS
+            for root in excluded_roots
         ):
             continue
         if normalized not in safe:
@@ -220,6 +248,7 @@ def hermetic_container_git_environment(
     inherited: Mapping[str, str] | Iterable[str],
     *,
     runtime_uid: int | None = None,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
 ) -> dict[str, str]:
     """Return the shared safe environment for in-container Git authority.
 
@@ -234,8 +263,12 @@ def hermetic_container_git_environment(
     process's uid, which managed containers are started with.  For a
     non-root uid the user-name variables are set and PATH entries it cannot
     search are left out (``runtime_user_environment``, ``runtime_user_path``).
+
+    ``PATH`` entries below ``workspace_destination``, the container path of
+    the checkout, are dropped like those below the other writable mounts.
     """
 
+    validate_workspace_destination(workspace_destination)
     if runtime_uid is None:
         runtime_uid = os.getuid()
     source = _container_environment_mapping(inherited)
@@ -246,9 +279,12 @@ def hermetic_container_git_environment(
         and not key.startswith("BASH_FUNC_")
         and key not in _UNSAFE_SHELL_ENV
     }
-    env["PATH"] = _hermetic_container_path(runtime_user_path(
-        env.get("PATH", _DEFAULT_CONTAINER_PATH), runtime_uid=runtime_uid,
-    ))
+    env["PATH"] = _hermetic_container_path(
+        runtime_user_path(
+            env.get("PATH", _DEFAULT_CONTAINER_PATH), runtime_uid=runtime_uid,
+        ),
+        workspace_destination,
+    )
     env["HOME"] = "/tmp/home"
     env.update(runtime_user_environment(runtime_uid=runtime_uid))
     return env
@@ -256,10 +292,14 @@ def hermetic_container_git_environment(
 
 def hermetic_container_git_exec_prefix(
     inherited: Mapping[str, str] | Iterable[str],
+    *,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
 ) -> list[str]:
     """Build an ``env -i`` argv prefix for a hermetic container command."""
 
-    env = hermetic_container_git_environment(inherited)
+    env = hermetic_container_git_environment(
+        inherited, workspace_destination=workspace_destination,
+    )
     return [
         "/usr/bin/env",
         "-i",
@@ -268,8 +308,15 @@ def hermetic_container_git_exec_prefix(
     ]
 
 
-def hermetic_container_git_shell_function() -> str:
-    """Return the non-exported Git authority wrapper used by B/C and tests."""
+def hermetic_container_git_shell_function(
+    *,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
+) -> str:
+    """Return the non-exported Git authority wrapper used by B/C and tests.
+
+    The wrapper names ``workspace_destination``, the container path of the
+    checkout, as its work tree, Git directory and only safe directory.
+    """
 
     assignments = " ".join(
         f"{key}={shlex.quote(value)}"
@@ -277,10 +324,10 @@ def hermetic_container_git_shell_function() -> str:
     )
     command = [
         "/usr/bin/git",
-        "--git-dir=/app/.git",
-        "--work-tree=/app",
+        f"--git-dir={workspace_destination}/.git",
+        f"--work-tree={workspace_destination}",
     ]
-    for key, value in CONTAINER_GIT_CONFIG:
+    for key, value in container_git_config(workspace_destination):
         command.extend(("-c", f"{key}={value}"))
     rendered_command = " ".join(shlex.quote(part) for part in command)
     return (
@@ -492,6 +539,7 @@ __all__ = [
     "ContainerGitEnvironmentError",
     "GIT_SAFE_OPTIONS",
     "GitMetadataSafetyError",
+    "container_git_config",
     "git_argv",
     "hermetic_container_git_environment",
     "hermetic_container_git_exec_prefix",

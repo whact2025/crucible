@@ -14,9 +14,10 @@ from crucible.workflows.__main__ import _discover_workflows
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = {
     "architect", "backend_config_bind_deepseek", "breach", "deepswe", "goal",
-    "handoff", "implement", "journal_recover", "plan", "reconcile", "recover_plan", "review",
-    "swebench", "tier", "validate",
+    "handoff", "implement", "journal_recover", "plan", "programbench", "reconcile",
+    "recover_plan", "review", "swebench", "tier", "validate",
 }
+BENCHMARK_WORKFLOWS = {"swebench", "deepswe", "programbench"}
 RUNTIME_TREES = (
     "backends", "common", "products", "rubrics", "rules", "scripts", "tools",
     "workflows",
@@ -29,17 +30,20 @@ REMOVED_MODULES = (
 )
 
 
-def test_public_commands_are_solution_building_and_two_benchmark_suites() -> None:
+def test_public_commands_are_solution_building_and_three_benchmark_suites() -> None:
     assert set(_discover_workflows()) == WORKFLOWS
+    assert BENCHMARK_WORKFLOWS <= WORKFLOWS
 
 
-def test_product_adapters_are_swebench_and_deepswe() -> None:
-    adapters = {
+def test_product_packages_are_the_declared_suites() -> None:
+    packages = {
         path.name
         for path in (ROOT / "products").iterdir()
         if path.is_dir() and (path / "__init__.py").is_file()
     }
-    assert adapters == {"swebench", "deepswe"}
+    # Every product package is the adapter of exactly one benchmark command.
+    assert packages == {"swebench", "deepswe", "programbench"}
+    assert packages == BENCHMARK_WORKFLOWS
 
 
 def test_retained_runtime_imports_resolve_without_removed_packages() -> None:

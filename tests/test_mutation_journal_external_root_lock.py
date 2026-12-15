@@ -776,6 +776,59 @@ def test_external_lock_rejects_precreated_symlink_and_hardlink(
             victim.unlink()
 
 
+def test_external_lock_directory_made_under_a_setgid_parent_is_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``/tmp`` that carries the set-group-ID bit hands that bit to every
+    directory made in it, so the private lock directory comes out as 2700
+    (measured on a cluster host with ``/tmp`` at 3777). The bit gives nobody
+    access: the directory is put back to exactly 0700 and used. Access for
+    the group or for others is refused as before."""
+
+    from crucible.workflows import _mutation_journal as journals
+
+    prefix = f".crucible-test-locks-{os.getpid()}-{time.monotonic_ns()}-"
+    monkeypatch.setattr(journals, "_EXTERNAL_LOCK_DIRECTORY_PREFIX", prefix)
+    directory = Path("/tmp") / f"{prefix}{os.geteuid()}"
+    assert not directory.exists()
+    real_mkdir = os.mkdir
+    made: list[int] = []
+
+    def mkdir_under_a_setgid_parent(path, mode=0o777, *, dir_fd=None):
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        if str(path).startswith(prefix):
+            os.chmod(path, mode | stat.S_ISGID, dir_fd=dir_fd)
+            made.append(stat.S_IMODE(os.stat(path, dir_fd=dir_fd).st_mode))
+
+    monkeypatch.setattr(os, "mkdir", mkdir_under_a_setgid_parent)
+    key = (tmp_path.stat().st_dev, int.from_bytes(os.urandom(8), "big") or 1)
+    try:
+        with journals._external_file_lock(kind="common", key=key):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        if made != [0o700 | stat.S_ISGID]:
+            pytest.skip("this account cannot set the set-group-ID bit here")
+        # A directory that exists with only that bit added is used the same way.
+        directory.chmod(0o700 | stat.S_ISGID)
+        with journals._external_file_lock(kind="common", key=key):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        for unsafe in (0o750, 0o705, 0o2750, 0o1700, 0o4700):
+            directory.chmod(unsafe)
+            with pytest.raises(
+                journals.MutationJournalError,
+                match="unsafe ownership or mode",
+            ):
+                with journals._external_file_lock(kind="common", key=key):
+                    pass
+            assert stat.S_IMODE(directory.stat().st_mode) == unsafe
+    finally:
+        if directory.is_dir() and not directory.is_symlink():
+            directory.chmod(0o700)
+            for entry in directory.iterdir():
+                entry.unlink()
+            directory.rmdir()
+
+
 def test_external_lock_detects_named_inode_replacement_while_held(
     tmp_path: Path,
 ) -> None:

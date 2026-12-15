@@ -6,8 +6,10 @@ SPDX-License-Identifier: MIT
 # Crucible architecture
 
 Crucible turns an explicit problem into a verified candidate solution. The
-reusable pipeline supports ordinary repository work and two benchmark adapters:
-SWE-bench Verified and DeepSWE.
+reusable pipeline supports ordinary repository work and three benchmark
+adapters: SWE-bench Verified, DeepSWE and ProgramBench. ProgramBench is run up
+to a dispatch bundle that an evaluator on another host grades; no result is
+claimed for that suite.
 
 ```mermaid
 flowchart TB
@@ -17,7 +19,7 @@ flowchart TB
     Workflow --> Gates[Build, verify, breach, review]
     Roles --> Tools[Directive-scoped source and mutation tools]
     Gates --> Corpus[(Versioned Corpus and terminal evidence)]
-    Suites[SWE-bench and DeepSWE] --> Workflow
+    Suites[SWE-bench, DeepSWE and ProgramBench] --> Workflow
     Suites --> Verifier[Independent hidden verifier]
 ```
 
@@ -32,6 +34,7 @@ flowchart TB
 | `common/` | Runners, execution containment, evidence, quotas, and shared runtime support. |
 | `rubrics/` and `rules/` | Typed adversarial reviews and deterministic plan checks. |
 | `products/swebench/` and `products/deepswe/` | Dataset selection, isolated workspaces, suite policy, candidate capture, and independent verification. |
+| `products/programbench/` | Dataset selection, isolated containers, suite policy, candidate capture, and independent replay and integrity checks; grading by an external evaluator. |
 
 ## Durable solution authority
 
@@ -63,7 +66,8 @@ cannot silently become approval.
 
 ## Parallel work
 
-Plan, Architect, SWE-bench, and DeepSWE default to three independently generated
+Plan, Architect, SWE-bench, DeepSWE, and ProgramBench (its arms B and dryrun;
+arm C makes one implementer call) default to three independently generated
 complete proposals. Each draft has a fresh backend/session and reads the same
 source snapshot, excluding Corpus and control outputs. Planners cannot inspect
 sibling drafts. Deterministic checks and independent Critic/Judge reviews run
@@ -114,8 +118,8 @@ apply per planner: each competing draft has its own ledger, so they multiply by
 the planner count. Provider responses retain the enforcement strength declared
 by their adapter.
 
-SWE-bench's instance-worker count and DeepSWE's serial task loop control task
-scheduling. Each active task can still issue three concurrent draft requests;
+SWE-bench's instance-worker count and the serial task loops of DeepSWE and
+ProgramBench control task scheduling. Each active task can still issue three concurrent draft requests;
 convergence limits on active task cells do not serialize those nested requests.
 Plan alternatives read frozen source; implementation and hidden verification
 retain their existing isolation contracts.
@@ -177,7 +181,9 @@ verification replays the candidate independently. Hidden material is exposed
 only to deterministic verifier code, never authoring models.
 
 SWE-bench publishes leaderboard-shaped predictions and official harness
-outcomes. DeepSWE publishes verifier evidence and binary rewards. Cascade
+outcomes. DeepSWE publishes verifier evidence and binary rewards. ProgramBench
+publishes issued attempts, holds, and the counts an external evaluator returns
+for them. Cascade
 return codes, diagnostic route success, and plausible patches remain distinct
 from solved-task truth. Resume validates recipe, route, dataset, policy,
 container, and candidate identities before reuse.

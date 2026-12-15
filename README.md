@@ -7,8 +7,8 @@ SPDX-License-Identifier: MIT
 
 Crucible is a solution-building incubator. It turns a stated problem into an
 accepted plan, implements scoped changes, challenges them with adversarial
-review, and retains the evidence needed to evaluate the result. Its two
-benchmark suites are **SWE-bench Verified** and **DeepSWE**.
+review, and retains the evidence needed to evaluate the result. Its three
+benchmark suites are **SWE-bench Verified**, **DeepSWE** and **ProgramBench**.
 
 Crucible composes the typed records, Corpus, and primitives in
 [Assay](https://github.com/whact2025/assay). Each benchmark task uses the same
@@ -126,6 +126,9 @@ uv run crucible swebench --spec /absolute/path/to/swebench-corpus \
 
 uv run crucible deepswe --spec /absolute/path/to/deepswe-corpus \
   --dataset /absolute/path/to/manifest.json --limit 1 --list
+
+uv run crucible programbench --spec /absolute/path/to/programbench-corpus \
+  --tasks-root /absolute/path/to/tasks --selection /absolute/path/to/selection.json --list
 ```
 
 To execute the selected task, ask your agent:
@@ -134,7 +137,7 @@ To execute the selected task, ask your agent:
 > configured route. Keep the total task budget at $20, use the default three
 > independent planners, and report the candidate, verification, and actual cost.
 
-Both suites use three independent planners by default within the same total
+The suites' cascades use three independent planners by default within the same total
 task budget. Planning, adversarial evaluation, comparison, and synthesis share
 an allowance of at most 40% of that budget; each planner does not receive its
 own task budget. Each active task can issue three concurrent draft requests.
@@ -151,13 +154,16 @@ build containers, and run the suite's evaluator; consult the suite reference:
   predictions, pristine visible verification, official evaluation, and resume.
 - [DeepSWE](docs/workflows/deepswe.md): task selection, public development
   checks, isolated hidden verification, and binary reward reporting.
+- [ProgramBench](docs/workflows/programbench.md): reference probing, capture,
+  independent replay and integrity checks, and dispatch to an evaluator on
+  another host; no result is claimed for the suite.
 
 Backend profiles and convergence inventories live under
 [products/swebench](products/swebench/) and
 [products/deepswe](products/deepswe/). A checked-in profile describes an exact
 route; diagnostic profiles do not confer promotion or launch authority.
 
-The [workflow reference](docs/workflows/README.md) covers all 15 commands.
+The [workflow reference](docs/workflows/README.md) covers all 16 commands.
 The [architecture](docs/ARCHITECTURE.md) explains authority and isolation;
 the [public API](docs/PUBLIC_API.md) covers programmatic composition and
 read-only or isolated-writer fan-out.

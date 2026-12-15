@@ -2404,6 +2404,45 @@ def test_role_capability_registry_blocks_escalation():
         )
 
 
+def test_programbench_explorer_role_is_registered_read_only():
+    from crucible.backends.roles import (
+        RoleSpec,
+        role_feature_requirements,
+        role_spec,
+        validate_role_capability,
+    )
+
+    assert registry()["programbench_explorer"] == RoleSpec(
+        name="programbench_explorer",
+        kind="planner",
+        max_capability="read_only",
+        independence_group="programbench",
+    )
+    assert role_spec("programbench_explorer").max_capability == "read_only"
+    assert validate_role_capability("programbench_explorer", "read_only") == (
+        "read_only"
+    )
+    assert validate_role_capability("programbench_explorer", "text") == "text"
+    with pytest.raises(ValueError, match="permits at most"):
+        validate_role_capability("programbench_explorer", "workspace_write")
+    with pytest.raises(ValueError, match="permits at most"):
+        resolve_for_role(
+            "programbench_explorer",
+            routing=DEFAULT_ROUTING,
+            capability="workspace_write",
+        )
+    # A planner role always sends a response schema.
+    assert role_feature_requirements("programbench_explorer") == (
+        FeatureRequirement("structured_output", frozenset({"native", "prompt_only"})),
+    )
+    # No other role shares its independence group.
+    assert [
+        spec.name
+        for spec in registry().values()
+        if spec.independence_group == "programbench"
+    ] == ["programbench_explorer"]
+
+
 def test_enforcing_feature_admission_rejects_before_backend_construction(
     monkeypatch,
 ):

@@ -97,19 +97,21 @@ from crucible.products.deepswe.patch_limits import (
     validate_patch_byte_limit,
 )
 from crucible.products.deepswe.rust_toolchain import (
+    DEFAULT_WORKSPACE_DESTINATION,
     GO_BIN,
     GO_IMMUTABLE_ROOT,
     GO_MODCACHE,
     RUST_BUILD_TARGET_DIR,
     RUST_CARGO_BIN,
     RUST_CARGO_HOME,
-    RUST_CARGO_TARGET_DIR,
     RUST_IMMUTABLE_ROOT,
     RUSTUP_HOME,
+    cargo_target_dir,
     environment_args as rust_environment_args,
     go_environment_args,
     go_runtime_environment,
     runtime_environment as rust_runtime_environment,
+    validate_workspace_destination,
 )
 
 if TYPE_CHECKING:
@@ -193,6 +195,7 @@ def _bootstrap_rust_toolchain(
     container_id: str,
     *,
     runtime_user: str,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
 ) -> None:
     """Stage only root's Rust state for the container's non-root uid.
 
@@ -201,6 +204,8 @@ def _bootstrap_rust_toolchain(
     read-only.  Copy immutable proxy/toolchain bytes as root into the private
     tmpfs, then copy only mutable Cargo state as the runtime uid.  No root-home
     file outside ``.cargo``/``.rustup`` is observed or copied.
+    ``workspace_destination`` is the container path of the checkout, whose
+    in-checkout Cargo target directory is created here.
     """
 
     cargo_seed = "/tmp/crucible-rust-cargo-seed"
@@ -226,7 +231,8 @@ def _bootstrap_rust_toolchain(
     mutable_script = "\n".join((
         "set -eu",
         f"/bin/rm -rf {RUST_CARGO_HOME}",
-        f"/bin/mkdir -p {RUST_CARGO_HOME} /app/target",
+        f"/bin/mkdir -p {RUST_CARGO_HOME} "
+        f"{cargo_target_dir(workspace_destination)}",
         # Keep the seed's mode bits: registry build scripts must stay
         # executable.  The chmod below keeps the copy private to this uid.
         (
@@ -922,14 +928,52 @@ def pull_image(image: str) -> str:
         raise InstanceContainerSetupError(str(exc)) from exc
 
 
+ImageResolver = Callable[[str], str]
+
+
+def _resolve_with_image_resolver(image: str, image_resolver: ImageResolver) -> str:
+    """Return the reference ``image_resolver`` gives for ``image``.
+
+    A locally built image has no registry digest, so neither ``docker pull``
+    nor the repository-digest resolution applies to it; the resolver is the
+    caller's own pin check and returns the reference Docker is given.  Any
+    refusal by the resolver, and any answer that is not one plain non-empty
+    argument (empty, holding whitespace or a control character, or starting
+    with ``-`` so Docker would read it as an option), stops the setup before
+    a container exists.
+    """
+
+    try:
+        resolved = image_resolver(image)
+    except Exception as exc:
+        raise InstanceContainerSetupError(
+            f"deepswe_container: image {image!r} was refused by its "
+            f"resolver: {exc}"
+        ) from exc
+    if (
+        not isinstance(resolved, str)
+        or not resolved
+        or resolved.startswith("-")
+        or any(character.isspace() or not character.isprintable()
+               for character in resolved)
+    ):
+        raise InstanceContainerSetupError(
+            f"deepswe_container: resolver for image {image!r} returned an "
+            f"unusable reference {resolved!r}"
+        )
+    return resolved
+
+
 def populate_workspace_from_image(
     image: str,
     host_workspace: Path,
     *,
-    base_commit: str,
+    base_commit: str | None,
     image_app_path: str = "/app",
     labels: Mapping[str, str] | None = None,
     register_container: ContainerRegistrationCallback | None = None,
+    image_resolver: Callable[[str], str] | None = None,
+    base_commit_from_image: bool = False,
 ) -> str:
     """Extract the image's baked workspace into a host directory.
 
@@ -957,18 +1001,50 @@ def populate_workspace_from_image(
     ``register_container`` runs synchronously after ``docker create`` returns
     a nonempty reference and before ``docker cp``. A callback failure
     force-removes the throwaway and aborts setup.
+
+    ``image_app_path`` is checked as a workspace destination before any
+    Docker call, so a system directory or the image root is never copied.
+
+    ``image_resolver`` is for an image built locally, which has no registry
+    digest: when given, it replaces the repository-digest resolution, and
+    the reference it returns is the one ``docker create`` receives.  When
+    ``None``, the image is resolved to its registry digest as before.
+
+    ``base_commit_from_image`` is for an image whose checkout is not at a
+    commit the dataset lists (a ProgramBench task image holds its
+    documentation as a commit of the benchmark's own).  The caller pins the
+    image itself and passes ``base_commit=None`` and its own ``labels``; the
+    checkout's ``HEAD``, as found, is then the base commit, and the history
+    is reduced to it like any other.  Without it a missing or different pin
+    stops the setup as before.
     """
+    if base_commit_from_image:
+        if base_commit is not None or not labels:
+            raise ValueError(
+                "base_commit_from_image takes base_commit=None and the "
+                "caller's own labels"
+            )
+    elif base_commit is None:
+        raise InstanceContainerSetupError(
+            "deepswe_container: no dataset base_commit to compare the image "
+            "HEAD with"
+        )
+    validate_workspace_destination(image_app_path)
     if not host_workspace.is_dir():
         host_workspace.mkdir(parents=True, exist_ok=True)
 
-    try:
-        immutable_image = resolve_immutable_image(
-            image, run_docker=_run_docker,
-        )
-    except ImmutableImageError as exc:
-        raise InstanceContainerSetupError(str(exc)) from exc
+    if image_resolver is not None:
+        immutable_image = _resolve_with_image_resolver(image, image_resolver)
+    else:
+        try:
+            immutable_image = resolve_immutable_image(
+                image, run_docker=_run_docker,
+            )
+        except ImmutableImageError as exc:
+            raise InstanceContainerSetupError(str(exc)) from exc
 
     if labels is None:
+        assert base_commit is not None  # refused above without a pin
         labels = managed_container_labels(
             scope=str(host_workspace.parent.resolve()),
             task_id=base_commit,
@@ -1018,9 +1094,14 @@ def populate_workspace_from_image(
                 "may have been removed already",
                 throwaway_id[:12], e,
             )
-    full_base_commit = _sanitize_workspace_history(
-        host_workspace, base_commit=base_commit,
-    )
+    if base_commit_from_image:
+        full_base_commit = _sanitize_workspace_history(
+            host_workspace, base_commit=None, base_commit_from_image=True,
+        )
+    else:
+        full_base_commit = _sanitize_workspace_history(
+            host_workspace, base_commit=base_commit,
+        )
     _give_hard_linked_files_own_inodes(host_workspace)
     return full_base_commit
 
@@ -1125,7 +1206,7 @@ def is_full_commit_id(value: object) -> bool:
     )
 
 
-def _resolve_base_commit(*, base_commit: str, head: str) -> str:
+def _resolve_base_commit(*, base_commit: str | None, head: str) -> str:
     """Bind the dataset's base-commit pin to the checkout's full object id.
 
     The pin is either the complete id or a lowercase hexadecimal prefix of
@@ -1169,7 +1250,8 @@ def _run_git(workspace: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def _sanitize_workspace_history(
-    workspace: Path, *, base_commit: str,
+    workspace: Path, *, base_commit: str | None,
+    base_commit_from_image: bool = False,
 ) -> str:
     """Make the copied image checkout a one-commit, remote-free repo.
 
@@ -1178,8 +1260,14 @@ def _sanitize_workspace_history(
     in a prompt is insufficient: descendant commit objects must be removed
     before the workspace is mounted.
 
+    With ``base_commit_from_image`` (and ``base_commit=None``) the checkout's
+    own ``HEAD`` is that commit: there is no pin to compare it with, and the
+    caller has pinned the image.
+
     Returns the full object id of that one commit.
     """
+    if base_commit_from_image and base_commit is not None:
+        raise ValueError("base_commit_from_image takes base_commit=None")
     try:
         git_dir = sanitize_copied_git_metadata(workspace)
     except GitMetadataSafetyError as exc:
@@ -1187,7 +1275,9 @@ def _sanitize_workspace_history(
             f"deepswe_container: unsafe copied Git metadata: {exc}"
         ) from exc
     head = _run_git(workspace, "rev-parse", "HEAD").stdout.strip()
-    full_base_commit = _resolve_base_commit(base_commit=base_commit, head=head)
+    full_base_commit = _resolve_base_commit(
+        base_commit=head if base_commit_from_image else base_commit, head=head,
+    )
     _run_git(workspace, "checkout", "--detach", full_base_commit)
     refs = _run_git(
         workspace, "for-each-ref", "--format=%(refname)",
@@ -1304,9 +1394,22 @@ def setup_instance_container(
     register_container: ContainerRegistrationCallback | None = None,
     protect_git_metadata: bool = False,
     workspace_read_only: bool = False,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
+    image_resolver: Callable[[str], str] | None = None,
 ) -> str:
     """Materialize a per-task DeepSWE container. Returns the
     container id.
+
+    ``workspace_destination`` is the container path at which
+    ``host_workspace`` and its ``.git`` are bind-mounted and below which
+    Cargo's in-checkout target directory lies; DeepSWE uses ``/app``.
+
+    ``image_resolver`` is for an image built locally, which has no registry
+    digest: when given, step 1 neither pulls nor resolves a registry digest;
+    the resolver's answer is the reference every later Docker command of
+    this setup uses, and the value of the ``io.crucible.image-digest``
+    label.  When ``None``, the image is pulled and pinned to its registry
+    digest as before.
 
     Steps:
 
@@ -1359,6 +1462,7 @@ def setup_instance_container(
     the readiness probe. A callback failure force-removes the container and
     aborts setup.
     """
+    validate_workspace_destination(workspace_destination)
     if not inst.docker_image:
         raise InstanceContainerSetupError(
             f"deepswe_container: task {inst.task_id!r} has empty "
@@ -1387,8 +1491,14 @@ def setup_instance_container(
         (host_logs_dir / "verifier").mkdir(parents=True, exist_ok=True)
         (host_logs_dir / "artifacts").mkdir(parents=True, exist_ok=True)
 
-    # 1. Pull (cached on subsequent calls).
-    immutable_image = pull_image(inst.docker_image)
+    # 1. Pull (cached on subsequent calls), or ask the caller's resolver for
+    # a locally built image, which no registry holds.
+    if image_resolver is not None:
+        immutable_image = _resolve_with_image_resolver(
+            inst.docker_image, image_resolver,
+        )
+    else:
+        immutable_image = pull_image(inst.docker_image)
     if labels is None:
         scope_root = host_logs_dir or host_workspace
         if scope_root is None:
@@ -1409,15 +1519,21 @@ def setup_instance_container(
     rust_toolchain: str | None = None
     if inst.language.strip().lower() == "rust":
         # Read before any command could see the checkout's toolchain file.
+        # The process-wide cache holds only pins read through the registry
+        # path; a resolver's answer is the caller's and is neither looked up
+        # in it nor added to it.
+        use_pin_cache = image_resolver is None
         try:
-            rust_toolchain = _RUST_TOOLCHAIN_PINS.get(immutable_image)
+            rust_toolchain = (
+                _RUST_TOOLCHAIN_PINS.get(immutable_image) if use_pin_cache else None
+            )
             if rust_toolchain is None:
                 rust_toolchain = _image_rust_default_toolchain(
                     immutable_image,
                     labels=container_labels,
                     register_container=register_container,
                 )
-                if "@sha256:" in immutable_image:
+                if use_pin_cache and "@sha256:" in immutable_image:
                     _RUST_TOOLCHAIN_PINS[immutable_image] = rust_toolchain
         except InstanceContainerSetupError as exc:
             if protect_git_metadata:
@@ -1460,8 +1576,9 @@ def setup_instance_container(
     # A Rust task's baseline and authoring containers build outside the
     # journaled checkout: a rebuild replaces directories below target/ that
     # the mutation journal binds by identity.  The verification, grading and
-    # rendering containers keep /app/target and their mounts.
-    rust_target_dir = RUST_CARGO_TARGET_DIR
+    # rendering containers keep target/ in the checkout (/app/target for
+    # DeepSWE) and their mounts.
+    rust_target_dir = cargo_target_dir(workspace_destination)
     rust_build_output: Path | None = None
     if (
         rust_toolchain is not None
@@ -1506,7 +1623,10 @@ def setup_instance_container(
         run_args.extend(["-v", f"{host_logs_dir}:/logs:rw"])
     if host_workspace is not None:
         workspace_mode = "ro" if workspace_read_only else "rw"
-        run_args.extend(["-v", f"{host_workspace}:/app:{workspace_mode}"])
+        run_args.extend([
+            "-v",
+            f"{host_workspace}:{workspace_destination}:{workspace_mode}",
+        ])
         if protect_git_metadata:
             if workspace_read_only:
                 raise InstanceContainerSetupError(
@@ -1519,7 +1639,9 @@ def setup_instance_container(
                     "deepswe_container: protected authoring workspace must "
                     "have a standalone .git directory"
                 )
-            run_args.extend(["-v", f"{git_dir}:/app/.git:ro"])
+            run_args.extend([
+                "-v", f"{git_dir}:{workspace_destination}/.git:ro",
+            ])
     if rust_build_output is not None:
         run_args.extend([
             "-v", f"{rust_build_output}:{RUST_BUILD_TARGET_DIR}:rw",
@@ -1576,6 +1698,7 @@ def setup_instance_container(
             _bootstrap_rust_toolchain(
                 container_id,
                 runtime_user=runtime_user,
+                workspace_destination=workspace_destination,
             )
             _probe_rust_toolchain(
                 container_id,
@@ -1630,6 +1753,8 @@ def start_authoring_container(
     container_name: str | None = None,
     labels: Mapping[str, str] | None = None,
     register_container: ContainerRegistrationCallback | None = None,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
+    image_resolver: Callable[[str], str] | None = None,
 ) -> str:
     """Start the per-instance AUTHORING container for a DeepSWE cascade.
 
@@ -1651,6 +1776,8 @@ def start_authoring_container(
     Thin wrapper over ``setup_instance_container`` that simply omits
     ``host_tests_dir`` / ``host_solution_dir`` — there is no parameter
     to pass them, so they cannot be mounted by accident.
+    ``workspace_destination`` and ``image_resolver`` are passed through to
+    it unchanged.
     """
     return setup_instance_container(
         inst,
@@ -1663,6 +1790,8 @@ def start_authoring_container(
         register_container=register_container,
         protect_git_metadata=True,
         workspace_read_only=False,
+        workspace_destination=workspace_destination,
+        image_resolver=image_resolver,
     )
 
 
@@ -1713,13 +1842,15 @@ def start_patch_render_container(
     container_name: str | None = None,
     labels: Mapping[str, str] | None = None,
     register_container: ContainerRegistrationCallback | None = None,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
 ) -> str:
     """Start a pipeline-only patch renderer with no hidden mounts.
 
     The checkout itself is mounted read-only. Rendering uses a temporary Git
     index/object store in ``/tmp``, so image Git/config behavior cannot mutate
     the exact workspace later passed to the verifier. It still mounts neither
-    ``/tests`` nor ``/solution``.
+    ``/tests`` nor ``/solution``. The checkout is mounted at
+    ``workspace_destination``.
     """
 
     return setup_instance_container(
@@ -1733,6 +1864,7 @@ def start_patch_render_container(
         register_container=register_container,
         protect_git_metadata=False,
         workspace_read_only=True,
+        workspace_destination=workspace_destination,
     )
 
 
@@ -1815,6 +1947,7 @@ def capture_model_patch_from_container(
     *,
     base_commit: str,
     max_bytes: int = DEFAULT_MAX_PATCH_BYTES,
+    workspace_destination: str = DEFAULT_WORKSPACE_DESTINATION,
 ) -> bytes:
     """Render the verifier workspace patch inside its immutable image.
 
@@ -1824,9 +1957,14 @@ def capture_model_patch_from_container(
     differences while preserving an exact byte comparison at the oracle
     boundary. The live index/worktree remain read-only; temporary index and
     object data live only on the container's ``/tmp`` tmpfs.
+    ``workspace_destination`` is the container path of the checkout: the
+    working directory and the Git work tree of the render.
     """
 
-    git_wrapper = hermetic_container_git_shell_function()
+    validate_workspace_destination(workspace_destination)
+    git_wrapper = hermetic_container_git_shell_function(
+        workspace_destination=workspace_destination,
+    )
     script = (
         "set -eu\n"
         f"{git_wrapper}\n"
@@ -1848,7 +1986,8 @@ def capture_model_patch_from_container(
             container_id
         )
         exec_prefix = hermetic_container_git_exec_prefix(
-            inherited_environment
+            inherited_environment,
+            workspace_destination=workspace_destination,
         )
     except ContainerGitEnvironmentError as exc:
         raise InstanceContainerSetupError(
@@ -1858,7 +1997,7 @@ def capture_model_patch_from_container(
         "docker",
         "exec",
         "--workdir",
-        "/app",
+        workspace_destination,
         container_id,
         *exec_prefix,
         "/bin/sh",

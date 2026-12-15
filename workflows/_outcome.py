@@ -116,6 +116,10 @@ _SUCCESS = frozenset({
     "pass",
     "passed",
     "proceed",
+    "programbench_complete",
+    "programbench_freeze_recorded",
+    "programbench_ingested",
+    "programbench_report_written",
     "resolved",
     "success",
 })
@@ -173,6 +177,9 @@ _BUDGET = frozenset({
     "aggregate_budget_reached",
     "budget_exhausted",
     "hard_fail_budget_exhausted",
+    # The task's wall-clock limit ended it: an exhausted budget of time, kept
+    # apart from a spending cap by its own status.
+    "task_deadline_expired",
 })
 _CANCELLED = frozenset({
     "cancelled",
@@ -189,6 +196,9 @@ _RETRYABLE = frozenset({
     "incomplete_transport_failed",
     "retryable_tasks_failed",
     "retryable_tier_failure",
+    # No storage quota helper bounded the working area: the host can be
+    # fixed and the task run again without any model spend lost.
+    "storage_quota_unavailable",
     "task_lease_busy",
     "task_lease_error",
     "transport_failed",
@@ -215,6 +225,7 @@ _PERMANENT = frozenset({
     "harness_failed",
     "incomplete",
     "inflation_veto",
+    "integrity_held",
     "judge_rejected",
     "max_rounds_exhausted",
     "missing_dep",
@@ -225,6 +236,8 @@ _PERMANENT = frozenset({
     "pending_attack_unobserved",
     "persistence_veto",
     "planner_contract_failure",
+    "programbench_ingest_refused",
+    "programbench_routing_refused",
     "reject",
     "rejected",
     "review_failed",

@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 
 # Crucible documentation
 
-These documents describe the current solution-building incubator and its two
+These documents describe the current solution-building incubator and its three
 benchmark suites.
 
 | Need | Reference |
@@ -16,6 +16,7 @@ benchmark suites.
 | Select a command | [Workflow index](workflows/README.md) |
 | Run SWE-bench Verified | [SWE-bench reference](workflows/swebench.md) |
 | Run DeepSWE | [DeepSWE reference](workflows/deepswe.md) |
+| Run ProgramBench | [ProgramBench reference](workflows/programbench.md) |
 | Prepare and operate a one-task benchmark run | [Benchmark operator guide](BENCHMARKS.md) |
 | Understand executable invariants | [Design axioms](../DESIGN_AXIOMS.md) |
 | Change review prompts | [Rubric contracts](../rubrics/README.md) |
