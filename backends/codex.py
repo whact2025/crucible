@@ -88,11 +88,12 @@ _DEFAULT_MODEL = "gpt-6-astra"
 _DEFAULT_EFFORT = "max"
 CODEX_CHATGPT_CREDENTIAL_SOURCE = "chatgpt_session"
 _CODEX_CHATGPT_SESSION_MODELS = frozenset(
-    {_DEFAULT_MODEL, "gpt-6.2-astra", "gpt-5.6-sol"}
+    {_DEFAULT_MODEL, "gpt-6.2-astra", "gpt-6.3-astra", "gpt-5.6-sol"}
 )
 _CODEX_CHATGPT_SESSION_CLI_VERSIONS_BY_MODEL = MappingProxyType({
     "gpt-6-astra": frozenset({"0.153.4"}),
     "gpt-6.2-astra": frozenset({"0.177.4"}),
+    "gpt-6.3-astra": frozenset({"0.177.4"}),
     "gpt-5.6-sol": None,
 })
 _CODEX_CREDENTIAL_SOURCES = frozenset(

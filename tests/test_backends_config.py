@@ -2723,7 +2723,9 @@ def test_resolve_for_role_binds_direct_claude_session_without_gateway_fields(
     assert "api_key" not in captured["kwargs"]
 
 
-@pytest.mark.parametrize("model", ["gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra"])
+@pytest.mark.parametrize(
+    "model", ["gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"]
+)
 def test_resolve_for_role_binds_codex_chatgpt_session(
     tmp_path,
     monkeypatch,
@@ -2832,14 +2834,14 @@ def test_session_model_authority_sets_remain_aligned():
 
 def test_codex_chatgpt_session_reviewed_models_are_exact():
     assert config_module._CODEX_CHATGPT_MODELS == frozenset(  # noqa: SLF001
-        {"gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra"}
+        {"gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"}
     )
     assert config_module._CODEX_DEFAULT_MODEL == "gpt-6-astra"  # noqa: SLF001
     assert DEFAULT_ROUTING.default.model == "gpt-6-astra"
     assert DEFAULT_ROUTING.default.effort == "max"
 
 
-@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6.4-astra", "gpt-6.2-sol"])
 def test_codex_chatgpt_session_route_rejects_model_outside_reviewed_set(
     tmp_path,
     monkeypatch,
@@ -2863,13 +2865,15 @@ def test_codex_chatgpt_session_route_rejects_model_outside_reviewed_set(
         load_routing(config_path=cfg)
 
 
-def test_deepswe_codex_astra62_route_differs_from_astra_route_only_in_model(
+def _assert_deepswe_codex_route_differs_from_astra_route_only_in_model(
     tmp_path,
     monkeypatch,
-):
+    filename: str,
+    model: str,
+) -> None:
     monkeypatch.delenv("CRUCIBLE_BACKEND_CONFIG", raising=False)
     deepswe = Path(__file__).parents[1] / "products" / "deepswe"
-    path = deepswe / "backends_codex_astra62.yaml"
+    path = deepswe / filename
     base_path = deepswe / "backends_codex_astra.yaml"
     text = path.read_text(encoding="utf-8")
     base_text = base_path.read_text(encoding="utf-8")
@@ -2887,15 +2891,15 @@ def test_deepswe_codex_astra62_route_differs_from_astra_route_only_in_model(
     base = yaml.safe_load(base_text)
     assert len(changed) == 1 + len(base["roles"])
     for new, old in changed:
-        assert new.strip() == "model: gpt-6.2-astra"
-        assert old == new.replace("gpt-6.2-astra", "gpt-6-astra")
+        assert new.strip() == f"model: {model}"
+        assert old == new.replace(model, "gpt-6-astra")
 
     assert list(raw["roles"]) == list(base["roles"])
     pairs = [(raw["default"], base["default"])] + [
         (raw["roles"][role], base["roles"][role]) for role in base["roles"]
     ]
     for block, base_block in pairs:
-        assert block["model"] == "gpt-6.2-astra"
+        assert block["model"] == model
         assert base_block["model"] == "gpt-6-astra"
         assert {**block, "model": "gpt-6-astra"} == base_block
 
@@ -2908,7 +2912,7 @@ def test_deepswe_codex_astra62_route_differs_from_astra_route_only_in_model(
             base_routing.default if role is None else base_routing.for_role(role)
         )
         assert config.backend == "codex"
-        assert config.model == "gpt-6.2-astra"
+        assert config.model == model
         assert config.effort == base_config.effort == "max"
         assert config.feature_admission == base_config.feature_admission
         assert config.extra == base_config.extra == {
@@ -2940,10 +2944,28 @@ def test_deepswe_codex_astra62_route_differs_from_astra_route_only_in_model(
         )
         assert type(resolved) is object
         assert calls[-1][0] == "codex"
-        assert calls[-1][1]["model"] == "gpt-6.2-astra"
+        assert calls[-1][1]["model"] == model
         assert calls[-1][1]["effort"] == "max"
         assert calls[-1][1]["credential_source"] == "chatgpt_session"
     assert len(calls) == len(raw["roles"])
+
+
+def test_deepswe_codex_astra62_route_differs_from_astra_route_only_in_model(
+    tmp_path,
+    monkeypatch,
+):
+    _assert_deepswe_codex_route_differs_from_astra_route_only_in_model(
+        tmp_path, monkeypatch, "backends_codex_astra62.yaml", "gpt-6.2-astra"
+    )
+
+
+def test_deepswe_codex_astra63_route_differs_from_astra_route_only_in_model(
+    tmp_path,
+    monkeypatch,
+):
+    _assert_deepswe_codex_route_differs_from_astra_route_only_in_model(
+        tmp_path, monkeypatch, "backends_codex_astra63.yaml", "gpt-6.3-astra"
+    )
 
 
 # ----------------------------------------------------------------------
