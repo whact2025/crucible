@@ -21,53 +21,86 @@ _DEDICATED_SHARDS = {
 }
 
 
-# Scheduling hints from hosted run 43345350017: completed-file JUnit times
-# plus estimates apportioned from timestamped workflow progress. They affect
-# placement only; every discovered file still runs. The unfinished writer tail
-# has a conservative allowance until a complete duration is available.
-# The hints for test_deepswe_gate_residue.py and
-# test_workflows_tier_unjudged_outcomes.py, and the raised hint for
-# test_workflows_tier_budget_terminal.py (18 to 34 cases), are estimates from
-# a local eight-shard run, not from a hosted run.
-# The hints for test_plan_competition_outcomes.py and
-# test_plan_competition_scope_paths.py are estimates from a local run of each
-# file alone.
+# Scheduling hints from hosted run 49377913551 (2026-12-14): each file's wall
+# time, read from the shards' verbose logs and rounded up to 30 seconds, for
+# every file that took a minute or more. One shard of that run was cancelled
+# at its time limit: the file it was running takes the larger of its time so
+# far and its time in hosted run 49359387196 of the same day, and the files
+# it did not reach take their time in that run. Hints affect placement only;
+# every discovered file still runs.
 _DEFAULT_WEIGHT_SECONDS = 30
 _RUNTIME_WEIGHT_SECONDS = {
-    'tests/test_deepswe_gate_residue.py': 450,
-    'tests/test_mutation_journal_active_parent_handoff.py': 270,
-    'tests/test_mutation_journal_authority_regressions.py': 240,
-    'tests/test_mutation_journal_external_root_lock.py': 330,
-    'tests/test_mutation_journal_git_admin_adversarial.py': 210,
-    'tests/test_mutation_journal_restore_confinement.py': 210,
-    'tests/test_mutation_journal_writer_epoch_integration.py': 120,
-    'tests/test_plan_competition_outcomes.py': 150,
+    'tests/backend_matrix/test_matrix_claude.py': 300,
+    'tests/backend_matrix/test_matrix_codex.py': 150,
+    'tests/backend_matrix/test_matrix_codex_official.py': 180,
+    'tests/backend_matrix/test_matrix_deepseek.py': 840,
+    'tests/backend_matrix/test_matrix_kimi.py': 990,
+    'tests/backend_matrix/test_matrix_openai_compat.py': 180,
+    'tests/backend_matrix/test_matrix_self.py': 540,
+    'tests/backend_matrix/test_matrix_static.py': 120,
+    'tests/backend_matrix/test_matrix_verify.py': 90,
+    'tests/test_backends_kimi_k3.py': 300,
+    'tests/test_backends_kimi_k3_cost_bounds.py': 240,
+    'tests/test_backends_kimi_k3_stream_contract.py': 150,
+    'tests/test_breach_attack_placement.py': 150,
+    'tests/test_breach_testsonly_ownership.py': 90,
+    'tests/test_call_wall_admission.py': 120,
+    'tests/test_cascade_output_limit_continuation.py': 510,
+    'tests/test_deepswe_entry_replay.py': 1170,
+    'tests/test_deepswe_gate_residue.py': 840,
+    'tests/test_gate_build_settings.py': 240,
+    'tests/test_mutation_journal_active_parent_handoff.py': 150,
+    'tests/test_mutation_journal_authority_regressions.py': 120,
+    'tests/test_mutation_journal_discovery_witness.py': 540,
+    'tests/test_mutation_journal_external_root_lock.py': 210,
+    'tests/test_mutation_journal_git_admin_adversarial.py': 180,
+    'tests/test_mutation_journal_nested_full_rollback.py': 150,
+    'tests/test_mutation_journal_pending_delete_recovery.py': 570,
+    'tests/test_mutation_journal_recorded_rewrites.py': 270,
+    'tests/test_mutation_journal_restore_confinement.py': 150,
+    'tests/test_mutation_journal_scope_absence.py': 90,
+    'tests/test_plan_competition.py': 750,
+    'tests/test_plan_competition_outcomes.py': 390,
     'tests/test_plan_competition_scope_paths.py': 90,
-    'tests/test_reaper.py': 600,
-    'tests/test_tier_build_progress_retry.py': 120,
-    'tests/test_tier_restored_path_k3_compatibility.py': 150,
-    'tests/test_uir01_final_adversarial.py': 390,
-    'tests/test_workflow_diagnostic_cost.py': 120,
-    'tests/test_workflows_breach.py': 5430,
-    'tests/test_workflows_deepswe.py': 570,
-    'tests/test_workflows_handoff.py': 780,
-    'tests/test_workflows_implement_transaction.py': 480,
-    'tests/test_workflows_journal_recover.py': 750,
-    'tests/test_workflows_swebench.py': 480,
-    'tests/test_workflows_tier_breach_policy.py': 300,
+    'tests/test_plan_competition_server_error.py': 120,
+    'tests/test_reaper.py': 330,
+    'tests/test_review_response_retry.py': 120,
+    'tests/test_server_error_bound_tier_breach.py': 750,
+    'tests/test_spent_429_workflow_paths.py': 120,
+    'tests/test_tier_build_progress_retry.py': 150,
+    'tests/test_tier_restored_path_k3_compatibility.py': 90,
+    'tests/test_uir01_final_adversarial.py': 210,
+    'tests/test_workflow_diagnostic_cost.py': 150,
+    'tests/test_workflows_breach.py': 6630,
+    'tests/test_workflows_breach_absent_code.py': 1110,
+    'tests/test_workflows_breach_attack_deferral.py': 450,
+    'tests/test_workflows_breach_block_reason.py': 600,
+    'tests/test_workflows_breach_output_limit.py': 120,
+    'tests/test_workflows_breach_rust_packages.py': 540,
+    'tests/test_workflows_breach_transport_reask.py': 540,
+    'tests/test_workflows_breach_unobserved_flow.py': 570,
+    'tests/test_workflows_breach_unobserved_lanes.py': 180,
+    'tests/test_workflows_deepswe.py': 330,
+    'tests/test_workflows_handoff.py': 420,
+    'tests/test_workflows_implement_transaction.py': 270,
+    'tests/test_workflows_journal_recover.py': 330,
+    'tests/test_workflows_swebench.py': 240,
+    'tests/test_workflows_tier_attack_deferral.py': 270,
     'tests/test_workflows_tier_budget_terminal.py': 510,
-    'tests/test_workflows_tier_cargo_options.py': 270,
-    'tests/test_workflows_tier_diagnostic_recovery.py': 180,
-    'tests/test_workflows_tier_empty_diff_retry.py': 2490,
-    'tests/test_workflows_tier_final_binding.py': 1980,
-    'tests/test_workflows_tier_impl_system_prompt.py': 150,
-    'tests/test_workflows_tier_mutation_transaction.py': 2910,
-    'tests/test_workflows_tier_restored_path_recovery.py': 540,
-    'tests/test_workflows_tier_review_policy.py': 330,
-    'tests/test_workflows_tier_review_retry.py': 810,
-    'tests/test_workflows_tier_transport.py': 180,
-    'tests/test_workflows_tier_unjudged_outcomes.py': 330,
-    'tests/test_workflows_writer_scheduler.py': 1710,
+    'tests/test_workflows_tier_diagnostic_recovery.py': 150,
+    'tests/test_workflows_tier_empty_diff_retry.py': 1830,
+    'tests/test_workflows_tier_final_binding.py': 6150,
+    'tests/test_workflows_tier_mutation_transaction.py': 1830,
+    'tests/test_workflows_tier_restored_path_recovery.py': 270,
+    'tests/test_workflows_tier_review_diff.py': 1800,
+    'tests/test_workflows_tier_review_retry.py': 1170,
+    'tests/test_workflows_tier_review_retry_selection.py': 780,
+    'tests/test_workflows_tier_rust_packages.py': 300,
+    'tests/test_workflows_tier_transport.py': 90,
+    'tests/test_workflows_tier_unjudged_outcomes.py': 120,
+    'tests/test_workflows_tier_unobserved.py': 570,
+    'tests/test_workflows_writer_scheduler.py': 1380,
+    'tests/test_writer_epoch_rollover.py': 90,
 }
 
 

@@ -22,12 +22,17 @@ from assay import (
     Usage,
     UsagePricingEvidence,
 )
+from crucible.backends.call_wall_bound import (
+    call_wall_bound_call_covered,
+    call_wall_segments,
+)
 from crucible.backends.server_error_bound import server_error_segments
 
 from ._diagnostic_cost import (
     DIAGNOSTIC_COST_POLICY,
     accounting_budget_debit,
     call_accounting_covered,
+    call_wall_debit,
 )
 
 
@@ -261,6 +266,7 @@ class DevelopmentBudgetLedger:
     def __init__(
         self, policy: DevelopmentBudgetPolicy, *,
         diagnostic_cost_policy: str | None = None,
+        call_wall_admission: bool = False,
     ) -> None:
         if not isinstance(policy, DevelopmentBudgetPolicy):
             raise TypeError("policy must be DevelopmentBudgetPolicy")
@@ -268,6 +274,14 @@ class DevelopmentBudgetLedger:
         if diagnostic_cost_policy not in (None, DIAGNOSTIC_COST_POLICY):
             raise ValueError("unknown diagnostic cost policy")
         self.diagnostic_cost_policy = diagnostic_cost_policy
+        if type(call_wall_admission) is not bool:
+            raise TypeError("call_wall_admission must be a bool")
+        # Whether an implementer call ended by its own wall with one request
+        # in flight is settled at the request's pre-send bound (replayed here
+        # against the call's trace and price row) instead of revoking
+        # authority. Only the cascade's ledger sets it; every accumulator of
+        # the run derives its own admission from this flag.
+        self.call_wall_admission = call_wall_admission
         self._allocations = {item.role: item for item in policy.roles}
         self._usage = {role: _RoleUsage() for role in self._allocations}
         self._group_spend = {group: 0.0 for group in _GROUPS}
@@ -288,6 +302,25 @@ class DevelopmentBudgetLedger:
         # case of those attempts (the sum of their segments' upper bounds).
         self._server_error_lost_attempts = 0
         self._server_error_excess_usd = 0.0
+        # Call-wall bounds admitted at settle: the requests left unanswered
+        # and the sum of their pre-send upper bounds.
+        self._call_wall_unanswered_requests = 0
+        self._call_wall_excess_usd = 0.0
+
+    @property
+    def authority_revoked(self) -> bool:
+        with self._lock:
+            return self._authority_revoked
+
+    def _call_wall_covered(self, role: str, result: InvocationResult) -> bool:
+        """Whether ``result`` is an implementer call-wall bound this ledger admits."""
+
+        return (
+            self.call_wall_admission
+            and self.diagnostic_cost_policy is None
+            and role == "implementer"
+            and call_wall_bound_call_covered(result)
+        )
 
     def require_role(self, role: str) -> None:
         if role not in self._allocations:
@@ -540,6 +573,7 @@ class DevelopmentBudgetLedger:
             usage.wall_seconds += max(0.0, elapsed)
             if result is not None:
                 completeness = result.completeness
+                wall_covered = False
                 if (
                     not completeness.token_usage_complete
                     or not completeness.cost_complete
@@ -556,6 +590,13 @@ class DevelopmentBudgetLedger:
                             self._server_error_excess_usd += math.fsum(
                                 segment.upper_bound_usd for segment in segments
                             )
+                    elif self._call_wall_covered(role, result):
+                        wall_covered = True
+                        segments = call_wall_segments(result.usage.cost_bounds)
+                        self._call_wall_unanswered_requests += len(segments)
+                        self._call_wall_excess_usd += math.fsum(
+                            segment.upper_bound_usd for segment in segments
+                        )
                     else:
                         self._authority_revoked = True
                         self._revocation_reason = (
@@ -573,8 +614,14 @@ class DevelopmentBudgetLedger:
                     self._revocation_reason = (
                         f"{role} returned malformed output-token accounting"
                     )
-                raw_cost = accounting_budget_debit(
-                    result, policy=self.diagnostic_cost_policy,
+                # An admitted call-wall bound is debited at its upper end
+                # (served cost plus the bound), never as known usage.
+                raw_cost = (
+                    call_wall_debit(result)
+                    if wall_covered
+                    else accounting_budget_debit(
+                        result, policy=self.diagnostic_cost_policy,
+                    )
                 )
                 try:
                     normalized_cost = (
@@ -936,6 +983,14 @@ class DevelopmentBudgetLedger:
                         self._server_error_excess_usd, 6,
                     ),
                 } if self._server_error_lost_attempts else {}),
+                **({
+                    "call_wall_unanswered_requests": (
+                        self._call_wall_unanswered_requests
+                    ),
+                    "call_wall_excess_usd": round(
+                        self._call_wall_excess_usd, 6,
+                    ),
+                } if self._call_wall_unanswered_requests else {}),
                 "policy_digest": self.policy.digest,
                 "task_budget_usd": self.policy.task_budget_usd,
                 "planning_review_cap_usd": (
@@ -1186,6 +1241,34 @@ def _allocation_exhausted_result(
     )
 
 
+def call_wall_admitted_by(ledger: Any) -> bool:
+    """Whether a run's ledger admits a call-wall bound right now.
+
+    True only when the run owns a budget ledger whose own flag admits the
+    bound and whose authority is not revoked (a bound its replay refused
+    revokes it), so an accumulator and the ledger that replays its calls never
+    disagree.
+    """
+
+    return (
+        ledger is not None
+        and getattr(ledger, "call_wall_admission", False) is True
+        and getattr(ledger, "authority_revoked", True) is False
+    )
+
+
+def call_wall_admission_of(ledger: Any) -> Any:
+    """The ``call_wall_admission`` an accumulator of this run is built with.
+
+    ``False`` unless the ledger's own flag admits the bound; then a callable
+    that reads :func:`call_wall_admitted_by` at each use.
+    """
+
+    if ledger is None or getattr(ledger, "call_wall_admission", False) is not True:
+        return False
+    return lambda: call_wall_admitted_by(ledger)
+
+
 class BudgetedBackend:
     """Backend proxy enforcing one role allocation at logical-call boundaries."""
 
@@ -1243,4 +1326,6 @@ __all__ = [
     "DevelopmentBudgetLedger",
     "DevelopmentBudgetPolicy",
     "RoleAllocation",
+    "call_wall_admission_of",
+    "call_wall_admitted_by",
 ]

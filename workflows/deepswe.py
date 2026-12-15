@@ -98,6 +98,7 @@ from crucible.backends.config import (
     routing_source_fingerprint,
 )
 from crucible.backends.cost_bounds import (
+    CALL_WALL_BOUND_POLICY,
     EXACT_COST_BOUND_POLICY,
     SERVER_ERROR_BOUND_POLICY,
 )
@@ -225,8 +226,9 @@ from crucible.workflows._development_budget import (
     RoleAllocation,
 )
 from crucible.workflows._diagnostic_cost import (
+    request_bound_excess_usd,
+    request_bound_summary_covered,
     server_error_excess_usd,
-    server_error_summary_covered,
 )
 from crucible.workflows._plan_competition import (
     DEFAULT_PLANNER_COUNT,
@@ -1982,7 +1984,10 @@ def _persist_dataset_outcome(
         # Measurement freezes its values at construction; persist the same
         # restriction beside the real oracle reward, not only in a report.
         measurement = dataclasses.replace(measurement, values=values)
-    elif checkpoint.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY:
+    elif (
+        checkpoint.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY
+        or checkpoint.get("call_wall_bound_policy") == CALL_WALL_BOUND_POLICY
+    ):
         # A graded task whose cost is a range is not rankable.
         values["rankable"] = 0.0
         measurement = dataclasses.replace(measurement, values=values)
@@ -3041,40 +3046,62 @@ def _implement_child_declares_accounting_debt(run_dir: Path | None) -> bool:
 def _server_error_call_bounds(
     costs: dict[str, Any],
 ) -> dict[int, UsageCostBounds] | None:
-    """Per-call recovered server-error bounds of a child cost summary.
+    """Per-call request bounds of a child cost summary.
 
-    ``None`` unless ``server_error_summary_covered`` recomputes that every
-    incomplete call of the summary is a recovered server error with its
-    bound; report labels grant nothing.
+    ``None`` unless ``request_bound_summary_covered`` recomputes that every
+    incomplete call of the summary is a recovered server error or an
+    implementer's call-wall bound with its bound; report labels grant
+    nothing. A summary without call-wall entries gives exactly its
+    server-error entries.
     """
 
-    if server_error_summary_covered(costs) is None:
+    if request_bound_summary_covered(costs) is None:
         return None
     return {
         entry["call_index"]: UsageCostBounds.from_record(entry["cost_bounds"])
-        for entry in costs["server_error_bounds_by_call"]
+        for key in ("server_error_bounds_by_call", "call_wall_bounds_by_call")
+        for entry in costs.get(key, ())
     }
 
 
 def _server_error_row_fields(
     costs: dict[str, Any], cost_usd: float,
 ) -> dict[str, Any] | None:
-    """The cost range of a task whose only gap is recovered server errors.
+    """The cost range of a task whose only gaps are request bounds.
 
     ``cost_usd`` stays the observed spend (the lower bound); the row adds the
-    upper bound and the count of lost attempts, and is not rankable.
+    upper bound, the count of lost attempts of recovered server errors and
+    the count of requests an implementer call's wall left unanswered, and is
+    not rankable. A summary without call-wall entries gives exactly the
+    server-error fields.
     """
 
-    bounds = server_error_summary_covered(costs)
+    bounds = request_bound_summary_covered(costs)
     if bounds is None:
         return None
+    lost = sum(
+        1 for segment in bounds.segments
+        if segment.policy == SERVER_ERROR_BOUND_POLICY
+    )
+    unanswered = sum(
+        1 for segment in bounds.segments
+        if segment.policy == CALL_WALL_BOUND_POLICY
+    )
+    if not unanswered:
+        return {
+            "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
+            "cost_upper_bound_usd": cost_usd + server_error_excess_usd(bounds),
+            "server_error_lost_attempts": lost,
+            "rankable": False,
+        }
     return {
-        "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
-        "cost_upper_bound_usd": cost_usd + server_error_excess_usd(bounds),
-        "server_error_lost_attempts": sum(
-            1 for segment in bounds.segments
-            if segment.policy == SERVER_ERROR_BOUND_POLICY
-        ),
+        **({
+            "cost_bound_policy": SERVER_ERROR_BOUND_POLICY,
+            "server_error_lost_attempts": lost,
+        } if lost else {}),
+        "cost_upper_bound_usd": cost_usd + request_bound_excess_usd(bounds),
+        "call_wall_bound_policy": CALL_WALL_BOUND_POLICY,
+        "call_wall_unanswered_requests": unanswered,
         "rankable": False,
     }
 
@@ -5368,6 +5395,14 @@ def _emit_summary(
         # of lost attempts booked at their bound.
         payload["cost_upper_bound_usd"] = server_error_bound["cost_upper_usd"]
         payload["server_error_lost_attempts"] = server_error_bound["lost_attempts"]
+    call_wall_bound = cost_summary.get("call_wall_cost_bound")
+    if isinstance(call_wall_bound, dict):
+        # Requests an implementer call's wall left unanswered, booked at their
+        # bound; the upper end counts every bound of the sweep.
+        payload["cost_upper_bound_usd"] = call_wall_bound["cost_upper_usd"]
+        payload["call_wall_unanswered_requests"] = (
+            call_wall_bound["unanswered_requests"]
+        )
     if getattr(args, "diagnostic_cost_policy", None) is not None:
         payload.update({
             "diagnostic_cost_policy": args.diagnostic_cost_policy,
@@ -6204,6 +6239,10 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
         record.update({
             field: summary.get(field) for field in _SERVER_ERROR_ROW_FIELDS
         })
+    if summary.get("call_wall_bound_policy") is not None:
+        record.update({
+            field: summary.get(field) for field in _CALL_WALL_ROW_FIELDS
+        })
     if summary.get("execution_mode") is not None:
         record.update({
             field: summary.get(field) for field in _SINGLE_CALL_LIFECYCLE_KEYS
@@ -6374,6 +6413,14 @@ _SERVER_ERROR_ROW_FIELDS = (
     "server_error_lost_attempts",
     "rankable",
 )
+# A row whose cost range also holds requests an implementer call's wall left
+# unanswered (none of these is a key of the not-attacked row fields).
+_CALL_WALL_ROW_FIELDS = (
+    "call_wall_bound_policy",
+    "call_wall_unanswered_requests",
+    "cost_upper_bound_usd",
+    "rankable",
+)
 
 
 def _validate_server_error_row(value: dict[str, Any], *, line_number: int) -> None:
@@ -6419,6 +6466,63 @@ def _validate_server_error_row(value: dict[str, Any], *, line_number: int) -> No
         raise ValueError(
             f"lifecycle JSONL line {line_number} has a missing or "
             "contradictory server-error cost range"
+        )
+
+
+def _validate_call_wall_row(value: dict[str, Any], *, line_number: int) -> None:
+    """A graded row whose cost range holds call-wall bounds.
+
+    Its marks are exact: the call-wall policy with at least one unanswered
+    request, the server-error marks only as a pair with at least one lost
+    attempt, an upper bound not below the observed cost, ``rankable`` false,
+    complete cost accounting otherwise, no diagnostic mark beside them, and
+    the Architect cost summary the range is recomputed from.
+    """
+
+    unanswered = value.get("call_wall_unanswered_requests")
+    upper = value.get("cost_upper_bound_usd")
+    cost_usd = value.get("cost_usd")
+    lost = value.get("server_error_lost_attempts")
+    valid = (
+        value.get("call_wall_bound_policy") == CALL_WALL_BOUND_POLICY
+        and type(unanswered) is int
+        and unanswered >= 1
+        and (
+            not {"cost_bound_policy", "server_error_lost_attempts"}.intersection(value)
+            or (
+                value.get("cost_bound_policy") == SERVER_ERROR_BOUND_POLICY
+                and type(lost) is int
+                and lost >= 1
+            )
+        )
+        and type(upper) in (int, float)
+        and math.isfinite(upper)
+        and type(cost_usd) in (int, float)
+        and math.isfinite(cost_usd)
+        and upper >= cost_usd
+        and value.get("rankable") is False
+        and value.get("cost_incomplete") is False
+        and not {"diagnostic_cost_policy", "diagnostic_only", "promotable"}.intersection(value)
+        and value.get("status_policy") != "diagnostic_only"
+        and type(value.get("architect_costs")) is dict
+    )
+    if valid:
+        try:
+            fields = _server_error_row_fields(value["architect_costs"], cost_usd)
+        except (TypeError, ValueError, KeyError):
+            fields = None
+        valid = (
+            fields is not None
+            and fields.get("call_wall_unanswered_requests") == unanswered
+            and fields.get("server_error_lost_attempts") == lost
+            and math.isclose(
+                fields["cost_upper_bound_usd"], upper, rel_tol=1e-12, abs_tol=1e-12,
+            )
+        )
+    if not valid:
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has a missing or "
+            "contradictory call-wall cost range"
         )
 
 
@@ -6503,7 +6607,9 @@ def _validate_lifecycle_record(
             f"lifecycle JSONL line {line_number} has invalid status_policy"
         )
     diagnostic_fields = {"diagnostic_cost_policy", "diagnostic_only", "rankable", "promotable"}
-    if set(_SERVER_ERROR_ROW_FIELDS[:-1]).intersection(value):
+    if set(_CALL_WALL_ROW_FIELDS[:2]).intersection(value):
+        _validate_call_wall_row(value, line_number=line_number)
+    elif set(_SERVER_ERROR_ROW_FIELDS[:-1]).intersection(value):
         _validate_server_error_row(value, line_number=line_number)
     elif diagnostic_fields.intersection(value) or status_policy == "diagnostic_only":
         from ._diagnostic_cost import DIAGNOSTIC_COST_POLICY
@@ -7543,11 +7649,13 @@ def _implement_serial(
                 )
 
     run_dir = handle.run_dir
-    # Recovered server-error bounds reach this ledger only from a child cost
-    # summary whose every incomplete call ``server_error_summary_covered``
-    # explains (or a validated checkpoint row); the budget checks below use
-    # the worst case.
-    cost = CostAccumulator(server_error_admission=True)
+    # Recovered server-error bounds and implementer call-wall bounds reach
+    # this ledger only from a child cost summary whose every incomplete call
+    # ``request_bound_summary_covered`` explains (its producer, the cascade's
+    # accumulator, admitted the call-wall bound only under the cascade's
+    # ledger), or a validated checkpoint row; the budget checks below use the
+    # worst case.
+    cost = CostAccumulator(server_error_admission=True, call_wall_admission=True)
     task_summaries: list[dict[str, Any]] = []
     halt_reason: str | None = None
     completed: dict[str, dict[str, Any]] = {}

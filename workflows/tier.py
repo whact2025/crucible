@@ -182,6 +182,7 @@ from crucible.tools.profiles import (
     build_autonomous_implementer_profile,
 )
 from crucible.backends.openai_compat import output_limit_continuation
+from crucible.backends.call_wall_bound import call_wall_bound_call_covered
 from crucible.backends.server_error_bound import server_error_bound_call_covered
 from crucible.backends.tool_authority import (
     APPROVAL_POLICY_PER_CALL_EXACT,
@@ -221,10 +222,11 @@ from ._diagnostic_cost import (
     accounting_blocks_paid_work,
     diagnostic_call_covered,
     diagnostic_summary_bounds,
+    request_bound_summary_covered,
     server_error_summary_covered,
     validate_diagnostic_cost_policy,
 )
-from ._development_budget import DevelopmentBudgetLedger
+from ._development_budget import DevelopmentBudgetLedger, call_wall_admission_of
 from ._implementer_completion import (
     IMPLEMENTER_BLOCKED_CLASSIFICATION as _IMPLEMENTER_BLOCKED_CLASSIFICATION,
     IMPLEMENTER_COMPLETION_BLOCKED as _IMPLEMENTER_COMPLETION_BLOCKED,
@@ -889,13 +891,14 @@ class _DeferredTierRunHandle:
         summary = self._latest_summary or {}
         costs = summary.get("costs")
         cost_fields = costs if isinstance(costs, dict) else {}
-        # Raw debt that is exactly a set of admitted recovered server-error
-        # bounds (recomputed from the summary's own call ledger) is not an
-        # accounting-debt terminal; every other cause still is.
+        # Raw debt that is exactly a set of admitted recovered server-error or
+        # implementer call-wall bounds (recomputed from the summary's own call
+        # ledger) is not an accounting-debt terminal; every other cause still
+        # is.
         cost_debt = bool(
             cost_fields.get("accounting_debt") is True
             or cost_fields.get("rollup_incomplete") is True
-        ) and server_error_summary_covered(cost_fields) is None
+        ) and request_bound_summary_covered(cost_fields) is None
         accounting_debt = bool(
             self.pending_status == STATUS_INCOMPLETE_ACCOUNTING
             or cost_debt
@@ -1332,23 +1335,32 @@ def _record_completed_call(
         costs.diagnostic_cost_policy is not None
         and costs.diagnostic_budget_covered
         and getattr(usage, "cost_bounds", None) is not None
-    ) and not _server_error_record_admitted(costs, usage):
+    ) and not _server_error_record_admitted(costs, usage, role=role):
         costs.note_accounting_debt(role=role, missing=accounting_debt)
     summary["costs"] = costs.to_dict()
     handle.write_summary(summary)
 
 
-def _server_error_record_admitted(costs: CostAccumulator, record: Any) -> bool:
-    """Whether a record's only debt is an admitted recovered server error.
+def _server_error_record_admitted(
+    costs: CostAccumulator, record: Any, *, role: str | None = None,
+) -> bool:
+    """Whether a record's only debt is an admitted request bound.
 
-    A record carries no trace; the accumulator admits the policy only when the
-    run owns a budget ledger that replayed every call against the price row.
+    A recovered server error, or an implementer call's call-wall bound. A
+    record carries no trace; the accumulator admits either policy only when
+    the run owns a budget ledger that replayed every call against the price
+    row (for the call-wall bound, against the call's trace as well).
     """
 
     return (
         costs.diagnostic_cost_policy is None
         and costs.server_error_admission is True
         and server_error_bound_call_covered(record, require_replay=False)
+    ) or (
+        costs.diagnostic_cost_policy is None
+        and costs.call_wall_admitted is True
+        and role == "implementer"
+        and call_wall_bound_call_covered(record, require_replay=False)
     )
 
 
@@ -8666,6 +8678,9 @@ def _run_tier_writer_frontier_locked(
         server_error_admission=(
             getattr(args, "development_budget_ledger", None) is not None
         ),
+        call_wall_admission=call_wall_admission_of(
+            getattr(args, "development_budget_ledger", None)
+        ),
     )
     summary: dict = {
         "tier_id": args.tier_id,
@@ -9438,6 +9453,9 @@ def _run_tier_locked_body(
                             getattr(args, "development_budget_ledger", None)
                             is not None
                         ),
+                        call_wall_admission=call_wall_admission_of(
+                            getattr(args, "development_budget_ledger", None)
+                        ),
                     )
                     summary = {
                         "tier_id": args.tier_id,
@@ -9555,6 +9573,11 @@ def _run_tier_locked_body(
             # when a budget ledger replays every call against the price row.
             server_error_admission=(
                 getattr(args, "development_budget_ledger", None) is not None
+            ),
+            # An implementer's call-wall bound, only when the run's ledger
+            # admits it (that ledger replays it against the call's trace).
+            call_wall_admission=call_wall_admission_of(
+                getattr(args, "development_budget_ledger", None)
             ),
         )
 

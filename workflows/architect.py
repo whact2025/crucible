@@ -78,6 +78,7 @@ from crucible.common.cost import (
 )
 from crucible.common.policies import BreachPolicy
 from crucible.backends.cost_bounds import (
+    CALL_WALL_BOUND_POLICY,
     DIAGNOSTIC_COST_POLICY,
     SERVER_ERROR_BOUND_POLICY,
 )
@@ -104,16 +105,18 @@ from ._atomic_persistence import commit_staged_spec
 from ._backends import backend_pool
 from ._diagnostic_cost import (
     accounting_blocks_paid_work,
+    call_wall_excess_usd,
     costs_call_covered,
     diagnostic_call_covered,
     diagnostic_summary_bounds,
+    request_bound_summary_covered,
     server_error_excess_usd,
-    server_error_summary_covered,
     validate_diagnostic_cost_policy,
 )
 from ._development_budget import (
     DevelopmentBudgetLedger,
     DevelopmentBudgetPolicy,
+    call_wall_admission_of,
 )
 from ._finding_counts import blocking_findings, finding_counts
 from ._readonly_scheduler import (
@@ -954,6 +957,12 @@ class _PricingSummaryProjection:
     server_error_bounds_by_call: tuple[dict[str, Any], ...] = ()
     server_error_lost_attempts: int = 0
     server_error_excess_usd: float = 0.0
+    # Call-wall bounds of implementer calls (``backends/call_wall_bound.py``)
+    # that, with the server-error bounds above, explain every incomplete call.
+    # Kept apart from them: only a Tier's summary may carry them.
+    call_wall_bounds_by_call: tuple[dict[str, Any], ...] = ()
+    call_wall_unanswered_requests: int = 0
+    call_wall_excess_usd: float = 0.0
 
 
 _CHILD_TERMINAL_ACCOUNTING_FLAGS = (
@@ -1601,8 +1610,9 @@ def _pricing_summary_projection(
             segments=tuple(aggregate_evidence["segments"]),
         )
     # Incomplete evidence is admitted only when every incomplete call is a
-    # recovered server error whose bound the summary's producer admitted.
-    server_error_bounds = server_error_summary_covered(summary)
+    # recovered server error or an implementer's call-wall bound whose bound
+    # the summary's producer admitted.
+    server_error_bounds = request_bound_summary_covered(summary)
     if not aggregate_evidence["complete"] and server_error_bounds is None:
         return invalid(
             "aggregate pricing evidence is incomplete",
@@ -1638,7 +1648,8 @@ def _pricing_summary_projection(
         segments=tuple(aggregate_evidence["segments"]),
         **({
             "server_error_bounds_by_call": tuple(
-                dict(entry) for entry in summary["server_error_bounds_by_call"]
+                dict(entry)
+                for entry in summary.get("server_error_bounds_by_call", ())
             ),
             "server_error_lost_attempts": sum(
                 1
@@ -1649,6 +1660,20 @@ def _pricing_summary_projection(
                 server_error_bounds
             ),
         } if server_error_bounds is not None else {}),
+        **({
+            "call_wall_bounds_by_call": tuple(
+                dict(entry) for entry in summary["call_wall_bounds_by_call"]
+            ),
+            "call_wall_unanswered_requests": sum(
+                1
+                for segment in server_error_bounds.segments
+                if segment.policy == CALL_WALL_BOUND_POLICY
+            ),
+            "call_wall_excess_usd": call_wall_excess_usd(server_error_bounds),
+        } if (
+            server_error_bounds is not None
+            and "call_wall_bounds_by_call" in summary
+        ) else {}),
     )
 
 
@@ -1846,6 +1871,7 @@ def _authoritative_cost_summary(
     pricing_rollup_incomplete: bool = False,
     accounting_incomplete: bool = False,
     tier_server_error_bounds_by_call: tuple[dict[str, Any], ...] = (),
+    tier_call_wall_bounds_by_call: tuple[dict[str, Any], ...] = (),
 ) -> dict:
     """Combine record attribution with the authoritative phase ledger.
 
@@ -1871,10 +1897,11 @@ def _authoritative_cost_summary(
     record_rollup_by_backend = rollup["by_backend"]
     record_rollup_by_model = rollup["by_model"]
     # Record debt is explained only when every incomplete record is a
-    # recovered server error whose bound the record accumulator admitted.
+    # recovered server error or an implementer's call-wall bound whose bound
+    # the record accumulator admitted.
     record_debt_explained = bool(
         not rollup["rollup_incomplete"]
-        or server_error_summary_covered(rollup) is not None
+        or request_bound_summary_covered(rollup) is not None
     )
     # Record-backed evidence is diagnostic only: it excludes discarded
     # retries and would double-count retained planning/tier calls. Replace it
@@ -1885,6 +1912,8 @@ def _authoritative_cost_summary(
     rollup.pop("pricing_evidence_by_call", None)
     rollup.pop("server_error_cost_bound", None)
     rollup.pop("server_error_bounds_by_call", None)
+    rollup.pop("call_wall_cost_bound", None)
+    rollup.pop("call_wall_bounds_by_call", None)
     remaining = _remaining_budget(budget_usd, spent_usd)
     usage_rollup = (
         planning_usage.to_dict()
@@ -2005,15 +2034,32 @@ def _authoritative_cost_summary(
         {**entry, "call_index": entry["call_index"] + len(planning_pricing.calls)}
         for entry in tier_server_error_bounds_by_call
     ]
+    # Call-wall bounds come only from child Tiers (planning never admits
+    # them), offset the same way; each incomplete call is explained by
+    # exactly one entry of either ledger.
+    call_wall_entries = [
+        {**entry, "call_index": entry["call_index"] + len(planning_pricing.calls)}
+        for entry in tier_call_wall_bounds_by_call
+    ]
     server_error_covered = False
     server_error_excess = 0.0
-    if server_error_entries:
-        explained = {entry["call_index"] for entry in server_error_entries}
+    call_wall_excess = 0.0
+    if server_error_entries or call_wall_entries:
+        explained = {
+            entry["call_index"]
+            for entry in (*server_error_entries, *call_wall_entries)
+        }
         server_error_excess = math.fsum(
             server_error_excess_usd(
                 UsageCostBounds.from_record(entry["cost_bounds"])
             )
             for entry in server_error_entries
+        )
+        call_wall_excess = math.fsum(
+            call_wall_excess_usd(
+                UsageCostBounds.from_record(entry["cost_bounds"])
+            )
+            for entry in call_wall_entries
         )
         server_error_covered = bool(
             pricing_active
@@ -2022,7 +2068,9 @@ def _authoritative_cost_summary(
             and not tier_token_rollup_incomplete
             and not planning_accounting_debt
             and record_debt_explained
-            and len(explained) == len(server_error_entries)
+            and len(explained) == (
+                len(server_error_entries) + len(call_wall_entries)
+            )
             and all(
                 index in explained
                 for index, call in enumerate(authoritative_pricing_calls)
@@ -2038,7 +2086,10 @@ def _authoritative_cost_summary(
         )
         if server_error_covered:
             remaining = _remaining_budget(
-                budget_usd, spent_usd + server_error_excess,
+                budget_usd,
+                spent_usd + server_error_excess + call_wall_excess
+                if call_wall_entries
+                else spent_usd + server_error_excess,
             )
     rollup.update({
         "total_usd": round(spent_usd, 6),
@@ -2177,6 +2228,25 @@ def _authoritative_cost_summary(
             "covered": server_error_covered,
         }
         rollup["server_error_bounds_by_call"] = server_error_entries
+    if call_wall_entries:
+        # Reported apart from known cost and from the server-error bounds:
+        # the upper end counts both kinds of bound.
+        rollup["call_wall_cost_bound"] = {
+            "policy": CALL_WALL_BOUND_POLICY,
+            "unanswered_requests": sum(
+                1
+                for entry in call_wall_entries
+                for segment in UsageCostBounds.from_record(
+                    entry["cost_bounds"]
+                ).segments
+                if segment.policy == CALL_WALL_BOUND_POLICY
+            ),
+            "call_wall_excess_usd": call_wall_excess,
+            "cost_lower_usd": spent_usd,
+            "cost_upper_usd": spent_usd + server_error_excess + call_wall_excess,
+            "covered": server_error_covered,
+        }
+        rollup["call_wall_bounds_by_call"] = call_wall_entries
     if usage_rollup.get("diagnostic_cost_policy") == DIAGNOSTIC_COST_POLICY:
         # Early planning failures do not reach the final Tier summary path.
         # Retain their call-side receipts independently of deterministic
@@ -3657,6 +3727,13 @@ def run_architect(
         if development_budget_policy is not None
         else None
     )
+    if development_budget_ledger is not None:
+        # The cascade's ledger admits an implementer call's call-wall bound:
+        # it replays the bound against the call's trace and price row at
+        # settle, and every accumulator of the run derives its own admission
+        # from this flag. The single call's ledger never sets it, and
+        # planning never admits it.
+        development_budget_ledger.call_wall_admission = True
     if fresh_lineage and (not restart or not persistent_workspace):
         raise ValueError(
             "fresh_lineage requires a restarted persistent workspace"
@@ -4169,11 +4246,15 @@ def run_architect(
         costs = CostAccumulator(
             diagnostic_cost_policy=args.diagnostic_cost_policy,
             server_error_admission=development_budget_ledger is not None,
+            call_wall_admission=call_wall_admission_of(development_budget_ledger),
         )
         authoritative_spent_usd = 0.0
         # The worst case of admitted recovered server-error attempts of child
         # Tiers (planning's own is on ``planning_usage``).
         authoritative_tier_server_error_excess_usd = 0.0
+        # The worst case of admitted call-wall bounds of child Tiers' implementer
+        # calls (planning never admits them).
+        authoritative_tier_call_wall_excess_usd = 0.0
 
         def _planning_remaining_budget() -> float | None:
             """Partition planning without changing the owning task's budget."""
@@ -5252,6 +5333,7 @@ def run_architect(
             authoritative_tier_cache_read_tokens = 0
             authoritative_tier_pricing_calls: list[dict[str, Any]] = []
             authoritative_tier_server_error_bounds: list[dict[str, Any]] = []
+            authoritative_tier_call_wall_bounds: list[dict[str, Any]] = []
             tier_pricing_evidence_active = False
             pricing_rollup_incomplete = False
             tier_token_rollup_incomplete = False
@@ -5358,6 +5440,7 @@ def run_architect(
                         else authoritative_spent_usd
                         + planning_usage.server_error_excess_usd
                         + authoritative_tier_server_error_excess_usd
+                        + authoritative_tier_call_wall_excess_usd
                     ),
                 )
                 spent_before_tier_usd = authoritative_spent_usd
@@ -5662,6 +5745,9 @@ def run_architect(
                 tier_costs = CostAccumulator(
                     diagnostic_cost_policy=args.diagnostic_cost_policy,
                     server_error_admission=development_budget_ledger is not None,
+                    call_wall_admission=call_wall_admission_of(
+                        development_budget_ledger,
+                    ),
                 )
                 reconciliation_failed = False
                 try:
@@ -5806,6 +5892,17 @@ def run_architect(
                     )
                     authoritative_tier_server_error_excess_usd += (
                         child_pricing.server_error_excess_usd
+                    )
+                    authoritative_tier_call_wall_bounds.extend(
+                        {
+                            **entry,
+                            "call_index": entry["call_index"]
+                            + len(authoritative_tier_pricing_calls),
+                        }
+                        for entry in child_pricing.call_wall_bounds_by_call
+                    )
+                    authoritative_tier_call_wall_excess_usd += (
+                        child_pricing.call_wall_excess_usd
                     )
                     authoritative_tier_pricing_calls.extend(
                         child_pricing.calls
@@ -6037,6 +6134,7 @@ def run_architect(
                     and authoritative_spent_usd
                     + planning_usage.server_error_excess_usd
                     + authoritative_tier_server_error_excess_usd
+                    + authoritative_tier_call_wall_excess_usd
                     > args.budget_usd
                 ):
                     budget_exhausted = True
@@ -6048,16 +6146,17 @@ def run_architect(
                         args.budget_usd,
                     )
                 # Debt explained only by admitted recovered server-error
-                # bounds does not halt the walk; any other cause still does.
+                # bounds or implementer call-wall bounds does not halt the
+                # walk; any other cause still does.
                 tier_cost_summary = tier_costs.to_dict()
                 tier_rollup_incomplete = bool(
                     tier_cost_summary["rollup_incomplete"]
-                    and server_error_summary_covered(tier_cost_summary) is None
+                    and request_bound_summary_covered(tier_cost_summary) is None
                 )
                 if isinstance(child_costs, Mapping):
                     tier_rollup_incomplete = tier_rollup_incomplete or bool(
                         child_costs.get("rollup_incomplete", False)
-                        and server_error_summary_covered(child_costs) is None
+                        and request_bound_summary_covered(child_costs) is None
                     )
                 if (
                     reconciliation_failed
@@ -6090,7 +6189,8 @@ def run_architect(
                         args.budget_usd,
                         authoritative_spent_usd
                         + planning_usage.server_error_excess_usd
-                        + authoritative_tier_server_error_excess_usd,
+                        + authoritative_tier_server_error_excess_usd
+                        + authoritative_tier_call_wall_excess_usd,
                     ),
                     "cost_rollup_incomplete": tier_rollup_incomplete,
                 })
@@ -6173,7 +6273,7 @@ def run_architect(
         record_cost_summary = costs.to_dict()
         if (
             record_cost_summary["rollup_incomplete"]
-            and server_error_summary_covered(record_cost_summary) is None
+            and request_bound_summary_covered(record_cost_summary) is None
         ):
             accounting_incomplete = True
         cost_summary = _authoritative_cost_summary(
@@ -6197,12 +6297,16 @@ def run_architect(
             tier_server_error_bounds_by_call=tuple(
                 authoritative_tier_server_error_bounds
             ),
+            tier_call_wall_bounds_by_call=tuple(
+                authoritative_tier_call_wall_bounds
+            ),
         )
         # The raw flag stays; incompleteness explained only by admitted
-        # recovered server-error bounds does not end the walk as incomplete.
+        # recovered server-error or call-wall bounds does not end the walk as
+        # incomplete.
         if (
             cost_summary.get("pricing_rollup_incomplete", False)
-            and server_error_summary_covered(cost_summary) is None
+            and request_bound_summary_covered(cost_summary) is None
         ):
             accounting_incomplete = True
 
