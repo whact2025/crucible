@@ -814,37 +814,50 @@ def test_manifest_replace_within_the_keys_bytes_of_the_ceiling_still_succeeds(
     keep_volume: Path, monkeypatch,
 ) -> None:
     # One journal alone, so that only its own manifest meets the ceiling.
-    # Measure how far a full restore grows the manifest it replaces.
+    # Measure the key's bytes and how far a full restore grows the manifest
+    # it replaces.  Two journals of the same tree differ in their manifests'
+    # sizes (their Git object stores need not hold the same number of
+    # directories), so no size of this journal is applied to the next.
     _probe_repo, probe = _lone_repository_journal(keep_volume / "wa")
-    path = probe.journal_dir / journals._MANIFEST
-    begin_size = path.stat().st_size
+    probe_path = probe.journal_dir / journals._MANIFEST
+    probe_size = probe_path.stat().st_size
     keyless = dict(probe._manifest)
     del keyless[_KEY]
-    key_bytes = begin_size - _manifest_bytes(keyless)
+    key_bytes = probe_size - _manifest_bytes(keyless)
     real_write = journals.WorkspaceMutationJournal._write
-    sizes: list[int] = []
+    sizes: dict[Path, list[int]] = {}
 
     def measuring(self) -> None:
         real_write(self)
-        if self.journal_dir == probe.journal_dir:
-            sizes.append(path.stat().st_size)
+        path = self.journal_dir / journals._MANIFEST
+        sizes.setdefault(self.journal_dir, []).append(path.stat().st_size)
 
     monkeypatch.setattr(journals.WorkspaceMutationJournal, "_write", measuring)
     assert probe.restore(full=True)
     monkeypatch.undo()
-    growth = max(sizes) - begin_size
+    growth = max(sizes[probe.journal_dir]) - probe_size
     assert growth >= 0 and key_bytes > 0
-    # A ceiling the replace fits under without the key and exceeds with it.
-    ceiling = begin_size + growth - key_bytes // 2
-    monkeypatch.setattr(journals, "_MUTATION_JOURNAL_MAX_MANIFEST_BYTES", ceiling)
+    # Begun under a ceiling inside the key's headroom, the journal leaves
+    # the key out.
+    headroom = journals._SNAPSHOT_ENTRY_ATTRIBUTES_MANIFEST_HEADROOM
+    monkeypatch.setattr(journals, "_MUTATION_JOURNAL_MAX_MANIFEST_BYTES", headroom)
     repo, journal = _lone_repository_journal(keep_volume / "wb")
+    assert _KEY not in journal._manifest
     blobs = _attribute_blobs(journal.journal_dir)
+    begin_size = (journal.journal_dir / journals._MANIFEST).stat().st_size
+    # A ceiling, set from this journal's own manifest, that the replace fits
+    # under without the key and would exceed with it.
+    ceiling = begin_size + growth + key_bytes - key_bytes // 2
+    monkeypatch.setattr(journals, "_MUTATION_JOURNAL_MAX_MANIFEST_BYTES", ceiling)
+    monkeypatch.setattr(journals.WorkspaceMutationJournal, "_write", measuring)
     (repo / "pkgdir" / "top.txt").write_text("changed by the writer\n")
     with ExitStack() as stack:
         held = _hold(stack, repo, ("pkgdir",))
         assert journal.restore(full=True)
         # The key was left out, so nothing is kept: today's replacement.
         assert _links(held["pkgdir"]) == 0
+    largest = max([begin_size, *sizes[journal.journal_dir]])
+    assert largest <= ceiling < largest + key_bytes
     assert _KEY not in journal._manifest
     assert blobs == []
     assert _tree_bytes(repo) == _TREE
