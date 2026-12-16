@@ -248,6 +248,40 @@ row for the rubric with `review_reask_reason`
 the measures, and the re-ask's verdict is attached like any other. Fallback
 and post-conflict re-reviews never re-ask.
 
+A gating `diff_scope` or `tier_completeness` review whose reply and its one
+output-limit re-ask were both cut at the output limit with no visible text
+(call telemetry `output_length_exhausted`, visible sizes 0 and 0, one prompt)
+is asked once more. This exists only on the OpenAI-compatible backend, the
+only backend whose reviews have the output-limit re-ask. The extra request is
+one review call with the same rubric, artifact and context as the call that
+was cut (the first review, the coverage re-ask or the scope re-review), with
+its normal form repairs and no output-limit re-ask of its own, so a further
+cut ends `output_length_exhausted` and the tier fails closed
+`review_inconclusive` as before. It is made once per gating rubric per tier
+run, feedback retries included, and only after these checks, in order: no
+accounting debt the review call would not repair past, no paid-work
+terminal, a readable cost of the cut call, a remaining budget and a remaining
+role capacity each at least that call's cost (two requests' worth). A refused
+request leaves the tier to end as before and is listed in
+`phase_4_review_cut_reask_refusals` (`spent`, `accounting_debt`,
+`paid_work_terminal`, `cost_unreadable`, `budget` or `role_capacity`) with an
+event. It is neither the coverage re-ask nor the scope re-review, and is
+counted apart from both. The cut call's own row is kept as it was;
+`phase_4_reviews` gains a row with `review_cut_reask_reason`
+(`gating_reply_and_reask_cut_without_text`), `review_cut_reask_of`,
+`review_cut_reask_prior_visible_chars`, `review_cut_reask_call_attempts`,
+`review_request_slots` (`gating_cut_reask` for the first request,
+`response_repair` for each repair) and `review_cut_reask_terminal_reason`;
+an event before the call records the reason. A resumed tier is a new tier run
+and has its own allowance; `review_inconclusive` is not retried within one
+Architect run. Advisory reviews, planning reviews, the Breaker, the attack
+authority, the entailment and final Judge calls, the review-conflict
+authority and the fallback and post-conflict re-reviews keep their one
+output-limit re-ask. Residuals: a cut tied to the prompt may repeat; the
+request uses one call of the gating role's allowance; and an
+`output_length_exhausted` row followed by a cut re-ask row is not by itself a
+tier that failed closed.
+
 Before final acceptance, Tier recaptures exact shipping bytes and checks their
 plan binding, adversarial state, scope, and final gate evidence. Budget, model
 transport, incomplete accounting, failed review, or unresolved writer settlement
