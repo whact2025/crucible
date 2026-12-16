@@ -19,6 +19,22 @@ from .test_workflows_tier_mutation_transaction import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _replace_directory_roots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every full restore here replaces its directory roots.
+
+    These tests model the crash states of a root's removal and installs;
+    a directory root that is provably the captured one would otherwise be
+    kept in place, and that path has tests of its own.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    monkeypatch.setattr(
+        journals, "_plan_bound_directory_keep", lambda *args, **kwargs: None,
+    )
+
+
 def _begin_delete_journal(tmp_path: Path):
     from crucible.workflows import _mutation_journal as journals
 

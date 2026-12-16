@@ -3850,18 +3850,46 @@ def test_every_restoring_primitive_asks_git_before_it_writes() -> None:
     assert sorted(naming) == ["_bound_git_admin_path", "_bound_workspace_restore_root"]
 
 
+def _is_owner_call(node: ast.AST, method: str, argument: bool = False) -> bool:
+    """``parent_durability.<method>()``, or ``<x>.<method>(parent_durability)``."""
+
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == method
+    ):
+        return False
+    if argument:
+        return [
+            isinstance(arg, ast.Name) and arg.id == "parent_durability"
+            for arg in node.args
+        ] == [True]
+    return (
+        isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "parent_durability"
+        and not node.args
+    )
+
+
 def test_only_a_restored_roots_installs_owe_their_parent_sync() -> None:
-    """One caller hands its installs a parent-sync owner; every other keeps
-    the sync per entry, and only the installer owes a sync to the owner."""
+    """Two callers hand their installs a parent-sync owner: a restored root
+    and the in-place keep of a restored directory root, which only that
+    restore calls.  Each hands over the owner it constructs itself and
+    settles it, inside the block that entered it, after its last install.
+    Every other caller keeps the sync per entry, and only the installer
+    owes a sync to the owner."""
 
     tree = ast.parse(Path(journals.__file__).read_text(encoding="utf-8"))
     passing: list[str] = []
     constructing: list[str] = []
     deferring: list[str] = []
+    keeping: list[str] = []
     installs = 0
+    functions: dict[str, ast.FunctionDef] = {}
     for function in ast.walk(tree):
         if not isinstance(function, ast.FunctionDef):
             continue
+        functions.setdefault(function.name, function)
         for node in ast.walk(function):
             if not isinstance(node, ast.Call):
                 continue
@@ -3874,15 +3902,96 @@ def test_only_a_restored_roots_installs_owe_their_parent_sync() -> None:
                     passing.append(function.name)
             elif name == "_DeferredParentDurability":
                 constructing.append(function.name)
+            elif name == "_apply_bound_directory_keep":
+                keeping.append(function.name)
             elif name in {"defer", "note_synced"} and isinstance(
                 node.func, ast.Attribute
             ) and isinstance(node.func.value, ast.Name) and (
                 node.func.value.id == "parent_durability"
             ):
                 deferring.append(f"{function.name}.{name}")
-    assert installs == 7
-    assert passing == ["_restore_snapshot_root_bound"]
-    assert constructing == ["_restore_snapshot_root_bound"]
+    owners = ["_apply_bound_directory_keep", "_restore_snapshot_root_bound"]
+    assert installs == 8
+    assert sorted(passing) == owners
+    assert sorted(constructing) == owners
+    # The keep runs only inside a restored root's restore.
+    assert keeping == ["_restore_snapshot_root_bound"]
+    for owner in owners:
+        function = functions[owner]
+        # The owner is bound once, to a construction of this function's own.
+        bindings = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and [
+                isinstance(target, ast.Name) and target.id == "parent_durability"
+                for target in node.targets
+            ] == [True]
+        ]
+        assert len(bindings) == 1, owner
+        value = bindings[0].value
+        if isinstance(value, ast.IfExp):
+            # Constructed where an install can owe a sync, else no owner.
+            assert isinstance(value.orelse, ast.Constant), owner
+            assert value.orelse.value is None, owner
+            value = value.body
+        assert isinstance(value, ast.Call), owner
+        assert _called_name(value) == "_DeferredParentDurability", owner
+        assert not value.args and not value.keywords, owner
+        # Its one passing install hands over exactly that name ...
+        passed = [
+            keyword.value
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and _called_name(node) == "_install_bound_workspace_entry"
+            for keyword in node.keywords
+            if keyword.arg == "parent_durability"
+        ]
+        assert len(passed) == 1, owner
+        assert isinstance(passed[0], ast.Name), owner
+        assert passed[0].id == "parent_durability", owner
+        # ... inside one ``with`` block that enters the owner, so it is
+        # released on a raise, and settles it after the loop of installs.
+        entering = [
+            block for block in ast.walk(function)
+            if isinstance(block, ast.With)
+            and any(
+                _is_owner_call(node, "enter_context", argument=True)
+                for node in ast.walk(block)
+            )
+        ]
+        scopes = [
+            block for block in entering
+            if not any(
+                inner is not block and inner in entering
+                for inner in ast.walk(block)
+            )
+        ]
+        assert len(scopes) == 1, owner
+        assert sum(
+            _is_owner_call(node, "enter_context", argument=True)
+            for node in ast.walk(function)
+        ) == 1, owner
+        loops = [
+            statement for statement in scopes[0].body
+            if isinstance(statement, ast.For)
+            and any(
+                isinstance(node, ast.Call)
+                and _called_name(node) == "_install_bound_workspace_entry"
+                for node in ast.walk(statement)
+            )
+        ]
+        assert len(loops) == 1, owner
+        after = scopes[0].body[scopes[0].body.index(loops[0]) + 1:]
+        assert any(
+            _is_owner_call(node, "settle")
+            for statement in after
+            for node in ast.walk(statement)
+        ), owner
+        # No return or raise inside the loop of installs.
+        assert not any(
+            isinstance(node, (ast.Return, ast.Raise))
+            for node in ast.walk(loops[0])
+        ), owner
     assert sorted(deferring) == [
         "_install_bound_workspace_entry.defer",
         "_install_bound_workspace_entry.defer",

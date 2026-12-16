@@ -3180,6 +3180,10 @@ def test_restore_install_chains_equal_the_sorted_scan(
         sequence=1,
     )
     (repo / "pkg" / "added.txt").write_bytes(b"added during the transaction\n")
+    # The root is replaced (not kept in place), so every entry is installed.
+    monkeypatch.setattr(
+        journals, "_plan_bound_directory_keep", lambda *args, **kwargs: None,
+    )
 
     installs: list[
         tuple[str, str, tuple[tuple[int, int], ...], tuple[int, int]]
@@ -3247,6 +3251,10 @@ def test_install_parent_conflict_keeps_its_refusal_text(
         sequence=1,
     )
     (repo / "pkg" / "inner" / "leaf.txt").write_bytes(b"changed\n")
+    # The root is replaced (not kept in place), so every entry is installed.
+    monkeypatch.setattr(
+        journals, "_plan_bound_directory_keep", lambda *args, **kwargs: None,
+    )
     original_install = journals._install_bound_workspace_entry
     misreported: list[str] = []
 

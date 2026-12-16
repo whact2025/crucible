@@ -159,9 +159,28 @@ A full rollback restores every dirty path of the checkout, not only its own
 scope. A regular file that already holds its snapshot bytes (hashed through an
 open descriptor), mode, owner, extended attributes and a single link stays in
 place as the same file object, so an enclosing journal that recorded it still
-finds it; any difference or doubt replaces it as before. Directories,
-symlinks and other entries are always replaced, and a scoped rollback
-replaces each of its roots.
+finds it; any difference or doubt replaces it as before. A captured
+directory whose live object provably is the captured one (device, inode
+number and inode generation, owner, and inode flags recorded at capture, on
+the same device as its parent, on a file system whose generation is set per
+inode) also stays in place: its contents are reconciled (added entries
+removed, changed entries replaced, mode and extended attributes restored) and
+it is proved again before the rollback counts. Where those reads cannot be
+made, nothing is kept. Every other directory, every symlink and other entry
+is replaced, and a scoped or selective rollback replaces each of its roots.
+
+The attributes recorded at capture are one extra blob of the journal (about
+150 bytes per snapshot entry, at most 64 MiB). Capture leaves it out, and the
+rollback then replaces as before, when the manifest naming it would come
+within 1 MiB of the manifest's ceiling; this is decided before the blob is
+written, and a blob whose write fails is removed. A blob is left without its
+key only when its write and that removal both fail. The blob counts against
+the artifact ceilings (100,000 paths, 4 GiB) wherever a journal's artifacts
+are counted: for one journal alone, and, where a parent and its nested
+journals are counted together, for their sum. Each blob adds one path and its
+bytes, so a journal, or a parent with its nested journals, that sits within
+that band of a ceiling refuses where it would have proceeded without the blob.
+Such a refusal fails closed and retains the journal.
 
 On Linux 5.17 or later, on an ext4 or XFS filesystem, the snapshot's content
 blobs and a rollback's restored file data are made durable by one filesystem
