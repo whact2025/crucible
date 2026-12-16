@@ -559,3 +559,165 @@ def test_visible_size_refuses_a_chunked_cut_and_unreadable_telemetry(
 
     monkeypatch.setattr(corpus, "get_artifact", _unreadable)
     assert output_length_cut_visible_chars(verdict, corpus=corpus) is None
+
+
+# --- the per-call output-limit re-ask count ----------------------------------
+
+
+def _malformed(cost_usd: float = 0.10) -> _Reply:
+    return _Reply(json.dumps({"schema_version": "assay.review.v2"}), cost_usd)
+
+
+def test_zero_output_slot_makes_one_request_on_a_cut(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut(""))
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        budget_usd=1.0,
+        response_retry_budget=2,
+        output_length_retry_budget=0,
+    )
+
+    assert len(backend.invocations) == 1
+    assert verdict.decision == "inconclusive"
+    assert is_transport_failure_verdict(verdict)
+    assert _call_telemetry(corpus, verdict)["terminal_reason"] == (
+        OUTPUT_LENGTH_EXHAUSTED_REASON
+    )
+    assert is_output_length_exhausted_verdict(verdict, corpus=corpus)
+    assert output_length_cut_visible_chars(verdict, corpus=corpus) == (0,)
+
+
+def test_zero_output_slot_keeps_the_schema_repairs(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(
+        _malformed(),
+        _malformed(),
+        _Reply(json.dumps(_pass_response()), 0.10),
+    )
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        budget_usd=1.0,
+        response_retry_budget=2,
+        output_length_retry_budget=0,
+    )
+
+    assert verdict.decision == "pass"
+    assert len(backend.invocations) == 3
+    attempts = _call_telemetry(corpus, verdict)["attempts"]
+    assert [bool(item["repair_cause"]) for item in attempts] == [
+        True, True, False,
+    ]
+
+
+def test_zero_output_slot_repair_that_is_cut_ends_exhausted(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_malformed(), _cut(""))
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        budget_usd=1.0,
+        response_retry_budget=2,
+        output_length_retry_budget=0,
+    )
+
+    assert len(backend.invocations) == 2
+    assert _call_telemetry(corpus, verdict)["terminal_reason"] == (
+        OUTPUT_LENGTH_EXHAUSTED_REASON
+    )
+
+
+def test_explicit_default_output_slot_is_the_default(tmp_path):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut(""), _cut(""))
+
+    verdict = review(
+        _ARTIFACT,
+        load("spec_clarity"),
+        backend=backend,
+        corpus=corpus,
+        response_retry_budget=2,
+        output_length_retry_budget=review_module._OUTPUT_LENGTH_RETRY_BUDGET,
+    )
+
+    assert len(backend.invocations) == 2
+    assert is_output_length_exhausted_verdict(verdict, corpus=corpus)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [-1, 2, True, False, 0.0, 1.0, "0", None],
+    ids=lambda value: repr(value),
+)
+def test_output_slot_keyword_is_validated_before_any_request(tmp_path, value):
+    backend = _open_backend()
+
+    with pytest.raises(ValueError, match="output_length_retry_budget"):
+        review(
+            _ARTIFACT,
+            load("spec_clarity"),
+            backend=backend,
+            corpus=Corpus(tmp_path / "corpus"),
+            response_retry_budget=2,
+            output_length_retry_budget=value,
+        )
+    assert backend.invocations == []
+
+
+def test_output_slot_keyword_can_only_lower_the_shared_slot(
+    tmp_path, monkeypatch,
+):
+    """The bound is the shared constant itself, read at the call."""
+
+    monkeypatch.setattr(review_module, "_OUTPUT_LENGTH_RETRY_BUDGET", 0)
+    with pytest.raises(ValueError, match="output_length_retry_budget"):
+        review(
+            _ARTIFACT,
+            load("spec_clarity"),
+            backend=_open_backend(),
+            corpus=Corpus(tmp_path / "corpus"),
+            response_retry_budget=2,
+            output_length_retry_budget=1,
+        )
+
+
+@pytest.mark.parametrize("extra_slot", [False, True], ids=["as_built", "teeth"])
+@pytest.mark.parametrize(
+    ("model", "requests"),
+    [(_EXISTING_MODEL, 2), (_OPEN_MODEL, 1)],
+    ids=["exact_model", "other_model"],
+)
+def test_planning_review_triple_cut_makes_at_most_two_requests(
+    tmp_path, monkeypatch, model, requests, extra_slot,
+):
+    """A guard of unchanged behaviour; widening the shared slot turns it red,
+    so it would fail if a planning review gained a second re-ask."""
+
+    more = 0
+    if extra_slot:
+        monkeypatch.setattr(review_module, "_OUTPUT_LENGTH_RETRY_BUDGET", 2)
+        more = 1 if model == _EXISTING_MODEL else 0
+    backend = _open_backend(_cut(), _cut(), _cut(), model=model)
+
+    verdict = review(
+        _PLAN_ARTIFACT,
+        load("plan_judge"),
+        backend=backend,
+        corpus=Corpus(tmp_path / "corpus"),
+        context=_plan_target_ledger_context(),
+        response_retry_budget=2,
+    )
+
+    assert verdict.decision == "inconclusive"
+    assert len(backend.invocations) == requests + more

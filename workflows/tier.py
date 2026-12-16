@@ -220,6 +220,7 @@ from ._atomic_persistence import persist_and_attach, persist_lifecycle_event
 from ._backends import backend_pool
 from ._diagnostic_cost import (
     accounting_blocks_paid_work,
+    call_accounting_covered,
     diagnostic_call_covered,
     diagnostic_summary_bounds,
     request_bound_summary_covered,
@@ -255,7 +256,9 @@ from ._run import (
 )
 from ._review import (
     AUTONOMOUS_REVIEW_CHUNK_CHARS,
+    is_output_length_exhausted_verdict,
     is_review_infrastructure_failure,
+    output_length_cut_visible_chars,
     review,
     review_failure_domain,
 )
@@ -286,6 +289,16 @@ _COVERAGE_REASK_RUBRICS = frozenset({"diff_scope", "tier_completeness"})
 COVERAGE_REASK_REASON: Literal["coverage_claim_on_whole_artifact"] = (
     "coverage_claim_on_whole_artifact"
 )
+# The gating rubrics whose review, cut at the output limit with no visible
+# text in its reply and in its one re-ask, gets one more request per tier run
+# (see ``_gating_cut_reask_eligible``).
+_CUT_REASK_RUBRICS = frozenset({"diff_scope", "tier_completeness"})
+CUT_REASK_REASON: Literal["gating_reply_and_reask_cut_without_text"] = (
+    "gating_reply_and_reask_cut_without_text"
+)
+# The names a cut re-ask row gives each provider request of the extra call.
+CUT_REASK_SLOT: Literal["gating_cut_reask"] = "gating_cut_reask"
+_CUT_REASK_REPAIR_SLOT = "response_repair"
 # The omission text the review library adds for every source it elided.
 _ASSAY_ELISION_OMISSION_PREFIX = "Assay elided "
 _HANDLED_TOOL_MUTATION_TERMINAL_ATTR = (
@@ -4707,6 +4720,130 @@ def _coverage_reask_admitted(
         if capacity <= 0.0 or capacity < first_cost_usd:
             return False
     return True
+
+
+def _gating_cut_reask_eligible(
+    verdict,
+    *,
+    rubric_name: str,
+    advisory_rubrics: tuple[str, ...],
+    corpus,
+) -> bool:
+    """Whether a gating review ended on two output-limit cuts with no text.
+
+    True only for a gating ``diff_scope`` or ``tier_completeness`` verdict
+    whose call telemetry names ``output_length_exhausted`` after exactly two
+    single-prompt attempts, the reply and its one re-ask, each with an empty
+    assistant message. A cut with visible text, a chunked review, any other
+    attempt count or unreadable telemetry returns ``False``, so the tier ends
+    as it did before. Pure: reads only, never writes, logs or raises.
+    """
+
+    if (
+        rubric_name not in _CUT_REASK_RUBRICS
+        or rubric_name in advisory_rubrics
+    ):
+        return False
+    try:
+        if not is_output_length_exhausted_verdict(verdict, corpus=corpus):
+            return False
+        return output_length_cut_visible_chars(verdict, corpus=corpus) == (
+            0,
+            0,
+        )
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def _gating_cut_reask_refusal(
+    verdict,
+    costs: CostAccumulator,
+    *,
+    rubric_name: str,
+    diagnostic_cost_policy: str | None,
+    development_budget_ledger: DevelopmentBudgetLedger | None,
+) -> str | None:
+    """Why the extra request after a gating twice-cut is refused, or ``None``.
+
+    The only admission test of that request, in this order: accounting debt
+    the review call itself would not repair past (the same predicate pair as
+    the review library's own re-ask), a paid-work terminal, an unreadable
+    cost of the exhausted call, a remaining budget below that cost, and the
+    role's remaining capacity below it. The floor is the exhausted call's
+    whole cost, two requests' worth, so a refusal ends exactly as before.
+    """
+
+    if verdict.accounting_debt and not (
+        call_accounting_covered(
+            verdict,
+            policy=diagnostic_cost_policy,
+            require_replay=False,
+        )
+        if costs.server_error_admission
+        else diagnostic_call_covered(verdict, policy=diagnostic_cost_policy)
+    ):
+        return "accounting_debt"
+    if _paid_work_terminal_status(costs) is not None:
+        return "paid_work_terminal"
+    cost_usd = verdict.cost_usd
+    if (
+        not isinstance(cost_usd, (int, float))
+        or isinstance(cost_usd, bool)
+        or not math.isfinite(cost_usd)
+        or cost_usd < 0.0
+    ):
+        return "cost_unreadable"
+    remaining = costs.remaining()
+    if remaining is not None and remaining < cost_usd:
+        return "budget"
+    if development_budget_ledger is not None:
+        try:
+            capacity = development_budget_ledger.role_dispatch_capacity(
+                rubric_name,
+                requested_cost_usd=remaining,
+            )
+        except ValueError:
+            return "role_capacity"
+        if capacity <= 0.0 or capacity < cost_usd:
+            return "role_capacity"
+    return None
+
+
+def _gating_cut_reask_call_record(
+    verdict,
+    corpus,
+) -> tuple[int | None, list[str] | None, str | None]:
+    """Attempts, request slots and terminal reason of the extra call.
+
+    The first request is the cut re-ask's own; each later one is a schema
+    repair only when the attempt before it names the cause that repaired
+    it. Any other shape, or unreadable telemetry, gives ``None`` for the
+    slots (and for whatever else cannot be read).
+    """
+
+    try:
+        ref = verdict.artifacts.get("review_call_telemetry")
+        if ref is None:
+            return None, None, None
+        telemetry = json.loads(corpus.get_artifact(ref))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return None, None, None
+    if not isinstance(telemetry, dict):
+        return None, None, None
+    terminal = telemetry.get("terminal_reason")
+    terminal_reason = terminal if isinstance(terminal, str) else None
+    attempts = telemetry.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        return None, None, terminal_reason
+    slots: list[str] | None = [CUT_REASK_SLOT]
+    for earlier in attempts[:-1]:
+        cause = earlier.get("repair_cause") if isinstance(earlier, dict) else None
+        if not isinstance(cause, str) or not cause:
+            slots = None
+            break
+        assert slots is not None
+        slots.append(_CUT_REASK_REPAIR_SLOT)
+    return len(attempts), slots, terminal_reason
 
 
 def _has_complete_priced_execution(impl: Implementation) -> bool:
@@ -16313,6 +16450,10 @@ def _run_tier_locked_body(
         # Gating rubrics whose one coverage re-ask this tier run has spent;
         # never reset by a feedback retry.
         review_coverage_reask_spent: set[str] = set()
+        # Gating rubrics whose one extra request after a reply and its re-ask
+        # were both cut with no text this tier run has spent; never reset by
+        # a feedback retry.
+        review_cut_reask_spent: set[str] = set()
         review_attempt = 0
         review_conflict_pending: dict[str, object] | None = None
         review_conflict_attempted = False
@@ -16452,6 +16593,157 @@ def _run_tier_locked_body(
                             _diff_sha256(candidate)
                         ] = view.review_diff_sha256
                 return gating, view_digests, None
+
+            def _apply_gating_cut_reask(
+                verdict,
+                infrastructure_failure: bool,
+                *,
+                rubric_name: str,
+                call_artifact: bytes,
+                call_rubric,
+                rubric_ctx,
+                review_backend,
+                attempt: int,
+                cut_reask_of: str,
+                view_digest: str | None,
+            ):
+                """Ask a gating review cut twice with no text once more.
+
+                Returns the verdict that decides, whether it is an
+                infrastructure failure, and the spec the extra verdict was
+                attached to (``None`` when no request was made). A verdict
+                that is not eligible is returned unchanged with no record; a
+                refusal is recorded and the exhausted verdict decides as
+                before. The request is one review call with no output-limit
+                re-ask of its own and the usual form repairs.
+                """
+
+                if not _gating_cut_reask_eligible(
+                    verdict,
+                    rubric_name=rubric_name,
+                    advisory_rubrics=args.review_policy.advisory_rubrics,
+                    corpus=corpus,
+                ):
+                    return verdict, infrastructure_failure, None
+                refusal = (
+                    "spent"
+                    if rubric_name in review_cut_reask_spent
+                    else _gating_cut_reask_refusal(
+                        verdict,
+                        costs,
+                        rubric_name=rubric_name,
+                        diagnostic_cost_policy=args.diagnostic_cost_policy,
+                        development_budget_ledger=getattr(
+                            args,
+                            "development_budget_ledger",
+                            None,
+                        ),
+                    )
+                )
+                if refusal is not None:
+                    refused: dict[str, object] = {
+                        "rubric": rubric_name,
+                        "review_attempt": attempt,
+                        "reason": refusal,
+                        "review_cut_reask_of": cut_reask_of,
+                    }
+                    summary.setdefault(
+                        "phase_4_review_cut_reask_refusals",
+                        [],
+                    ).append(refused)
+                    handle.write_event({
+                        "phase": 4,
+                        "rubric": rubric_name,
+                        "review_cut_reask_refused": refusal,
+                        "review_attempt": attempt,
+                        "review_cut_reask_of": cut_reask_of,
+                    })
+                    logger.info(
+                        "tier %s: gating rubric %s was cut at the output "
+                        "limit twice with no text; no further request (%s)",
+                        args.tier_id,
+                        rubric_name,
+                        refusal,
+                    )
+                    return verdict, infrastructure_failure, None
+                review_cut_reask_spent.add(rubric_name)
+                handle.write_event({
+                    "phase": 4,
+                    "rubric": rubric_name,
+                    "review_cut_reask": CUT_REASK_REASON,
+                    "review_attempt": attempt,
+                    "review_cut_reask_of": cut_reask_of,
+                    "review_cut_reask_prior_visible_chars": [0, 0],
+                })
+                logger.info(
+                    "tier %s: gating rubric %s was cut at the output limit "
+                    "twice with no text; asking once more",
+                    args.tier_id,
+                    rubric_name,
+                )
+                extra = review(
+                    call_artifact,
+                    call_rubric,
+                    diagnostic_cost_policy=args.diagnostic_cost_policy,
+                    server_error_admission=costs.server_error_admission,
+                    backend=review_backend,
+                    corpus=corpus,
+                    max_turns=args.max_turns,
+                    budget_usd=costs.remaining(),
+                    context=rubric_ctx,
+                    chunk_chars=AUTONOMOUS_REVIEW_CHUNK_CHARS,
+                    response_retry_budget=args.response_retry_budget,
+                    output_length_retry_budget=0,
+                )
+                _record_completed_call(
+                    handle,
+                    summary,
+                    costs,
+                    role=rubric_name,
+                    usage=extra,
+                    backend_name=review_backend.name,
+                    model=review_backend.model,
+                )
+                extra_failure = is_review_infrastructure_failure(extra)
+                extra_spec, _ = persist_and_attach(
+                    corpus,
+                    extra,
+                    kind="verdicts",
+                    attachment="verdict",
+                )
+                call_attempts, request_slots, terminal_reason = (
+                    _gating_cut_reask_call_record(extra, corpus)
+                )
+                row: dict[str, object] = {
+                    "rubric": rubric_name,
+                    "passed": extra.passed,
+                    "infrastructure_failure": extra_failure,
+                    "finding_count": len(extra.findings),
+                    "cost_usd": extra.cost_usd,
+                    "review_attempt": attempt,
+                }
+                if view_digest is not None:
+                    row["review_diff_sha256"] = view_digest
+                typed: dict[str, object] = {
+                    "review_cut_reask_reason": CUT_REASK_REASON,
+                    "review_cut_reask_of": cut_reask_of,
+                    "review_request_slots": request_slots,
+                    "review_cut_reask_terminal_reason": terminal_reason,
+                }
+                row.update(typed)
+                row["review_cut_reask_prior_visible_chars"] = [0, 0]
+                row["review_cut_reask_call_attempts"] = call_attempts
+                summary["phase_4_reviews"].append(row)
+                handle.write_event({
+                    "phase": 4,
+                    "rubric": rubric_name,
+                    "passed": extra.passed,
+                    "infrastructure_failure": extra_failure,
+                    "finding_count": len(extra.findings),
+                    "review_attempt": attempt,
+                    **typed,
+                })
+                return extra, extra_failure, extra_spec
 
             # Review-feedback retry loop. When a GATING rubric fails, feed
             # the reviewer's findings back to the implementer, re-implement
@@ -16621,6 +16913,25 @@ def _run_tier_locked_body(
                         "finding_count": len(verdict.findings),
                         "review_attempt": review_attempt,
                     })
+                    verdict, infrastructure_failure, cut_reask_spec = (
+                        _apply_gating_cut_reask(
+                            verdict,
+                            infrastructure_failure,
+                            rubric_name=rubric_name,
+                            call_artifact=artifacts[rubric_name],
+                            call_rubric=rubric,
+                            rubric_ctx=rubric_ctx,
+                            review_backend=review_backend,
+                            attempt=review_attempt,
+                            cut_reask_of="review",
+                            view_digest=review_view_digests.get(rubric_name),
+                        )
+                    )
+                    if cut_reask_spec is not None:
+                        cur_spec = cut_reask_spec
+                        cur_spec_digest = _persisted_spec_digest(
+                            corpus, cur_spec
+                        )
                     reask_measures = (
                         _coverage_reask_measures(
                             verdict,
@@ -16671,9 +16982,12 @@ def _run_tier_locked_body(
                             reask_measures["artifact_chars_reviewed"],
                             reask_measures["artifact_chars_total"],
                         )
+                        coverage_reask_rubric = _coverage_reask_rubric(
+                            rubric, reask_measures,
+                        )
                         verdict = review(
                             artifacts[rubric_name],
-                            _coverage_reask_rubric(rubric, reask_measures),
+                            coverage_reask_rubric,
                             diagnostic_cost_policy=args.diagnostic_cost_policy,
                             server_error_admission=costs.server_error_admission,
                             backend=review_backend, corpus=corpus,
@@ -16733,6 +17047,27 @@ def _run_tier_locked_body(
                             "review_attempt": review_attempt,
                             "review_reask_reason": COVERAGE_REASK_REASON,
                         })
+                        verdict, infrastructure_failure, cut_reask_spec = (
+                            _apply_gating_cut_reask(
+                                verdict,
+                                infrastructure_failure,
+                                rubric_name=rubric_name,
+                                call_artifact=artifacts[rubric_name],
+                                call_rubric=coverage_reask_rubric,
+                                rubric_ctx=rubric_ctx,
+                                review_backend=review_backend,
+                                attempt=review_attempt,
+                                cut_reask_of="coverage_reask",
+                                view_digest=review_view_digests.get(
+                                    rubric_name
+                                ),
+                            )
+                        )
+                        if cut_reask_spec is not None:
+                            cur_spec = cut_reask_spec
+                            cur_spec_digest = _persisted_spec_digest(
+                                corpus, cur_spec
+                            )
                     rereview_view = gating_review_views.get("view")
                     scope_rereviewed = False
                     rereview_measures = (
@@ -16794,15 +17129,16 @@ def _run_tier_locked_body(
                             args.tier_id,
                             rereview_measures["finding_count"],
                         )
+                        rereview_rubric = _scope_rereview_rubric(
+                            _own_change_review_rubric(
+                                load_rubric(rubric_name),
+                                rereview_form,
+                            ),
+                            rereview_measures,
+                        )
                         verdict = review(
                             rereview_artifact,
-                            _scope_rereview_rubric(
-                                _own_change_review_rubric(
-                                    load_rubric(rubric_name),
-                                    rereview_form,
-                                ),
-                                rereview_measures,
-                            ),
+                            rereview_rubric,
                             diagnostic_cost_policy=args.diagnostic_cost_policy,
                             server_error_admission=costs.server_error_admission,
                             backend=review_backend, corpus=corpus,
@@ -16861,6 +17197,25 @@ def _run_tier_locked_body(
                             "review_attempt": review_attempt,
                             "review_rereview_reason": SCOPE_REREVIEW_REASON,
                         })
+                        verdict, infrastructure_failure, cut_reask_spec = (
+                            _apply_gating_cut_reask(
+                                verdict,
+                                infrastructure_failure,
+                                rubric_name=rubric_name,
+                                call_artifact=rereview_artifact,
+                                call_rubric=rereview_rubric,
+                                rubric_ctx=rubric_ctx,
+                                review_backend=review_backend,
+                                attempt=review_attempt,
+                                cut_reask_of="scope_rereview",
+                                view_digest=rereview_view.review_diff_sha256,
+                            )
+                        )
+                        if cut_reask_spec is not None:
+                            cur_spec = cut_reask_spec
+                            cur_spec_digest = _persisted_spec_digest(
+                                corpus, cur_spec
+                            )
                     if not verdict.passed:
                         if rubric_name in args.review_policy.advisory_rubrics:
                             # Advisory rubric (e.g. spec_clarity): findings are

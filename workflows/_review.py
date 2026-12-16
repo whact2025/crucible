@@ -3317,6 +3317,12 @@ def review(*args: Any, **kwargs: Any):
     repaired like a complete one. A verdict carries no trace, so a caller
     sets it only when a budget ledger replayed every call of the run against
     the price row. Every other debt still stops further paid repair.
+
+    ``output_length_retry_budget`` (default: the shared one-re-ask slot) is
+    how many output-limit re-asks this call may make. It is an integer from
+    0 to the shared slot, so a caller can only lower it. With 0 a cut reply
+    ends ``output_length_exhausted`` at once, and schema repairs stay as the
+    response retry budget sets them.
     """
 
     if "response_repair_policy" in kwargs:
@@ -3366,6 +3372,23 @@ def review(*args: Any, **kwargs: Any):
     server_error_admission = kwargs.pop("server_error_admission", False)
     if type(server_error_admission) is not bool:
         raise TypeError("server_error_admission must be a bool")
+    # Per-call count of output-limit re-asks. It can only lower the shared
+    # slot: a caller that has already spent the slot for this review asks
+    # once more with 0, so that request keeps its form repairs and brings no
+    # re-ask of its own.
+    output_length_retry_budget = kwargs.pop(
+        "output_length_retry_budget",
+        _OUTPUT_LENGTH_RETRY_BUDGET,
+    )
+    if (
+        type(output_length_retry_budget) is not int
+        or output_length_retry_budget < 0
+        or output_length_retry_budget > _OUTPUT_LENGTH_RETRY_BUDGET
+    ):
+        raise ValueError(
+            "output_length_retry_budget must be an integer in "
+            f"[0, {_OUTPUT_LENGTH_RETRY_BUDGET}]"
+        )
     bound_location_catalog = kwargs.pop("bound_location_catalog", None)
     if bound_location_catalog is not None and not isinstance(
         bound_location_catalog, BoundLocationCatalog
@@ -3810,7 +3833,7 @@ def review(*args: Any, **kwargs: Any):
     max_attempts = (
         1
         + effective_response_retry_budget
-        + _OUTPUT_LENGTH_RETRY_BUDGET
+        + output_length_retry_budget
         + target_ledger_extension_capacity
         + decision_consistency_extension_capacity
     )
@@ -4055,7 +4078,7 @@ def review(*args: Any, **kwargs: Any):
                 # retry budget; the separate truncation slot then does not
                 # consume one of their schema/contract repair attempts.
                 and effective_response_retry_budget > 0
-                and output_length_retries_used < _OUTPUT_LENGTH_RETRY_BUDGET
+                and output_length_retries_used < output_length_retry_budget
                 and (
                     original_budget is None
                     or spent_usd < original_budget
@@ -4097,7 +4120,7 @@ def review(*args: Any, **kwargs: Any):
                     rubric.name,
                     attempt,
                     output_length_retries_used,
-                    _OUTPUT_LENGTH_RETRY_BUDGET,
+                    output_length_retry_budget,
                 )
                 continue
             deterministic_reason = _deterministic_terminal_reason(verdict)
@@ -4118,7 +4141,7 @@ def review(*args: Any, **kwargs: Any):
                 not budget_precedence
                 and not planning_review
                 and output_length_error is not None
-                and output_length_retries_used >= _OUTPUT_LENGTH_RETRY_BUDGET
+                and output_length_retries_used >= output_length_retry_budget
             ):
                 # The re-ask slot was used and the reply was cut again. The
                 # verdict stays the typed backend error; only its terminal

@@ -25,6 +25,10 @@ again once, in its own slot, while budget remains; the cut text is never parsed
 or accepted as a ruling. Planning-family reviews keep this re-ask for one exact model id only.
 A re-ask that is cut again ends as the same typed backend error, with the
 terminal reason `output_length_exhausted` in the call telemetry.
+A caller may lower that one re-ask per call with `output_length_retry_budget`
+(an integer from 0 to the shared slot; the default is the slot); with 0 a cut
+ends `output_length_exhausted` at once and the form repairs are unchanged.
+The tier's extra request after a gating review cut twice uses 0.
 When a reply is refused on an evidence slot and a retry may still follow, the
 retry's repair envelope keeps the routed `validation_error` unchanged and also
 names, in `other_failing_evidence_slots`, every other evidence slot the same

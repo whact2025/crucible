@@ -505,3 +505,44 @@ def test_breaker_cut_without_text_with_an_owed_attack_records_nothing(
     round_summary = summary["rounds"][0]
     assert round_summary["round_cause"] == "output_limit"
     assert "breaker_cut_without_text" not in round_summary
+
+
+@pytest.mark.parametrize("extra_slot", [False, True], ids=["as_built", "teeth"])
+@pytest.mark.parametrize(
+    ("role", "prefix"),
+    [
+        ("breaker", ()),
+        ("authority", ("breaker",)),
+        ("entailment", ("breaker", "authority")),
+    ],
+)
+def test_attack_side_calls_make_at_most_two_requests(
+    tmp_path, monkeypatch, role, prefix, extra_slot,
+):
+    """A reply cut three times is asked for at most twice on the attack side.
+
+    A guard of unchanged behaviour: the gating tier reviews' extra request
+    never reaches these calls. Widening the shared slot turns it red, so it
+    would fail if an attack-side call gained a second re-ask.
+    """
+
+    from crucible.workflows import _review as review_module
+
+    more = 0
+    if extra_slot:
+        monkeypatch.setattr(review_module, "_OUTPUT_LENGTH_RETRY_BUDGET", 2)
+        more = 1
+    replies = {
+        "breaker": _breaker_with_attacks("race_a"),
+        "authority": _authority_response({"race_a": "inconclusive"}),
+    }
+    code, _summary, calls, _, _ = _run(tmp_path, monkeypatch, [
+        *(replies[name] for name in prefix),
+        _CUT_EMPTY,
+        _CUT_EMPTY,
+        _CUT_EMPTY,
+        _CUT_EMPTY,
+    ])
+
+    assert code == 3
+    assert len(calls) == len(prefix) + 2 + more
