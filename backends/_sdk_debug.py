@@ -57,6 +57,13 @@ Payload shape:
 OpenAI-compatible backend): the provider's finish reason of each served reply
 of the call, in request order, ``null`` where a reply reported none.
 
+``result.reply_reasoning_tokens`` is present only when the OpenAI-compatible
+backend was served a reply in the call: for each served reply, in request
+order, the count the reply reported as
+``usage.completion_tokens_details.reasoning_tokens``, or ``null`` (absent)
+where it reported none or a malformed one; an absent count is never written
+as zero. It is record only: nothing books, bounds, retries or decides on it.
+
 ``result.stop_exception`` is present only when the OpenAI-compatible backend
 ended a call at its deadline or on a stop while a request raised: the caught
 exception's class, its cause's class, the request phase (``connect``,
@@ -761,6 +768,7 @@ class SdkDebugSink:
         stop_exception: Mapping[str, Any] | None = None,
         rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
         retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
+        reply_reasoning_tokens: Sequence[int | None] | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
 
@@ -773,8 +781,9 @@ class SdkDebugSink:
         exception caught when a deadline or stop ended the call) has it
         recorded as ``result.stop_exception``. A backend that passes a
         non-empty ``rate_limit_replies`` has it recorded as
-        ``result.rate_limit_replies``, and a non-empty ``retry_exceptions``
-        as ``result.retry_exceptions``.
+        ``result.rate_limit_replies``, a non-empty ``retry_exceptions``
+        as ``result.retry_exceptions``, and a non-empty
+        ``reply_reasoning_tokens`` as ``result.reply_reasoning_tokens``.
         """
         if self.log_dir is None:
             return None
@@ -797,6 +806,7 @@ class SdkDebugSink:
                             stop_exception=stop_exception,
                             rate_limit_replies=rate_limit_replies,
                             retry_exceptions=retry_exceptions,
+                            reply_reasoning_tokens=reply_reasoning_tokens,
                         )
                     )
                 )
@@ -866,6 +876,7 @@ def _build_payload(
     stop_exception: Mapping[str, Any] | None = None,
     rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
     retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
+    reply_reasoning_tokens: Sequence[int | None] | None = None,
 ) -> dict:
     inv_payload: dict | None = None
     if invocation is not None:
@@ -922,6 +933,10 @@ def _build_payload(
             result_payload["retry_exceptions"] = [
                 dict(entry) for entry in retry_exceptions
             ]
+        if reply_reasoning_tokens:
+            result_payload["reply_reasoning_tokens"] = list(
+                reply_reasoning_tokens
+            )
 
     return {
         "schema_version": _SCHEMA_VERSION,

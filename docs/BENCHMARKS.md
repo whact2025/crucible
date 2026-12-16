@@ -301,6 +301,20 @@ paragraph books at a bound without reading this record.
 deadline or a stop ends the call. A 429 or server-error reply adds no entry,
 and a call without such a retry writes the same record as before.
 
+When an OpenAI-compatible call is served a reply, in a request without
+tools, a tool loop or a final-answer request, the call's
+`sdk_<seq>_openai_compat.json` record keeps `result.reply_reasoning_tokens`:
+one entry for each served reply of the call, in request order, holding the
+count the reply reported as `usage.completion_tokens_details.reasoning_tokens`,
+or `null` when the reply reported no such count or a malformed one (a detail
+that is not a mapping or an object with the field, or a count that is not a
+non-negative integer). An absent count is never written as zero. It is there
+to show whether a reply cut at its output limit spent that limit on
+reasoning; a route whose replies carry no such detail records `null` for
+every reply. It is record only: reading it never fails a call, and nothing
+books, bounds, retries or decides on it. A call with no served reply writes
+the same record as before.
+
 One kind of request lost with no HTTP status is now booked at the same worst
 case as a recovered server error instead of stopping the run: an attempt that
 ended on the SDK's own send failure (its connection error, or the time-out

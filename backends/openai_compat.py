@@ -1026,6 +1026,11 @@ class _InvocationControl:
         # The provider's finish reason of each served reply, in order
         # (``None`` where the reply reported none).
         self.finish_reasons: list[str | None] = []
+        # Record only: the reasoning-token count each served reply reported,
+        # in order (``None`` where it reported none; see
+        # ``_reply_reasoning_tokens``). Written to the SDK debug record;
+        # nothing books, bounds, retries or decides on it.
+        self.reply_reasoning_tokens: list[int | None] = []
         # Recovered server-error accounting of this call (see
         # ``backends/server_error_bound.py``). The pending bound belongs to
         # the request whose ``request`` event was recorded last; a request
@@ -1856,6 +1861,7 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        reply_reasoning_tokens=control.reply_reasoning_tokens,
                         stop_exception=_stop_exception_evidence(
                             exc, limit=limit,
                         ),
@@ -1924,6 +1930,7 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        reply_reasoning_tokens=control.reply_reasoning_tokens,
                         rate_limit_replies=control.rate_limit_replies,
                         retry_exceptions=control.retry_exceptions,
                     )
@@ -1948,6 +1955,7 @@ class OpenAIBackend:
                         duration_s=time.monotonic() - start_mono,
                         attempt=attempt,
                         finish_reasons=control.finish_reasons,
+                        reply_reasoning_tokens=control.reply_reasoning_tokens,
                         rate_limit_replies=control.rate_limit_replies,
                         retry_exceptions=control.retry_exceptions,
                     )
@@ -1959,6 +1967,7 @@ class OpenAIBackend:
                     duration_s=time.monotonic() - start_mono,
                     attempt=attempt,
                     finish_reasons=control.finish_reasons,
+                    reply_reasoning_tokens=control.reply_reasoning_tokens,
                     rate_limit_replies=control.rate_limit_replies,
                     retry_exceptions=control.retry_exceptions,
                 )
@@ -2012,6 +2021,7 @@ class OpenAIBackend:
                 duration_s=time.monotonic() - start_mono,
                 attempt=attempt,
                 finish_reasons=control.finish_reasons,
+                reply_reasoning_tokens=control.reply_reasoning_tokens,
                 stop_exception=stop_exception,
                 rate_limit_replies=control.rate_limit_replies,
                 retry_exceptions=control.retry_exceptions,
@@ -2390,6 +2400,7 @@ class OpenAIBackend:
             name="complete" if _usage_is_complete(response) else "incomplete",
         )
         control.finish_reasons.append(_response_finish_reason(response))
+        control.reply_reasoning_tokens.append(_reply_reasoning_tokens(response))
         stopped = control.stopped()
         if stopped is not None:
             return self._control_result(
@@ -3505,6 +3516,9 @@ class OpenAIBackend:
                 ),
             )
             control.finish_reasons.append(_response_finish_reason(response))
+            control.reply_reasoning_tokens.append(
+                _reply_reasoning_tokens(response)
+            )
             stopped = control.stopped()
             if stopped is not None:
                 return stopped_result(stopped)
@@ -4605,6 +4619,7 @@ class OpenAIBackend:
         )
         finish_reason = _response_finish_reason(response)
         control.finish_reasons.append(finish_reason)
+        control.reply_reasoning_tokens.append(_reply_reasoning_tokens(response))
         evidence = _ForcedFinalOutcome(
             text="",
             input_tokens=fin_tok,
@@ -4843,6 +4858,40 @@ def _usage_is_complete(response: Any) -> bool:
         and type(raw_out) is int
         and raw_out >= 0
     )
+
+
+def _reasoning_tokens_field(response: Any) -> int | None:
+    """Read a reply's reasoning-token count; see ``_reply_reasoning_tokens``."""
+
+    usage = getattr(response, "usage", None)
+    if isinstance(usage, Mapping):
+        details = usage.get("completion_tokens_details")
+    else:
+        details = getattr(usage, "completion_tokens_details", None)
+    if isinstance(details, Mapping):
+        raw = details.get("reasoning_tokens")
+    else:
+        raw = getattr(details, "reasoning_tokens", None)
+    return raw if type(raw) is int and raw >= 0 else None
+
+
+def _reply_reasoning_tokens(response: Any) -> int | None:
+    """Return the reasoning-token count a served reply reports, else ``None``.
+
+    Read from ``usage.completion_tokens_details.reasoning_tokens`` in mapping
+    or attribute form. ``None`` means absent: the reply has no such detail,
+    or it is malformed (a detail that is neither a mapping nor an object
+    with the field, or a count that is not a non-negative integer, a boolean
+    included). A reported zero stays zero; an absent count is never written
+    as zero. Record only: it is written to the call's SDK debug record and
+    nothing books, bounds, retries or decides on it. A fault while reading
+    gives ``None`` and never reaches the call.
+    """
+
+    try:
+        return _reasoning_tokens_field(response)
+    except Exception:  # noqa: BLE001 - a record fault changes no outcome
+        return None
 
 
 def _pricing_segments(
