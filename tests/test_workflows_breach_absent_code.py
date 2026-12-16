@@ -1319,9 +1319,14 @@ def test_a_safety_node_kept_after_the_repair_turn_is_exhausted(
     assert _defender_calls(run.scripted) == []
 
 
-def test_a_genuine_safety_node_keeps_the_admitted_not_observed_path(
+def test_a_genuine_safety_node_is_exempt_and_its_round_ends_not_attacked(
     tmp_path: Path, monkeypatch,
 ):
+    """The genuine SAFETY node keeps the exemption. Its round's only
+    admitted attack is exempt and none ran, so a Judge pass ends the round
+    not attacked (no longer ``proceed`` with an admitted, not observed
+    record)."""
+
     run = _setup(
         tmp_path, monkeypatch,
         [*_admission(AID), _implementation_response(), _judge_pass(AID)],
@@ -1333,14 +1338,15 @@ def test_a_genuine_safety_node_keeps_the_admitted_not_observed_path(
         ],
     )
 
-    assert breach_mod.main(run.argv) == 0
+    assert breach_mod.main(run.argv) == 3
 
     assert _defender_calls(run.scripted) == []
     summary, _outcome, events = _breach_run_files(run.corpus)
-    assert summary["status"] == "proceed"
-    assert [record["attack_id"] for record in summary["admitted_not_observed"]] == [
-        AID,
-    ]
+    assert summary["status"] == "not_attacked_safety_exempt"
+    assert [
+        record["attack_id"] for record in summary["safety_exempt_not_attacked"]
+    ] == [AID]
+    assert "admitted_not_observed" not in summary
     statuses = _statuses(events)
     assert "safety_form_refused" not in statuses
     assert "safety_refusal_skipped" not in statuses
@@ -1368,9 +1374,12 @@ def test_an_unchecked_safety_node_keeps_its_path_with_an_event(
         "pub fn reset_flag() -> u8 { 0 }\n", encoding="utf-8",
     )
 
-    assert breach_mod.main(run.argv) == 0
+    # The node keeps the exemption; its round's only admitted attack is
+    # exempt and none ran, so the round ends not attacked (exit 3).
+    assert breach_mod.main(run.argv) == 3
 
-    _summary, _outcome, events = _breach_run_files(run.corpus)
+    summary, _outcome, events = _breach_run_files(run.corpus)
+    assert summary["status"] == "not_attacked_safety_exempt"
     assert _event(events, "safety_refusal_skipped") == [{
         "round": 0, "status": "safety_refusal_skipped", "reason": cause,
     }]

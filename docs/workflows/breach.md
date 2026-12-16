@@ -222,12 +222,41 @@ today's path.
 - The summary adds `admitted_not_observed` (the records),
   `admitted_not_observed_count`, `adversarial_observation:
   "partially_observed"`, `stripped_admitted_not_observed_tests` and, when
-  every admitted attack of the accepting round was such a row,
+  every admitted attack of the accepting round was such a row (possible only
+  after an earlier round of the phase executed an attack),
   `all_admitted_not_observed: true`. The status stays `proceed`. Tier
   validates the records (fail closed, `admitted_not_observed_contract`) and
   carries the count into its summary; Architect totals it; the DeepSWE task
   summary, lifecycle row and outer summary carry it. A fully observed run
   writes none of these keys.
+- A round in which every admitted attack is such a row and none ran is not
+  attacked. When the phase has that one round only (round 0), every ledger
+  row is marked and not observed in both phases, no row of the phase has a
+  `passed` or `failed` result and no absence row exists, no round
+  transport-failed or took the transport re-ask, no accounting debt, owed
+  attack or deferral proposal exists, the round was not skipped, its
+  observation did not fail and the no-change Defender changed no file, the
+  breach ends `not_attacked_safety_exempt` (exit `3`, lifecycle `abandoned`,
+  typed `inconclusive`) on a Judge `pass`, and on a Judge `inconclusive`
+  that is not a transport or fallback verdict, has at least one finding and
+  no elided input, and whose every finding is model-written, on criterion
+  `attack_execution`, with targets that each resolve (as a full Breaker
+  target reference or a raw id) to an exempt attack. Nothing is accepted:
+  the workspace is restored to its pre-breach bytes, there is no strip and
+  no final shipping gate. The summary adds `safety_exempt_not_attacked`
+  (records of `crucible.breach.safety-exempt-not-attacked.v1`, the fields
+  above plus the attack's `severity`, `stripped: false`),
+  `safety_exempt_not_attacked_count`,
+  `safety_exempt_not_attacked_severities` and
+  `safety_exempt_judge_decision`, and the event
+  `{"status": "not_attacked_safety_exempt", ...}`; none of the
+  `admitted_not_observed` keys. A Judge `pass` on such a round that any of
+  these conditions refuses ends `inconclusive_judge` with the event
+  `all_exempt_pass_refused` naming the refusing condition, never `proceed`;
+  a refused `inconclusive` keeps `inconclusive_judge`; `revise` and `reject`
+  keep their paths. A round with an executed attack beside such a row keeps
+  today's path. A Tier may then complete marked not attacked (see
+  [tier.md](tier.md)).
 
 The Test Author's prompt still says such a finding remains in scope as
 inconclusive evidence; that remains true up to the Judge, which sees the

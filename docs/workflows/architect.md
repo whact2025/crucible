@@ -193,7 +193,13 @@ run summary then lists `unattacked_tiers` (tier ids in walk order) and
 status listed above keeps precedence. Such a run is never a pass and is its
 own class of result, never pooled with attacked runs. A run without such a
 tier writes none of these keys. A tier skipped as already landed on a resumed
-walk carries no child summary, so its mark is not read.
+walk carries no child summary, so its mark is not read. A tier marked because
+every admitted attack of its round was skipped for safety (cause
+`all_admitted_safety_exempt`) also gets `not_attacked_cause` and, read from
+the summary that carried the mark, `safety_exempt_not_attacked_count` and
+`safety_exempt_not_attacked_severities` in its tier result; the run summary
+then adds their totals and `unattacked_tier_causes` (tier id to cause, for
+every unattacked tier). A run without such a tier writes none of these keys.
 
 A call whose only accounting gap is a recovered server error, booked at its
 pre-send upper bound when a development budget ledger replays the call (see

@@ -2257,7 +2257,49 @@ def _architect_outcome_fields(
     # breach rounds record one.
     fields.update(_breach_transport_reask_fields(tier_results))
     fields.update(_unattacked_tier_fields(architect_summary, tiers))
+    fields.update(_safety_exempt_not_attacked_fields(architect_summary))
     return fields
+
+
+def _safety_exempt_not_attacked_fields(
+    architect_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Carry the count and severities of admitted attacks skipped for safety
+    in tiers marked not attacked under that cause.
+
+    Both or neither: a count above zero and severities, each a count above
+    zero, that sum to it. Anything else carries nothing.
+    """
+
+    count = architect_summary.get("safety_exempt_not_attacked_count")
+    severities = architect_summary.get("safety_exempt_not_attacked_severities")
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or count <= 0
+        or not _valid_safety_exempt_severities(severities, count)
+    ):
+        return {}
+    return {
+        "safety_exempt_not_attacked_count": count,
+        "safety_exempt_not_attacked_severities": dict(severities),
+    }
+
+
+def _valid_safety_exempt_severities(value: object, count: int) -> bool:
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(
+            isinstance(key, str)
+            and key
+            and isinstance(item, int)
+            and not isinstance(item, bool)
+            and item > 0
+            for key, item in value.items()
+        )
+        and sum(value.values()) == count
+    )
 
 
 def _unattacked_tier_fields(
@@ -5389,6 +5431,18 @@ def _emit_summary(
             and "unattacked_tiers" not in s
             and s.get("unattacked_tiers_malformed") is not True
         )
+    # Tasks with a tier marked not attacked because every admitted attack of
+    # its round was skipped for safety; absent when no task has one.
+    safety_exempt = [
+        s["safety_exempt_not_attacked_count"]
+        for s in task_summaries
+        if isinstance(s.get("safety_exempt_not_attacked_count"), int)
+        and not isinstance(s.get("safety_exempt_not_attacked_count"), bool)
+        and s["safety_exempt_not_attacked_count"] > 0
+    ]
+    if safety_exempt:
+        payload["tasks_not_attacked_safety_exempt"] = len(safety_exempt)
+        payload["safety_exempt_not_attacked_total"] = sum(safety_exempt)
     server_error_bound = cost_summary.get("server_error_cost_bound")
     if isinstance(server_error_bound, dict):
         # The headline range: observed spend, its upper bound and the count
@@ -6269,7 +6323,46 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
     for field in _NOT_ATTACKED_LIFECYCLE_KEYS:
         if field in summary:
             record[field] = summary[field]
+    # Admitted attacks of such tiers skipped for safety: copied only when
+    # present, so every other row is unchanged.
+    for field in _SAFETY_EXEMPT_NOT_ATTACKED_LIFECYCLE_KEYS:
+        if field in summary:
+            record[field] = summary[field]
     return record
+
+
+_SAFETY_EXEMPT_NOT_ATTACKED_LIFECYCLE_KEYS = (
+    "safety_exempt_not_attacked_count",
+    "safety_exempt_not_attacked_severities",
+)
+
+
+def _validate_safety_exempt_not_attacked_fields(
+    value: dict[str, Any], *, line_number: int,
+) -> None:
+    """Both keys or neither, only beside the three not-attacked keys."""
+
+    present = [
+        field for field in _SAFETY_EXEMPT_NOT_ATTACKED_LIFECYCLE_KEYS
+        if field in value
+    ]
+    if not present:
+        return
+    count = value.get("safety_exempt_not_attacked_count")
+    if (
+        len(present) != len(_SAFETY_EXEMPT_NOT_ATTACKED_LIFECYCLE_KEYS)
+        or not all(field in value for field in _NOT_ATTACKED_LIFECYCLE_KEYS)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count <= 0
+        or not _valid_safety_exempt_severities(
+            value.get("safety_exempt_not_attacked_severities"), count,
+        )
+    ):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has invalid safety-exempt "
+            "not-attacked fields"
+        )
 
 
 _NOT_ATTACKED_LIFECYCLE_KEYS = (
@@ -6665,6 +6758,7 @@ def _validate_lifecycle_record(
     _validate_attack_deferral_fields(value, line_number=line_number)
     _validate_transport_reask_fields(value, line_number=line_number)
     _validate_not_attacked_fields(value, line_number=line_number)
+    _validate_safety_exempt_not_attacked_fields(value, line_number=line_number)
     secondary_failures = value.get("secondary_failures")
     if (
         not isinstance(secondary_failures, list)

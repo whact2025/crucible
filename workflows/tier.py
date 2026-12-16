@@ -4515,6 +4515,239 @@ def _breach_not_attacked_record(
     }
 
 
+# A tier whose one-round attack phase admitted attacks that the lane all
+# skipped with its typed SAFETY reason, none of which ran, also completes
+# marked ``not_attacked``, under its own cause. Its exempt attacks are shown
+# to the tier's completeness review.
+_TIER_NOT_ATTACKED_SAFETY_EXEMPT_SCHEMA = (
+    "crucible.tier.not-attacked-safety-exempt.v1"
+)
+_NOT_ATTACKED_SAFETY_EXEMPT_CAUSE = "all_admitted_safety_exempt"
+_SAFETY_EXEMPT_BREACH_RECORD_SCHEMA = (
+    "crucible.breach.safety-exempt-not-attacked.v1"
+)
+_SAFETY_EXEMPT_SEVERITIES = frozenset({"Critical", "High", "Medium", "Low"})
+# Breach summary keys that mean an attack was admitted unobserved after a
+# ruling, owed, deferred, re-asked or proved absent; any of them refuses the
+# safety-exempt exit.
+_SAFETY_EXEMPT_REFUSING_SUMMARY_KEYS = (
+    *_NOT_ATTACKED_REFUSING_SUMMARY_KEYS,
+    "adversarial_observation",
+    "stripped_admitted_not_observed_tests",
+    "all_admitted_not_observed",
+    "attack_deferral_discarded",
+    "absent_code_attacks",
+    "absent_code_count",
+)
+
+
+def _breach_safety_exempt_not_attacked_refusal(
+    *,
+    breach_error: BaseException | None,
+    breach_rc: int,
+    typed_breach,
+    child_status: str | None,
+    breach_summary: object,
+    admitted_breach_attack_ids: tuple[str, ...],
+    breach_accounting_debt: object,
+    owed_attacks: tuple[Mapping[str, object], ...],
+    deferred_to_breach: bool,
+    attack_deferral_accepted: bool,
+) -> str | None:
+    """Name the first condition the safety-exempt exit does not meet.
+
+    ``None`` when every condition holds. Pure: reads only its arguments.
+    """
+
+    status = breach_workflow.SAFETY_EXEMPT_NOT_ATTACKED
+    if breach_error is not None:
+        return "breach_error"
+    if not _is_exact_int(breach_rc, 3):
+        return "breach_rc"
+    if (
+        typed_breach is None
+        or typed_breach.terminal_class != _outcome.TerminalClass.INCONCLUSIVE
+        or typed_breach.detail_status != status
+    ):
+        return "typed_breach"
+    if child_status != status:
+        return "child_status"
+    if (
+        not isinstance(breach_summary, dict)
+        or breach_summary.get("status") != status
+    ):
+        return "summary_status"
+    if not _is_exact_int(breach_summary.get("rounds_run"), 1):
+        return "rounds_run"
+    if not _is_exact_int(breach_summary.get("transport_failure_rounds"), 0):
+        return "transport_failure_rounds"
+    if any(
+        key in breach_summary for key in _SAFETY_EXEMPT_REFUSING_SUMMARY_KEYS
+    ):
+        return "refusing_summary_key"
+    if admitted_breach_attack_ids:
+        return "admitted_breach_attack_ids"
+    if breach_accounting_debt:
+        return "accounting_debt"
+    if owed_attacks:
+        return "owed_attack"
+    if deferred_to_breach:
+        return "deferred_to_breach"
+    if attack_deferral_accepted:
+        return "attack_deferral_accepted"
+    rounds = breach_summary.get("rounds")
+    if (
+        not isinstance(rounds, list)
+        or len(rounds) != 1
+        or not isinstance(rounds[0], dict)
+    ):
+        return "rounds"
+    first = rounds[0]
+    if (
+        not _is_exact_int(first.get("round"), 0)
+        or first.get("skip_reason") is not None
+        or first.get("sdk_transport_failure") is not False
+        or "transport_reask" in first
+        or first.get("accounting_debt") != []
+        or first.get("observation_failure") is not None
+        or first.get("defender_classification")
+        != "success_pre_fix_no_attack_failed"
+        or first.get("defender_files_modified") != []
+        or "attack_deferral" in first
+        or "absent_code_attacks" in first
+    ):
+        return "round_fields"
+    ledger = first.get("attack_ledger")
+    if not isinstance(ledger, list) or not ledger:
+        return "ledger"
+    marked: list[str] = []
+    for row in ledger:
+        marker = row.get("admitted_not_observed") if isinstance(row, dict) else None
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("attack_id"), str)
+            or not row["attack_id"]
+            or not isinstance(row.get("pre_fix"), dict)
+            or row["pre_fix"].get("status") != "not_observed"
+            or not isinstance(row.get("post_fix"), dict)
+            or row["post_fix"].get("status") != "not_observed"
+            or not isinstance(marker, dict)
+            or marker.get("reason_kind") != "safety_skip"
+        ):
+            return "ledger"
+        marked.append(row["attack_id"])
+    if not _is_exact_int(first.get("admitted_findings"), len(marked)):
+        return "ledger"
+    records = breach_summary.get("safety_exempt_not_attacked")
+    if not isinstance(records, list) or not records:
+        return "records"
+    seen: list[str] = []
+    tally: dict[str, int] = {}
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or record.get("schema_version") != _SAFETY_EXEMPT_BREACH_RECORD_SCHEMA
+            or not isinstance(record.get("attack_id"), str)
+            or not record["attack_id"]
+            or record.get("severity") not in _SAFETY_EXEMPT_SEVERITIES
+            or record.get("reason_kind") != "safety_skip"
+            or record.get("stripped") is not False
+            or not _is_exact_int(record.get("round"), 0)
+            or not isinstance(record.get("bound_requirements"), list)
+            or not record["bound_requirements"]
+            or not all(
+                _valid_bound_requirement(binding)
+                for binding in record["bound_requirements"]
+            )
+        ):
+            return "records"
+        seen.append(record["attack_id"])
+        tally[record["severity"]] = tally.get(record["severity"], 0) + 1
+    if (
+        len(set(seen)) != len(seen)
+        or len(set(marked)) != len(marked)
+        or sorted(seen) != sorted(marked)
+    ):
+        return "records_not_marked_rows"
+    if not _is_exact_int(
+        breach_summary.get("safety_exempt_not_attacked_count"), len(records),
+    ):
+        return "count"
+    severities = breach_summary.get("safety_exempt_not_attacked_severities")
+    if (
+        not isinstance(severities, dict)
+        or list(severities) != sorted(severities)
+        or set(severities) != set(tally)
+        or not all(_is_exact_int(severities[key], tally[key]) for key in tally)
+    ):
+        return "severities"
+    if breach_summary.get("safety_exempt_judge_decision") not in {
+        "pass", "inconclusive",
+    }:
+        return "judge_decision"
+    return None
+
+
+def _breach_safety_exempt_not_attacked_record(
+    **arguments,
+) -> dict | None:
+    """Return the safety-exempt not-attacked record when every condition of
+    ``_breach_safety_exempt_not_attacked_refusal`` holds, else ``None``.
+
+    Pure: reads only its arguments. The record names each exempt attack by
+    id with its severity and bound requirements, and nothing else of it.
+    """
+
+    if _breach_safety_exempt_not_attacked_refusal(**arguments) is not None:
+        return None
+    summary = arguments["breach_summary"]
+    records = sorted(
+        summary["safety_exempt_not_attacked"],
+        key=lambda record: record["attack_id"],
+    )
+    return {
+        "schema": _TIER_NOT_ATTACKED_SAFETY_EXEMPT_SCHEMA,
+        "cause": _NOT_ATTACKED_SAFETY_EXEMPT_CAUSE,
+        "breach_status": breach_workflow.SAFETY_EXEMPT_NOT_ATTACKED,
+        "round": 0,
+        "judge_decision": summary["safety_exempt_judge_decision"],
+        "exempt_attack_count": len(records),
+        "exempt_attack_severities": dict(
+            summary["safety_exempt_not_attacked_severities"]
+        ),
+        "exempt_attacks": [
+            {
+                "attack_id": record["attack_id"],
+                "severity": record["severity"],
+                "bound_requirements": [
+                    dict(binding) for binding in record["bound_requirements"]
+                ],
+            }
+            for record in records
+        ],
+    }
+
+
+def _tier_unexecuted_attacks(summary: Mapping[str, object]) -> tuple[dict, ...]:
+    """The exempt attacks of this tier's safety-exempt not-attacked mark.
+
+    Empty unless the tier was marked under that cause; each entry holds the
+    attack id, its severity and its bound requirements only.
+    """
+
+    breach = summary.get("phase_3_breach")
+    record = breach.get("not_attacked") if isinstance(breach, dict) else None
+    if (
+        not isinstance(record, dict)
+        or record.get("cause") != _NOT_ATTACKED_SAFETY_EXEMPT_CAUSE
+        or not isinstance(record.get("exempt_attacks"), list)
+    ):
+        return ()
+    return tuple(
+        dict(item) for item in record["exempt_attacks"] if isinstance(item, dict)
+    )
+
+
 def _slice_halt_status(impl: Implementation, *, restored: bool) -> str:
     """Tier status for the slice that halts the tier after its restore.
 
@@ -6729,6 +6962,7 @@ def _render_tier_completeness_artifact(
     verification_evidence: tuple[dict[str, object], ...] = (),
     review_view: _review_diff.ReviewDiffView | None = None,
     background_left_out: bool = False,
+    unexecuted_attacks: tuple[Mapping[str, object], ...] = (),
 ) -> bytes:
     """Build the complete evidence surface for ``tier_completeness``.
 
@@ -6742,6 +6976,11 @@ def _render_tier_completeness_artifact(
     With ``background_left_out`` as well, the union text is replaced by the
     program-written notice while its digest stays printed under its heading.
     Without a view the output is unchanged.
+
+    ``unexecuted_attacks`` (a tier marked not attacked because every
+    admitted attack was skipped for safety) appends one program-written
+    section after the evidence, kept whole in every form: each attack's id,
+    severity and bound requirements. Empty, the output is unchanged.
     """
     union_diff_digest = "sha256:" + hashlib.sha256(union_diff).hexdigest()
     bound_verification_evidence: list[dict[str, object]] = []
@@ -6880,7 +7119,47 @@ def _render_tier_completeness_artifact(
                 "```",
             ]
         )
+    if unexecuted_attacks:
+        lines.extend(
+            [
+                "",
+                UNEXECUTED_ATTACKS_HEADING,
+                "",
+                _UNEXECUTED_ATTACKS_STATEMENT,
+                "",
+                "```json",
+                json.dumps(
+                    {
+                        "schema_version": _UNEXECUTED_ATTACKS_SCHEMA,
+                        "attacks": [
+                            {
+                                "attack_id": item.get("attack_id"),
+                                "severity": item.get("severity"),
+                                "bound_requirements": item.get(
+                                    "bound_requirements"
+                                ),
+                            }
+                            for item in unexecuted_attacks
+                        ],
+                    },
+                    ensure_ascii=True,
+                    sort_keys=True,
+                ),
+                "```",
+            ]
+        )
     return "\n".join(lines).encode("utf-8")
+
+
+UNEXECUTED_ATTACKS_HEADING = "## ADMITTED ATTACKS NOT EXECUTED (SAFETY SKIP)"
+_UNEXECUTED_ATTACKS_SCHEMA = "crucible.tier-unexecuted-attacks.v1"
+_UNEXECUTED_ATTACKS_STATEMENT = (
+    "The program records that this tier's attack phase admitted the attacks "
+    "below and that every one was skipped by its test lane's typed SAFETY "
+    "reason, so none was executed: the tier was not attacked. Each "
+    "requirement_index points into the authoritative requirement_refs of the "
+    "named slice above. No attack result exists for them."
+)
 
 
 # What a gating rubric was shown on the predecessor-relative path.
@@ -7019,6 +7298,7 @@ def _gating_review_artifacts(
     verification_evidence: tuple[dict[str, object], ...],
     diff_scope_context: dict[str, str],
     chunk_chars: int = AUTONOMOUS_REVIEW_CHUNK_CHARS,
+    unexecuted_attacks: tuple[Mapping[str, object], ...] = (),
 ) -> tuple[dict[str, bytes], dict[str, dict[str, object]]]:
     """Render the ``diff_scope`` and ``tier_completeness`` review inputs.
 
@@ -7030,7 +7310,8 @@ def _gating_review_artifacts(
     and raises ``ReviewInputError`` when even that path cannot take it. The
     base-relative union is never the reviewed text on this path. The second
     mapping records, per rubric, the input's size and which form it took
-    (empty without a view).
+    (empty without a view). ``unexecuted_attacks`` reaches every
+    completeness input form and never the scope input.
     """
 
     def base_relative(name: str) -> bytes:
@@ -7040,6 +7321,7 @@ def _gating_review_artifacts(
             tier,
             candidate_diff,
             verification_evidence=verification_evidence,
+            unexecuted_attacks=unexecuted_attacks,
         )
 
     artifacts: dict[str, bytes] = {}
@@ -7062,6 +7344,7 @@ def _gating_review_artifacts(
                 candidate_diff,
                 verification_evidence=verification_evidence,
                 review_view=review_view,
+                unexecuted_attacks=unexecuted_attacks,
             )
             context = None
         if _review_diff.fits_single_review_call(artifact, context):
@@ -7078,6 +7361,7 @@ def _gating_review_artifacts(
                     verification_evidence=verification_evidence,
                     review_view=review_view,
                     background_left_out=True,
+                    unexecuted_attacks=unexecuted_attacks,
                 )
             if _review_diff.fits_single_review_call(artifact, context):
                 form = REVIEW_VIEW_OWN_CHANGE
@@ -16220,24 +16504,58 @@ def _run_tier_locked_body(
                 )
                 if breach_rc != 0 else None
             )
+            # The second narrow exit: the one round admitted attacks that the
+            # lane all skipped with its typed SAFETY reason, none ran, and
+            # nothing was owed, deferred, re-asked or left in debt.
+            if not_attacked_record is None and breach_rc != 0:
+                not_attacked_record = _breach_safety_exempt_not_attacked_record(
+                    breach_error=breach_error,
+                    breach_rc=breach_rc,
+                    typed_breach=typed_breach,
+                    child_status=child_status,
+                    breach_summary=breach_summary,
+                    admitted_breach_attack_ids=admitted_breach_attack_ids,
+                    breach_accounting_debt=breach_accounting_debt,
+                    owed_attacks=_tier_owed_attacks(args),
+                    deferred_to_breach=deferred_to_breach,
+                    attack_deferral_accepted=attack_deferral_accepted,
+                )
             if not_attacked_record is not None:
                 summary["phase_3_breach"]["not_attacked"] = dict(
                     not_attacked_record
                 )
                 summary["phase_3_breach"]["reason"] = NOT_ATTACKED
                 summary["attack_phase"] = NOT_ATTACKED
+                if (
+                    not_attacked_record["cause"]
+                    == _NOT_ATTACKED_SAFETY_EXEMPT_CAUSE
+                ):
+                    summary["safety_exempt_not_attacked_count"] = (
+                        not_attacked_record["exempt_attack_count"]
+                    )
+                    summary["safety_exempt_not_attacked_severities"] = dict(
+                        not_attacked_record["exempt_attack_severities"]
+                    )
                 handle.write_summary(summary)
                 handle.write_event({
                     "phase": 3,
                     "attack_phase": NOT_ATTACKED,
-                    "cause": _NOT_ATTACKED_CAUSE,
+                    "cause": not_attacked_record["cause"],
                 })
-                logger.warning(
-                    "tier %s: attack phase has no ruling only because the "
-                    "Breaker reply and its re-ask were cut at the output "
-                    "limit with no visible text; tier continues NOT ATTACKED",
-                    args.tier_id,
-                )
+                if not_attacked_record["cause"] == _NOT_ATTACKED_CAUSE:
+                    logger.warning(
+                        "tier %s: attack phase has no ruling only because the "
+                        "Breaker reply and its re-ask were cut at the output "
+                        "limit with no visible text; tier continues NOT ATTACKED",
+                        args.tier_id,
+                    )
+                else:
+                    logger.warning(
+                        "tier %s: every admitted attack (%d) was skipped for "
+                        "safety and none ran; tier continues NOT ATTACKED",
+                        args.tier_id,
+                        not_attacked_record["exempt_attack_count"],
+                    )
 
             if (
                 breach_rc != 0
@@ -16550,6 +16868,7 @@ def _run_tier_locked_body(
                             summary["phase_1_slices"]
                         ),
                         diff_scope_context=review_context,
+                        unexecuted_attacks=_tier_unexecuted_attacks(summary),
                     )
                 except _review_diff.ReviewInputError as exc:
                     return {}, {}, _finalize_tier_failure(

@@ -926,6 +926,26 @@ continues the run, retries, or lands anything:
   other breach without a ruling, a cut with visible text, a cut in a later
   round, an unreadable length, and an admitted or owed attack halt as below.
   Nothing is deferred to a later tier.
+- A tier also completes marked not attacked when its breach ended
+  `not_attacked_safety_exempt` (exit 3, typed `inconclusive`; see
+  [breach.md](breach.md)): one round, every ledger row marked and not
+  observed in both phases, the no-change Defender with no file, records that
+  name exactly the marked rows with a consistent count and severity tally,
+  and no owed, deferred, absent, re-asked or transport-failed attack, no
+  admitted attack proved passing, no breach accounting debt, no broken seed
+  deferred to the breach and no accepted deferral. The mark is the same, its
+  record `phase_3_breach.not_attacked` is
+  `crucible.tier.not-attacked-safety-exempt.v1` with cause
+  `all_admitted_safety_exempt`, the Judge decision, the count and severities
+  of the exempt attacks and, per attack, its id, severity and bound
+  requirements; the summary adds `safety_exempt_not_attacked_count` and
+  `safety_exempt_not_attacked_severities` and the event carries the cause.
+  The tier continues on its gated pre-breach bytes. Its `tier_completeness`
+  review input, in every form and on every re-ask, gets a program-written
+  section `ADMITTED ATTACKS NOT EXECUTED (SAFETY SKIP)` listing those ids,
+  severities and bound requirements; the review is not required to address
+  it and its rubric does not judge correctness. Without this cause the input
+  is unchanged.
 - `breach_inconclusive`: the breach child ended with an inconclusive,
   retryable, or cancelled outcome and its loop reached no ruling. The child's
   own status stays in `phase_3_breach.status`. This includes a deferred
