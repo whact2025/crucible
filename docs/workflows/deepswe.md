@@ -612,7 +612,13 @@ adds `tasks_not_attacked`, `tasks_partly_attacked`,
 naming no unattacked tier). `tasks_resolved` stays the verifier's count over
 every graded task and is not a cascade result: such runs are their own class
 and are never pooled with attacked runs. A sweep without such a row writes
-none of these keys.
+none of these keys. When a tier was marked because every admitted attack of
+its round was skipped for safety, the row also carries
+`safety_exempt_not_attacked_count` and
+`safety_exempt_not_attacked_severities` (both or neither, beside the three
+keys above; a lifecycle record is refused at load otherwise), and
+`summary.json` adds `tasks_not_attacked_safety_exempt` and
+`safety_exempt_not_attacked_total`.
 
 The headline is `tasks_resolved` over `headline_denominator`: `tasks_selected`
 less `tasks_setup_refused`, the typed refusals raised before Architect started,

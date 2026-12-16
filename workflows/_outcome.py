@@ -157,6 +157,9 @@ _INCONCLUSIVE = frozenset({
     "judge_protocol_failure",
     "lifecycle_output_invalid",
     "no_mode_selected",
+    # A breach round whose every admitted attack was skipped for safety and
+    # none ran: nothing was attacked, so nothing was ruled.
+    "not_attacked_safety_exempt",
     "partial_stopped",
     # Independent drafts shared provider state: a harness fault. The
     # competition keeps ``plan_competition_inconclusive`` for a ruling and for

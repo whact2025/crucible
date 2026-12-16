@@ -159,6 +159,7 @@ from .plan import (
     run_plan,
 )
 from .tier import (
+    _NOT_ATTACKED_SAFETY_EXEMPT_CAUSE,
     _load_spec_yaml_policies,
     _resolve_cli_breach_policy,
     run_tier,
@@ -2276,7 +2277,8 @@ def _authoritative_cost_summary(
 
 # A walk whose tiers all completed while at least one tier's attack phase had
 # no ruling only because the Breaker reply and its re-ask were cut with no
-# visible text. Never ``complete``; the tiers are named in the summary.
+# visible text, or because every admitted attack of its one round was skipped
+# for safety. Never ``complete``; the tiers are named in the summary.
 STATUS_TIERS_NOT_ATTACKED = "tiers_not_attacked"
 
 
@@ -5293,6 +5295,8 @@ def run_architect(
 
             ordered_tiers = planned.tier_dag.topo_order()
             tier_results: list[dict] = []
+            # Tier id -> the cause its not-attacked mark recorded.
+            tier_not_attacked_causes: dict[str, str | None] = {}
             # Durable record of failed attacks deferred to a later tier. The
             # tiers write it; nothing is written unless a record changes.
             deferral_ledger_file = _attack_deferral.ledger_path(Path(args.spec))
@@ -5661,6 +5665,45 @@ def run_architect(
                     )
                 ):
                     tier_result["attack_phase"] = "not_attacked"
+                    # The cause, and for a safety-exempt mark its count and
+                    # severities, come from the summary that carried the mark.
+                    mark_source = (
+                        marked_summary
+                        if marked_summary.get("attack_phase") == "not_attacked"
+                        else marked_summary["partial_summary"]
+                    )
+                    mark_breach = mark_source.get("phase_3_breach")
+                    mark_record = (
+                        mark_breach.get("not_attacked")
+                        if isinstance(mark_breach, dict) else None
+                    )
+                    mark_cause = (
+                        mark_record.get("cause")
+                        if isinstance(mark_record, dict) else None
+                    )
+                    tier_not_attacked_causes[tier.tier_id] = (
+                        mark_cause if isinstance(mark_cause, str) else None
+                    )
+                    if mark_cause == _NOT_ATTACKED_SAFETY_EXEMPT_CAUSE:
+                        tier_result["not_attacked_cause"] = mark_cause
+                        exempt_count = mark_source.get(
+                            "safety_exempt_not_attacked_count"
+                        )
+                        exempt_severities = mark_source.get(
+                            "safety_exempt_not_attacked_severities"
+                        )
+                        if (
+                            isinstance(exempt_count, int)
+                            and not isinstance(exempt_count, bool)
+                            and exempt_count > 0
+                            and isinstance(exempt_severities, dict)
+                        ):
+                            tier_result["safety_exempt_not_attacked_count"] = (
+                                exempt_count
+                            )
+                            tier_result[
+                                "safety_exempt_not_attacked_severities"
+                            ] = dict(exempt_severities)
                 # The tier is the writer of pending and observed records.
                 try:
                     deferral_ledger = list(
@@ -6408,11 +6451,52 @@ def run_architect(
         if unattacked_tier_ids:
             summary["unattacked_tiers"] = list(unattacked_tier_ids)
             summary["unattacked_tier_count"] = len(unattacked_tier_ids)
-            logger.warning(
-                "architect: %d tier(s) completed without an attack phase "
-                "(Breaker cut at the output limit with no visible text): %s",
-                len(unattacked_tier_ids), ", ".join(unattacked_tier_ids),
-            )
+            # Written only when a tier was marked because every admitted
+            # attack was skipped for safety; a run whose marks all name the
+            # Breaker cut keeps its summary unchanged.
+            exempt_results = [
+                result for result in tier_results
+                if result.get("not_attacked_cause")
+                == _NOT_ATTACKED_SAFETY_EXEMPT_CAUSE
+            ]
+            if exempt_results:
+                exempt_severities: dict[str, int] = {}
+                for result in exempt_results:
+                    for key, value in (
+                        result.get("safety_exempt_not_attacked_severities")
+                        or {}
+                    ).items():
+                        if isinstance(value, int) and not isinstance(
+                            value, bool,
+                        ):
+                            exempt_severities[str(key)] = (
+                                exempt_severities.get(str(key), 0) + value
+                            )
+                summary["safety_exempt_not_attacked_count"] = sum(
+                    int(result.get("safety_exempt_not_attacked_count", 0))
+                    for result in exempt_results
+                )
+                summary["safety_exempt_not_attacked_severities"] = {
+                    key: exempt_severities[key]
+                    for key in sorted(exempt_severities)
+                }
+                summary["unattacked_tier_causes"] = {
+                    tier_id: tier_not_attacked_causes.get(tier_id)
+                    for tier_id in unattacked_tier_ids
+                }
+                logger.warning(
+                    "architect: %d tier(s) completed without an attack phase "
+                    "(Breaker cut at the output limit with no visible text, "
+                    "or every admitted attack skipped for safety): %s",
+                    len(unattacked_tier_ids), ", ".join(unattacked_tier_ids),
+                )
+            else:
+                logger.warning(
+                    "architect: %d tier(s) completed without an attack phase "
+                    "(Breaker cut at the output limit with no visible text): "
+                    "%s",
+                    len(unattacked_tier_ids), ", ".join(unattacked_tier_ids),
+                )
         handle.write_summary(summary)
         logger.info(
             "architect: status=%s tiers_executed=%d tiers_failed=%d",

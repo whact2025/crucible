@@ -409,10 +409,80 @@ def test_safety_skip_beside_a_pass_proceeds_with_one_typed_record(
     }
 
 
-def test_only_safety_skipped_attacks_proceed_and_say_so(
+NOT_ATTACKED = "not_attacked_safety_exempt"
+EXEMPT_KEYS = (
+    "safety_exempt_not_attacked",
+    "safety_exempt_not_attacked_count",
+    "safety_exempt_not_attacked_severities",
+    "safety_exempt_judge_decision",
+)
+
+
+def _all_exempt_gates() -> list:
+    return [
+        _outcome(_py_record("race_b", "not_observed")),
+        _outcome(_py_record("race_b", "not_observed")),
+        # Reached only if the round were accepted.
+        _final_gate_refusing_safety_nodes(PY_FILE),
+    ]
+
+
+def _assert_not_attacked(tmp_path, corpus, calls, *, decision: str) -> dict:
+    summary, outcome, events = _breach_run_files(corpus)
+    assert summary["status"] == NOT_ATTACKED
+    assert outcome["terminal_class"] == "inconclusive"
+    assert outcome["detail_status"] == NOT_ATTACKED
+    # Nothing was accepted: no strip, no final shipping gate, the generated
+    # file is gone with the restore.
+    assert len(calls) - 1 == 2
+    assert not (tmp_path / PY_FILE).exists()
+    (record,) = summary["safety_exempt_not_attacked"]
+    assert record == {
+        "schema_version": "crucible.breach.safety-exempt-not-attacked.v1",
+        "attack_id": "race_b",
+        "test_id": "test_race_b",
+        "tier_id": "t0",
+        "round": 0,
+        "bound_requirements": [{
+            "slice_id": "source-fix",
+            "requirement_index": 0,
+            "requirement_sha256": hashlib.sha256(
+                b"the required behavior"
+            ).hexdigest(),
+        }],
+        "reason_kind": "safety_skip",
+        "reason_text": SAFETY,
+        "lane": "python",
+        "test_file": PY_FILE,
+        "pre_fix_line": f"{PY_FILE}::test_race_b",
+        "post_fix_line": f"{PY_FILE}::test_race_b",
+        "stripped": False,
+        "severity": "High",
+    }
+    assert summary["safety_exempt_not_attacked_count"] == 1
+    assert summary["safety_exempt_not_attacked_severities"] == {"High": 1}
+    assert summary["safety_exempt_judge_decision"] == decision
+    # None of the accepted-unobserved keys, at any level but the ledger row.
+    assert _keys_anywhere(summary, skip_ledger_rows=True) == set()
+    assert summary["rounds"][0]["attack_ledger"][0]["admitted_not_observed"] == {
+        "reason_kind": "safety_skip", "lane": "python",
+    }
+    assert [e for e in events if e.get("status") == NOT_ATTACKED] == [
+        {"status": NOT_ATTACKED, "attack_ids": ["race_b"], "count": 1}
+    ]
+    assert not [e for e in events if e.get("status") == "admitted_not_observed"]
+    return summary
+
+
+def test_all_exempt_round_with_a_judge_pass_never_proceeds(
     tmp_path: Path, monkeypatch,
 ):
-    corpus, diff, authority_args, scripted, _calls = _setup(
+    """Every admitted attack was skipped for safety and none ran: a Judge
+    pass ends the round not attacked, never ``proceed`` and never partly
+    observed. (Before this change: ``proceed``, the strip, the final gate,
+    ``partially_observed`` and ``all_admitted_not_observed``.)"""
+
+    corpus, diff, authority_args, scripted, calls = _setup(
         tmp_path, monkeypatch,
         [
             *_admission("race_b"),
@@ -420,21 +490,134 @@ def test_only_safety_skipped_attacks_proceed_and_say_so(
             _judge_pass("race_b"),
         ],
         writes=[{PY_FILE: _python_source(passing=())}],
+        gates=_all_exempt_gates(),
+    )
+
+    assert _run(corpus, diff, authority_args) == 3
+
+    assert _defender_calls(scripted) == []
+    assert len(_judge_calls(scripted)) == 1
+    _assert_not_attacked(tmp_path, corpus, calls, decision="pass")
+
+
+def test_all_exempt_round_with_a_dismissing_judge_pass_never_proceeds(
+    tmp_path: Path, monkeypatch,
+):
+    corpus, diff, authority_args, _scripted, calls = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission("race_b"),
+            _implementation_response(),
+            _judge_dismisses("race_b", "race_b"),
+        ],
+        writes=[{PY_FILE: _python_source(passing=())}],
+        gates=_all_exempt_gates(),
+    )
+
+    assert _run(corpus, diff, authority_args) == 3
+
+    _assert_not_attacked(tmp_path, corpus, calls, decision="pass")
+
+
+def test_all_exempt_round_with_a_narrow_judge_inconclusive_ends_not_attacked(
+    tmp_path: Path, monkeypatch,
+):
+    """The Judge had nothing to rule on: one finding on
+    ``attack_execution`` naming the exempt attack. (Before this change:
+    ``inconclusive_judge``, a halt.)"""
+
+    corpus, diff, authority_args, _scripted, calls = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission("race_b"),
+            _implementation_response(),
+            _judge_inconclusive("race_b"),
+        ],
+        writes=[{PY_FILE: _python_source(passing=())}],
+        gates=_all_exempt_gates(),
+    )
+
+    assert _run(corpus, diff, authority_args) == 3
+
+    _assert_not_attacked(tmp_path, corpus, calls, decision="inconclusive")
+
+
+@pytest.mark.parametrize(
+    ("judge", "rc", "status"),
+    [
+        (_judge_confirms("race_b"), 1, "max_rounds_exhausted"),
+        (_judge_rejects("race_b"), 2, "reject"),
+    ],
+    ids=["revise", "reject"],
+)
+def test_revise_or_reject_in_an_all_exempt_round_keeps_todays_path(
+    tmp_path: Path, monkeypatch, judge: str, rc: int, status: str,
+):
+    corpus, diff, authority_args, _scripted, calls = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission("race_b"),
+            _implementation_response(),
+            judge,
+        ],
+        writes=[{PY_FILE: _python_source(passing=())}],
+        gates=_all_exempt_gates()[:2],
+    )
+
+    assert _run(corpus, diff, authority_args) == rc
+
+    summary, _outcome_record, events = _breach_run_files(corpus)
+    assert summary["status"] == status
+    assert _keys_anywhere(summary, EXEMPT_KEYS) == set()
+    assert not [e for e in events if e.get("status") == NOT_ATTACKED]
+    assert not [
+        e for e in events if e.get("status") == "all_exempt_pass_refused"
+    ]
+
+
+def test_second_round_all_exempt_pass_refuses_the_exit(
+    tmp_path: Path, monkeypatch,
+):
+    """No attack of the phase ran, but the deciding round is the second: the
+    exit is refused and the Judge pass halts instead of ``proceed``."""
+
+    second = _python_source(passing=(), skipped=("race_c",))
+    corpus, diff, authority_args, scripted, calls = _setup(
+        tmp_path, monkeypatch,
+        [
+            *_admission("race_b"),
+            _implementation_response(),
+            _judge_confirms("race_b"),
+            *_admission("race_c"),
+            _implementation_response(),
+            _judge_pass("race_c"),
+        ],
+        writes=[{PY_FILE: _python_source(passing=())}, {PY_FILE: second}],
         gates=[
             _outcome(_py_record("race_b", "not_observed")),
             _outcome(_py_record("race_b", "not_observed")),
+            _outcome(_py_record("race_c", "not_observed")),
+            _outcome(_py_record("race_c", "not_observed")),
             _final_gate_refusing_safety_nodes(PY_FILE),
         ],
     )
 
-    assert _run(corpus, diff, authority_args) == 0
+    assert _run(corpus, diff, authority_args, rounds=2) == 3
 
-    assert _defender_calls(scripted) == []
-    summary, _outcome_record, _events = _breach_run_files(corpus)
-    assert summary["status"] == "proceed"
-    assert summary["admitted_not_observed_count"] == 1
-    assert summary["all_admitted_not_observed"] is True
-    assert "test_race_b" not in (tmp_path / PY_FILE).read_text(encoding="utf-8")
+    assert len(_judge_calls(scripted)) == 2
+    summary, _outcome_record, events = _breach_run_files(corpus)
+    assert summary["status"] == "inconclusive_judge"
+    assert len(calls) - 1 == 4
+    assert _keys_anywhere(summary, EXEMPT_KEYS) == set()
+    assert _keys_anywhere(summary, skip_ledger_rows=True) == set()
+    assert [
+        e for e in events if e.get("status") == "all_exempt_pass_refused"
+    ] == [{
+        "round": 1,
+        "status": "all_exempt_pass_refused",
+        "refusal": "more_than_one_round",
+    }]
+    assert not (tmp_path / PY_FILE).exists()
 
 
 # ----------------------------------------------------------------------

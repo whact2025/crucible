@@ -68,6 +68,7 @@ from pathlib import Path, PurePosixPath
 from typing import (
     Any,
     Callable,
+    Collection,
     Literal,
     Mapping,
     NoReturn,
@@ -9980,6 +9981,174 @@ def _dismissed_attack_ids(
     }))
 
 
+# ----------------------------------------------------------------------
+# A round whose every admitted attack was skipped for safety
+# ----------------------------------------------------------------------
+
+# The breach status of a one-round attack phase whose every admitted attack
+# the lane skipped with its typed SAFETY reason in both phases and none of
+# which ran: nothing was attacked, so nothing is accepted and the pre-breach
+# bytes are restored. It is an unjudged status, never a success.
+SAFETY_EXEMPT_NOT_ATTACKED = "not_attacked_safety_exempt"
+_SAFETY_EXEMPT_NOT_ATTACKED_SCHEMA = (
+    "crucible.breach.safety-exempt-not-attacked.v1"
+)
+# The review library's omission prefix for an artifact it elided; the tier
+# workflow holds the same value.
+_REVIEW_ELISION_OMISSION_PREFIX = "Assay elided "
+_EXECUTED_LEDGER_STATUSES = frozenset({"passed", "failed"})
+
+
+def _all_exempt_shape_refusal(
+    state: _RoundState,
+    rounds: Sequence[_RoundState],
+) -> str | None:
+    """Name the first clause by which a round is not all exempt.
+
+    ``None`` when the round admitted at least one attack, every admitted
+    attack is safety-exempt in both phases with its marked ledger row (one
+    row per admitted attack, every one not observed in both phases), no row
+    of any round of the phase has an executed result, and no round holds an
+    absence row. Pure: reads only its arguments.
+    """
+
+    admitted_ids = [finding.id for finding in state.admitted_findings]
+    if not admitted_ids:
+        return "no_admitted_attack"
+    for prior in rounds:
+        for row in prior.attack_ledger:
+            for phase in ("pre_fix", "post_fix"):
+                observed = row.get(phase)
+                status = (
+                    observed.get("status") if isinstance(observed, dict)
+                    else None
+                )
+                if status in _EXECUTED_LEDGER_STATUSES:
+                    return "executed_result"
+                if prior is state and status != "not_observed":
+                    return "executed_result"
+    if any(prior.absent_code for prior in rounds):
+        return "absent_code"
+    if (
+        len(set(admitted_ids)) != len(admitted_ids)
+        or set(admitted_ids) != set(state.safety_exemptions)
+    ):
+        return "admitted_attack_not_exempt"
+    row_ids = [str(row.get("attack_id")) for row in state.attack_ledger]
+    if (
+        len(row_ids) != len(admitted_ids)
+        or set(row_ids) != set(admitted_ids)
+        or not all(
+            isinstance(row.get("admitted_not_observed"), dict)
+            for row in state.attack_ledger
+        )
+    ):
+        return "ledger_row_not_marked"
+    return None
+
+
+def _all_exempt_exit_refusal(
+    state: _RoundState,
+    rounds: Sequence[_RoundState],
+    judge_verdict: Verdict,
+    *,
+    owed_ids: Collection[str],
+    transport_reasks: Sequence[Mapping[str, object]],
+    admitted_breaker_verdict: Verdict,
+) -> str | None:
+    """Name the first clause that refuses the not-attacked exit.
+
+    ``None`` means the round ends ``not_attacked_safety_exempt``. The round
+    must be all exempt (``_all_exempt_shape_refusal``); the phase must have
+    exactly that one round, no transport failure or re-ask, no accounting
+    debt, no owed attack, no deferral proposal, no skip, no observation
+    failure and the no-change Defender with no file. A Judge pass needs
+    nothing more. A Judge inconclusive needs at least one finding, no elided
+    input, and every finding written by the model, on ``attack_execution``,
+    with targets that each resolve to an exempt attack. Any other decision
+    is refused. Pure: reads only its arguments.
+    """
+
+    shape = _all_exempt_shape_refusal(state, rounds)
+    if shape is not None:
+        return shape
+    if len(rounds) != 1 or rounds[0] is not state or state.round_index != 0:
+        return "more_than_one_round"
+    if (
+        any(prior.sdk_transport_failure for prior in rounds)
+        or is_transport_failure_verdict(judge_verdict)
+        or judge_verdict.rubric == "breach_judge_fallback"
+    ):
+        return "transport_failure"
+    if transport_reasks or any(
+        prior.transport_reask is not None for prior in rounds
+    ):
+        return "transport_reask"
+    if any(prior.accounting_debt for prior in rounds):
+        return "accounting_debt"
+    if owed_ids:
+        return "owed_attack"
+    if any(prior.attack_deferral is not None for prior in rounds):
+        return "attack_deferral"
+    if state.skip_reason is not None:
+        return "round_skipped"
+    if state.observation_failure is not None:
+        return "observation_failure"
+    if state.defender_classification != "success_pre_fix_no_attack_failed":
+        return "defender_not_no_change"
+    if state.defender_files_modified:
+        return "defender_files_modified"
+    if judge_verdict.decision == "pass":
+        return None
+    if judge_verdict.decision != "inconclusive":
+        return "judge_decision"
+    if not judge_verdict.findings:
+        return "judge_without_finding"
+    if any(
+        not isinstance(item, str)
+        or item.startswith(_REVIEW_ELISION_OMISSION_PREFIX)
+        for item in judge_verdict.coverage.omissions
+    ):
+        return "judge_input_elided"
+    target_to_attack = _judge_target_attack_map(admitted_breaker_verdict)
+    for finding in judge_verdict.findings:
+        if finding.source != "llm":
+            return "judge_finding_not_model"
+        if finding.criterion_id != "attack_execution":
+            return "judge_finding_outside_attack_execution"
+        if not finding.targets:
+            return "judge_finding_without_target"
+        for target in finding.targets:
+            if target not in target_to_attack:
+                return "judge_target_unresolved"
+            if target_to_attack[target] not in state.safety_exemptions:
+                return "judge_target_not_exempt"
+    return None
+
+
+def _safety_exempt_not_attacked_records(
+    state: _RoundState,
+    *,
+    tier_id: str | None,
+) -> list[dict[str, object]]:
+    """The typed records of a round that ended not attacked, by attack id."""
+
+    severity = {finding.id: finding.severity for finding in state.admitted_findings}
+    records: list[dict[str, object]] = []
+    for exempt_id in sorted(state.safety_exemptions):
+        exempt_pre, exempt_post = state.safety_exemptions[exempt_id]
+        record = _admitted_not_observed_record(
+            exempt_pre,
+            exempt_post,
+            tier_id=tier_id,
+            round_index=state.round_index,
+        )
+        record["schema_version"] = _SAFETY_EXEMPT_NOT_ATTACKED_SCHEMA
+        record["severity"] = severity[exempt_id]
+        records.append(record)
+    return records
+
+
 def _update_persistence(
     persistence: dict[str, int],
     *,
@@ -14897,6 +15066,10 @@ def _main(
         # The round whose Judge pass set ``proceed``; typed admitted-not-
         # observed records and their strip come from its ledger alone.
         accepting_round: _RoundState | None = None
+        # The round that ended not attacked because every admitted attack was
+        # safety-exempt, and the Judge decision it carried; set only then.
+        exempt_round: _RoundState | None = None
+        exempt_judge_decision: str | None = None
 
         benchmark_extra_params = (
             {"swebench_metadata": swebench_metadata}
@@ -18418,6 +18591,33 @@ def _main(
 
             # ---- Decision tree: the typed Judge decision is the sole
             # control signal. Finding ids/categories remain diagnostic.
+            # A round whose every admitted attack was skipped for safety and
+            # none of which ran ends not attacked when nothing refuses it; a
+            # Judge pass on that round never reads as an accepted attack.
+            if judge_verdict.decision in {"pass", "inconclusive"} and (
+                _all_exempt_shape_refusal(state, rounds) is None
+            ):
+                exempt_refusal = _all_exempt_exit_refusal(
+                    state,
+                    rounds,
+                    judge_verdict,
+                    owed_ids=owed_ids,
+                    transport_reasks=transport_reasks,
+                    admitted_breaker_verdict=admitted_breaker_verdict,
+                )
+                if exempt_refusal is None:
+                    final_status = SAFETY_EXEMPT_NOT_ATTACKED
+                    exempt_round = state
+                    exempt_judge_decision = judge_verdict.decision
+                    break
+                if judge_verdict.decision == "pass":
+                    handle.write_event({
+                        "round": r,
+                        "status": "all_exempt_pass_refused",
+                        "refusal": exempt_refusal,
+                    })
+                    final_status = "inconclusive_judge"
+                    break
             if judge_verdict.decision == "reject":
                 final_status = "reject"
                 final_finding = next(iter(state.judge_findings), None)
@@ -18807,6 +19007,7 @@ def _main(
             "inconclusive_breaker":             "abandoned",
             "inconclusive_judge":               "abandoned",
             "inconclusive_authority":           "abandoned",
+            SAFETY_EXEMPT_NOT_ATTACKED:         "abandoned",
         }[final_status]
         if args.diagnostic_cost_policy is not None:
             lifecycle_kind = "abandoned"
@@ -19020,6 +19221,32 @@ def _main(
                 ],
                 "count": len(admitted_not_observed),
             })
+        # Written only when every admitted attack of the one round was skipped
+        # for safety and none ran; any other run has none of these keys.
+        if final_status == SAFETY_EXEMPT_NOT_ATTACKED and exempt_round is not None:
+            exempt_records = _safety_exempt_not_attacked_records(
+                exempt_round,
+                tier_id=authority.tier_id if authority is not None else None,
+            )
+            exempt_severities: dict[str, int] = {}
+            for record in exempt_records:
+                severity_name = str(record["severity"])
+                exempt_severities[severity_name] = (
+                    exempt_severities.get(severity_name, 0) + 1
+                )
+            summary["safety_exempt_not_attacked"] = exempt_records
+            summary["safety_exempt_not_attacked_count"] = len(exempt_records)
+            summary["safety_exempt_not_attacked_severities"] = {
+                key: exempt_severities[key] for key in sorted(exempt_severities)
+            }
+            summary["safety_exempt_judge_decision"] = exempt_judge_decision
+            handle.write_event({
+                "status": SAFETY_EXEMPT_NOT_ATTACKED,
+                "attack_ids": [
+                    str(record["attack_id"]) for record in exempt_records
+                ],
+                "count": len(exempt_records),
+            })
         # Written only when the phase took its one transport re-ask; a phase
         # without one has none of these keys.
         if transport_reasks:
@@ -19049,6 +19276,7 @@ def _main(
             "inconclusive_breaker",
             "inconclusive_judge",
             "inconclusive_authority",
+            SAFETY_EXEMPT_NOT_ATTACKED,
         }:
             return 3
         # max_rounds_exhausted / persistence_veto / budget_exhausted
