@@ -12621,6 +12621,21 @@ def _barrier_change(repo: Path) -> None:
     (repo / "pkg" / "new.txt").write_bytes(b"new\n")
 
 
+def _replace_directory_roots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every full restore replace its directory roots.
+
+    The durability models below count a root's removal and installs; a
+    directory root that is provably the captured one would otherwise be
+    kept in place, which has tests of its own.
+    """
+
+    from crucible.workflows import _mutation_journal as journals
+
+    monkeypatch.setattr(
+        journals, "_plan_bound_directory_keep", lambda *args, **kwargs: None,
+    )
+
+
 def _barrier_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Take the platform's barrier away (a module without one needs nothing)."""
 
@@ -12903,6 +12918,7 @@ def test_without_a_barrier_the_sync_sequence_is_the_transformed_old_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _barrier_unavailable(monkeypatch)
+    _replace_directory_roots(monkeypatch)
     captured, restored = _recorded_cycle(tmp_path / "cycle", monkeypatch)
     expected = json.loads(_SYNC_SEQUENCE_WITHOUT_BARRIER.read_text(encoding="utf-8"))
     assert not [
@@ -13037,6 +13053,7 @@ def test_barrier_replaces_the_blob_and_installed_file_syncs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _barrier_required(tmp_path)
+    _replace_directory_roots(monkeypatch)
     with monkeypatch.context() as patched:
         _barrier_unavailable(patched)
         old_capture, old_restore = _recorded_cycle(tmp_path / "synced", patched)
@@ -13080,6 +13097,7 @@ def test_installed_file_on_another_filesystem_keeps_its_own_sync(
     from crucible.workflows import _mutation_journal as journals
 
     _barrier_required(tmp_path)
+    _replace_directory_roots(monkeypatch)
     with monkeypatch.context() as patched:
         _barrier_unavailable(patched)
         _old_capture, old_restore = _recorded_cycle(tmp_path / "synced", patched)
@@ -13145,6 +13163,7 @@ def test_barrier_only_on_a_local_disk_filesystem(
     _barrier_required(tmp_path)
     fuse = 0x65735546
     monkeypatch.setattr(journals, "_filesystem_type", lambda _descriptor: fuse, raising=False)
+    _replace_directory_roots(monkeypatch)
     captured, restored = _recorded_cycle(tmp_path / "cycle", monkeypatch)
     expected = json.loads(_SYNC_SEQUENCE_WITHOUT_BARRIER.read_text(encoding="utf-8"))
     assert not [
@@ -13653,6 +13672,8 @@ def test_every_crash_state_of_a_root_removal_is_one_recovery_removes_again(
 
     from crucible.workflows import _mutation_journal as journals
 
+    _replace_directory_roots(monkeypatch)
+
     folder = tmp_path / "recorded"
     folder.mkdir()
     repo, corpus = _barrier_repo(folder)
@@ -13786,6 +13807,7 @@ def test_a_handoff_sync_lies_inside_the_next_folders_first_link(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _barrier_unavailable(monkeypatch)
+    _replace_directory_roots(monkeypatch)
     restored = _recorded_restore(
         tmp_path / "deferred",
         monkeypatch,
@@ -13907,6 +13929,7 @@ def test_a_restored_root_makes_two_syncs_per_folder_and_one_per_owed_folder(
     """2D + P parent syncs for D folders; F data syncs as before."""
 
     _barrier_unavailable(monkeypatch)
+    _replace_directory_roots(monkeypatch)
 
     def build(tmp: Path) -> tuple[Path, Corpus]:
         repo, corpus = _setup(tmp)
@@ -14400,6 +14423,7 @@ def test_the_owner_holds_at_most_one_descriptor(
     shape: str,
 ) -> None:
     _barrier_unavailable(monkeypatch)
+    _replace_directory_roots(monkeypatch)
     repo, corpus = _setup(tmp_path)
     package = repo / "pkg"
     package.mkdir()

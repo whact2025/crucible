@@ -9701,6 +9701,296 @@ _SETTLEMENT_STABLE_STAT_FIELDS = (
     "st_ctime_ns",
 )
 
+# -- inode attributes of snapshot entries --------------------------------------
+#
+# A full restore keeps a captured directory in place only when it provably is
+# the captured object: device, inode number, inode generation, owner and inode
+# flags equal what ``begin`` recorded.  Every read below answers ``None`` when
+# it cannot be made, and ``None`` never keeps anything.
+
+_SNAPSHOT_ENTRY_ATTRIBUTES_KEY = "snapshot_entry_attributes"
+_SNAPSHOT_ENTRY_ATTRIBUTES_SCHEMA = "crucible.snapshot-entry-attributes.v1"
+_SNAPSHOT_ENTRY_ATTRIBUTES_MAX_BYTES = _LIFECYCLE_SETTLEMENT_MAX_ARTIFACT_BYTES
+#: The begin manifest stays this far below its ceiling when the key is added.
+_SNAPSHOT_ENTRY_ATTRIBUTES_MANIFEST_HEADROOM = 1024 * 1024
+_SNAPSHOT_ENTRY_ATTRIBUTE_FIELDS = (
+    "device",
+    "inode",
+    "generation",
+    "uid",
+    "gid",
+    "inode_flags",
+    "project_id",
+)
+#: Inode flags the kernel sets on its own: index, extents, inline data and
+#: huge file.  Every other bit, bits unknown to this build included, counts.
+_KERNEL_MANAGED_INODE_FLAGS = 0x00001000 | 0x00080000 | 0x10000000 | 0x00040000
+_CASEFOLD_INODE_FLAG = 0x40000000
+#: File systems whose inode generation is set per inode allocation, or which
+#: never reuse an inode number within a mount.
+_GENERATION_FILESYSTEM_TYPES = frozenset({"ext4", "xfs", "btrfs", "f2fs"})
+#: Machines whose ioctl request numbers use the generic encoding.
+_GENERIC_IOCTL_MACHINES = frozenset({
+    "x86_64", "amd64", "i386", "i686", "aarch64", "arm64", "armv6l",
+    "armv7l", "riscv64", "s390x", "loongarch64",
+})
+
+
+def _inode_ioctl_word(descriptor: int, kind: str, number: int) -> int | None:
+    """Read one ``_IOR(kind, number, long)`` inode word, or ``None``.
+
+    The request is declared with a ``long`` while the kernel writes a 32-bit
+    int: the buffer has the declared width, starts zeroed, and the native
+    unsigned 32-bit value at offset 0 is returned.
+    """
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import fcntl
+
+        if os.uname().machine.lower() not in _GENERIC_IOCTL_MACHINES:
+            return None
+        width = struct.calcsize("l")
+        if width not in {4, 8}:
+            return None
+        request = (2 << 30) | (width << 16) | (ord(kind) << 8) | number
+        buffer = bytearray(width)
+        fcntl.ioctl(descriptor, request, buffer, True)
+        return int(struct.unpack_from("=I", buffer, 0)[0])
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        ImportError,
+        AttributeError,
+        struct.error,
+    ):
+        return None
+
+
+def _bound_descriptor_inode_flags(descriptor: int) -> int | None:
+    """Return an open inode's flags, or ``None`` when they cannot be read."""
+
+    if os.name == "nt":
+        return None
+    if sys.platform.startswith("linux"):
+        return _inode_ioctl_word(descriptor, "f", 1)
+    try:
+        flags = getattr(os.fstat(descriptor), "st_flags", None)
+    except (OSError, ValueError, TypeError):
+        return None
+    return flags if isinstance(flags, int) else None
+
+
+def _bound_descriptor_generation(descriptor: int) -> int | None:
+    """Return an open inode's generation; zero or any failure is ``None``."""
+
+    generation = _inode_ioctl_word(descriptor, "v", 1)
+    return generation if generation else None
+
+
+def _bound_descriptor_project_id(descriptor: int) -> int | None:
+    """Return an open inode's project id from the fsxattr read, or ``None``."""
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import fcntl
+
+        if os.uname().machine.lower() not in _GENERIC_IOCTL_MACHINES:
+            return None
+        size = 28  # struct fsxattr
+        request = (2 << 30) | (size << 16) | (ord("X") << 8) | 31
+        buffer = bytearray(size)
+        fcntl.ioctl(descriptor, request, buffer, True)
+        return int(struct.unpack_from("=I", buffer, 12)[0])
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        ImportError,
+        AttributeError,
+        struct.error,
+    ):
+        return None
+
+
+def _descriptor_filesystem_type(descriptor: int) -> str | None:
+    """Return the one mount type whose device is the descriptor's, or ``None``."""
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        device = os.fstat(descriptor).st_dev
+        wanted = f"{os.major(device)}:{os.minor(device)}"
+        with open("/proc/self/mountinfo", "rb") as stream:
+            data = stream.read(16 * 1024 * 1024 + 1)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    if len(data) > 16 * 1024 * 1024:
+        return None
+    types: set[str] = set()
+    for line in data.decode("utf-8", "surrogateescape").splitlines():
+        fields = line.split(" ")
+        if len(fields) < 7 or fields[2] != wanted:
+            continue
+        try:
+            separator = fields.index("-", 6)
+            types.add(fields[separator + 1])
+        except (ValueError, IndexError):
+            return None
+    return types.pop() if len(types) == 1 else None
+
+
+def _masked_inode_flags(flags: int) -> int:
+    return flags & ~_KERNEL_MANAGED_INODE_FLAGS
+
+
+def _lstat_or_none(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except (OSError, ValueError):
+        return None
+
+
+def _write_snapshot_entry_attributes_blob(
+    journal_dir: Path,
+    blob: Path,
+    payload: bytes,
+) -> None:
+    """Write the attribute blob durably, with a sync of its own.
+
+    It is written after the snapshot's blobs have settled, once the rules
+    that may leave it out are decided, so it adds no second barrier.
+    """
+
+    del journal_dir
+    write_atomic_bytes(blob, payload)
+
+
+def _open_entry_attribute_descriptor(path: Path, kind: str) -> int:
+    """Open one snapshot entry read-only without following a link."""
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if kind == "directory":
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    else:
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    return os.open(path, flags)
+
+
+def _capture_entry_attribute_record(
+    root: Path,
+    relative: str,
+    kind: object,
+    before: os.stat_result | None,
+    directory_identity: Mapping[str, object] | None,
+) -> dict[str, int | None] | None:
+    """Record one snapshot entry's inode attributes; never raises.
+
+    A directory is recorded only when it is in the captured directory
+    identities.  The lstat taken before ``_capture_one``, the opened
+    descriptor and an lstat after the reads must agree, else no record.
+    """
+
+    if before is None or kind not in {"file", "directory"}:
+        return None
+    if kind == "directory" and directory_identity is None:
+        return None
+    path = root / relative
+    descriptor: int | None = None
+    try:
+        if kind == "directory" and not stat.S_ISDIR(before.st_mode):
+            return None
+        if kind == "file" and not stat.S_ISREG(before.st_mode):
+            return None
+        descriptor = _open_entry_attribute_descriptor(path, str(kind))
+        opened = os.fstat(descriptor)
+        inode_flags = _bound_descriptor_inode_flags(descriptor)
+        generation = _bound_descriptor_generation(descriptor)
+        project_id = _bound_descriptor_project_id(descriptor)
+        after = path.lstat()
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        ImportError,
+        AttributeError,
+    ):
+        return None
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+    for first, second in ((before, opened), (before, after)):
+        if (first.st_uid, first.st_gid) != (second.st_uid, second.st_gid) or any(
+            getattr(first, field) != getattr(second, field)
+            for field in _SETTLEMENT_STABLE_STAT_FIELDS
+        ):
+            return None
+    if kind == "directory":
+        assert directory_identity is not None
+        if (
+            directory_identity.get("device"),
+            directory_identity.get("inode"),
+        ) != (opened.st_dev, opened.st_ino):
+            return None
+    return {
+        "device": opened.st_dev,
+        "inode": opened.st_ino,
+        "generation": generation,
+        "uid": opened.st_uid,
+        "gid": opened.st_gid,
+        "inode_flags": inode_flags,
+        "project_id": project_id,
+    }
+
+
+def _validated_snapshot_entry_attribute_records(
+    payload: object,
+    directory_identities: object,
+) -> dict[str, dict[str, int | None]]:
+    """Return the well-formed records; anything malformed is left out."""
+
+    if not isinstance(payload, dict) or payload.get(
+        "schema"
+    ) != _SNAPSHOT_ENTRY_ATTRIBUTES_SCHEMA:
+        return {}
+    records = payload.get("records")
+    if not isinstance(records, dict):
+        return {}
+    identities = (
+        directory_identities if isinstance(directory_identities, dict) else {}
+    )
+    validated: dict[str, dict[str, int | None]] = {}
+    for relative, record in records.items():
+        if not isinstance(relative, str) or not isinstance(record, dict):
+            continue
+        if set(record) != set(_SNAPSHOT_ENTRY_ATTRIBUTE_FIELDS):
+            continue
+        values = {field: record[field] for field in _SNAPSHOT_ENTRY_ATTRIBUTE_FIELDS}
+        if any(
+            value is not None and (not isinstance(value, int) or isinstance(value, bool))
+            for value in values.values()
+        ) or any(
+            values[field] is None for field in ("device", "inode", "uid", "gid")
+        ):
+            continue
+        captured = identities.get(relative)
+        if isinstance(captured, dict) and (
+            captured.get("device"),
+            captured.get("inode"),
+        ) != (values["device"], values["inode"]):
+            continue
+        validated[relative] = values
+    return validated
+
 
 @dataclass
 class _SettlementCaptureBudget:
@@ -14832,6 +15122,439 @@ def _installed_ancestor_chain(
     return tuple(chain)
 
 
+class _DirectoryKeepAbandoned(Exception):
+    """The read-only plan found doubt: the root is replaced as before."""
+
+
+@dataclass
+class _DirectoryKeepPlan:
+    """What a full restore does beneath a kept directory root.
+
+    ``directories`` maps each kept directory to its (device, inode,
+    generation), shallowest first; ``files`` each kept file to its identity;
+    ``removals`` names live entries to remove (added entries and the removal
+    half of a replacement); ``installs`` names snapshot entries to install.
+    """
+
+    directories: dict[str, tuple[int, int, int]]
+    files: dict[str, tuple[int, int]]
+    removals: list[str]
+    installs: set[str]
+
+
+def _kept_directory_changed(relative: str) -> NoReturn:
+    raise MutationJournalError(
+        f"kept directory changed during reconcile: {relative!r}"
+    )
+
+
+def _kept_bound_directory_identity(
+    descriptor: int,
+    opened: os.stat_result,
+    *,
+    record: Mapping[str, int | None] | None,
+    captured_identity: tuple[int, int] | None,
+    root_device: int,
+) -> tuple[int, int, int] | None:
+    """Return (device, inode, generation) when the directory is the captured one.
+
+    The live directory must have the captured identity (which must also be
+    the record's), the root's device, the recorded owner, readable inode
+    flags equal to the record's under the kernel-managed mask and without the
+    casefold flag, a readable generation equal to the record's, and the
+    recorded project id where one was recorded.  Anything else is ``None``.
+    """
+
+    if record is None or captured_identity is None:
+        return None
+    identity = (opened.st_dev, opened.st_ino)
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or identity != tuple(captured_identity)
+        or opened.st_dev != root_device
+        or (record.get("device"), record.get("inode")) != identity
+        or (record.get("uid"), record.get("gid"))
+        != (opened.st_uid, opened.st_gid)
+    ):
+        return None
+    recorded_flags = record.get("inode_flags")
+    live_flags = _bound_descriptor_inode_flags(descriptor)
+    if (
+        not isinstance(recorded_flags, int)
+        or live_flags is None
+        or live_flags & _CASEFOLD_INODE_FLAG
+        or _masked_inode_flags(live_flags) != _masked_inode_flags(recorded_flags)
+    ):
+        return None
+    recorded_generation = record.get("generation")
+    live_generation = _bound_descriptor_generation(descriptor)
+    if (
+        not recorded_generation
+        or live_generation is None
+        or live_generation != recorded_generation
+    ):
+        return None
+    recorded_project = record.get("project_id")
+    if recorded_project is not None and (
+        _bound_descriptor_project_id(descriptor) != recorded_project
+    ):
+        return None
+    return opened.st_dev, opened.st_ino, live_generation
+
+
+def _kept_bound_workspace_file_identity(
+    parent_fd: int,
+    name: str,
+    *,
+    payload: bytes,
+    mode: int,
+    xattrs: Mapping[str, str],
+    label: str,
+    expected_owner: tuple[int, int],
+    record: Mapping[str, int | None] | None,
+    root_device: int,
+) -> tuple[int, int] | None:
+    """Return a file's identity when it already is the install, else ``None``.
+
+    The checks of ``_unchanged_bound_workspace_file_identity`` with the owner
+    a create would give under the parent's snapshot mode, plus: a record of
+    this very object (device and inode), the root's device, inode flags and
+    generation read through the descriptor that is hashed and equal to the
+    record's (flags under the kernel-managed mask), and the recorded project
+    id where one was recorded.
+    """
+
+    if record is None:
+        return None
+    recorded_flags = record.get("inode_flags")
+    recorded_generation = record.get("generation")
+    recorded_project = record.get("project_id")
+    if not isinstance(recorded_flags, int) or not recorded_generation:
+        return None
+
+    def owner(metadata: os.stat_result) -> tuple[int, int]:
+        return metadata.st_uid, metadata.st_gid
+
+    def stable(first: os.stat_result, second: os.stat_result) -> bool:
+        return owner(first) == owner(second) and all(
+            getattr(first, field) == getattr(second, field)
+            for field in _SETTLEMENT_STABLE_STAT_FIELDS
+        )
+
+    try:
+        before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_size != len(payload)
+            or stat.S_IMODE(before.st_mode) != mode
+            or owner(before) != expected_owner
+            or before.st_dev != root_device
+            or (record.get("device"), record.get("inode"))
+            != (before.st_dev, before.st_ino)
+        ):
+            return None
+        descriptor = os.open(
+            name,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=parent_fd,
+        )
+        try:
+            opened = os.fstat(descriptor)
+            if not stable(before, opened):
+                return None
+            live_flags = _bound_descriptor_inode_flags(descriptor)
+            if live_flags is None or _masked_inode_flags(
+                live_flags
+            ) != _masked_inode_flags(recorded_flags):
+                return None
+            if _bound_descriptor_generation(descriptor) != recorded_generation:
+                return None
+            if recorded_project is not None and (
+                _bound_descriptor_project_id(descriptor) != recorded_project
+            ):
+                return None
+            if _bound_descriptor_xattr_inventory(
+                descriptor,
+                label=label,
+            ) != dict(xattrs):
+                return None
+            digest = hashlib.sha256()
+            observed = 0
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                observed += len(chunk)
+                if observed > len(payload):
+                    return None
+                digest.update(chunk)
+            finished = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except (OSError, TypeError, ValueError, MutationJournalError):
+        return None
+    if (
+        observed != len(payload)
+        or digest.hexdigest() != hashlib.sha256(payload).hexdigest()
+        or not stable(before, finished)
+        or not stable(before, current)
+    ):
+        return None
+    return current.st_dev, current.st_ino
+
+
+def _plan_bound_directory_keep(
+    root_fd: int,
+    parent_fd: int,
+    name: str,
+    relative: str,
+    *,
+    parent_device: int,
+    materialized: Mapping[str, Mapping[str, object]],
+    identities: Mapping[str, tuple[int, int]],
+    attributes: Mapping[str, Mapping[str, int | None]],
+) -> _DirectoryKeepPlan | None:
+    """Plan the keep of one captured directory root, read-only.
+
+    The live tree is walked shallowest first, never following a link: each
+    kept directory is reached again from the held root and its device, inode
+    and generation compared with the plan, so the walk holds a few
+    descriptors at any depth; each listing is taken twice.  Every path in the
+    union of the snapshot subtree and the live subtree gets one action.  The
+    walk does not descend into an entry it removes, replaces or installs.
+    Any error, instability, overrun or doubt returns ``None``: the caller
+    then replaces the root exactly as before.  Nothing is written.
+    """
+
+    children: dict[str, set[str]] = {}
+    for path in materialized:
+        if path != relative:
+            parent, _separator, leaf = path.rpartition("/")
+            children.setdefault(parent, set()).add(leaf)
+    plan = _DirectoryKeepPlan({}, {}, [], set())
+    seen = [0]
+
+    def install_subtree(path: str) -> None:
+        prefix = path + "/"
+        plan.installs.update(
+            item for item in materialized
+            if item == path or item.startswith(prefix)
+        )
+
+    def replace(path: str) -> None:
+        plan.removals.append(path)
+        install_subtree(path)
+
+    def visit(path: str) -> None:
+        # Reached again from the held root and compared with the plan, so
+        # the walk holds only the descriptors of the current step.
+        if path.count("/") + 1 > _MUTATION_JOURNAL_MAX_DISCOVERY_DEPTH:
+            raise _DirectoryKeepAbandoned(path)
+        with _open_settlement_parent_if_present(root_fd, path) as binding:
+            walk_parent_fd, walk_name, _chain, missing_index = binding
+            if missing_index is not None:
+                raise _DirectoryKeepAbandoned(path)
+            descriptor, opened = _open_authority_directory_at(
+                walk_parent_fd,
+                walk_name,
+                label=f"kept directory {path!r}",
+            )
+        try:
+            if (
+                opened.st_dev,
+                opened.st_ino,
+                _bound_descriptor_generation(descriptor),
+            ) != plan.directories[path]:
+                raise _DirectoryKeepAbandoned(path)
+            visit_children(descriptor, path)
+        finally:
+            os.close(descriptor)
+
+    def visit_children(descriptor: int, path: str) -> None:
+        listing = sorted(os.listdir(descriptor))
+        if listing != sorted(os.listdir(descriptor)):
+            raise _DirectoryKeepAbandoned(path)
+        seen[0] += len(listing)
+        if seen[0] > _MUTATION_JOURNAL_MAX_DISCOVERY_ARTIFACT_PATHS:
+            raise _DirectoryKeepAbandoned(path)
+        snapshot_mode = cast(int, materialized[path]["mode"])
+        record = attributes[path]
+        # The owner an install beneath this directory gives a file, under
+        # the directory's snapshot mode (restored before any install).
+        expected_owner = (
+            os.geteuid(),
+            cast(int, record["gid"])
+            if snapshot_mode & stat.S_ISGID
+            else os.getegid(),
+        )
+        for child_name in sorted(set(listing) | children.get(path, set())):
+            child = f"{path}/{child_name}"
+            # A name the restore cannot address (VCS metadata, for one)
+            # raises here: the keep is abandoned and the root replaced.
+            _settlement_relative_path(child)
+            snapshot = materialized.get(child)
+            try:
+                live: os.stat_result | None = os.stat(
+                    child_name, dir_fd=descriptor, follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                live = None
+            if snapshot is None:
+                if live is not None:
+                    plan.removals.append(child)
+                continue
+            if live is None:
+                install_subtree(child)
+                continue
+            kind = snapshot.get("kind")
+            if kind == "directory" and stat.S_ISDIR(live.st_mode):
+                child_fd, opened = _open_authority_directory_at(
+                    descriptor,
+                    child_name,
+                    label=f"kept directory {child!r}",
+                )
+                try:
+                    kept = _kept_bound_directory_identity(
+                        child_fd,
+                        opened,
+                        record=attributes.get(child),
+                        captured_identity=identities.get(child),
+                        root_device=root_device,
+                    )
+                    if kept is None:
+                        replace(child)
+                    else:
+                        plan.directories[child] = kept
+                        pending.append(child)
+                finally:
+                    os.close(child_fd)
+            elif kind == "file" and stat.S_ISREG(live.st_mode):
+                kept_file = _kept_bound_workspace_file_identity(
+                    descriptor,
+                    child_name,
+                    payload=cast(bytes, snapshot["payload"]),
+                    mode=cast(int, snapshot["mode"]),
+                    xattrs=cast(Mapping[str, str], snapshot.get("xattrs", {})),
+                    label=child,
+                    expected_owner=expected_owner,
+                    record=attributes.get(child),
+                    root_device=root_device,
+                )
+                if kept_file is None:
+                    replace(child)
+                else:
+                    plan.files[child] = kept_file
+            else:
+                replace(child)
+
+    pending: list[str] = []
+    try:
+        top_fd, opened = _open_authority_directory_at(
+            parent_fd,
+            name,
+            label=f"kept directory {relative!r}",
+        )
+        try:
+            root_device = opened.st_dev
+            if (
+                root_device != parent_device
+                or _descriptor_filesystem_type(top_fd)
+                not in _GENERATION_FILESYSTEM_TYPES
+            ):
+                return None
+            kept = _kept_bound_directory_identity(
+                top_fd,
+                opened,
+                record=attributes.get(relative),
+                captured_identity=identities.get(relative),
+                root_device=root_device,
+            )
+            if kept is None:
+                return None
+            plan.directories[relative] = kept
+            visit_children(top_fd, relative)
+        finally:
+            os.close(top_fd)
+        # Shallowest first: a kept directory is visited after its parent.
+        while pending:
+            visit(pending.pop(0))
+    except (
+        OSError,
+        MutationJournalError,
+        _DirectoryKeepAbandoned,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    return plan
+
+
+def _reprove_bound_kept_directory(
+    root_fd: int,
+    relative: str,
+    *,
+    expected_chain: tuple[tuple[int, int], ...],
+    identity: tuple[int, int, int],
+    mode: int,
+    xattrs: Mapping[str, str],
+    record: Mapping[str, int | None],
+    names: Iterable[str],
+) -> None:
+    """Prove one kept directory after the reconcile, or raise."""
+
+    with _open_settlement_parent_if_present(root_fd, relative) as binding:
+        parent_fd, name, parent_chain, missing_index = binding
+        if missing_index is not None or parent_chain != expected_chain:
+            _kept_directory_changed(relative)
+        try:
+            descriptor, opened = _open_authority_directory_at(
+                parent_fd,
+                name,
+                label=f"kept directory {relative!r}",
+            )
+        except MutationJournalError:
+            _kept_directory_changed(relative)
+        try:
+            flags = _bound_descriptor_inode_flags(descriptor)
+            recorded_flags = record.get("inode_flags")
+            if (
+                (opened.st_dev, opened.st_ino, _bound_descriptor_generation(descriptor))
+                != identity
+                or stat.S_IMODE(opened.st_mode) != mode
+                or (opened.st_uid, opened.st_gid)
+                != (record.get("uid"), record.get("gid"))
+                or flags is None
+                or not isinstance(recorded_flags, int)
+                or _masked_inode_flags(flags) != _masked_inode_flags(recorded_flags)
+                or _bound_descriptor_xattr_inventory(descriptor, label=relative)
+                != dict(xattrs)
+            ):
+                _kept_directory_changed(relative)
+            listing = sorted(os.listdir(descriptor))
+            if listing != sorted(os.listdir(descriptor)) or listing != sorted(names):
+                _kept_directory_changed(relative)
+            after = os.fstat(descriptor)
+            if any(
+                getattr(opened, field) != getattr(after, field)
+                for field in _SETTLEMENT_STABLE_STAT_FIELDS
+            ):
+                _kept_directory_changed(relative)
+        finally:
+            os.close(descriptor)
+        _assert_settlement_parent_binding(
+            root_fd,
+            relative,
+            parent_fd,
+            parent_chain,
+        )
+
+
 def _install_bound_workspace_entry(
     root_fd: int,
     relative: str,
@@ -14845,8 +15568,12 @@ def _install_bound_workspace_entry(
     allow_terminal_vcs_metadata: bool = False,
     file_durability: _DeferredDataDurability | None = None,
     parent_durability: _DeferredParentDurability | None = None,
+    expected_parent_generation: int | None = None,
 ) -> tuple[int, int]:
     """Install one absent baseline entry through its held no-follow parent.
+
+    With ``expected_parent_generation`` (the parent is a kept directory) the
+    held parent descriptor's inode generation must also equal it.
 
     With ``file_durability`` a file on the barrier's own filesystem is not
     synced here; the caller's filesystem barrier owes it before the caller
@@ -14883,6 +15610,10 @@ def _install_bound_workspace_entry(
             parent_chain,
             allow_terminal_vcs_metadata=allow_terminal_vcs_metadata,
         )
+        if expected_parent_generation is not None and (
+            _bound_descriptor_generation(parent_fd) != expected_parent_generation
+        ):
+            _kept_directory_changed(PurePosixPath(relative).parent.as_posix())
         try:
             os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -15425,8 +16156,12 @@ class WorkspaceMutationJournal:
             str, tuple[int, int] | None
         ] = {}
         # Set only while a full restore installs its roots: a regular file
-        # that already is the install's image is then kept in place.
-        self._keep_unchanged_regular_files = False
+        # that already is the install's image, and a captured directory that
+        # provably is the captured object, are then kept in place.
+        self._keep_unchanged_entries = False
+        self._snapshot_entry_attributes_cache: (
+            tuple[object, dict[str, dict[str, int | None]]] | None
+        ) = None
         self._restored_tracked_metadata_observations: dict[
             str, dict[str, object]
         ] = {}
@@ -18956,6 +19691,8 @@ class WorkspaceMutationJournal:
         )
         snapshot_paths.update(transforming_snapshot_paths)
         entries = {}
+        entry_attributes: dict[str, dict[str, int | None]] = {}
+        attributes_payload: bytes | None = None
         # Where a filesystem barrier exists, the snapshot's blobs are written
         # without a sync each and made durable together by one barrier before
         # the manifest that names them is published; elsewhere every blob is
@@ -18965,6 +19702,7 @@ class WorkspaceMutationJournal:
             if blob_durability is not None:
                 blob_durability_scope.enter_context(blob_durability)
             for path in sorted(snapshot_paths):
+                attribute_witness = _lstat_or_none(root / path)
                 if blob_durability is None:
                     item = _capture_one(journal_dir, root, path)
                 else:
@@ -18986,6 +19724,34 @@ class WorkspaceMutationJournal:
                         f"cannot snapshot opaque directory exactly: {path}"
                     )
                 entries[path] = item
+                attribute_record = _capture_entry_attribute_record(
+                    root,
+                    path,
+                    item.get("kind"),
+                    attribute_witness,
+                    directory_identities.get(path),
+                )
+                if attribute_record is not None:
+                    entry_attributes[path] = attribute_record
+            if (
+                entry_attributes
+                and len(entries) < _MUTATION_JOURNAL_MAX_DISCOVERY_ARTIFACT_PATHS
+            ):
+                serialized_attributes = json.dumps(
+                    {
+                        "schema": _SNAPSHOT_ENTRY_ATTRIBUTES_SCHEMA,
+                        "records": entry_attributes,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
+                if (
+                    len(serialized_attributes)
+                    <= _SNAPSHOT_ENTRY_ATTRIBUTES_MAX_BYTES
+                ):
+                    # Written only once the manifest that names it is
+                    # settled, so that no blob is left without its key.
+                    attributes_payload = serialized_attributes
             if blob_durability is not None:
                 blob_durability.settle(sync_directory=True)
 
@@ -19317,7 +20083,48 @@ class WorkspaceMutationJournal:
             manifest[_RECORDED_TRACKED_REWRITES_MANIFEST_KEY] = list(
                 recorded_tracked_rewrites
             )
-        write_atomic_json(journal_dir / _MANIFEST, manifest)
+        if attributes_payload is None:
+            write_atomic_json(journal_dir / _MANIFEST, manifest)
+        else:
+            # The attribute records only ever enable a keep.  Their key and
+            # blob are left out when the key would bring the manifest near
+            # its ceiling, or when the blob cannot be written; the manifest
+            # rule is decided before the blob exists, and a blob whose write
+            # fails is removed, so no blob is left without its key.
+            attributes_digest = hashlib.sha256(attributes_payload).hexdigest()
+            manifest[_SNAPSHOT_ENTRY_ATTRIBUTES_KEY] = {
+                "sha256": attributes_digest,
+                "size": len(attributes_payload),
+            }
+            manifest_bytes = json.dumps(
+                manifest, indent=2, default=str,
+            ).encode("utf-8")
+            keep_attributes = len(manifest_bytes) <= (
+                _MUTATION_JOURNAL_MAX_MANIFEST_BYTES
+                - _SNAPSHOT_ENTRY_ATTRIBUTES_MANIFEST_HEADROOM
+            )
+            if keep_attributes:
+                attributes_blob = _blob_path(journal_dir, attributes_digest)
+                created = False
+                try:
+                    if not attributes_blob.exists():
+                        created = True
+                        _write_snapshot_entry_attributes_blob(
+                            journal_dir, attributes_blob, attributes_payload,
+                        )
+                except (OSError, MutationJournalError):
+                    keep_attributes = False
+                    if created:
+                        try:
+                            attributes_blob.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            if not keep_attributes:
+                del manifest[_SNAPSHOT_ENTRY_ATTRIBUTES_KEY]
+                manifest_bytes = json.dumps(
+                    manifest, indent=2, default=str,
+                ).encode("utf-8")
+            write_atomic_bytes(journal_dir / _MANIFEST, manifest_bytes)
         registry_payload = {
             "schema": _SCHEMA,
             "transaction_id": transaction_id,
@@ -28673,6 +29480,235 @@ class WorkspaceMutationJournal:
             label="Git index",
         )
 
+    def _snapshot_entry_attributes(self) -> dict[str, dict[str, int | None]]:
+        """Return the inode attribute records captured at begin.
+
+        Absent, unreadable, oversized, mismatched or malformed records give
+        no attributes (nothing is kept) and never raise.
+        """
+
+        binding = self._manifest.get(_SNAPSHOT_ENTRY_ATTRIBUTES_KEY)
+        cached = self._snapshot_entry_attributes_cache
+        if cached is not None and cached[0] is binding:
+            return cached[1]
+        records: dict[str, dict[str, int | None]] = {}
+        if isinstance(binding, dict):
+            size = binding.get("size")
+            if (
+                isinstance(size, int)
+                and not isinstance(size, bool)
+                and 0 <= size <= _SNAPSHOT_ENTRY_ATTRIBUTES_MAX_BYTES
+            ):
+                try:
+                    payload = _read_bound_snapshot_blob(
+                        self,
+                        binding.get("sha256"),
+                        size,
+                        _MutationJournalArtifactBudget(),
+                        label="snapshot entry attributes",
+                    )
+                    records = _validated_snapshot_entry_attribute_records(
+                        json.loads(payload),
+                        self._manifest.get("directory_identities"),
+                    )
+                except (
+                    MutationJournalError,
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    RecursionError,
+                ):
+                    records = {}
+        self._snapshot_entry_attributes_cache = (binding, records)
+        return records
+
+    def _directory_keep_excluded(self, cwd: Path, relative: str) -> bool:
+        """Whether workflow metadata or a nested repository lies at or beneath."""
+
+        prefix = relative + "/"
+        excluded: list[str] = list(self._metadata_relative_roots(cwd))
+        for key in (
+            "gitlinks",
+            "initialized_gitlinks",
+            "opaque_gitlink_roots",
+            "ignored_nested_vcs_roots",
+        ):
+            recorded = self._manifest.get(key)
+            if not isinstance(recorded, list):
+                return True
+            excluded.extend(str(path) for path in recorded)
+        return any(
+            path == relative or path.startswith(prefix) for path in excluded
+        )
+
+    def _apply_bound_directory_keep(
+        self,
+        root_fd: int,
+        relative: str,
+        root_parent_chain: tuple[tuple[int, int], ...],
+        plan: _DirectoryKeepPlan,
+        materialized: Mapping[str, Mapping[str, object]],
+    ) -> None:
+        """Reconcile a kept directory root in place, then prove each kept one.
+
+        Every write on or directly beneath a kept directory goes through the
+        descriptor of the reopen whose device, inode and generation were just
+        compared with the plan.  Any difference raises and the journal is
+        retained.
+        """
+
+        kept = plan.directories
+        kept_pairs = {
+            path: (device, inode) for path, (device, inode, _gen) in kept.items()
+        }
+        attributes = self._snapshot_entry_attributes()
+
+        def chain_for(path: str) -> tuple[tuple[int, int], ...]:
+            return _installed_ancestor_chain(root_parent_chain, kept_pairs, path)
+
+        def mode_of(path: str) -> int:
+            return cast(int, materialized[path]["mode"])
+
+        def xattrs_of(path: str) -> Mapping[str, str]:
+            return cast(Mapping[str, str], materialized[path].get("xattrs", {}))
+
+        @contextmanager
+        def reopened(path: str) -> Iterator[int]:
+            with _open_settlement_parent_if_present(root_fd, path) as binding:
+                parent_fd, name, parent_chain, missing_index = binding
+                if missing_index is not None or parent_chain != chain_for(path):
+                    _kept_directory_changed(path)
+                try:
+                    descriptor, opened = _open_authority_directory_at(
+                        parent_fd,
+                        name,
+                        label=f"kept directory {path!r}",
+                    )
+                except MutationJournalError:
+                    _kept_directory_changed(path)
+                try:
+                    if (
+                        opened.st_dev,
+                        opened.st_ino,
+                        _bound_descriptor_generation(descriptor),
+                    ) != kept[path]:
+                        _kept_directory_changed(path)
+                    yield descriptor
+                finally:
+                    os.close(descriptor)
+
+        def deepest_first(paths: Iterable[str]) -> list[str]:
+            return sorted(paths, key=lambda path: (-path.count("/"), path))
+
+        # A captured default ACL is back, and the owner can work inside,
+        # before anything is removed or created beneath.
+        for path in kept:
+            with reopened(path) as descriptor:
+                _restore_bound_descriptor_xattrs(
+                    descriptor, xattrs_of(path), label=path,
+                )
+                _ask_git_before_held_write()
+                os.fchmod(descriptor, mode_of(path) | 0o700)
+        for path in deepest_first(plan.removals):
+            parent = PurePosixPath(path).parent.as_posix()
+            with _open_settlement_parent_if_present(root_fd, path) as binding:
+                parent_fd, name, parent_chain, missing_index = binding
+                held = os.fstat(parent_fd)
+                if (
+                    missing_index is not None
+                    or parent_chain != chain_for(path)
+                    or (
+                        held.st_dev,
+                        held.st_ino,
+                        _bound_descriptor_generation(parent_fd),
+                    ) != kept.get(parent)
+                ):
+                    _kept_directory_changed(parent)
+                _remove_bound_workspace_entry(
+                    root_fd,
+                    path,
+                    parent_fd,
+                    name,
+                    parent_chain,
+                )
+        installs = [
+            (path, item) for path, item in materialized.items()
+            if path in plan.installs
+        ]
+        installs.sort(key=lambda pair: (pair[0].count("/"), pair[0]))
+        installed = dict(kept_pairs)
+        file_durability = (
+            _deferred_workspace_file_durability(root_fd)
+            if any(item["kind"] == "file" for _path, item in installs)
+            else None
+        )
+        parent_durability = (
+            _DeferredParentDurability()
+            if any(item["kind"] in {"file", "symlink"} for _path, item in installs)
+            else None
+        )
+        with ExitStack() as durability_scope:
+            if parent_durability is not None:
+                durability_scope.enter_context(parent_durability)
+            if file_durability is not None:
+                durability_scope.enter_context(file_durability)
+            for path, item in installs:
+                parent = PurePosixPath(path).parent.as_posix()
+                parent_identity = kept.get(parent)
+                installed_identity = _install_bound_workspace_entry(
+                    root_fd,
+                    path,
+                    expected_parent_chain=_installed_ancestor_chain(
+                        root_parent_chain,
+                        installed,
+                        path,
+                    ),
+                    kind=str(item["kind"]),
+                    mode=cast(int, item["mode"]),
+                    xattrs=cast(Mapping[str, str], item.get("xattrs", {})),
+                    payload=cast(bytes | None, item.get("payload")),
+                    target=cast(str | None, item.get("target")),
+                    file_durability=file_durability,
+                    parent_durability=parent_durability,
+                    expected_parent_generation=(
+                        parent_identity[2] if parent_identity is not None else None
+                    ),
+                )
+                self._restored_workspace_entry_authority[path] = installed_identity
+                if item["kind"] == "directory":
+                    installed[path] = installed_identity
+            if parent_durability is not None:
+                parent_durability.settle()
+            if file_durability is not None:
+                file_durability.settle()
+        for path in deepest_first(kept):
+            with reopened(path) as descriptor:
+                _restore_bound_descriptor_xattrs(
+                    descriptor, xattrs_of(path), label=path,
+                )
+                _ask_git_before_held_write()
+                os.fchmod(descriptor, mode_of(path))
+                _fsync_bound_directory(descriptor)
+        for path, (device, inode, _generation) in kept.items():
+            self._restored_workspace_entry_authority[path] = (device, inode)
+        for path, identity in plan.files.items():
+            self._restored_workspace_entry_authority[path] = identity
+        for path in deepest_first(kept):
+            _reprove_bound_kept_directory(
+                root_fd,
+                path,
+                expected_chain=chain_for(path),
+                identity=kept[path],
+                mode=mode_of(path),
+                xattrs=xattrs_of(path),
+                record=attributes[path],
+                names=[
+                    item.rpartition("/")[2]
+                    for item in materialized
+                    if item != relative and item.rpartition("/")[0] == path
+                ],
+            )
+
     def _restore_snapshot_root(
         self,
         cwd: Path,
@@ -29010,7 +30046,7 @@ class WorkspaceMutationJournal:
                         f"authority before removal: {relative!r}"
                     )
                 if (
-                    self._keep_unchanged_regular_files
+                    self._keep_unchanged_entries
                     and len(materialized) == 1
                     and materialized[0][0] == relative
                     and materialized[0][1].get("kind") == "file"
@@ -29037,6 +30073,33 @@ class WorkspaceMutationJournal:
                         )
                         self._restored_workspace_entry_authority[relative] = (
                             kept_identity
+                        )
+                        return parent_bindings
+                if (
+                    self._keep_unchanged_entries
+                    and os.name != "nt"
+                    and materialized
+                    and materialized[0][0] == relative
+                    and materialized[0][1].get("kind") == "directory"
+                    and not self._directory_keep_excluded(cwd, relative)
+                ):
+                    keep_plan = _plan_bound_directory_keep(
+                        root_fd,
+                        parent_fd,
+                        name,
+                        relative,
+                        parent_device=parent_chain[-1][0],
+                        materialized=dict(materialized),
+                        identities=captured_directory_identities,
+                        attributes=self._snapshot_entry_attributes(),
+                    )
+                    if keep_plan is not None:
+                        self._apply_bound_directory_keep(
+                            root_fd,
+                            relative,
+                            expected_root_parent_chain,
+                            keep_plan,
+                            dict(materialized),
                         )
                         return parent_bindings
                 _remove_bound_workspace_entry(
@@ -30193,7 +31256,7 @@ class WorkspaceMutationJournal:
                     for metadata in metadata_relatives
                 )
             }
-            self._keep_unchanged_regular_files = bool(full)
+            self._keep_unchanged_entries = bool(full)
             try:
                 for relative in _dedupe_roots(normalized):
                     _merge_workspace_restore_parent_bindings(
@@ -30205,7 +31268,7 @@ class WorkspaceMutationJournal:
                         ),
                     )
             finally:
-                self._keep_unchanged_regular_files = False
+                self._keep_unchanged_entries = False
             for relative in nested_markers_to_remove:
                 self._remove_workspace_relative_bound(relative)
             self._restore_index(cwd)

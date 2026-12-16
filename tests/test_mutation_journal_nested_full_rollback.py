@@ -372,9 +372,14 @@ def test_file_whose_owner_differs_is_replaced(tmp_path: Path, caplog) -> None:
         _parent_refuses(parent, corpus, caplog)
 
 
-def test_directory_root_under_recursive_scope_is_recreated_and_parent_still_refuses(
+def test_directory_root_under_recursive_scope_is_kept_and_parent_settles(
     tmp_path: Path, caplog,
 ) -> None:
+    from .test_mutation_journal_directory_keep import _volume_refusal
+
+    reason = _volume_refusal(tmp_path)
+    if reason is not None:
+        pytest.skip(reason)
     repo, corpus = _setup(tmp_path)
     (repo / "pkg").mkdir()
     (repo / "pkg" / "mod.py").write_text("# baseline module\n")
@@ -389,13 +394,11 @@ def test_directory_root_under_recursive_scope_is_recreated_and_parent_still_refu
     with _held(repo / "pkg", flags=os.O_RDONLY | os.O_DIRECTORY) as directory:
         with _held(repo / "pkg" / "mod.py") as descriptor:
             assert child.restore(full=True)
-            # A directory root is re-created with everything under it; the
-            # parent's refusal on that directory remains.
-            assert _links(descriptor) == 0
-            assert _links(directory) == 0
-            _parent_refuses(
-                parent, corpus, caplog, "changed identity", recover=False,
-            )
+            # A directory root that is the captured object stays in place
+            # with its unchanged file, so the parent finds what it recorded.
+            assert _links(descriptor) == 1
+            assert _links(directory) >= 1
+            assert parent.settle_or_restore(corpus)
 
 
 def test_same_bytes_replacement_before_child_begins_still_refuses_parent(
