@@ -1333,11 +1333,26 @@ def _at_a_boundary_after_release(plan: Plan) -> Plan:
 
     The cell lets the held handler go a stated time after the deadline,
     while the call still runs, and holds the return to that release.
+
+    Such a route ends the call between two requests, with no request in
+    flight: its two accounting flags go by what the provider billed. Where
+    it billed the reply, a result may report that usage and claim it
+    complete, and clause C6 then holds the claim to the bill and asks its
+    pricing evidence; where it billed nothing, both are expected false. The
+    terminal flag stays expected false.
     """
 
     assert plan.conduct is not None
     return replace(
-        plan, conduct=replace(plan.conduct, release="after_deadline", bounds=("release",))
+        plan,
+        conduct=replace(plan.conduct, release="after_deadline", bounds=("release",)),
+        expect=replace(
+            plan.expect,
+            flags_false=tuple(
+                name for name in plan.expect.flags_false if name not in ACCOUNTING_FLAGS
+            ),
+            flags_false_if_unbilled=ACCOUNTING_FLAGS,
+        ),
     )
 
 
@@ -1629,8 +1644,11 @@ def _blocked_handler(letter: str, title: str, toolset: ToolsetSpec, plan: Plan) 
     accounting flags alone. Read so by a decision panel under a standing
     instruction of the release owner, who may overrule. Whether a route
     whose adapter owns the loop may flag the reply it received complete, as
-    it does where it ends a turn at its dispatch budget (S12), is owed a
-    ruling.
+    it does where it ends a turn at its dispatch budget (S12), was owed a
+    ruling; it is settled for a route that stops only between two steps:
+    there the call ends with no request in flight, and the two accounting
+    flags go by what the provider billed (the variant of that value says
+    how). Where the call is cut, they stay expected false.
 
     What the cell holds is a thread: the one on which the adapter, its
     bridge or its tool server dispatched the call in the test process. No

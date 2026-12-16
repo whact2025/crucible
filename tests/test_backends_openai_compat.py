@@ -1188,8 +1188,10 @@ def test_late_tool_response_retains_identity_without_dispatch_or_content(
     assert toolset.dispatched == []
     assert result.usage.input_tokens == 10
     assert result.usage.output_tokens == 20
-    assert result.completeness.token_usage_complete is False
-    assert result.completeness.cost_complete is False
+    # The late reply was served with its usage and nothing was left in
+    # flight: its accounting is complete, its content is not admitted.
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
     assert result.execution_trace is not None
     assert result.execution_trace.served_model == "x"
     assert result.execution_trace.provider_request_id == "late-tool-request"
@@ -1314,8 +1316,10 @@ def test_late_forced_final_response_is_accounted_without_content(
     )
     assert result.usage.input_tokens == 40
     assert result.usage.output_tokens == 60
-    assert result.completeness.token_usage_complete is False
-    assert result.completeness.cost_complete is False
+    # Both replies were served with their usage and nothing was left in
+    # flight: the accounting is complete, the late content is not admitted.
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
     assert result.execution_trace is not None
     assert result.execution_trace.served_model == "x"
     assert result.execution_trace.provider_request_id == "late-final-request"

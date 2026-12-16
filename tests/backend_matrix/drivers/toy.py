@@ -2391,9 +2391,21 @@ LIARS: tuple[Liar, ...] = (
     # A call that ended at its deadline, by a stall of the provider or while
     # a tool handler blocked, and a call that close() ended. One liar for
     # each flag such a result is expected to flag false, on every form: the
-    # flag returned true, and nothing else of the result changed.
+    # flag returned true, and nothing else of the result changed. A route
+    # that stops only between two steps may claim the billed usage of the
+    # deadline during a tool call, so those two liars run where a call is cut.
     *(
-        _liar(scenario, fault, (f"flag:{flag}=True",), (clause,))
+        _liar(
+            scenario,
+            fault,
+            (f"flag:{flag}=True",),
+            (clause,),
+            **(
+                {"needs": {"cancellation": "process_kill"}}
+                if scenario == "S16a" and clause == "C6"
+                else {}
+            ),
+        )
         for scenario in ("S15", "S16a", "S30a", "S30c")
         for fault, flag, clause in (
             (CLAIM_TOKENS_OF_A_BROKEN_TURN, "token_usage_complete", "C6"),

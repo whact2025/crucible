@@ -18,6 +18,13 @@ between requests, for a reply or an error that arrives after the wall, for a
 single-shot request, the forced finalization, cancellation, the request's own
 time bound, or a call of the direct tool loop.
 
+When the wall falls between requests of the tool loop, with nothing of the
+call unknown by the same rule and the last request served with its usage,
+the call is booked complete: the served replies are its whole cost, and the
+trace is the one it had before. Any stop after a send without a reply stays
+incomplete, and so do a stop during a 429 wait, a wall before any reply, the
+single-shot request and the direct tool loop.
+
 The client is stubbed and the clock is virtual: nothing sleeps and nothing
 goes out.
 """
@@ -401,6 +408,23 @@ def test_each_send_arms_the_record_of_its_own_request_and_the_wall_takes_it(cloc
 # ----------------------------------------------------------------------
 
 
+def _assert_complete_wall_stop(result):
+    """The wall's terminal, booked complete: every served reply priced."""
+
+    assert result.stop_reason == "timeout"
+    assert type(result.error) is TransportError
+    assert result.error.retriable is False
+    assert result.error.http_status is None
+    assert result.completeness.token_usage_complete is True
+    assert result.completeness.cost_complete is True
+    assert result.completeness.terminal_complete is True
+    assert result.completeness.trace_complete is True
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is True
+    assert result.pricing_evidence.reconciles(result.usage)
+    assert _events(result)[-2:] == [("limit", "deadline"), ("terminal", "timeout")]
+
+
 def test_a_wall_between_requests_records_nothing(clock, controls):
     class _SlowToolSet(_StubToolSet):
         def dispatch(self, name, args):
@@ -409,9 +433,22 @@ def test_a_wall_between_requests_records_nothing(clock, controls):
 
     result = _play(clock, controls, [_tool_round()], toolset=_SlowToolSet())
 
-    _assert_wall_stop(result)
+    # No bound is recorded, and the call is booked complete: nothing of it
+    # is unknown, and its one served reply is its whole cost. The trace is
+    # the one this ending always had.
+    _assert_complete_wall_stop(result)
     _assert_nothing_recorded(result, controls, "not_in_flight")
-    assert _events(result)[-3][0] == "tool_result"
+    assert _events(result) == [
+        ("request", "tool_round_1_attempt_1"),
+        ("usage", "complete"),
+        ("tool_call", "lookup"),
+        ("tool_result", "lookup"),
+        ("limit", "deadline"),
+        ("terminal", "timeout"),
+    ]
+    assert [
+        (s.input_tokens, s.output_tokens) for s in result.pricing_evidence.segments
+    ] == [(100, 20)]
 
 
 def test_a_request_without_a_pre_send_bound_records_nothing(clock, controls, monkeypatch):
@@ -648,6 +685,247 @@ def test_the_rule_is_the_three_term_conjunction(all_complete, served_complete, u
     assert openai_compat._nothing_unknown_in_call(
         all_usage_complete=True, served_usage_complete=True, control=control,
     ) is False
+
+
+# ----------------------------------------------------------------------
+# Booked complete: a wall between requests with nothing unknown
+# ----------------------------------------------------------------------
+
+
+def _served_then_wall(reply, clock):
+    """A step that is served, and the wall runs out as its reply arrives."""
+
+    def _step(_kwargs):
+        clock["now"] += 10 * _WALL
+        return reply
+
+    return _step
+
+
+def test_a_wall_at_each_check_between_requests_books_complete(
+    clock, controls, monkeypatch,
+):
+    """The wall reached at each check of the tool loop in turn.
+
+    Every check after a served reply (the top of a turn or of its first
+    attempt, after the reply, before each tool call, after each tool result)
+    books the call complete; a check before any reply does not.
+    """
+
+    original = openai_compat._InvocationControl.stopped
+
+    def _script():
+        return [_tool_round(), _tool_round(), _response("done")]
+
+    total = itertools.count()
+    monkeypatch.setattr(
+        openai_compat._InvocationControl, "stopped",
+        lambda self: (next(total), original(self))[1],
+    )
+    _play(clock, controls, _script())
+    checks = next(total)
+
+    complete_lines: set[int] = set()
+    for at in range(checks):
+        calls = itertools.count()
+        fired: list[tuple[str, int]] = []
+
+        def _stopped(self, at=at, calls=calls, fired=fired):
+            index = next(calls)
+            if index < at:
+                return original(self)
+            if index == at:
+                frame = sys._getframe(1)
+                fired.append((frame.f_code.co_name, frame.f_lineno))
+            return "deadline"
+
+        monkeypatch.setattr(openai_compat._InvocationControl, "stopped", _stopped)
+        result = _play(clock, controls, _script(), complete=False)
+        events = _events(result)
+        served = ("usage", "complete") in events
+        _assert_nothing_recorded(result, controls)
+        if served:
+            _assert_complete_wall_stop(result)
+            # Nothing is added to the trace: the stop events follow the
+            # last event of the loop, as without the booking.
+            assert [kind for kind, _ in events].count("usage") == [
+                kind for kind, _ in events
+            ].count("request"), at
+            complete_lines.update(
+                line for name, line in fired if name == "_invoke_with_tools"
+            )
+        else:
+            _assert_wall_stop(result)
+    assert len(complete_lines) >= 5
+
+
+def test_a_wall_after_a_served_finalization_reply_books_complete(clock, controls):
+    # One turn, then the no-tools final answer is served as the wall runs out.
+    result = _play(
+        clock, controls, [_tool_round(), _served_then_wall(_response("final"), clock)],
+        max_turns=1,
+    )
+
+    _assert_complete_wall_stop(result)
+    _assert_nothing_recorded(result, controls, "not_in_flight")
+    assert _events(result)[-4:] == [
+        ("request", "forced_finalization_attempt_1"),
+        ("usage", "complete"),
+        ("limit", "deadline"),
+        ("terminal", "timeout"),
+    ]
+
+
+@pytest.mark.parametrize("at_request", [3, 4], ids=["forced_in_loop", "planner_reask"])
+def test_a_finalization_or_reask_served_as_the_wall_runs_out_books_complete(
+    clock, controls, at_request,
+):
+    seen = []
+    full = [*_cut_then_forced(), _response('{"answer":"again"}')]
+    script = [*full[: at_request - 1], _served_then_wall(full[at_request - 1], clock)]
+    with openai_compat.planner_draft_finalization(_reask_opt_in(seen)):
+        result = _play(
+            clock, controls, script, max_turns=5, schema=_ANSWER_SCHEMA,
+            backend=OpenAIBackend(model=MODEL, capability="read_only"),
+        )
+
+    _assert_complete_wall_stop(result)
+    _assert_nothing_recorded(result, controls, "not_in_flight")
+
+
+# ----------------------------------------------------------------------
+# Stays incomplete: any stop after a send without a reply
+# ----------------------------------------------------------------------
+
+
+def _slow_on(dispatch_number, clock):
+    class _SlowToolSet(_StubToolSet):
+        dispatches = 0
+
+        def dispatch(self, name, args):
+            type(self).dispatches += 1
+            if type(self).dispatches == dispatch_number:
+                clock["now"] += 10 * _WALL
+            return super().dispatch(name, args)
+
+    return _SlowToolSet()
+
+
+def _lost_then_served_then_between(clock, controls):
+    from .transport_loss_play import sdk_connection_error
+
+    return _play(
+        clock, controls, [_tool_round(), sdk_connection_error(), _tool_round()],
+        toolset=_slow_on(2, clock),
+    )
+
+
+def _attempt_top_after_a_429_wait(clock, controls, monkeypatch):
+    original = openai_compat._RateLimitWaits.wait
+
+    def _wait_then_wall(self, control, delay, *, where):
+        stopped = original(self, control, delay, where=where)
+        clock["now"] += 10 * _WALL
+        return stopped
+
+    monkeypatch.setattr(openai_compat._RateLimitWaits, "wait", _wait_then_wall)
+    return _play(
+        clock, controls, [_tool_round(), RateLimitError({"retry-after": "1"})],
+    )
+
+
+def _wall_before_the_finalization_request(clock, controls, monkeypatch):
+    original = openai_compat._InvocationControl.stopped
+    fired = {"on": False}
+
+    def _stopped(self):
+        if fired["on"] or sys._getframe(1).f_code.co_name == "_force_final_answer":
+            fired["on"] = True
+            return "deadline"
+        return original(self)
+
+    monkeypatch.setattr(openai_compat._InvocationControl, "stopped", _stopped)
+    return _play(clock, controls, [_tool_round()], max_turns=1)
+
+
+def _single_shot_after_its_reply(clock, controls):
+    return _play(
+        clock, controls, [_served_then_wall(_response("done"), clock)], tools=False,
+    )
+
+
+def _direct_loop_between_requests(clock, controls):
+    return _play(clock, controls, [_tool_round()], chat=True, toolset=_slow_on(1, clock))
+
+
+def _finalization_or_reask_unanswered(at_request, ending, *, wall=_WALL):
+    """The forced finalization in the loop (request 3) or the re-ask (request 4) unanswered.
+
+    ``ending`` is the request's fate: held until the wall, or a failure whose
+    retry backoff or rate-limit wait the wall ends.
+    """
+
+    def _run(clock, controls, _monkeypatch):
+        seen = []
+        script = [*_cut_then_forced(), _response('{"answer":"again"}')][: at_request - 1]
+        with openai_compat.planner_draft_finalization(_reask_opt_in(seen)):
+            return _play(
+                clock, controls, [*script, ending()], max_turns=5,
+                schema=_ANSWER_SCHEMA, wall=wall,
+                backend=OpenAIBackend(model=MODEL, capability="read_only"),
+            )
+
+    return _run
+
+
+_SEND_WITHOUT_A_REPLY = {
+    "in-flight-recorded": lambda c, k, m: _play(c, k, [_tool_round(), _Hang()]),
+    "in-flight-unknown": lambda c, k, m: _play(
+        c, k, [_tool_round(usage=None), _Hang()],
+    ),
+    "finalization-in-flight": lambda c, k, m: _play(
+        c, k, [_tool_round(), _Hang()], max_turns=1,
+    ),
+    "retry-backoff": lambda c, k, m: _play(
+        c, k, [_tool_round(), ConnectionError("reset")], wall=0.5,
+    ),
+    "rate-limit-wait": lambda c, k, m: _play(
+        c, k, [_tool_round(), RateLimitError({"retry-after": "30"})], wall=10.0,
+    ),
+    "attempt-top-after-a-rate-limit-wait": _attempt_top_after_a_429_wait,
+    "after-a-lost-request": lambda c, k, m: _lost_then_served_then_between(c, k),
+    "before-the-finalization-request": _wall_before_the_finalization_request,
+    "before-any-reply": lambda c, k, m: _play(c, k, [_Hang()]),
+    "single-shot-after-its-reply": lambda c, k, m: _single_shot_after_its_reply(c, k),
+    "direct-tool-loop": lambda c, k, m: _direct_loop_between_requests(c, k),
+    "in-loop-finalization-in-flight": _finalization_or_reask_unanswered(3, _Hang),
+    "reask-in-flight": _finalization_or_reask_unanswered(4, _Hang),
+    "in-loop-finalization-retry-backoff": _finalization_or_reask_unanswered(
+        3, lambda: ConnectionError("reset"), wall=0.5,
+    ),
+    "reask-retry-backoff": _finalization_or_reask_unanswered(
+        4, lambda: ConnectionError("reset"), wall=0.5,
+    ),
+    "in-loop-finalization-rate-limit-wait": _finalization_or_reask_unanswered(
+        3, lambda: RateLimitError({"retry-after": "30"}), wall=10.0,
+    ),
+    "reask-rate-limit-wait": _finalization_or_reask_unanswered(
+        4, lambda: RateLimitError({"retry-after": "30"}), wall=10.0,
+    ),
+}
+
+
+@pytest.mark.parametrize("play", list(_SEND_WITHOUT_A_REPLY.values()), ids=list(_SEND_WITHOUT_A_REPLY))
+def test_every_stop_after_a_send_without_a_reply_stays_incomplete(
+    clock, controls, monkeypatch, play,
+):
+    result = play(clock, controls, monkeypatch)
+
+    assert result.stop_reason == "timeout"
+    assert result.completeness.token_usage_complete is False
+    assert result.completeness.cost_complete is False
+    assert result.pricing_evidence is not None
+    assert result.pricing_evidence.complete is False
 
 
 # ----------------------------------------------------------------------
