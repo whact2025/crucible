@@ -36,7 +36,7 @@ from assay.primitives.review import (
     review as _assay_review,
 )
 
-from crucible.common._usd import remaining_usd, usd
+from crucible.common._usd import remaining_usd, usd, usd_text
 from crucible.rubrics import (
     active_prior_frontier,
     artifact_finding_ids,
@@ -2569,10 +2569,14 @@ def _contract_failure_verdict(verdict: Any, errors: tuple[str, ...]):
     )
 
 
-def _budget_failure_verdict(verdict: Any, *, spent: float, limit: float):
+def _budget_failure_verdict(verdict: Any, *, spent: float | Fraction, limit: float):
+    if isinstance(spent, Fraction):
+        charged, cap = usd_text(spent), str(limit)
+    else:
+        charged, cap = f"{spent:.6f}", f"{limit:.6f}"
     reason = (
         "review response repair exceeded its aggregate budget: "
-        f"spent {spent:.6f} > limit {limit:.6f}"
+        f"spent {charged} > limit {cap}"
     )
     finding = Finding(
         id="review_response_retry_budget_exhausted",
@@ -4505,7 +4509,7 @@ def review(*args: Any, **kwargs: Any):
             ):
                 terminal = _budget_failure_verdict(
                     verdict,
-                    spent=float(spent_usd),
+                    spent=spent_usd,
                     limit=original_budget,
                 )
                 return _finalize_retry_provenance(

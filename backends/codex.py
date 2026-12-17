@@ -65,7 +65,7 @@ from assay import (
     UsagePricingSegment,
 )
 
-from ..common._usd import remaining_usd, sum_usd, usd
+from ..common._usd import remaining_usd, sum_usd, usd, usd_text
 from ._attempt_receipts import (
     _Dispatch, bind_cumulative_responses, bind_raw_responses, current_call,
     record_usage_basis, record_zero_boundary,
@@ -5313,7 +5313,7 @@ class CodexBackend:
                         spent_usd=prior_usage.cost_usd,
                         limit_usd=invocation.budget_usd or 0.0,
                         message=(
-                            f"Invocation spent ${prior_usage.cost_usd:.4f} "
+                            f"Invocation spent ${usd_text(prior_debit)} "
                             "before a retry could start"
                         ),
                     ),
@@ -5863,10 +5863,8 @@ class CodexBackend:
                 continue
 
             logical_usage = _usage_sum(*dispatches, result.usage)
-            if (
-                invocation.budget_usd is not None
-                and prior_debit + usd(result.usage.cost_usd) > usd(invocation.budget_usd)
-            ):
+            logical_debit = prior_debit + usd(result.usage.cost_usd)
+            if invocation.budget_usd is not None and logical_debit > usd(invocation.budget_usd):
                 result = _replace(
                     result,
                     stop_reason="budget_exhausted",
@@ -5874,9 +5872,8 @@ class CodexBackend:
                         spent_usd=logical_usage.cost_usd,
                         limit_usd=invocation.budget_usd,
                         message=(
-                            f"Logical invocation spent "
-                            f"${logical_usage.cost_usd:.4f} exceeding budget "
-                            f"${invocation.budget_usd:.4f}"
+                            f"Logical invocation spent ${usd_text(logical_debit)} "
+                            f"exceeding budget ${invocation.budget_usd}"
                         ),
                     ),
                 )
@@ -6777,8 +6774,8 @@ class CodexBackend:
                     spent_usd=usage.cost_usd,
                     limit_usd=budget_limit,
                     message=(
-                        f"Invocation spent ${usage.cost_usd:.4f} "
-                        f"exceeding remaining budget ${budget_limit:.4f}"
+                        f"Invocation spent ${usage.cost_usd} "
+                        f"exceeding remaining budget ${budget_limit}"
                     ),
                 ),
             )

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import replace
+from fractions import Fraction
 import hashlib
 from types import SimpleNamespace
 
@@ -1387,6 +1388,12 @@ def test_successful_repair_over_budget_is_terminal_and_scrubbed(tmp_path):
     assert [finding.id for finding in verdict.findings] == [
         "review_response_retry_budget_exhausted",
     ]
+    assert "spent 0.020000 > limit 0.015000" in verdict.reasoning
+    recorded = review_workflow._budget_failure_verdict(
+        verdict, spent=Fraction("0.6249204"), limit=0.62492,
+    )
+    assert "spent 0.6249204 > limit 0.62492" in recorded.reasoning
+    assert recorded.findings[0].evidence[0].excerpt == recorded.reasoning
 
 
 def test_reviewer_backend_budget_refusal_maps_to_budget_status(tmp_path):

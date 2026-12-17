@@ -809,7 +809,7 @@ def test_cap_detects_excess_too_small_to_change_the_projected_total():
     costs = CostAccumulator(max_cost_usd=5.0, decimal_totals=True)
     costs.record(role="a", backend_name="stub", usage=Usage(cost_usd=1e-16))
     assert costs.remaining() == math.nextafter(5.0, 0.0)
-    with pytest.raises(CostLimitExceeded):
+    with pytest.raises(CostLimitExceeded, match=r"\$5\.0000000000000001 exceeds cap \$5\.0"):
         costs.record(role="a", backend_name="stub", usage=Usage(cost_usd=5.0))
     assert costs.calls_by_role() == {"a": 2}
     assert costs.total_cost_usd == 5.0

@@ -640,6 +640,7 @@ def test_retry_respects_declared_debits_and_keeps_its_debt(
         assert result.usage.cost_usd == limit
         if overrun:
             assert result.error is not None and result.error.kind == "budget_exhausted"
+            assert "$0.100000000000000001 exceeding budget $0.1" in result.error.message
         else:
             assert result.error is None
         assert call.failure_usage[0] == call.accounting.known_usage == result.usage

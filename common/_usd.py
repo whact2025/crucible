@@ -23,6 +23,14 @@ def sum_usd(values: Iterable[int | float]) -> Fraction:
     return sum(map(usd, values), Fraction())
 
 
+def usd_text(amount: Fraction) -> str:
+    """Show a declared decimal sum even when its float equals the cap."""
+
+    # A denominator built from decimal charges has only factors 2 and 5.
+    # Its bit length bounds both exponents and thus the decimal places.
+    return f"{amount:.{amount.denominator.bit_length()}f}".rstrip("0").rstrip(".")
+
+
 def remaining_usd(limit: float, spent: Fraction) -> float:
     """Round down only when the next call would receive excess authority."""
 

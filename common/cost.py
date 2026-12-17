@@ -62,7 +62,7 @@ from crucible.backends.server_error_bound import (
     server_error_bounds_shape_valid,
     server_error_segments,
 )
-from crucible.common._usd import remaining_usd, sum_usd, usd
+from crucible.common._usd import remaining_usd, sum_usd, usd, usd_text
 
 
 PRICING_EVIDENCE_SCHEMA = "crucible.usage-pricing-ledger.v1"
@@ -629,10 +629,14 @@ class CostAccumulator:
             cap = self.max_cost_usd
 
         if cap is not None and total > (usd(cap) if self.decimal_totals else cap):
+            if self.decimal_totals:
+                charged, limit, last = usd_text(total), str(cap), str(cost)
+            else:
+                charged, limit, last = f"{float(total):.4f}", f"{cap:.4f}", f"{cost:.4f}"
             raise CostLimitExceeded(
-                f"cumulative cost ${float(total):.4f} exceeds cap ${cap:.4f} "
+                f"cumulative cost ${charged} exceeds cap ${limit} "
                 f"(last call: role={role!r}, backend={backend_name!r}, "
-                f"cost=${cost:.4f})"
+                f"cost=${last})"
             )
 
     def note_unloaded_ref(self, count: int = 1) -> None:

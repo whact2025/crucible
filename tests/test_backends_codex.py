@@ -5417,6 +5417,7 @@ def test_codex_budget_gate_at_exact_tariff_and_adjacent_tokens(
     assert result.usage.cost_usd == cost
     if inputs > 2500:
         assert result.error is not None and result.error.kind == "budget_exhausted"
+        assert "$0.620008 exceeding remaining budget $0.62" in result.error.message
     else:
         assert result.error is None
 
