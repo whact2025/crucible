@@ -41,6 +41,7 @@ import traceback as _tb
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace as _replace
+from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType, MethodType
 from typing import Any, Literal
@@ -65,6 +66,7 @@ from assay import (
     UsagePricingSegment,
 )
 
+from ..common._usd import remaining_usd, sum_usd, usd, usd_text
 from ._attempt_receipts import (
     _Dispatch, bind_cumulative_responses, bind_raw_responses, current_call,
     record_usage_basis, record_zero_boundary,
@@ -84,6 +86,7 @@ from ._physical_telemetry import (
 )
 from ._sdk_debug import SdkDebugSink, redact_sdk_text
 from .call_wall import RequestBound, call_wall
+from .pricing import _response_cost
 
 logger = logging.getLogger(__name__)
 
@@ -2066,17 +2069,15 @@ def _install_codex_event_capture(
     return True
 
 
-def _usage_sum(left: Usage, right: Usage) -> Usage:
-    """Add usage observed on two physical attempts."""
+def _usage_sum(*attempts: Usage) -> Usage:
+    """Project a logical subtotal from individual dispatches, never a rounded prefix."""
 
     return Usage(
-        input_tokens=left.input_tokens + right.input_tokens,
-        output_tokens=left.output_tokens + right.output_tokens,
-        cost_usd=left.cost_usd + right.cost_usd,
-        cache_creation_tokens=(
-            left.cache_creation_tokens + right.cache_creation_tokens
-        ),
-        cache_read_tokens=(left.cache_read_tokens + right.cache_read_tokens),
+        input_tokens=sum(u.input_tokens for u in attempts),
+        output_tokens=sum(u.output_tokens for u in attempts),
+        cost_usd=float(sum_usd(u.cost_usd for u in attempts)),
+        cache_creation_tokens=sum(u.cache_creation_tokens for u in attempts),
+        cache_read_tokens=sum(u.cache_read_tokens for u in attempts),
     )
 
 
@@ -2950,6 +2951,28 @@ def _codex_usage_cost_upper_bound(
     output_tokens: int,
     cache_read_tokens: int,
 ) -> tuple[float, bool]:
+    """Project the official SDK's single usage report into public USD."""
+
+    if pricing is None:
+        if model is None:
+            raise TypeError("pricing or model is required")
+        from crucible.backends.pricing import pricing_for_model  # noqa: PLC0415
+
+        pricing = pricing_for_model(model)
+    amount, complete = _response_cost_upper_bound(
+        pricing=pricing, input_tokens=input_tokens, output_tokens=output_tokens,
+        cache_read_tokens=cache_read_tokens,
+    )
+    return float(amount), complete
+
+
+def _response_cost_upper_bound(
+    *,
+    pricing: Any,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+) -> tuple[Fraction, bool]:
     """Return a safe cost bound and whether it is also the exact cost.
 
     When a qualified Codex event lacks trustworthy cache-write telemetry, use
@@ -2961,21 +2984,15 @@ def _codex_usage_cost_upper_bound(
     ordinary input rate.
     """
 
-    if pricing is None:
-        if model is None:
-            raise TypeError("pricing or model is required")
-        from crucible.backends.pricing import (  # noqa: PLC0415
-            pricing_for_model,
-        )
-
-        pricing = pricing_for_model(model)
     possible_cache_write_tokens = max(0, input_tokens - cache_read_tokens)
-    cost_without_writes = pricing.compute_cost(
+    cost_without_writes = _response_cost(
+        pricing,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_read_tokens=cache_read_tokens,
     )
-    cost_if_all_non_read_input_was_written = pricing.compute_cost(
+    cost_if_all_non_read_input_was_written = _response_cost(
+        pricing,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_creation_tokens=possible_cache_write_tokens,
@@ -3120,10 +3137,10 @@ def _aggregate_pricing_upper_bound(
             if pricing.long_context_output_per_mtok is not None
             else pricing.output_per_mtok
         )
-    return (
-        counters.input_tokens * max(input_rates)
-        + counters.output_tokens * max(output_rates)
-    ) / 1_000_000.0
+    return float((
+        counters.input_tokens * usd(max(input_rates))
+        + counters.output_tokens * usd(max(output_rates))
+    ) / 1_000_000)
 
 
 def _safe_unpartitioned_usage(
@@ -3298,7 +3315,7 @@ def _incomplete_resumed_usage_from_counters(
     output_tokens = 0
     cache_creation_tokens = 0
     cache_read_tokens = 0
-    cost_usd = 0.0
+    cost_usd = Fraction(0)
     segments: list[UsagePricingSegment] = []
     for counter in counters:
         input_tokens += counter.input_tokens
@@ -3306,14 +3323,15 @@ def _incomplete_resumed_usage_from_counters(
         cache_read_tokens += counter.cache_read_tokens
         cache_write_tokens = _exact_cache_write_tokens(counter)
         if cache_write_tokens is None:
-            response_cost, _response_cost_complete = _codex_usage_cost_upper_bound(
+            response_cost, _response_cost_complete = _response_cost_upper_bound(
                 pricing=pricing,
                 input_tokens=counter.input_tokens,
                 output_tokens=counter.output_tokens,
                 cache_read_tokens=counter.cache_read_tokens,
             )
         else:
-            response_cost = pricing.compute_cost(
+            response_cost = _response_cost(
+                pricing,
                 input_tokens=counter.input_tokens,
                 output_tokens=counter.output_tokens,
                 cache_creation_tokens=cache_write_tokens,
@@ -3326,7 +3344,7 @@ def _incomplete_resumed_usage_from_counters(
                     output_tokens=counter.output_tokens,
                     cache_creation_tokens=cache_write_tokens,
                     cache_read_tokens=counter.cache_read_tokens,
-                    cost_usd=response_cost,
+                    cost_usd=float(response_cost),
                 )
             )
         cost_usd += response_cost
@@ -3343,7 +3361,7 @@ def _incomplete_resumed_usage_from_counters(
         usage=Usage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=cost_usd,
+            cost_usd=float(cost_usd),
             cache_creation_tokens=cache_creation_tokens,
             cache_read_tokens=cache_read_tokens,
         ),
@@ -3911,12 +3929,13 @@ def _exact_raw_response_usage_evidence(
 
     segments: list[UsagePricingSegment] = []
     cache_creation_tokens = 0
-    cost_usd = 0.0
+    cost_usd = Fraction(0)
     for counter in counters:
         cache_write_tokens = (
             0 if counter.cache_write_tokens is None else counter.cache_write_tokens
         )
-        response_cost = pricing.compute_cost(
+        response_cost = _response_cost(
+            pricing,
             input_tokens=counter.input_tokens,
             output_tokens=counter.output_tokens,
             cache_creation_tokens=cache_write_tokens,
@@ -3930,13 +3949,13 @@ def _exact_raw_response_usage_evidence(
                 output_tokens=counter.output_tokens,
                 cache_creation_tokens=cache_write_tokens,
                 cache_read_tokens=counter.cache_read_tokens,
-                cost_usd=response_cost,
+                cost_usd=float(response_cost),
             )
         )
     usage = Usage(
         input_tokens=observed_known[0],
         output_tokens=observed_known[2],
-        cost_usd=cost_usd,
+        cost_usd=float(cost_usd),
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=observed_known[1],
     )
@@ -4150,7 +4169,7 @@ def _harvest_usage_evidence(
     output_tokens = 0
     cache_creation_tokens = 0
     cache_read_tokens = 0
-    cost_usd = 0.0
+    cost_usd = Fraction(0)
     cost_complete = True
     token_usage_complete = True
     pricing_complete = True
@@ -4170,7 +4189,7 @@ def _harvest_usage_evidence(
             else _exact_cache_write_tokens(response)
         )
         if cache_write_tokens is None:
-            response_cost, response_cost_complete = _codex_usage_cost_upper_bound(
+            response_cost, response_cost_complete = _response_cost_upper_bound(
                 pricing=pricing,
                 input_tokens=response.input_tokens,
                 output_tokens=response.output_tokens,
@@ -4181,7 +4200,8 @@ def _harvest_usage_evidence(
             token_usage_complete = False
             pricing_complete = False
         else:
-            response_cost = pricing.compute_cost(
+            response_cost = _response_cost(
+                pricing,
                 input_tokens=response.input_tokens,
                 output_tokens=response.output_tokens,
                 cache_creation_tokens=cache_write_tokens,
@@ -4195,7 +4215,7 @@ def _harvest_usage_evidence(
                     output_tokens=response.output_tokens,
                     cache_creation_tokens=cache_write_tokens,
                     cache_read_tokens=response.cache_read_tokens,
-                    cost_usd=response_cost,
+                    cost_usd=float(response_cost),
                 )
             )
         cost_usd += response_cost
@@ -4204,7 +4224,7 @@ def _harvest_usage_evidence(
         usage=Usage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=cost_usd,
+            cost_usd=float(cost_usd),
             cache_creation_tokens=cache_creation_tokens,
             cache_read_tokens=cache_read_tokens,
         ),
@@ -4967,7 +4987,7 @@ class CodexBackend:
         result: InvocationResult,
         *,
         events: list[BackendExecutionEvent],
-        prior_usage: Usage,
+        usage: Usage,
         prior_pricing_evidence: UsagePricingEvidence,
         prior_token_usage_complete: bool,
         prior_cost_complete: bool,
@@ -5002,7 +5022,6 @@ class CodexBackend:
         ):
             _append_event(events, "limit", name="deadline")
 
-        usage = _usage_sum(prior_usage, result.usage)
         pricing_evidence = _pricing_evidence_sum(
             prior_pricing_evidence,
             result.pricing_evidence,
@@ -5342,6 +5361,7 @@ class CodexBackend:
         # prompt (so a seeded-fresh fallback still carries the task).
         recovery = False
         events: list[BackendExecutionEvent] = []
+        dispatches: list[Usage] = []
         prior_usage = Usage()
         prior_pricing_evidence = UsagePricingEvidence(
             segments=(),
@@ -5378,10 +5398,11 @@ class CodexBackend:
                         opaque_id=conversation_thread_id,
                     ),
                 )
+            prior_debit = sum_usd(u.cost_usd for u in dispatches)
             remaining_budget = (
                 None
                 if invocation.budget_usd is None
-                else max(0.0, invocation.budget_usd - prior_usage.cost_usd)
+                else remaining_usd(invocation.budget_usd, prior_debit)
             )
             if remaining_budget is not None and remaining_budget <= 0:
                 _append_event(events, "limit", name="budget_usd")
@@ -5395,7 +5416,7 @@ class CodexBackend:
                         spent_usd=prior_usage.cost_usd,
                         limit_usd=invocation.budget_usd or 0.0,
                         message=(
-                            f"Invocation spent ${prior_usage.cost_usd:.4f} "
+                            f"Invocation spent ${usd_text(prior_debit)} "
                             "before a retry could start"
                         ),
                     ),
@@ -5631,9 +5652,7 @@ class CodexBackend:
                 result = self._result_with_evidence(
                     final_message="",
                     transcript=(() if partial is None else partial.transcript),
-                    usage=_usage_sum(
-                        prior_usage, Usage() if partial is None else partial.usage
-                    ),
+                    usage=prior_usage if partial is None else _usage_sum(*dispatches, partial.usage),
                     pricing_evidence=_pricing_evidence_sum(
                         prior_pricing_evidence,
                         None if partial is None else partial.pricing_evidence,
@@ -5683,7 +5702,7 @@ class CodexBackend:
                         else self._finalize_attempts(
                             diagnostic_source,
                             events=events,
-                            prior_usage=prior_usage,
+                            usage=_usage_sum(*dispatches, diagnostic_source.usage),
                             prior_pricing_evidence=prior_pricing_evidence,
                             prior_token_usage_complete=prior_token_usage_complete,
                             prior_cost_complete=prior_cost_complete,
@@ -5856,7 +5875,8 @@ class CodexBackend:
                 # zero is exempt from the retry-boundary debt below: it had no
                 # thread and sent no turn, so there is no paid response to miss.
                 unbilled_attempt = _attempt_proven_unbilled(result)
-                prior_usage = _usage_sum(prior_usage, result.usage)
+                dispatches.append(result.usage)
+                prior_usage = _usage_sum(*dispatches)
                 prior_pricing_evidence = _pricing_evidence_sum(
                     prior_pricing_evidence,
                     result.pricing_evidence,
@@ -5991,11 +6011,9 @@ class CodexBackend:
                     )
                 continue
 
-            logical_usage = _usage_sum(prior_usage, result.usage)
-            if (
-                invocation.budget_usd is not None
-                and logical_usage.cost_usd > invocation.budget_usd
-            ):
+            logical_usage = _usage_sum(*dispatches, result.usage)
+            logical_debit = prior_debit + usd(result.usage.cost_usd)
+            if invocation.budget_usd is not None and logical_debit > usd(invocation.budget_usd):
                 result = _replace(
                     result,
                     stop_reason="budget_exhausted",
@@ -6003,16 +6021,15 @@ class CodexBackend:
                         spent_usd=logical_usage.cost_usd,
                         limit_usd=invocation.budget_usd,
                         message=(
-                            f"Logical invocation spent "
-                            f"${logical_usage.cost_usd:.4f} exceeding budget "
-                            f"${invocation.budget_usd:.4f}"
+                            f"Logical invocation spent ${usd_text(logical_debit)} "
+                            f"exceeding budget ${invocation.budget_usd}"
                         ),
                     ),
                 )
             return self._finalize_attempts(
                 result,
                 events=events,
-                prior_usage=prior_usage,
+                usage=logical_usage,
                 prior_pricing_evidence=prior_pricing_evidence,
                 prior_token_usage_complete=prior_token_usage_complete,
                 prior_cost_complete=prior_cost_complete,
@@ -6903,7 +6920,7 @@ class CodexBackend:
             if budget_usd_override is None
             else budget_usd_override
         )
-        if budget_limit is not None and usage.cost_usd > budget_limit:
+        if budget_limit is not None and usd(usage.cost_usd) > usd(budget_limit):
             _append_event(events, "limit", name="budget_usd")
             return result_with_evidence(
                 result_stop_reason="budget_exhausted",
@@ -6911,8 +6928,8 @@ class CodexBackend:
                     spent_usd=usage.cost_usd,
                     limit_usd=budget_limit,
                     message=(
-                        f"Invocation spent ${usage.cost_usd:.4f} "
-                        f"exceeding remaining budget ${budget_limit:.4f}"
+                        f"Invocation spent ${usage.cost_usd} "
+                        f"exceeding remaining budget ${budget_limit}"
                     ),
                 ),
             )

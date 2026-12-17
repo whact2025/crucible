@@ -21,6 +21,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Literal
 
@@ -28,6 +29,7 @@ from assay import (
     BackendPolicy, Invocation, InvocationResult, Usage, UsagePricingEvidence, UsagePricingSegment,
 )
 from assay.canonical import hash_record, serialize
+from crucible.common._usd import sum_usd, usd
 from crucible.common.authority_io import (
     _open_exact_directory,
     descriptor_mount_id,
@@ -38,7 +40,7 @@ from ._physical_telemetry import PhysicalUsageAttempt, PhysicalUsageResponse, ca
 from ._sdk_debug import _DebugReceipt, _write_private_atomic_at
 from .capabilities import validate_toolset_capability
 from .features import feature_profile_digest
-from .pricing import pricing_for_model
+from .pricing import _response_cost, pricing_for_model
 
 if TYPE_CHECKING:
     from .codex import CodexBackend, _CodexUsageEvidence
@@ -110,21 +112,16 @@ class CallCost(_Charge):
         from .codex import _usage_sum
 
         rows = self.dispatches[:item.attempt] + (item,)
-        usage = Usage()
-        segments = []
-        observed = upper = None
-        for row in rows:
-            usage = _usage_sum(usage, row.known_usage)
-            segments.extend(row.known_pricing.segments)
-            if row.observed_budget_usd is not None:
-                observed = (observed or 0.0) + row.observed_budget_usd
-        if all(row.upper_usd is not None for row in rows):
-            upper = observed
+        usage = _usage_sum(*(row.known_usage for row in rows))
+        segments = tuple(segment for row in rows for segment in row.known_pricing.segments)
+        exposures = [row.observed_budget_usd for row in rows if row.observed_budget_usd is not None]
+        observed = float(sum_usd(exposures)) if exposures else None
+        upper = observed if all(row.upper_usd is not None for row in rows) else None
         unresolved = any(row.unresolved for row in rows)
         return replace(
             self, dispatches=rows, known_usage=usage,
             known_pricing=UsagePricingEvidence(
-                tuple(segments), all(row.known_pricing.complete for row in rows),
+                segments, all(row.known_pricing.complete for row in rows),
             ),
             observed_budget_usd=observed, upper_usd=upper,
             exposure_scope=(
@@ -476,6 +473,7 @@ class _Call:
         self._retry_debt = False
         self._response_ids: set[str] = set()
         self._pending: _Dispatch | None = None
+        self._observed_usages: list[Usage] = []
         self.failure_usage: tuple[Usage, UsagePricingEvidence] | None = None
         self._cost = CallCost(
             run_id=owner._tags["run_id"], logical_call=owner._calls, role=role, model=backend.model,
@@ -495,9 +493,10 @@ class _Call:
 
         if result is None or _usage_projection(result.usage) is None or not _usage_observed(result):
             return
-        usage, pricing = self.failure_usage or (Usage(), None)
+        self._observed_usages.append(result.usage)
+        pricing = None if self.failure_usage is None else self.failure_usage[1]
         self.failure_usage = (
-            _usage_sum(usage, result.usage),
+            _usage_sum(*self._observed_usages),
             _pricing_evidence_sum(pricing, result.pricing_evidence, force_incomplete=True),
         )
 
@@ -639,7 +638,7 @@ class _Call:
             (e.kind, e.name) for e in last.execution_trace.events[:-1] if e.kind != "cancellation"
         ]
         kind = getattr(result.error, "kind", None)
-        if budget is not None and result.usage.cost_usd > budget:
+        if budget is not None and sum_usd(u.cost_usd for u in self._observed_usages) > usd(budget):
             if kind != "budget_exhausted" or result.stop_reason != "budget_exhausted":
                 return False
         elif result.stop_reason != last.stop_reason or result.error != last.error:
@@ -751,7 +750,7 @@ class _Dispatch:
         self, diagnostic: InvocationResult | None, *, raised: bool,
     ) -> tuple[DispatchCost, bool]:
         """Check the incremental original or joined partial, never its retry prefix."""
-        from .codex import _attempt_proven_unbilled, _codex_usage_cost_upper_bound, _usage_observed
+        from .codex import _attempt_proven_unbilled, _response_cost_upper_bound, _usage_observed
 
         result = self.original or (self.interrupted[0] if self.interrupted else None)
         source = "returned" if self.original else "partial" if result else "absent"
@@ -848,7 +847,7 @@ class _Dispatch:
 
         if not rows:
             return cost, False
-        known = exposure = 0.0
+        known = exposure = Fraction(0)
         inputs = outputs = reads = writes = 0
         segments = []
         exact = True
@@ -863,29 +862,33 @@ class _Dispatch:
             if cost.basis == "required_only" or row.cache_write_interpretation in {
                 "unavailable", "explicit_zero_untrusted",
             }:
-                amount, certain = _codex_usage_cost_upper_bound(pricing=self.pricing, **counts)
+                amount, certain = _response_cost_upper_bound(pricing=self.pricing, **counts)
                 exact &= certain
             else:
                 count = row.reported_cache_write_tokens or 0
                 writes += count
-                amount = self.pricing.compute_cost(cache_creation_tokens=count, **counts)
-                segments.append(UsagePricingSegment(**counts, cache_creation_tokens=count, cost_usd=amount))
+                amount = _response_cost(self.pricing, cache_creation_tokens=count, **counts)
+                segments.append(UsagePricingSegment(
+                    **counts, cache_creation_tokens=count, cost_usd=float(amount),
+                ))
                 certain = True
             exposure += amount
             if certain:
                 known += amount
+        known_usd = float(known)
+        exposure_usd = float(exposure)
         replay = Usage(
             input_tokens=inputs, output_tokens=outputs, cache_creation_tokens=writes,
-            cache_read_tokens=reads, cost_usd=exposure,
+            cache_read_tokens=reads, cost_usd=exposure_usd,
         )
         if result is None or prefix_only:
             # Interrupted raw emissions and validated growth before an
             # unchanged notification prove only the selected prefix.
             return replace(
-                cost, known_usage=replace(replay, cost_usd=known),
+                cost, known_usage=replace(replay, cost_usd=known_usd),
                 known_pricing=UsagePricingEvidence(tuple(segments), False),
-                observed_budget_usd=max(exposure, observed or 0.0), exposure_scope="observed_only",
-                status="lower_bound" if known else "unknown",
+                observed_budget_usd=max(exposure_usd, observed or 0.0), exposure_scope="observed_only",
+                status="lower_bound" if known_usd else "unknown",
             ), False
         assert pricing is not None
         if replay != result.usage or tuple(segments) != pricing.segments:
@@ -900,12 +903,12 @@ class _Dispatch:
                 segment for segment in segments if segment.input_tokens or segment.output_tokens
             ), False)
         return replace(
-            cost, known_usage=replace(replay, cost_usd=known),
+            cost, known_usage=replace(replay, cost_usd=known_usd),
             known_pricing=replace(pricing, complete=pricing.complete and not unresolved),
             exposure_scope="observed_only" if tail else "whole_call",
-            upper_usd=None if tail else exposure, observed_budget_usd=exposure,
+            upper_usd=None if tail else exposure_usd, observed_budget_usd=exposure_usd,
             unresolved=unresolved,
-            status="exact" if not unresolved else "lower_bound" if known else "unknown",
+            status="exact" if not unresolved else "lower_bound" if known_usd else "unknown",
             token_usage_complete=result.completeness.token_usage_complete and not tail,
         ), qualified
 

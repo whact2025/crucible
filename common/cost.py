@@ -42,6 +42,7 @@ import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any
 
 from assay import Usage, UsageCostBoundSegment, UsageCostBounds, UsagePricingEvidence, UsagePricingSegment, combine_cost_bounds
@@ -61,9 +62,16 @@ from crucible.backends.server_error_bound import (
     server_error_bounds_shape_valid,
     server_error_segments,
 )
+from crucible.common._usd import remaining_usd, sum_usd, usd, usd_text
 
 
 PRICING_EVIDENCE_SCHEMA = "crucible.usage-pricing-ledger.v1"
+
+
+def _reported(value: float | Fraction, *, full: bool = False) -> float:
+    """Project decimal rollups once. Keep ordinary summary rounding unchanged."""
+
+    return float(value) if full or isinstance(value, Fraction) else round(float(value), 6)
 
 
 def parse_token_count(value: Any) -> int | None:
@@ -116,7 +124,7 @@ class _RoleSlot:
     (same role hitting multiple backends or models across calls).
     """
 
-    cost_usd: float = 0.0
+    cost_usd: float | Fraction = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_creation_tokens: int = 0
@@ -127,7 +135,7 @@ class _RoleSlot:
 
     def to_dict(self, *, exact_cost: bool = False) -> dict[str, Any]:
         result = {
-            "cost_usd": self.cost_usd if exact_cost else round(self.cost_usd, 6),
+            "cost_usd": _reported(self.cost_usd, full=exact_cost),
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "calls": self.calls,
@@ -161,17 +169,23 @@ class CostAccumulator:
     internal lock) — workflows that fan out parallel calls (architect
     tiers, swebench instances) can share a single accumulator across
     threads.
+
+    Recorded plans set ``decimal_totals`` to use the declared decimal amounts
+    for budget checks and every rollup. Other workflows retain their
+    sequential float accounting.
     """
 
     max_cost_usd: float | None = None
-    _total_cost_usd: float = 0.0
+    decimal_totals: bool = field(default=False, kw_only=True)
+    # Integer zeros preserve the first addend's type (float or Fraction).
+    _total_cost_usd: float | Fraction = 0
     _total_input_tokens: int = 0
     _total_output_tokens: int = 0
     _total_cache_creation_tokens: int = 0
     _total_cache_read_tokens: int = 0
     _by_role: dict[str, _RoleSlot] = field(default_factory=dict)
-    _by_backend: dict[str, float] = field(default_factory=dict)
-    _by_model: dict[str, float] = field(default_factory=dict)
+    _by_backend: dict[str, float | Fraction] = field(default_factory=dict)
+    _by_model: dict[str, float | Fraction] = field(default_factory=dict)
     _unloaded_refs: int = 0
     _accounting_debt_by_role: dict[str, set[str]] = field(
         default_factory=dict,
@@ -182,7 +196,7 @@ class CostAccumulator:
     _pricing_evidence_complete: bool = True
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     diagnostic_cost_policy: str | None = None
-    _budget_debit_usd: float = 0.0
+    _budget_debit_usd: float | Fraction = 0
     _diagnostic_bounds_seen: bool = False
     _diagnostic_coverage_complete: bool = True
     _unbounded_accounting_debt: bool = False
@@ -193,7 +207,7 @@ class CostAccumulator:
     server_error_admission: bool = False
     _server_error_seen: bool = False
     _server_error_lost_attempts: int = 0
-    _server_error_excess_usd: float = 0.0
+    _server_error_excess_usd: float | Fraction = 0
     _server_error_unexplained_gap: bool = False
     _server_error_calls: list[dict[str, Any]] = field(default_factory=list)
     # Call-wall bounds of implementer calls (backends/call_wall_bound.py):
@@ -207,13 +221,18 @@ class CostAccumulator:
     call_wall_admission: bool | Callable[[], bool] = False
     _call_wall_seen: bool = False
     _call_wall_unanswered_requests: int = 0
-    _call_wall_excess_usd: float = 0.0
+    _call_wall_excess_usd: float | Fraction = 0
     _call_wall_calls: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if type(self.decimal_totals) is not bool:
+            raise TypeError("decimal_totals must be a bool")
         if self.diagnostic_cost_policy not in {None, DIAGNOSTIC_COST_POLICY}:
             raise ValueError("unsupported diagnostic cost policy")
         if self.max_cost_usd is None:
+            return
+        if self.decimal_totals:
+            usd(self.max_cost_usd)
             return
         cap = float(self.max_cost_usd)
         if not math.isfinite(cap) or cap < 0.0:
@@ -280,7 +299,16 @@ class CostAccumulator:
                 "pricing_evidence must be a UsagePricingEvidence or None"
             )
 
-        cost = float(getattr(usage, "cost_usd", 0.0) or 0.0)
+        if self.decimal_totals:
+            cost = getattr(usage, "cost_usd", None)
+            try:
+                reported_cost = usd(cost)
+            except ValueError as exc:
+                raise ValueError(
+                    "backend usage cost_usd must be finite and non-negative"
+                ) from exc
+        else:
+            reported_cost = cost = float(getattr(usage, "cost_usd", 0.0) or 0.0)
         in_tokens = int(getattr(usage, "input_tokens", 0) or 0)
         out_tokens = int(getattr(usage, "output_tokens", 0) or 0)
         # Implementation and Verdict records may retain exact cache counters
@@ -431,7 +459,6 @@ class CostAccumulator:
                 cache_creation_tokens=cache_creation_tokens, cache_read_tokens=cache_read_tokens,
                 cost_bounds=cost_bounds,
             )
-        budget_debit = cost_bounds.upper_bound_usd if bounded else cost
         srv_segments = server_error_segments(cost_bounds)
         srv_bounded = bool(
             srv_segments
@@ -485,9 +512,31 @@ class CostAccumulator:
                 "token_usage_complete", "cost_complete",
             }))
 
+        # Diagnostic bounds already include the known cost. Request bounds
+        # add only the admitted unanswered segments to the reported usage.
+        extras = srv_segments if srv_bounded else wall_segments if wall_bounded else ()
+        sum_debits = sum_usd if self.decimal_totals else math.fsum
+        excess = sum_debits(segment.upper_bound_usd for segment in extras)
+        budget_debit = reported_cost
+        if bounded:
+            budget_debit = (
+                sum_usd(segment.upper_bound_usd for segment in cost_bounds.segments)
+                if self.decimal_totals else cost_bounds.upper_bound_usd
+            )
         with self._lock:
+            if self.decimal_totals:
+                # All amounts are non-negative, so these totals also bound
+                # every role, model, backend and individual excess.
+                try:
+                    finite = math.isfinite(float(self._total_cost_usd + reported_cost)) and (
+                        math.isfinite(float(self._budget_total_locked() + budget_debit + excess))
+                    )
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise ValueError("cumulative cost_usd must remain finite")
             slot = self._by_role.setdefault(role, _RoleSlot())
-            slot.cost_usd += cost
+            slot.cost_usd += reported_cost
             slot.input_tokens += in_tokens
             slot.output_tokens += out_tokens
             slot.cache_creation_tokens += cache_creation_tokens
@@ -498,14 +547,14 @@ class CostAccumulator:
                 slot.models.add(model)
 
             self._by_backend[backend_name] = (
-                self._by_backend.get(backend_name, 0.0) + cost
+                self._by_backend.get(backend_name, 0) + reported_cost
             )
             if model:
                 self._by_model[model] = (
-                    self._by_model.get(model, 0.0) + cost
+                    self._by_model.get(model, 0) + reported_cost
                 )
 
-            self._total_cost_usd += cost
+            self._total_cost_usd += reported_cost
             self._budget_debit_usd += budget_debit
             self._diagnostic_bounds_seen |= bounded
             self._diagnostic_coverage_complete &= bounded or exact
@@ -518,9 +567,7 @@ class CostAccumulator:
             if srv_bounded:
                 self._server_error_seen = True
                 self._server_error_lost_attempts += len(srv_segments)
-                self._server_error_excess_usd += math.fsum(
-                    segment.upper_bound_usd for segment in srv_segments
-                )
+                self._server_error_excess_usd += excess
                 self._server_error_calls.append({
                     "call_index": len(self._pricing_calls),
                     "role": role,
@@ -531,9 +578,7 @@ class CostAccumulator:
             elif wall_bounded:
                 self._call_wall_seen = True
                 self._call_wall_unanswered_requests += len(wall_segments)
-                self._call_wall_excess_usd += math.fsum(
-                    segment.upper_bound_usd for segment in wall_segments
-                )
+                self._call_wall_excess_usd += excess
                 self._call_wall_calls.append({
                     "call_index": len(self._pricing_calls),
                     "role": role,
@@ -547,7 +592,7 @@ class CostAccumulator:
                 self._cost_bound_calls.append({
                     "role": role, "backend": backend_name, "model": model,
                     "cost_bounds": cost_bounds.to_record() if cost_bounds is not None else None,
-                    "budget_debit_usd": budget_debit,
+                    "budget_debit_usd": float(budget_debit),
                     "coverage_complete": bounded or exact,
                 })
             self._total_input_tokens += in_tokens
@@ -583,11 +628,15 @@ class CostAccumulator:
             total = self._budget_total_locked()
             cap = self.max_cost_usd
 
-        if cap is not None and total > cap:
+        if cap is not None and total > (usd(cap) if self.decimal_totals else cap):
+            if self.decimal_totals:
+                charged, limit, last = usd_text(total), str(cap), str(cost)
+            else:
+                charged, limit, last = f"{float(total):.4f}", f"{cap:.4f}", f"{cost:.4f}"
             raise CostLimitExceeded(
-                f"cumulative cost ${total:.4f} exceeds cap ${cap:.4f} "
+                f"cumulative cost ${charged} exceeds cap ${limit} "
                 f"(last call: role={role!r}, backend={backend_name!r}, "
-                f"cost=${cost:.4f})"
+                f"cost=${last})"
             )
 
     def note_unloaded_ref(self, count: int = 1) -> None:
@@ -647,9 +696,9 @@ class CostAccumulator:
     @property
     def total_cost_usd(self) -> float:
         with self._lock:
-            return self._total_cost_usd
+            return float(self._total_cost_usd)
 
-    def _budget_total_locked(self) -> float:
+    def _budget_total_locked(self) -> float | Fraction:
         """Spend charged against the cap: known cost plus every admitted bound.
 
         Without an admitted bound this is the known cost exactly; each kind of
@@ -665,16 +714,10 @@ class CostAccumulator:
             total = total + self._call_wall_excess_usd
         return total
 
-    def _bound_excess_locked(self) -> float:
-        return (
-            (self._server_error_excess_usd if self._server_error_seen else 0.0)
-            + (self._call_wall_excess_usd if self._call_wall_seen else 0.0)
-        )
-
     @property
     def budget_cost_usd(self) -> float:
         with self._lock:
-            return self._budget_total_locked()
+            return float(self._budget_total_locked())
 
     def _server_error_budget_covered_locked(self) -> bool:
         return (
@@ -698,7 +741,7 @@ class CostAccumulator:
         """Sum of the recovered server-error segments' upper bounds."""
 
         with self._lock:
-            return self._server_error_excess_usd
+            return float(self._server_error_excess_usd)
 
     @property
     def call_wall_admitted(self) -> bool:
@@ -748,7 +791,7 @@ class CostAccumulator:
         """Sum of the admitted call-wall segments' upper bounds."""
 
         with self._lock:
-            return self._call_wall_excess_usd
+            return float(self._call_wall_excess_usd)
 
     def _diagnostic_budget_covered_locked(self) -> bool:
         return (
@@ -789,6 +832,8 @@ class CostAccumulator:
         if self.max_cost_usd is None:
             return 0.0 if self.diagnostic_cost_policy else None
         debit = self._budget_total_locked()
+        if self.decimal_totals:
+            return remaining_usd(self.max_cost_usd, debit)
         return max(0.0, self.max_cost_usd - debit)
 
     @property
@@ -821,7 +866,7 @@ class CostAccumulator:
         aggregate_usage = Usage(
             input_tokens=self._total_input_tokens,
             output_tokens=self._total_output_tokens,
-            cost_usd=self._total_cost_usd,
+            cost_usd=float(self._total_cost_usd),
             cache_creation_tokens=self._total_cache_creation_tokens,
             cache_read_tokens=self._total_cache_read_tokens,
         )
@@ -862,7 +907,7 @@ class CostAccumulator:
 
     def cost_by_role(self) -> dict[str, float]:
         with self._lock:
-            return {r: round(s.cost_usd, 6) for r, s in self._by_role.items()}
+            return {r: _reported(s.cost_usd) for r, s in self._by_role.items()}
 
     def calls_by_role(self) -> dict[str, int]:
         with self._lock:
@@ -870,11 +915,11 @@ class CostAccumulator:
 
     def cost_by_backend(self) -> dict[str, float]:
         with self._lock:
-            return {b: round(c, 6) for b, c in self._by_backend.items()}
+            return {b: _reported(c) for b, c in self._by_backend.items()}
 
     def cost_by_model(self) -> dict[str, float]:
         with self._lock:
-            return {m: round(c, 6) for m, c in self._by_model.items()}
+            return {m: _reported(c) for m, c in self._by_model.items()}
 
     def remaining(self) -> float | None:
         """Remaining spend authority, or None only when uncapped and complete.
@@ -928,30 +973,27 @@ class CostAccumulator:
                 or pricing_evidence is not None
                 or self.diagnostic_cost_policy is not None
             )
+            remaining = self._remaining_locked()
             result = {
-                "total_usd": (
-                    self._total_cost_usd
-                    if extended_pricing
-                    else round(self._total_cost_usd, 6)
-                ),
+                "total_usd": _reported(self._total_cost_usd, full=extended_pricing),
                 "total_input_tokens": self._total_input_tokens,
                 "total_output_tokens": self._total_output_tokens,
                 "max_cost_usd": self.max_cost_usd,
                 "remaining_usd": (
-                    None if self._remaining_locked() is None
-                    else self._remaining_locked() if self.diagnostic_cost_policy is not None
-                    else round(self._remaining_locked(), 6)
+                    remaining
+                    if remaining is None or self.diagnostic_cost_policy or self.decimal_totals
+                    else round(remaining, 6)
                 ),
                 "by_role": {
                     role: slot.to_dict(exact_cost=extended_pricing)
                     for role, slot in sorted(self._by_role.items())
                 },
                 "by_backend": {
-                    b: c if extended_pricing else round(c, 6)
+                    b: _reported(c, full=extended_pricing)
                     for b, c in sorted(self._by_backend.items())
                 },
                 "by_model": {
-                    m: c if extended_pricing else round(c, 6)
+                    m: _reported(c, full=extended_pricing)
                     for m, c in sorted(self._by_model.items())
                 },
                 "unloaded_refs": self._unloaded_refs,
@@ -971,17 +1013,18 @@ class CostAccumulator:
                 covered = self._diagnostic_budget_covered_locked()
                 result["diagnostic_cost_policy"] = self.diagnostic_cost_policy
                 result["diagnostic_budget_covered"] = covered
-                result["budget_cost_usd"] = self._budget_debit_usd
-                result["cost_upper_bound_usd"] = self._budget_debit_usd if covered else None
+                debit = float(self._budget_total_locked())
+                result["budget_cost_usd"] = debit
+                result["cost_upper_bound_usd"] = debit if covered else None
                 result["cost_bounds_by_call"] = list(self._cost_bound_calls)
                 result["promotion_evidence"] = False
             if self._server_error_seen:
                 result["server_error_cost_bound"] = {
                     "policy": SERVER_ERROR_BOUND_POLICY,
                     "lost_attempts": self._server_error_lost_attempts,
-                    "server_error_excess_usd": self._server_error_excess_usd,
-                    "cost_lower_usd": self._total_cost_usd,
-                    "cost_upper_usd": (
+                    "server_error_excess_usd": float(self._server_error_excess_usd),
+                    "cost_lower_usd": float(self._total_cost_usd),
+                    "cost_upper_usd": float(
                         self._total_cost_usd + self._server_error_excess_usd
                     ),
                     "covered": self._server_error_budget_covered_locked(),
@@ -995,10 +1038,11 @@ class CostAccumulator:
                 result["call_wall_cost_bound"] = {
                     "policy": CALL_WALL_BOUND_POLICY,
                     "unanswered_requests": self._call_wall_unanswered_requests,
-                    "call_wall_excess_usd": self._call_wall_excess_usd,
-                    "cost_lower_usd": self._total_cost_usd,
-                    "cost_upper_usd": (
-                        self._total_cost_usd + self._bound_excess_locked()
+                    "call_wall_excess_usd": float(self._call_wall_excess_usd),
+                    "cost_lower_usd": float(self._total_cost_usd),
+                    "cost_upper_usd": float(
+                        self._total_cost_usd
+                        + (self._server_error_excess_usd + self._call_wall_excess_usd)
                     ),
                     "covered": self._request_bound_budget_covered_locked(),
                 }

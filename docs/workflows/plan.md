@@ -641,6 +641,25 @@ the subtotal. Never add it to that subtotal. After an interruption the
 captured responses may have a bound while the complete call has none.
 Budget checks continue to use the conservative debit.
 
+New recorded plans bind `decimal-rates-and-call-debits-v1` into the
+recording policy digest. Codex prices integer response counts using
+decimal rates and selects the tier for each response. To reproduce a
+Codex charge, sum `ModelPricing.decimal_response_cost` for the responses
+in a dispatch and convert the total to a float once. The general
+`compute_cost` estimate uses binary rates and can differ at the last
+digit. Each recorded budget check uses the
+decimal spelling of the amounts it receives. The recording ledger sums
+individual logical calls, including review repairs, and verifies the
+planner's grouped report before publishing its own total. Serialized
+amounts remain floats. A prior conversion to float can lose precision.
+
+The next call receives at most the unused allowance. The planner or a
+role can impose a smaller limit. A verified final approval can stand at
+the exact ceiling. No further dispatch can start once the allowance is
+spent. The provider can report a charge after the call that exceeds the
+remaining budget. The ledger keeps that charge and blocks publication.
+Earlier recordings retain their original arithmetic and policy digest.
+
 A missing, altered, incomplete or unclosed record blocks
 further calls and publication. After backend cleanup the workflow checks
 the evidence again under the Corpus lock for every Spec transition,

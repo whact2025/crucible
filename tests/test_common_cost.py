@@ -11,12 +11,22 @@ re-deletion or accidental schema change trips here.
 
 from __future__ import annotations
 
+import itertools
+import json
+import math
 import threading
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 
-from assay import Usage, UsagePricingEvidence, UsagePricingSegment
+from assay import (
+    Usage, UsageCostBounds, UsageCostBoundSegment, UsagePricingEvidence, UsagePricingSegment,
+)
+from crucible.backends.cost_bounds import (
+    CALL_WALL_BOUND_POLICY, DIAGNOSTIC_COST_POLICY, EXACT_COST_BOUND_POLICY,
+    SERVER_ERROR_BOUND_POLICY,
+)
 from crucible.common.cost import (
     CostAccumulator,
     CostLimitExceeded,
@@ -746,6 +756,134 @@ def test_capped_does_not_raise_when_exactly_at_cap():
     a.record(role="r", usage=Usage(cost_usd=1.0), backend_name="claude")
     # Total is now exactly 1.0. No raise on this call.
     assert a.total_cost_usd == 1.0
+
+
+@pytest.mark.parametrize("amounts", tuple(itertools.permutations((2.2416, 2.13348, 0.62492))))
+def test_recorded_admission_and_totals_are_order_independent(amounts):
+    costs = CostAccumulator(max_cost_usd=5.0, decimal_totals=True)
+    remaining = Decimal(5)
+    for amount in amounts:
+        costs.record(
+            role="critic", backend_name="stub", model="test",
+            usage=Usage(1, 0, amount, cache_read_tokens=1),
+        )
+        remaining -= Decimal(str(amount))
+        assert costs.remaining() == float(remaining)
+    assert costs.budget_cost_usd == 5.0
+    summary = json.loads(json.dumps(costs.to_dict(), allow_nan=False))
+    assert summary["total_usd"] == costs.total_cost_usd == 5.0
+    assert summary["by_role"]["critic"]["cost_usd"] == 5.0
+    assert summary["by_model"] == {"test": 5.0}
+    assert summary["by_backend"] == {"stub": 5.0}
+
+
+def test_default_accumulator_keeps_sequential_debits_and_reporting():
+    costs = CostAccumulator(max_cost_usd=5.0)
+    for amount in (2.2416, 2.13348):
+        costs.record(role="critic", backend_name="stub", usage=Usage(cost_usd=amount))
+    assert costs.remaining() == 5.0 - (2.2416 + 2.13348)
+    with pytest.raises(CostLimitExceeded):
+        costs.record(
+            role="critic", backend_name="stub", usage=Usage(1, 0, 0.62492, cache_read_tokens=1),
+        )
+    total = 2.2416 + 2.13348 + 0.62492
+    assert costs.to_dict()["total_usd"] == costs.budget_cost_usd == total
+
+
+def test_recorded_totals_keep_sub_microdollar_amounts_and_attribution():
+    costs = CostAccumulator(max_cost_usd=5.0, decimal_totals=True)
+    costs.record(role="a", backend_name="x", model="m", usage=Usage(cost_usd=4.9999996))
+    assert costs.remaining() == costs.to_dict()["remaining_usd"] == 0.0000004
+    cached = Usage(1, 0, 0.0000004, cache_read_tokens=1)
+    costs.record(role="b", backend_name="y", model="m", usage=cached)
+    assert costs.remaining() == 0
+    with pytest.raises(CostLimitExceeded):
+        costs.record(role="b", backend_name="y", model="m", usage=cached)
+    assert costs.cost_by_model() == {"m": 5.0000004}
+    assert costs.cost_by_backend() == {"x": 4.9999996, "y": 0.0000008}
+    assert costs.cost_by_role() == {"a": 4.9999996, "b": 0.0000008}
+    assert costs.to_dict()["total_usd"] == 5.0000004
+
+
+def test_cap_detects_excess_too_small_to_change_the_projected_total():
+    costs = CostAccumulator(max_cost_usd=5.0, decimal_totals=True)
+    costs.record(role="a", backend_name="stub", usage=Usage(cost_usd=1e-16))
+    assert costs.remaining() == math.nextafter(5.0, 0.0)
+    with pytest.raises(CostLimitExceeded, match=r"\$5\.0000000000000001 exceeds cap \$5\.0"):
+        costs.record(role="a", backend_name="stub", usage=Usage(cost_usd=5.0))
+    assert costs.calls_by_role() == {"a": 2}
+    assert costs.total_cost_usd == 5.0
+    assert costs.remaining() == 0.0
+
+
+@pytest.mark.parametrize("usage", [
+    SimpleNamespace(input_tokens=1),
+    *(Usage(cost_usd=value) for value in (False, "1", None, -1, float("nan"), float("inf"))),
+])
+def test_invalid_recorded_charge_leaves_the_ledger_untouched(usage):
+    costs = CostAccumulator(max_cost_usd=1.0, decimal_totals=True)
+    costs.record(role="a", backend_name="stub", usage=Usage(cost_usd=0.1))
+    before = costs.to_dict()
+    with pytest.raises(ValueError, match="cost_usd"):
+        costs.record(role="b", backend_name="stub", usage=usage)
+    assert costs.to_dict() == before
+
+
+def test_recorded_cost_overflow_is_rejected_before_mutating_any_slot():
+    costs = CostAccumulator(decimal_totals=True)
+    costs.record(role="a", backend_name="x", model="m", usage=Usage(cost_usd=1e308))
+    before = costs.to_dict()
+    with pytest.raises(ValueError, match="finite"):
+        costs.record(role="b", backend_name="y", model="n", usage=Usage(cost_usd=1e308))
+    assert costs.to_dict() == before
+
+
+@pytest.mark.parametrize("decimal_totals", [False, True])
+def test_diagnostic_caps_sum_individual_upper_segments(decimal_totals):
+    expected = 0.100992 if decimal_totals else 0.1 + 0.000992
+    costs = CostAccumulator(
+        max_cost_usd=expected, decimal_totals=decimal_totals,
+        diagnostic_cost_policy=DIAGNOSTIC_COST_POLICY,
+    )
+    bounds = UsageCostBounds((
+        UsageCostBoundSegment(1, 0, 0, 0, 0.1, 0.1, EXACT_COST_BOUND_POLICY),
+        UsageCostBoundSegment(126, 74, 0, None, 0.0007652, 0.000992, DIAGNOSTIC_COST_POLICY),
+    ), True)
+    costs.record(
+        role="critic", backend_name="stub",
+        usage=Usage(127, 74, 0.1007652, cost_bounds=bounds),
+    )
+    summary = costs.to_dict()
+    assert summary["cost_upper_bound_usd"] == costs.budget_cost_usd == expected
+    assert summary["cost_bounds_by_call"][0]["budget_debit_usd"] == expected
+    assert summary["total_usd"] == 0.1007652
+    assert summary["accounting_debt"] and costs.remaining() == 0.0
+
+
+@pytest.mark.parametrize("policy", [SERVER_ERROR_BOUND_POLICY, CALL_WALL_BOUND_POLICY])
+@pytest.mark.parametrize("decimal_totals", [False, True])
+def test_request_upper_includes_each_admitted_charge_once(policy, decimal_totals):
+    expected = 0.3 if decimal_totals else 0.1 + 0.2
+    costs = CostAccumulator(
+        max_cost_usd=expected, decimal_totals=decimal_totals, server_error_admission=True,
+        call_wall_admission=True,
+    )
+    for amount, upper in ((0.1, 0.15), (0.0, 0.05)):
+        bounds = UsageCostBounds((
+            UsageCostBoundSegment(1, 0, 0, 0, amount, amount, EXACT_COST_BOUND_POLICY),
+            UsageCostBoundSegment(0, 0, 0, 0, 0.0, upper, policy),
+        ), True)
+        costs.record(
+            role="implementer", backend_name="stub",
+            usage=Usage(1, 0, amount, cost_bounds=bounds),
+            pricing_evidence=UsagePricingEvidence((UsagePricingSegment(1, 0, 0, 0, amount),), True),
+        )
+    summary = json.loads(json.dumps(costs.to_dict(), allow_nan=False))
+    key = "server_error_cost_bound" if policy == SERVER_ERROR_BOUND_POLICY else "call_wall_cost_bound"
+    assert summary[key]["covered"] is True
+    assert summary[key]["cost_upper_usd"] == costs.budget_cost_usd == expected
+    assert summary[key]["cost_lower_usd"] == costs.total_cost_usd == 0.1
+    assert costs.remaining() == 0
 
 
 def test_remaining_budget_decrements():

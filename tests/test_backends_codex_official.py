@@ -277,8 +277,17 @@ def test_official_sdk_budget_uses_unobserved_cache_write_upper_bound(
         native_shell=False,
         worker_python=tmp_path / "worker-python",
     )
+    invoke_once = backend._invoke_once
+    messages = []
+
+    async def observe_turn(*args, **kwargs):
+        turn = await invoke_once(*args, **kwargs)
+        messages.append(turn.error.message)
+        return turn
+
+    monkeypatch.setattr(backend, "_invoke_once", observe_turn)
     try:
-        result = backend.invoke(replace(_invocation(), budget_usd=0.090))
+        result = backend.invoke(replace(_invocation(), budget_usd=0.1024999))
     finally:
         backend.close()
 
@@ -286,6 +295,8 @@ def test_official_sdk_budget_uses_unobserved_cache_write_upper_bound(
     # The no-write estimate ($0.0825) would have missed this budget overrun.
     assert result.error is not None
     assert result.error.kind == "budget_exhausted"
+    assert messages == ["official Codex turn spent $0.1025, exceeding remaining budget $0.1024999"]
+    assert "$0.1025 exceeding budget $0.1024999" in result.error.message
     assert result.usage.cost_usd == pytest.approx(0.1025)
     assert result.usage.cache_read_tokens == 2_000
     assert not result.completeness.token_usage_complete

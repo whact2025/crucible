@@ -10,6 +10,7 @@ import json
 import math
 import sys
 from dataclasses import asdict, replace
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -25,7 +26,7 @@ from assay.primitives.plan import _serialize_tier_dag
 from crucible.backends import codex, pricing
 from crucible.backends._attempt_receipts import AttemptReceiptError
 from crucible.backends.config import DEFAULT_ROUTING, RoleConfig, routing_fingerprint
-from crucible.workflows import _backends, _plan_provenance, plan
+from crucible.workflows import _backends, _plan_provenance, _review, plan
 from tests.test_attempt_receipts import _invocation, _records, _reply
 from tests.test_backends_codex import _token_usage_event
 from tests.test_plan_competition import _pass_review
@@ -201,6 +202,158 @@ def test_real_planning_binds_all_roles_and_preserves_the_default(planning, recor
         ))
 
 
+def _script_prices(planning, monkeypatch, counts, *, repair=False, grouped=False):
+    """Bill one dollar per million inputs through the real receipt path."""
+    rate = pricing.ModelPricing(input_per_mtok=1, output_per_mtok=0)
+    monkeypatch.setattr(pricing, "load_pricing", lambda: dict.fromkeys(pricing.DEFAULT_PRICING, rate))
+    valid = None
+
+    async def respond(backend, invocation, policy, **kwargs):
+        nonlocal valid
+        index = len(planning.calls)
+        if index == 0:
+            text = _serialize_tier_dag(_dag()).decode()
+        elif index == 1:
+            valid = _pass_review(invocation, critic=True)
+            text = json.dumps({**json.loads(valid), "extra": True}) if repair else valid
+        elif (repair or grouped) and index == 2:
+            text = valid
+        else:
+            text = _pass_review(invocation, critic=False)
+        result = _reply(backend, text=text, tokens=counts[index])
+        planning.calls.append((backend, result))
+        return result
+
+    monkeypatch.setattr(codex.CodexBackend, "_invoke_once", respond)
+
+
+@pytest.mark.parametrize(
+    "counts,expected,repair",
+    [
+        ((100_000, 200_000, 400_000), 0.7, False),
+        ((2_241_600, 2_133_480, 624_920), 5.0, False),
+        ((1_000_000, 100_000, 200_000, 3_700_000), 5.0, True),
+    ],
+)
+def test_recorded_plan_projects_verified_debits_once(planning, monkeypatch, counts, expected, repair):
+    _script_prices(planning, monkeypatch, counts, repair=repair)
+    # Leave headroom here so this test isolates the publication arithmetic
+    # from the budget checks inside the independently installed planner.
+    args = planning.args.copy()
+    args[args.index("--budget-usd") + 1] = "6"
+    assert plan.main([*args, "--record-attempts", "--single-transport-attempt"]) == 0
+    assert planning.corpus.latest_spec().tier_dag == _dag()
+    summary = _summary(planning)
+    accounting, costs = summary["recorded_accounting"], summary["costs"]
+    assert accounting["status"] == "exact" and not costs["rollup_incomplete"]
+    assert not summary["cost_usd_is_lower_bound"]
+    assert [row["known_usd"] for row in accounting["calls"]] == [n / 1_000_000 for n in counts]
+    assert accounting["known_usd"] == accounting["upper_usd"] == costs["total_usd"] == expected
+    assert costs["by_backend"] == {"codex": expected}
+    assert summary["plan_outcome_accounting"]["usage"]["cost_usd"] == expected
+    if repair:
+        assert costs["by_role"]["plan_critic"]["cost_usd"] == 0.3
+    for name in ("result.json", "outcome.json"):
+        assert json.loads((_run_dir(planning) / name).read_bytes())["cost_usd"] == expected
+
+
+def test_recorded_review_verifies_multicall_subtotal_before_projection(planning, monkeypatch):
+    _script_prices(planning, monkeypatch, (100_000, 100_000, 200_000, 400_000), grouped=True)
+    review = _review._assay_review
+
+    def aggregate(*args, **kwargs):
+        # Model Assay's chunked return shape with two real, recorded calls.
+        first = review(*args, **kwargs)
+        if kwargs["kind"] != "critic":
+            return first
+        second = review(*args, **kwargs)
+        evidence = UsagePricingEvidence(
+            first.pricing_evidence.segments + second.pricing_evidence.segments, True,
+        )
+        cost = first.cost_usd + second.cost_usd
+        assert cost == 0.30000000000000004
+        return replace(
+            second, cost_usd=cost, pricing_evidence=evidence,
+            input_tokens=evidence.usage.input_tokens, output_tokens=evidence.usage.output_tokens,
+            cache_creation_tokens=evidence.usage.cache_creation_tokens,
+            cache_read_tokens=evidence.usage.cache_read_tokens,
+        )
+
+    monkeypatch.setattr(_review, "_assay_review", aggregate)
+    assert plan.main([*planning.args, "--record-attempts"]) == 0
+    summary = _summary(planning)
+    assert summary["costs"]["by_role"]["plan_critic"]["cost_usd"] == 0.3
+    assert summary["recorded_accounting"]["known_usd"] == 0.8
+    assert summary["attempt_receipts"]["logical_calls"] == 4
+
+
+def test_false_critic_subtotal_blocks_a_paid_repair(planning, monkeypatch):
+    _script_prices(planning, monkeypatch, (100_000, 200_000, 100_000, 400_000), repair=True)
+    review = _review._assay_review
+
+    def understate(*args, **kwargs):
+        verdict = review(*args, **kwargs)
+        return replace(verdict, cost_usd=math.nextafter(verdict.cost_usd, 0.0))
+
+    monkeypatch.setattr(_review, "_assay_review", understate)
+    with pytest.raises(AttemptReceiptError, match="disagrees with Assay attempt"):
+        plan.main([*planning.args, "--record-attempts"])
+    assert len(planning.calls) == 2 and planning.corpus.latest_spec() == _spec()
+    assert _summary(planning)["recorded_accounting"]["known_usd"] == 0.3
+
+
+def test_unrecorded_plan_preserves_its_independent_cost_check(planning, monkeypatch):
+    _script_prices(planning, monkeypatch, (100_000, 200_000, 400_000))
+    assert plan.main(planning.args) == 0
+    summary = _summary(planning)
+    assert not summary["costs"]["rollup_incomplete"]
+    assert summary["plan_outcome_accounting"]["usage"]["cost_usd"] == math.fsum((0.1, 0.2, 0.4))
+    assert "recorded_accounting" not in summary
+
+
+@pytest.mark.parametrize("boundary", ["reconcile", "verify"])
+def test_recorded_acceptance_rechecks_cap_even_after_clean_role_evidence(
+    planning, monkeypatch, boundary,
+):
+    _script_prices(planning, monkeypatch, (100_000, 200_000, 400_000))
+    original = getattr(plan._PlanAttempts, boundary)
+    checked = []
+
+    def tighten(self, *args, **kwargs):
+        accepting = args[0].accepted if boundary == "reconcile" else kwargs.get("accepted")
+        if accepting:
+            checked.append(len(planning.calls))
+            self.budget_usd = math.nextafter(0.7, 0.0)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(plan._PlanAttempts, boundary, tighten)
+    with pytest.raises(AttemptReceiptError, match="exceeds recorded budget"):
+        plan.main([*planning.args, "--record-attempts"])
+    assert checked == [3]
+    assert planning.corpus.latest_spec() == _spec()
+    assert _summary(planning)["recorded_accounting"]["known_usd"] == 0.7
+
+
+def test_recorded_plan_refuses_further_dispatch_when_global_budget_is_spent(
+    planning, monkeypatch,
+):
+    _script_prices(planning, monkeypatch, (100_000, 200_000, 400_000))
+    finish = plan._PlanAttempts.finish
+
+    def exhaust(self, role, result):
+        finish(self, role, result)
+        if role == "plan_planner":
+            self.budget_usd = result.usage.cost_usd
+
+    monkeypatch.setattr(plan._PlanAttempts, "finish", exhaust)
+    with pytest.raises(AttemptReceiptError, match="budget exhausted before dispatch"):
+        plan.main([*planning.args, "--record-attempts"])
+    assert len(planning.calls) == 1
+    assert len(_records(_run_dir(planning), "start")) == 1
+    assert planning.corpus.latest_spec() == _spec()
+    assert _summary(planning)["recorded_accounting"]["known_usd"] == 0.1
+
+
 @pytest.mark.parametrize("single", [False, True])
 def test_recorded_critic_repair_preserves_verdict_cost_grouping(planning, monkeypatch, single):
     respond = codex.CodexBackend._invoke_once
@@ -374,7 +527,7 @@ def test_exposure_is_separate_from_known_cost(planning, monkeypatch, single, can
         assert accounting["upper_usd"] is last["upper_usd"] is None
         assert last["exposure_scope"] == "observed_only"
     else:
-        assert accounting["upper_usd"] == known + exposure
+        assert accounting["upper_usd"] == float(Decimal(str(known)) + Decimal(str(exposure)))
         assert last["upper_usd"] == exposure
     for name in ("summary.json", "result.json", "outcome.json"):
         assert json.loads((_run_dir(planning) / name).read_bytes())["cost_usd"] == known
@@ -394,7 +547,7 @@ def test_interrupted_debit_keeps_earlier_calls_and_current_charge_once(planning,
     with pytest.raises(KeyboardInterrupt):
         plan.main([*planning.args, "--record-attempts"])
     assert len(planning.calls) == 2
-    known = sum(result.usage.cost_usd for _, result in planning.calls)
+    known = float(sum(Decimal(str(result.usage.cost_usd)) for _, result in planning.calls))
     summary = _summary(planning)
     assert summary["cost_usd"] == summary["costs"]["total_usd"] == known
     assert len(summary["costs"]["pricing_evidence_by_call"]) == 2
@@ -704,7 +857,7 @@ def test_failed_call_keeps_one_logical_debit_and_all_debt(planning, monkeypatch,
             counts = dict(
                 input_tokens=4, output_tokens=2, cache_creation_tokens=0, cache_read_tokens=1,
             )
-            charge = pricing.pricing_for_model(self.model).compute_cost(**counts)
+            charge = float(pricing.pricing_for_model(self.model).decimal_response_cost(**counts))
             (segment,) = result.pricing_evidence.segments
             return replace(
                 result, usage=replace(result.usage, **counts, cost_usd=charge),

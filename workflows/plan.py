@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from fractions import Fraction
 from itertools import groupby
 from pathlib import Path
 from typing import Any, cast
@@ -51,6 +52,7 @@ from typing import Any, cast
 from assay import (
     ExecutionCompleteness,
     ImplementationDirective,
+    Invocation,
     InvocationResult,
     LifecycleEvent,
     PlanOutcome,
@@ -86,6 +88,7 @@ from crucible.backends.config import (
     routing_fingerprint,
 )
 from crucible.backends.pricing import pricing_for_model
+from crucible.common._usd import remaining_usd, sum_usd, usd
 from crucible.common.authority_io import AuthorityIOError, read_exact_regular
 from crucible.common.cost import CostAccumulator
 from crucible.backends.server_error_bound import (
@@ -179,6 +182,7 @@ _RECORDED_ACCOUNTING = "crucible.plan-recorded-accounting.v1"
 def _recording_policy_digest(single_transport_attempt: bool) -> str:
     return str(hash_record({
         "accounting": _RECORDED_ACCOUNTING,
+        "cost_arithmetic": "decimal-rates-and-call-debits-v1",
         "roles": _RECORDED_ROLES,
         "single_transport_attempt": single_transport_attempt,
         "stop_on_transport_error": single_transport_attempt,
@@ -303,8 +307,14 @@ def _recorded_plan_cost(calls: list[dict[str, Any]]) -> float:
         if role == "plan_planner":
             charges.extend(costs)
         else:
-            charges.append(math.fsum(costs))
+            charges.append(float(sum_usd(costs)))
+    # Independently reproduce Assay's published outer total, before the
+    # workflow projects the ungrouped ledger for its own reporting.
     return math.fsum(charges)
+
+
+class _RecordedBudgetExhausted(AttemptReceiptError):
+    """A verified budget refusal before any new adapter call was opened."""
 
 
 @dataclass(repr=False)
@@ -318,6 +328,7 @@ class _PlanAttempts:
     routing: BackendRouting
     routing_digest: str
     single_transport_attempt: bool
+    budget_usd: float | None
     backends: dict[str, CodexBackend]
     planner_toolset: Any
     _pending: bool = field(default=False, init=False)
@@ -379,12 +390,33 @@ class _PlanAttempts:
         self.check_bindings()
         if accepted and self._completed != _RECORDED_ROLES.keys():
             raise AttemptReceiptError("accepted plan lacks recorded role evidence")
+        if accepted and self.budget_usd is not None and self._debit() > usd(self.budget_usd):
+            raise AttemptReceiptError("accepted plan exceeds recorded budget")
 
-    def call(self, role: str, backend: Any):
+    def _debit(self) -> Fraction:
+        entries = self.recorder.accounting
+        if tuple(self._posted) != entries or any(
+            entry.status != "exact" or entry.upper_usd != entry.known_usage.cost_usd
+            for entry in entries
+        ):
+            raise AttemptReceiptError("unsettled recorded planning debit")
+        return sum_usd(entry.known_usage.cost_usd for entry in entries)
+
+    def call(self, role: str, backend: Any, invocation: Invocation):
         self._begin()
         if self.backends.get(role) is not backend:
             raise AttemptReceiptError("recorded planning role changed")
-        return self.recorder.call(role=role, backend=backend, check_bindings=self.check_bindings)
+        if self.budget_usd is not None:
+            remaining = remaining_usd(self.budget_usd, self._debit())
+            if invocation.budget_usd is not None:
+                remaining = min(remaining, invocation.budget_usd)
+            if remaining <= 0:
+                raise _RecordedBudgetExhausted("recorded planning budget exhausted before dispatch")
+            if remaining != invocation.budget_usd:
+                invocation = replace(invocation, budget_usd=remaining)
+        return self.recorder.call(
+            role=role, backend=backend, check_bindings=self.check_bindings,
+        ), invocation
 
     def _record_cost(self, costs: CostAccumulator, entry: CallCost) -> None:
         if not entry.dispatches:
@@ -418,7 +450,7 @@ class _PlanAttempts:
         entries = self.recorder.accounting
         if entries == tuple(self._posted):
             return costs
-        recovered = CostAccumulator()
+        recovered = CostAccumulator(decimal_totals=True)
         for entry in entries:
             self._record_cost(recovered, entry)
         recovered.note_accounting_debt(
@@ -427,11 +459,7 @@ class _PlanAttempts:
         return recovered
 
     def known_cost(self) -> float:
-        # Match the accumulator's ordered addition even on a failed debit.
-        total = 0.0
-        for entry in self.recorder.accounting:
-            total += entry.known_usage.cost_usd
-        return total
+        return float(sum_usd(entry.known_usage.cost_usd for entry in self.recorder.accounting))
 
     def finish(self, role: str, result: InvocationResult) -> None:
         self.recorder.verify()
@@ -460,7 +488,13 @@ class _PlanAttempts:
         calls = ledger.get("pricing_evidence_by_call", [])
         if (
             len(calls) != self.recorder.summary()["logical_calls"]
+            or len(calls) != len(self._posted)
             or tuple(self._posted) != self.recorder.accounting
+            or any(
+                call["role"] != entry.role
+                or call["usage"]["cost_usd"] != entry.known_usage.cost_usd
+                for call, entry in zip(calls, self._posted, strict=True)
+            )
             or costs.total_cost_usd != self.known_cost()
             or (outcome.accepted and (
                 outcome.execution_completeness is None
@@ -478,8 +512,8 @@ class _PlanAttempts:
                 missing=("cost_complete", "token_usage_complete"),
             )
             raise AttemptReceiptError("recorded planning usage differs from PlanOutcome")
-        # The workflow ledger adds each call as it arrives. Use its float
-        # projection consistently only after proving the Assay rollup above.
+        # Project the individual recorded calls only after proving the
+        # incoming Assay review groups and outer total above.
         reconciled = replace(outcome, cost_usd=costs.total_cost_usd)
         self._pending = False
         return reconciled
@@ -498,9 +532,8 @@ class _PlanAttempts:
     def accounting_summary(self, ledger: dict[str, Any]) -> dict[str, Any]:
         entries = self.recorder.accounting
         known = self.known_cost()
-        upper: float | None = 0.0 if entries else None
-        for entry in entries:
-            upper = None if upper is None or entry.upper_usd is None else upper + entry.upper_usd
+        bounds = [entry.upper_usd for entry in entries if entry.upper_usd is not None]
+        upper = float(sum_usd(bounds)) if entries and len(bounds) == len(entries) else None
         exact = bool(entries) and all(entry.status == "exact" for entry in entries)
         # A cost reconciliation failure can leave individually priced calls
         # intact while the run total is still only a known prefix.
@@ -560,9 +593,16 @@ class _CompletedPlanCallBackend:
             if self._attempts is None:
                 result = self._backend.invoke(invocation)
             else:
-                call = self._attempts.call(self._role, self._backend)
+                call, invocation = self._attempts.call(self._role, self._backend, invocation)
                 result = call.invoke(invocation)
         except BaseException as error:
+            if (
+                self._attempts is not None and call is None
+                and isinstance(error, _RecordedBudgetExhausted)
+            ):
+                # No additional charge is possible. Keep the verified ledger
+                # intact and leave the failed admission latched for publication.
+                raise
             self._costs.note_accounting_debt(
                 role=self._role,
                 missing=("cost_complete", "token_usage_complete"),
@@ -898,6 +938,30 @@ def _plan_review(
     # not require a paid response repair merely to disambiguate provenance.
     # Oversized inputs still degrade through the adapter's bounded policy.
     kwargs["review_anchor_policy"] = "anchors_only"
+    backend = kwargs.get("backend")
+    recorded = backend._attempts if isinstance(backend, _CompletedPlanCallBackend) else None
+    if recorded is not None:
+        first_call = next_call = len(recorded._posted)
+
+        def recorded_charge(attempt: Verdict) -> Fraction:
+            """Verify each Assay subtotal before another response repair."""
+            nonlocal next_call
+            calls = recorded._posted[next_call:]
+            if not calls and (attempt.decision != "inconclusive" or attempt.cost_usd != 0):
+                recorded._pending = True
+                raise AttemptReceiptError("review lacks recorded role evidence")
+            # A single Assay attempt can be a map/reduce review. It reports
+            # the sequential float sum of its calls, even on early failure.
+            expected = 0.0
+            for call in calls:
+                expected += call.known_usage.cost_usd
+            if attempt.cost_usd != expected or any(call.role != f"plan_{role}" for call in calls):
+                recorded._pending = True
+                raise AttemptReceiptError("recorded review cost disagrees with Assay attempt")
+            next_call += len(calls)
+            return sum_usd(call.known_usage.cost_usd for call in calls)
+
+        kwargs["_recorded_charge"] = recorded_charge
     verdict = strict_review(
         artifact,
         *args,
@@ -905,6 +969,14 @@ def _plan_review(
         **kwargs,
         **({"server_error_admission": True} if server_error_admission else {}),
     )
+    if recorded is not None and (
+        next_call != len(recorded._posted)
+        or verdict.cost_usd != float(sum_usd(
+            call.known_usage.cost_usd for call in recorded._posted[first_call:]
+        ))
+    ):
+        recorded._pending = True
+        raise AttemptReceiptError("recorded review cost disagrees with grouped verdict")
     if source_context_ref is not None:
         verdict = replace(
             verdict,
@@ -3287,7 +3359,9 @@ def main(argv: list[str] | None = None) -> int:
     # below deliberately retains the workspace root plus submodule path,
     # because RuleContext owns that composition.
     project_cwd = str(project_root)
-    completed_call_costs = CostAccumulator()
+    completed_call_costs = (
+        CostAccumulator(decimal_totals=True) if args.record_attempts else CostAccumulator()
+    )
     reference_repairs: list[dict[str, Any]] = []
     attempts: _PlanAttempts | None = None
     spent_usd = 0.0
@@ -3484,6 +3558,7 @@ def main(argv: list[str] | None = None) -> int:
                 spec_digest=recorded_spec,
                 routing=pool.routing, routing_digest=attempt_routing,
                 single_transport_attempt=args.single_transport_attempt,
+                budget_usd=args.budget_usd,
                 backends={
                     "plan_planner": planner_backend,
                     args.critic_rubric: critic_backend,

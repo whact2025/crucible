@@ -628,8 +628,8 @@ class OfficialCodexBackend(CodexBackend):
                 spent_usd=usage.cost_usd,
                 limit_usd=budget_limit,
                 message=(
-                    f"official Codex turn spent ${usage.cost_usd:.4f}, "
-                    f"exceeding remaining budget ${budget_limit:.4f}"
+                    f"official Codex turn spent ${usage.cost_usd}, "
+                    f"exceeding remaining budget ${budget_limit}"
                 ),
             )
             stop_reason = "budget_exhausted"
