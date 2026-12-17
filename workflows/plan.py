@@ -42,8 +42,9 @@ import stat
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from itertools import groupby
 from pathlib import Path
 from typing import Any, cast
 
@@ -77,10 +78,15 @@ from assay.types.policy import PlanPolicy
 
 from crucible.rubrics import load as load_rubric
 from crucible.rules import available as available_rules
+from crucible.backends._attempt_receipts import AttemptRecorder, AttemptReceiptError
+from crucible.backends.codex import CodexBackend, _DEFAULT_EFFORT
 from crucible.backends.config import (
+    BackendRouting,
     routing_feature_fingerprint,
     routing_fingerprint,
 )
+from crucible.backends.pricing import pricing_for_model
+from crucible.common.authority_io import AuthorityIOError, read_exact_regular
 from crucible.common.cost import CostAccumulator
 from crucible.backends.server_error_bound import (
     server_error_bound_call_covered,
@@ -109,7 +115,7 @@ from ._conversation import (
     ConversationStateError,
     conversation_value_digest,
 )
-from ._outcome import workspace_state_digest
+from ._outcome import _MANIFEST_SCHEMA, workspace_state_digest
 from ._finding_counts import blocking_findings, finding_counts
 from ._plan_provenance import bind_plan_contract, plan_contract_fingerprint
 from ._plan_validation import (
@@ -162,6 +168,11 @@ _MAX_REVIEW_CANDIDATE_BYTES = 1024 * 1024
 _MAX_REVIEW_CANDIDATE_JSON_DEPTH = 32
 _MAX_REVIEW_CANDIDATE_JSON_NODES = _MAX_REVIEW_CANDIDATE_BYTES
 _CANDIDATE_SOURCE_SCHEMA = "crucible.plan-candidate-source.v1"
+_RECORDED_ROLES = {
+    "plan_planner": "read_only",
+    "plan_critic": "text",
+    "plan_judge": "text",
+}
 
 
 class _CostTrackingBackend:
@@ -223,14 +234,200 @@ class _CostTrackingBackend:
         return getattr(self._backend, name)
 
 
+def _recorded_spec_path(path: Path, cwd: Path) -> Path:
+    """Consume only leading parents of the physical CLI working directory."""
+    parts = path.parts
+    while parts[:1] == ("..",):
+        cwd = cwd.parent
+        parts = parts[1:]
+    # Collapsing a named directory followed by '..' could erase a symlink
+    # from the no-follow walk or select a different Corpus.
+    if ".." in parts:
+        raise AttemptReceiptError("--record-attempts permits only leading '..' in --spec")
+    return cwd.joinpath(*parts)
+
+
+def _recorded_routing_digest(routing: BackendRouting) -> str:
+    """Admit every role before constructing even the first adapter."""
+    digest = routing_fingerprint(routing)
+    for role in _RECORDED_ROLES:
+        route = routing.for_role(role)
+        if (
+            route.backend != "codex"
+            or route.extra.get("transport", "legacy_app_server") != "legacy_app_server"
+            or route.feature_admission != "enforce"
+            or route.extra.get("trusted_project_instructions", False)
+            or route.model is None
+        ):
+            raise AttemptReceiptError(
+                f"--record-attempts requires a confined, enforcing Codex "
+                f"legacy_app_server route for {role}"
+            )
+        pricing_for_model(route.model)
+    return digest
+
+
+def _recorded_manifest(run_dir: Path) -> bytes:
+    """Only an open run can dispatch work or advance the Spec."""
+    try:
+        raw, _ = read_exact_regular(
+            run_dir / "run_manifest.json", expected_mode=0o600, allow_empty=False,
+        )
+        for name in ("result.json", "outcome.json"):
+            try:
+                (run_dir / name).lstat()
+            except FileNotFoundError:
+                continue
+            raise AttemptReceiptError("recorded planning run already has a terminal")
+        return raw
+    except (OSError, AuthorityIOError):
+        raise AttemptReceiptError("invalid recorded planning manifest") from None
+
+
+def _recorded_plan_cost(calls: list[dict[str, Any]]) -> float:
+    # Assay counts each Planner correction separately. A Critic or Judge
+    # response repair first rolls up into its one review verdict.
+    charges = []
+    for role, group in groupby(calls, key=lambda call: call["role"]):
+        costs = (call["usage"]["cost_usd"] for call in group)
+        if role == "plan_planner":
+            charges.extend(costs)
+        else:
+            charges.append(math.fsum(costs))
+    return math.fsum(charges)
+
+
+@dataclass(repr=False)
+class _PlanAttempts:
+    """Bind one serial planning run to its three concrete adapters."""
+
+    recorder: AttemptRecorder
+    run_dir: Path
+    manifest: bytes
+    spec_digest: str
+    routing: BackendRouting
+    routing_digest: str
+    backends: dict[str, CodexBackend]
+    planner_toolset: Any
+    _pending: bool = field(default=False, init=False)
+    _completed: set[str] = field(default_factory=set, init=False)
+
+    def check_bindings(self) -> None:
+        # open_run_with_capture reads the initial Spec independently of the
+        # planning owner. A concurrent advance must not cross those identities.
+        if _recorded_manifest(self.run_dir) != self.manifest:
+            raise AttemptReceiptError("recorded planning manifest changed")
+        try:
+            manifest = json.loads(self.manifest, object_pairs_hook=_strict_json_object)
+            inputs = manifest["provenance"]["inputs"]
+            matches = (
+                manifest["schema_version"] == _MANIFEST_SCHEMA
+                and manifest["workflow"] == "plan" and manifest["state"] == "running"
+                and manifest["run_id"] == self.run_dir.name
+                and inputs["spec"] == self.spec_digest
+                and inputs["backend_routing"] == self.routing_digest
+                and inputs["backend_features"] == routing_feature_fingerprint(self.routing)
+            )
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise AttemptReceiptError("invalid recorded planning manifest") from None
+        if (
+            not matches or routing_fingerprint(self.routing) != self.routing_digest
+            or self.backends.keys() != _RECORDED_ROLES.keys()
+            or len({id(b) for b in self.backends.values()}) != len(_RECORDED_ROLES)
+        ):
+            raise AttemptReceiptError("recorded planning requires distinct, stable routes")
+        for role, capability in _RECORDED_ROLES.items():
+            route = self.routing.for_role(role)
+            backend = self.backends[role]
+            tools = self.planner_toolset if role == "plan_planner" else None
+            self.recorder.check_route(role=role, backend=backend)
+            if (
+                backend.name != route.backend
+                or backend.model != route.model
+                or backend._effort != (route.effort or _DEFAULT_EFFORT)
+                or backend._credential_source != route.extra.get("credential_source", "environment")
+                or backend._output_schema != route.extra.get("output_schema")
+                or ("timeout_seconds" in route.extra
+                    and backend._default_policy.timeout_seconds != route.extra["timeout_seconds"])
+                or backend.capability != capability
+                or backend._trusted_project_instructions
+                or backend._mcp_toolset is not tools
+            ):
+                raise AttemptReceiptError(f"unsupported recorded planning adapter for {role}")
+
+    def _begin(self, *, accepted: bool = False) -> None:
+        # Leave this set on *any* failure, including a ledger exception that
+        # an inner review loop catches before asking for a replacement.
+        if self._pending:
+            raise AttemptReceiptError("unsettled planning attempt evidence")
+        self._pending = True
+        self.check_bindings()
+        if accepted and self._completed != _RECORDED_ROLES.keys():
+            raise AttemptReceiptError("accepted plan lacks recorded role evidence")
+
+    def call(self, role: str, backend: Any):
+        self._begin()
+        if self.backends.get(role) is not backend:
+            raise AttemptReceiptError("recorded planning role changed")
+        return self.recorder.call(role=role, backend=backend, check_bindings=self.check_bindings)
+
+    def finish(self, role: str, result: InvocationResult) -> None:
+        self.recorder.verify()
+        if not isinstance(result, InvocationResult):
+            raise AttemptReceiptError("recorded planning call lacks a typed result")
+        if result.error is None:
+            self._completed.add(role)
+        self._pending = False
+
+    def reconcile(self, outcome: PlanOutcome, costs: CostAccumulator) -> PlanOutcome:
+        """Require the same ordered pricing and exact Assay usage before staging."""
+        self._begin(accepted=outcome.accepted)
+        ledger = costs.to_dict()
+        calls = ledger.get("pricing_evidence_by_call", [])
+        if (
+            len(calls) != self.recorder.summary()["logical_calls"]
+            or (outcome.accepted and (
+                outcome.execution_completeness is None
+                or not outcome.execution_completeness.complete or ledger["rollup_incomplete"]
+            ))
+            or costs.pricing_evidence != outcome.pricing_evidence
+            or costs.total_input_tokens != outcome.input_tokens
+            or costs.total_output_tokens != outcome.output_tokens
+            or costs.total_cache_creation_tokens != outcome.cache_creation_tokens
+            or costs.total_cache_read_tokens != outcome.cache_read_tokens
+            or _recorded_plan_cost(calls) != outcome.cost_usd
+        ):
+            costs.note_accounting_debt(
+                role="plan_accounting_reconciliation",
+                missing=("cost_complete", "token_usage_complete"),
+            )
+            raise AttemptReceiptError("recorded planning usage differs from PlanOutcome")
+        # The workflow ledger adds each call as it arrives. Use its float
+        # projection consistently only after proving the Assay rollup above.
+        reconciled = replace(outcome, cost_usd=costs.total_cost_usd)
+        self._pending = False
+        return reconciled
+
+    def verify(self, *, accepted: bool) -> None:
+        self._begin(accepted=accepted)
+        self.recorder.verify()
+        self._pending = False
+
+    def summary(self) -> dict[str, Any]:
+        evidence = self.recorder.summary()
+        if self._pending and evidence.get("complete"):
+            return {**evidence, "complete": False, "failure_kind": "workflow"}
+        return evidence
+
+
 class _CompletedPlanCallBackend:
     """Ledger only typed backend calls that returned reported usage.
 
     The Plan primitive owns its normal aggregate. This independent ledger is
     only the failure-path lower bound used when a later correction, session
     commit, Spec commit, or context cleanup raises before ``PlanOutcome`` can
-    be finalized. Calls that raise without returning an ``InvocationResult``
-    contribute nothing: there is no trustworthy usage value to infer.
+    be finalized. A raised call contributes only usage retained by its
+    attempt recorder, if enabled. Its total remains a lower bound.
 
     This wrapper cannot close CPython's callee-to-caller signal window. A
     pending SIGINT may run after the backend has produced its return value but
@@ -247,21 +444,36 @@ class _CompletedPlanCallBackend:
         *,
         role: str,
         costs: CostAccumulator,
+        attempts: _PlanAttempts | None = None,
     ) -> None:
         self._backend = backend
         self._role = role
         self._costs = costs
+        self._attempts = attempts
 
     def invoke(self, invocation):
+        call = None
         try:
-            result = self._backend.invoke(invocation)
-        except BaseException:
-            # A raised provider call has no typed usage envelope. Retain prior
-            # known spend without presenting that lower bound as a total.
+            if self._attempts is None:
+                result = self._backend.invoke(invocation)
+            else:
+                call = self._attempts.call(self._role, self._backend)
+                result = call.invoke(invocation)
+        except BaseException as error:
             self._costs.note_accounting_debt(
                 role=self._role,
                 missing=("cost_complete", "token_usage_complete"),
             )
+            if call is not None and (known := call.failure_usage) is not None:
+                # One logical debit, even if a retry's diagnostic already
+                # included earlier attempts. Preserve the original interrupt.
+                try:
+                    self._costs.record(
+                        role=self._role, usage=known[0], pricing_evidence=known[1],
+                        backend_name=self._backend.name, model=self._backend.model,
+                    )
+                except BaseException as accounting_error:
+                    error.add_note(f"attempt debit failed: {type(accounting_error).__name__}")
             raise
         if isinstance(result, InvocationResult):
             self._costs.record(
@@ -289,6 +501,10 @@ class _CompletedPlanCallBackend:
                 role=self._role,
                 missing=("cost_complete", "token_usage_complete"),
             )
+        if self._attempts is not None:
+            # Debit the typed logical result before an evidence failure can
+            # escape. Never charge its physical attempts a second time.
+            self._attempts.finish(self._role, result)
         return result
 
     def __getattr__(self, name: str) -> Any:
@@ -302,6 +518,7 @@ def _plan_accounting_summary(
     expected_cost_usd: float,
     outcome: PlanOutcome | None = None,
     reference_repairs: list[dict[str, Any]] | None = None,
+    attempts: _PlanAttempts | None = None,
 ) -> dict[str, Any]:
     """Persist the actual call ledger without deriving authority from prose.
 
@@ -340,6 +557,8 @@ def _plan_accounting_summary(
         }
     if reference_repairs is not None:
         result.update(_reference_repair_summaries(reference_repairs))
+    if attempts is not None:
+        result["attempt_receipts"] = attempts.summary()
     return result
 
 
@@ -367,6 +586,7 @@ def _plan_failure_accounting(
     costs: CostAccumulator,
     spent_usd: float,
     reference_repairs: list[dict[str, Any]] | None = None,
+    attempts: _PlanAttempts | None = None,
 ) -> FailureTerminal:
     return FailureTerminal(
         status="failed",
@@ -374,6 +594,7 @@ def _plan_failure_accounting(
             {}, costs=costs,
             expected_cost_usd=max(spent_usd, costs.total_cost_usd),
             reference_repairs=reference_repairs,
+            attempts=attempts,
         ),
     )
 
@@ -1422,6 +1643,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "the single-track refinement loop). Requires one finite total "
              "--budget-usd for parallel planning. Fixed candidates use 1.",
     )
+    p.add_argument(
+        "--record-attempts", action="store_true",
+        help="Record and verify each Codex app-server dispatch and logical "
+             "call. Requires --planner-count 1, standard roles, a Spec that "
+             "requires Judge review and full validation. Excludes fixed "
+             "candidates, sessions and control. Read-only Planner source "
+             "tools are supported.",
+    )
     p.add_argument("--critic-rubric", default="plan_critic",
                    help="Name of a bundled rubric (under crucible/rubrics/).")
     p.add_argument("--judge-rubric", default="plan_judge",
@@ -1546,6 +1775,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parsed = p.parse_args(argv)
+    if parsed.record_attempts:
+        if parsed.planner_count != 1 or parsed.review_candidate is not None:
+            p.error("--record-attempts requires generated planning with --planner-count 1")
+        if parsed.budget_usd == 0:
+            p.error("--record-attempts requires a positive --budget-usd when supplied")
+        if (parsed.critic_rubric, parsed.judge_rubric) != ("plan_critic", "plan_judge"):
+            p.error("--record-attempts requires the standard plan_critic and plan_judge roles")
+        if parsed.no_validate_gate or parsed.enable_planner_control or any(
+            value is not None for value in (
+                parsed.planner_session_id, parsed.planner_session_state_dir,
+                parsed.planner_recovery_operation, parsed.planner_recovery_evidence,
+                parsed.planner_recovery_actor,
+            )
+        ):
+            p.error("--record-attempts requires full validation without sessions or control")
     if parsed.planner_count is None:
         parsed.planner_count = 1 if parsed.review_candidate is not None else DEFAULT_PLANNER_COUNT
     if parsed.review_candidate is not None and parsed.planner_count != 1:
@@ -2745,6 +2989,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     cli_cwd = Path(_os.getcwd())
 
+    if args.record_attempts:
+        args.spec = _recorded_spec_path(args.spec, cli_cwd)
     corpus = Corpus(args.spec)
     spec = corpus.latest_spec()
     if spec is None:
@@ -2754,6 +3000,14 @@ def main(argv: list[str] | None = None) -> int:
             message=message, error_kind="missing_spec",
             provenance_root=None,
         )
+        return 2
+    if args.record_attempts and not (spec.plan_policy or PlanPolicy()).judge_required:
+        message = "--record-attempts requires plan_policy.judge_required=true"
+        record_handled_terminal(
+            corpus, "plan", status="setup_error", message=message,
+            error_kind="invalid_plan_policy", provenance_root=None,
+        )
+        logger.error("plan: %s", message)
         return 2
     try:
         planner_session_id = _planner_session_name(
@@ -2920,6 +3174,7 @@ def main(argv: list[str] | None = None) -> int:
     project_cwd = str(project_root)
     completed_call_costs = CostAccumulator()
     reference_repairs: list[dict[str, Any]] = []
+    attempts: _PlanAttempts | None = None
     spent_usd = 0.0
     with (
         open_run_with_capture(
@@ -2931,9 +3186,12 @@ def main(argv: list[str] | None = None) -> int:
                 completed_call_costs.total_cost_usd,
             ),
             failure_terminal=lambda _error: _plan_failure_accounting(
-                completed_call_costs, spent_usd, reference_repairs,
+                completed_call_costs, spent_usd, reference_repairs, attempts,
             ),
         ) as handle,
+        # Provider cleanup precedes publication. Keep the recorder live for
+        # the final verification inside the Corpus commit lock.
+        ExitStack() as receipt_resources,
         ExitStack() as terminal_resources,
     ):
         if raw_review_candidate is not None:
@@ -2945,6 +3203,11 @@ def main(argv: list[str] | None = None) -> int:
         pool = terminal_resources.enter_context(
             backend_pool(args, handle.run_dir, cwd=project_cwd)
         )
+        attempt_routing = (
+            _recorded_routing_digest(pool.routing) if args.record_attempts else None
+        )
+        if attempt_routing is not None:
+            attempt_manifest = _recorded_manifest(handle.run_dir)
         workflow_resources = terminal_resources.enter_context(ExitStack())
         planner_get_kwargs: dict[str, Any] = {}
         if planner_session_id is not None:
@@ -3086,11 +3349,36 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 workflow_resources.callback(planner_control.close)
 
+        critic_backend = judge_backend = None
+        if args.planner_count == 1:
+            critic_backend = pool.get(args.critic_rubric, capability="text")
+            judge_backend = pool.get(args.judge_rubric, capability="text")
+        if attempt_routing is not None:
+            recorded_spec = str(hash_record(spec))
+            recorder = receipt_resources.enter_context(AttemptRecorder(
+                handle.run_dir, run_id=handle.run_dir.name,
+                spec_digest=recorded_spec, routing_digest=attempt_routing,
+            ))
+            attempts = _PlanAttempts(
+                recorder=recorder, run_dir=handle.run_dir,
+                manifest=attempt_manifest,
+                spec_digest=recorded_spec,
+                routing=pool.routing, routing_digest=attempt_routing,
+                backends={
+                    "plan_planner": planner_backend,
+                    args.critic_rubric: critic_backend,
+                    args.judge_rubric: judge_backend,
+                },
+                planner_toolset=planner_toolset,
+            )
+            attempts.check_bindings()
+
         if planner_backend is not None:
             observed_planner_backend = _CompletedPlanCallBackend(
                 planner_backend,
                 role="plan_planner",
                 costs=completed_call_costs,
+                attempts=attempts,
             )
             if planner_conversation is not None or planner_control is not None:
                 planner_backend = PlannerBoundaryBackend(
@@ -3100,17 +3388,33 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 planner_backend = observed_planner_backend
-        critic_backend = judge_backend = None
         if args.planner_count == 1:
             critic_backend = _CompletedPlanCallBackend(
-                pool.get(args.critic_rubric, capability="text"),
+                critic_backend,
                 role=args.critic_rubric,
                 costs=completed_call_costs,
+                attempts=attempts,
             )
             judge_backend = _CompletedPlanCallBackend(
-                pool.get(args.judge_rubric, capability="text"),
+                judge_backend,
                 role=args.judge_rubric,
                 costs=completed_call_costs,
+                attempts=attempts,
+            )
+
+        def _publish(staged, lifecycle_event_factory, *, accepted: bool = False):
+            guards: dict[str, Any] = {}
+            if attempts is not None:
+                guards["publication_guard"] = lambda: attempts.verify(accepted=accepted)
+            elif accepted and args.planner_count > 1:
+                guards["publication_guard"] = competition_publication_guard(
+                    corpus=corpus, base_spec=spec, staged_spec=staged, cwd=project_cwd,
+                )
+            return commit_staged_spec(
+                corpus, base=spec, staged=staged, structural_fields=("tier_dag",),
+                lifecycle_event_factory=lifecycle_event_factory,
+                require_exact_base=(review_candidate_dag is not None or bool(guards)),
+                **guards,
             )
 
         def _settle_terminal_contexts() -> None:
@@ -3146,7 +3450,7 @@ def main(argv: list[str] | None = None) -> int:
             handle.write_summary(_plan_accounting_summary(
                 summary, costs=completed_call_costs,
                 expected_cost_usd=spent_usd, outcome=plan_outcome,
-                reference_repairs=reference_repairs,
+                reference_repairs=reference_repairs, attempts=attempts,
             ))
             handle.finalize(RunResult(
                 status="concurrent_spec_change",
@@ -3310,7 +3614,7 @@ def main(argv: list[str] | None = None) -> int:
                 handle.write_summary(_plan_accounting_summary(
                     summary, costs=completed_call_costs,
                     expected_cost_usd=spent_usd, outcome=outcome,
-                    reference_repairs=reference_repairs,
+                    reference_repairs=reference_repairs, attempts=attempts,
                 ))
                 handle.finalize(
                     RunResult(
@@ -3321,6 +3625,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 logger.error("plan: %s: %s", status, exc)
                 return 3
+            if attempts is not None:
+                outcome = attempts.reconcile(outcome, completed_call_costs)
             spent_usd += outcome.cost_usd
             review_diagnostics = _plan_review_diagnostics_from_refs(
                 corpus,
@@ -3346,14 +3652,7 @@ def main(argv: list[str] | None = None) -> int:
                         status=outcome.status,
                     )
                 try:
-                    new_spec = commit_staged_spec(
-                        corpus,
-                        base=spec,
-                        staged=new_spec,
-                        structural_fields=("tier_dag",),
-                        lifecycle_event_factory=candidate_source_factory,
-                        require_exact_base=(review_candidate_dag is not None),
-                    )
+                    new_spec = _publish(new_spec, candidate_source_factory)
                 except ConcurrentSpecError as exc:
                     return _finish_concurrent_spec_change(exc, outcome)
                 summary = {
@@ -3384,7 +3683,7 @@ def main(argv: list[str] | None = None) -> int:
                 handle.write_summary(_plan_accounting_summary(
                     summary, costs=completed_call_costs,
                     expected_cost_usd=spent_usd, outcome=outcome,
-                    reference_repairs=reference_repairs,
+                    reference_repairs=reference_repairs, attempts=attempts,
                 ))
                 logger.error(
                     "plan: terminal decision=%s status=%s",
@@ -3508,14 +3807,7 @@ def main(argv: list[str] | None = None) -> int:
                     status="validate_blocked",
                 )
             try:
-                blocked_spec = commit_staged_spec(
-                    corpus,
-                    base=spec,
-                    staged=blocked_staged,
-                    structural_fields=("tier_dag",),
-                    lifecycle_event_factory=terminal_event_factory,
-                    require_exact_base=(review_candidate_dag is not None),
-                )
+                blocked_spec = _publish(blocked_staged, terminal_event_factory)
             except ConcurrentSpecError as exc:
                 return _finish_concurrent_spec_change(exc, outcome)
             final_blockers = blocking_findings(
@@ -3565,7 +3857,7 @@ def main(argv: list[str] | None = None) -> int:
             handle.write_summary(_plan_accounting_summary(
                 summary, costs=completed_call_costs,
                 expected_cost_usd=spent_usd, outcome=outcome,
-                reference_repairs=reference_repairs,
+                reference_repairs=reference_repairs, attempts=attempts,
             ))
             logger.error(
                 "plan: validate-gate REJECTED stamp after %d attempt(s); "
@@ -3608,17 +3900,7 @@ def main(argv: list[str] | None = None) -> int:
                 status=outcome.status,
             )
         try:
-            new_spec = commit_staged_spec(
-                corpus,
-                base=spec,
-                staged=new_spec,
-                structural_fields=("tier_dag",),
-                lifecycle_event_factory=candidate_source_factory,
-                require_exact_base=(review_candidate_dag is not None or args.planner_count > 1),
-                **({"publication_guard": competition_publication_guard(
-                    corpus=corpus, base_spec=spec, staged_spec=new_spec, cwd=project_cwd,
-                )} if args.planner_count > 1 else {}),
-            )
+            new_spec = _publish(new_spec, candidate_source_factory, accepted=True)
         except PlanCompetitionSourceChanged as exc:
             handle.write_summary(_plan_accounting_summary({
                 "version": spec.version, "status": "validate_blocked",
@@ -3662,7 +3944,7 @@ def main(argv: list[str] | None = None) -> int:
         handle.write_summary(_plan_accounting_summary(
             summary, costs=completed_call_costs,
             expected_cost_usd=spent_usd, outcome=outcome,
-            reference_repairs=reference_repairs,
+            reference_repairs=reference_repairs, attempts=attempts,
         ))
         logger.info(
             "plan: stamped v%d (tiers=%d slices=%d) after %d validate attempt(s)",

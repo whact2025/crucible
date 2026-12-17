@@ -64,6 +64,7 @@ from assay import (
     UsagePricingSegment,
 )
 
+from ._attempt_receipts import _Dispatch, current_call
 from ._classify import (
     RETRIABLE_HTTP_STATUSES,
     TERMINAL_EXCEPTION_NAMES,
@@ -748,7 +749,7 @@ class _InvocationDeadlineExceeded(TimeoutError):
 
 
 async def _retain_attempt_result(
-    awaitable: Any, sink: list[InvocationResult]
+    awaitable: Any, sink: list[InvocationResult], dispatch: _Dispatch | None = None
 ) -> InvocationResult:
     """Keep a normal result even if cancellation/join discards its return.
 
@@ -757,7 +758,7 @@ async def _retain_attempt_result(
     retained copy is only an incomplete diagnostic for the interrupted owner.
     No usage is re-harvested or added here.
     """
-    result = await awaitable
+    result = await awaitable if dispatch is None else await dispatch.receive(awaitable)
     trace = result.execution_trace
     sink[:] = [_replace(
         result,
@@ -5222,6 +5223,7 @@ class CodexBackend:
         prior_token_usage_complete = True
         prior_cost_complete = True
 
+        receipt_call = current_call(self)
         for attempt in range(max(1, policy.retry_budget)):
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
@@ -5298,7 +5300,21 @@ class CodexBackend:
                 and resume_thread_id == external_thread_id
             )
 
+            # Reserve outside the transport exception classifier. A failed
+            # publication must never be mistaken for a retriable SDK fault.
+            dispatch = None
+            dump = self._sdk_sink.dump
+            if receipt_call is not None:
+                dispatch = receipt_call.start(
+                    attempt, invocation, interrupted_evidence,
+                    policy=policy, remaining_budget=remaining_budget,
+                )
+                dump = dispatch.dump
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
             try:
+                if dispatch is not None and remaining is not None and remaining <= 0:
+                    raise _InvocationDeadlineExceeded
                 (
                     result,
                     terminal_tool_error,
@@ -5318,6 +5334,7 @@ class CodexBackend:
                                 interrupted_evidence=interrupted_evidence,
                             ),
                             interrupted_evidence,
+                            dispatch,
                         ),
                         remaining,
                     ),
@@ -5501,7 +5518,7 @@ class CodexBackend:
                         opaque_id=conversation_thread_id,
                     ),
                 )
-                self._sdk_sink.dump(
+                dump(
                     invocation=invocation,
                     result=result,
                     started_iso=started_iso,
@@ -5538,7 +5555,7 @@ class CodexBackend:
                             prior_cost_complete=prior_cost_complete,
                         )
                     )
-                    self._sdk_sink.dump(
+                    dump(
                         invocation=invocation,
                         result=diagnostic,
                         started_iso=started_iso,
@@ -5612,7 +5629,7 @@ class CodexBackend:
             # error in the returned result, otherwise transport
             # flakes silently terminate the cascade after one
             # attempt regardless of ``retry_budget``.
-            self._sdk_sink.dump(
+            dump(
                 invocation=invocation,
                 result=result,
                 started_iso=started_iso,

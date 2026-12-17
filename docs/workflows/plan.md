@@ -585,6 +585,43 @@ source policy refuses is never opened; other declarations are still checked.
 Review context capture is unchanged: it stops at the first error and no
 reviewer sees partial evidence.
 
+## Recording single-track Codex attempts
+
+Add `--record-attempts` to a generated `--planner-count 1` run on Linux to
+require evidence for every Planner, Critic and Judge call. The workflow
+checks all three roles before the first dispatch. Each needs its own
+confined `CodexBackend` on the `legacy_app_server` transport with enforcing
+feature admission and a priced model. Use the standard `plan_critic` and
+`plan_judge` rubrics. The Planner can use `--enable-source-tools` with its
+usual read-only permissions. Fixed candidates, planner sessions, recovery,
+cooperative control and skipped validation are unavailable in this mode.
+The Spec must require a Judge. A zero budget is incompatible with
+recording because a recorded run requires at least one dispatch.
+The existing turn, budget and correction limits still apply.
+
+The private `attempt_receipts/` directory in the run holds a start and a
+terminal for each adapter dispatch, followed by a logical result for the
+call including retries. A start reserves one adapter attempt. It cannot
+prove provider acceptance or count turns hidden inside the provider.
+The receipts bind the run, base Spec, resolved routing, role, call and
+attempt order to typed events, usage, pricing and the original SDK
+diagnostics by digest. The workflow checks the full redacted diagnostic
+against the dispatch inputs before truncation and matches the logical
+reply and event sequence to the original attempts. Receipts omit
+prompts, replies, tool arguments and
+raw diagnostic text. The SDK diagnostics themselves remain separate.
+`summary.json` reports counts, completeness, the digest of the last
+receipt and any failure under `attempt_receipts`.
+
+The ledger charges each logical call once. A call that raises retains
+observed charges as a lower bound. Recording preserves any uncertainty
+from retries. A missing, altered, incomplete or unclosed record blocks
+further calls and publication. After backend cleanup the workflow checks
+the evidence again under the Corpus lock for every Spec transition,
+including rejection and a final validation veto. It refuses to rebase
+onto a newer Spec. An accepted plan also requires successful calls from
+all three roles. Recording is off by default.
+
 ## Options
 
 `uv run crucible plan --help` reports accepted values, defaults, mutual
@@ -608,6 +645,7 @@ exclusions, and the precise invocation scope.
 | `--planner-recovery-operation` | Exact pending sha256 operation digest to resolve as not started. Requires the evidence and actor flags. |
 | `--planner-session-id` | Enable an opt-in durable workflow-bound planner conversation under this explicit session name. The selected route must declare workflow_bound continuity. --max-turns and --budget-usd become cumulative ceilings for this planner session as well as their ordinary workflow limits. |
 | `--planner-session-state-dir` | Durable planner-session store. Requires --planner-session-id. Default: <spec>/.crucible/planner-sessions. |
+| `--record-attempts` | Require verified Codex attempt receipts for generated planning with --planner-count 1, standard plan roles and full validation. Supports read-only Planner source tools. |
 | `--replace-plan-digest` | With --review-candidate only, replace this exact existing sha256 TierDAG after independent adjudication. Rejection retains the old DAG; publication requires the exact reviewed base Spec. |
 | `--review-candidate` | Review this explicit TierDAG JSON without acquiring or invoking plan_planner. The fixed candidate receives one deterministic gate and one independent Critic/Judge adjudication; a non-pass requires a new invocation with corrected bytes. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
