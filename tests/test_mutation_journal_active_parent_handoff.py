@@ -626,7 +626,8 @@ def test_active_parent_handoff_rejects_noncanonical_executable_transition(
     if mode_change == "partial_exec":
         changed_mode = (baseline_mode & ~0o111) | 0o011
     else:
-        changed_mode = (baseline_mode ^ 0o020) | 0o111
+        # Other-read: group write alone is a checkout's umask, not drift.
+        changed_mode = (baseline_mode ^ 0o004) | 0o111
     (repo / "a.py").chmod(changed_mode)
 
     with pytest.raises(
