@@ -190,6 +190,22 @@ only its own fields. The `local` and `openai_compat` routes accept:
 | `expected_served_model` | Exact model id the response must report; any other id is refused. |
 | `timeout_seconds` | Finite positive wall for one call. |
 | `provider_schema_omit_keywords` | Non-empty list of JSON Schema keywords left out of the response schema sent to the provider. |
+| `stream_single_shot` | `true` streams this role's tool-less single-shot requests; default `false`. |
+
+`stream_single_shot` is set per role. A streamed reply counts as served only
+when its stream ends with a finish chunk followed by a usage chunk (usage with
+no choices, or with one choice that adds nothing to the reply); any other
+ending (a first-byte or idle bound running out, a cut stream, an error event)
+ends the call as its wall deadline does, with usage unknown and no retry. A
+role with tools ignores it, the setting is part of the routing fingerprint,
+and a route without it sends the same request as before. With it, the
+request's timeout is the first-byte bound until the headers arrive and the
+idle bound after them, each never more than what is left of the wall, so the
+route's `request_only` deadline feature still holds. The bounds are sized
+from figures measured on a deployment whose model sends bytes throughout its
+hidden output; a route to a model that sends nothing, not even its response
+headers, until its hidden output is over must not set the option (see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 `provider_schema_omit_keywords` is for a provider whose constrained decoder
 refuses a schema keyword (for example one that answers HTTP 400 because its

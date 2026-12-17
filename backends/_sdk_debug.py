@@ -70,8 +70,17 @@ exception's class, its cause's class, the request phase (``connect``,
 ``write``, ``read``, ``pool`` or ``unknown``, from the HTTP client's typed
 timeout classes only), whether a response had arrived (``null`` when
 unknown) and which time limit ended the call (``limit``: ``call_wall``,
-``request_bound`` for the bound of one single-shot request, or ``null`` when
-a stop ended it). It is diagnostic only, like the rest of this payload.
+``request_bound`` for the bound of one single-shot request, for a streamed
+single-shot request ``first_byte_bound``, ``idle_bound`` or
+``stream_incomplete``, or ``null`` when a stop ended it). It is diagnostic
+only, like the rest of this payload.
+
+``result.stream`` is present only when the OpenAI-compatible backend streamed
+the single-shot request of the attempt (a route option): whether the stream
+ended as served and why not, the bounds it was handed, times in seconds from
+sending the request and counts of the chunks it received. It holds no reply
+text and no reasoning. It is diagnostic only and read by nothing; a record
+written without a result (a re-raised exception) does not carry it.
 
 ``result.rate_limit_replies`` is present only when the OpenAI-compatible
 backend read an HTTP 429 reply in the call: one entry per 429 reply, in
@@ -801,6 +810,7 @@ class SdkDebugSink:
         rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
         retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
         reply_reasoning_tokens: Sequence[int | None] | None = None,
+        stream: Mapping[str, Any] | None = None,
         _receipt: _DebugReceipt | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
@@ -817,6 +827,8 @@ class SdkDebugSink:
         ``result.rate_limit_replies``, a non-empty ``retry_exceptions``
         as ``result.retry_exceptions``, and a non-empty
         ``reply_reasoning_tokens`` as ``result.reply_reasoning_tokens``.
+        One that passes ``stream`` (what a streamed request showed, never
+        text) has it recorded as ``result.stream``; it is diagnostic only.
         """
         if self.log_dir is None:
             return None
@@ -843,6 +855,7 @@ class SdkDebugSink:
                             rate_limit_replies=rate_limit_replies,
                             retry_exceptions=retry_exceptions,
                             reply_reasoning_tokens=reply_reasoning_tokens,
+                            stream=stream,
                         )
                     )
                 )
@@ -982,6 +995,7 @@ def _build_payload(
     rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
     retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
     reply_reasoning_tokens: Sequence[int | None] | None = None,
+    stream: Mapping[str, Any] | None = None,
 ) -> dict:
     content = _diagnostic_content(invocation, result, traceback_str)
     result_payload = content["result"]
@@ -1002,6 +1016,8 @@ def _build_payload(
             result_payload["reply_reasoning_tokens"] = list(
                 reply_reasoning_tokens
             )
+        if stream is not None:
+            result_payload["stream"] = dict(stream)
 
     return {
         "schema_version": _SCHEMA_VERSION,
