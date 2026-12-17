@@ -10,7 +10,9 @@ its directive-scoped source/write tools. It records an attempt and its captured
 Implementation; it does not perform the complete Tier gate sequence.
 A file the write tools replace keeps its mode. A file they create gets the
 mode a checkout gives a non-executable file: `0o666` masked by the process
-umask.
+umask. The mutation journal treats `0o644` and `0o664`, the two modes a
+checkout gives a non-executable file under umask `022` or `002`, as the same
+reviewable mode.
 
 ```bash
 cd /path/to/target-repository
