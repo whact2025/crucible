@@ -597,7 +597,21 @@ usual read-only permissions. Fixed candidates, planner sessions, recovery,
 cooperative control and skipped validation are unavailable in this mode.
 The Spec must require a Judge. A zero budget is incompatible with
 recording because a recorded run requires at least one dispatch.
-The existing turn, budget and correction limits still apply.
+The existing budget and correction rules still apply. Recording preserves
+the requested turn count and the adapter's declared enforcement capability.
+It cannot make an unsupported turn limit enforceable.
+
+Add `--single-transport-attempt` to limit each recorded call to one
+adapter dispatch, including the initial attempt. A transport failure in
+any of the three roles stops the run before another call or Spec change,
+even if a thread start was conclusively unbilled. Without this option the
+adapter retains its ordinary retry policy. The manifest binds the selected
+policy and accounting schema in both modes.
+
+A dispatch can contain several priced responses. Each permitted correction,
+review response repair or later semantic round still uses its existing
+allowance. The same dispatch limit applies to every call in those paths.
+The option grants no additional rounds or budget.
 
 The private `attempt_receipts/` directory in the run holds a start and a
 terminal for each adapter dispatch, followed by a logical result for the
@@ -608,14 +622,26 @@ attempt order to typed events, usage, pricing and the original SDK
 diagnostics by digest. The workflow checks the full redacted diagnostic
 against the dispatch inputs before truncation and matches the logical
 reply and event sequence to the original attempts. Receipts omit
-prompts, replies, tool arguments and
-raw diagnostic text. The SDK diagnostics themselves remain separate.
+prompts, replies, tool arguments and raw diagnostic text. The SDK
+diagnostics themselves remain separate.
 `summary.json` reports counts, completeness, the digest of the last
 receipt and any failure under `attempt_receipts`.
 
-The ledger charges each logical call once. A call that raises retains
-observed charges as a lower bound. Recording preserves any uncertainty
-from retries. A missing, altered, incomplete or unclosed record blocks
+The ledger counts verified charges once per logical call. The
+`recorded_accounting` summary gives the known subtotal (`known_usd`), the
+whole-run upper bound when available (`upper_usd`) and a cost status of
+`exact`, `lower_bound` or `unknown`. When cost is unknown, zero in a numeric
+total means no charge has been established. Earlier known charges remain
+in the subtotal if a later call is interrupted.
+
+Each entry in `recorded_accounting.calls` also shows the budget exposure
+(`observed_budget_usd`) and its scope. A missing cache-write split can
+require a conservative budget debit. This amount can include charges in
+the subtotal. Never add it to that subtotal. After an interruption the
+captured responses may have a bound while the complete call has none.
+Budget checks continue to use the conservative debit.
+
+A missing, altered, incomplete or unclosed record blocks
 further calls and publication. After backend cleanup the workflow checks
 the evidence again under the Corpus lock for every Spec transition,
 including rejection and a final validation veto. It refuses to rebase
@@ -648,6 +674,7 @@ exclusions, and the precise invocation scope.
 | `--record-attempts` | Require verified Codex attempt receipts for generated planning with --planner-count 1, standard plan roles and full validation. Supports read-only Planner source tools. |
 | `--replace-plan-digest` | With --review-candidate only, replace this exact existing sha256 TierDAG after independent adjudication. Rejection retains the old DAG; publication requires the exact reviewed base Spec. |
 | `--review-candidate` | Review this explicit TierDAG JSON without acquiring or invoking plan_planner. The fixed candidate receives one deterministic gate and one independent Critic/Judge adjudication; a non-pass requires a new invocation with corrected bytes. |
+| `--single-transport-attempt` | With --record-attempts, limit each Planner, Critic and Judge call to one adapter dispatch. A transport failure stops planning. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 
 ## Evidence

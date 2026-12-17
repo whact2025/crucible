@@ -13,17 +13,20 @@ authorization to advance or permission to resume an interrupted dispatch.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import stat
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Literal
 
-from assay import BackendPolicy, Invocation, InvocationResult, Usage, UsagePricingEvidence
+from assay import (
+    BackendPolicy, Invocation, InvocationResult, Usage, UsagePricingEvidence, UsagePricingSegment,
+)
 from assay.canonical import hash_record, serialize
 from crucible.common.authority_io import (
     _open_exact_directory,
@@ -31,17 +34,17 @@ from crucible.common.authority_io import (
     read_exact_regular_at,
 )
 
-from ._physical_telemetry import PhysicalUsageAttempt, capture_physical_usage
+from ._physical_telemetry import PhysicalUsageAttempt, PhysicalUsageResponse, capture_physical_usage
 from ._sdk_debug import _DebugReceipt, _write_private_atomic_at
 from .capabilities import validate_toolset_capability
 from .features import feature_profile_digest
 from .pricing import pricing_for_model
 
 if TYPE_CHECKING:
-    from .codex import CodexBackend
+    from .codex import CodexBackend, _CodexUsageEvidence
 
 
-_SCHEMA = "crucible.attempt-receipts.v1"
+_SCHEMA = "crucible.attempt-receipts.v2"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _RECEIPTS = "attempt_receipts"
@@ -70,11 +73,78 @@ def _directory_identity(fd: int) -> tuple[int, ...]:
     return meta.st_dev, meta.st_ino, meta.st_mode, descriptor_mount_id(fd)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _Charge:
+    """Only the verified subtotal goes into known_usage. Exposure is inclusive."""
+
+    known_usage: Usage = Usage()
+    known_pricing: UsagePricingEvidence = UsagePricingEvidence((), False)
+    observed_budget_usd: float | None = None
+    exposure_scope: Literal["whole_call", "observed_only", "unverified", "absent"] = "absent"
+    upper_usd: float | None = None
+    unresolved: bool = True
+    status: Literal["exact", "lower_bound", "unknown"] = "unknown"
+    token_usage_complete: bool = False
+    transport_fault: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class DispatchCost(_Charge):
+    attempt: int
+    start: str
+    pricing_digest: str
+    source: Literal["pending", "returned", "partial", "absent"] = "pending"
+    basis: str = "unverified"
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallCost(_Charge):
+    run_id: str
+    logical_call: int
+    role: str
+    model: str
+    dispatches: tuple[DispatchCost, ...] = ()
+
+    def with_dispatch(self, item: DispatchCost) -> CallCost:
+        """Replace a reservation on settlement. Preserve physical addition order."""
+        from .codex import _usage_sum
+
+        rows = self.dispatches[:item.attempt] + (item,)
+        usage = Usage()
+        segments = []
+        observed = upper = None
+        for row in rows:
+            usage = _usage_sum(usage, row.known_usage)
+            segments.extend(row.known_pricing.segments)
+            if row.observed_budget_usd is not None:
+                observed = (observed or 0.0) + row.observed_budget_usd
+        if all(row.upper_usd is not None for row in rows):
+            upper = observed
+        unresolved = any(row.unresolved for row in rows)
+        return replace(
+            self, dispatches=rows, known_usage=usage,
+            known_pricing=UsagePricingEvidence(
+                tuple(segments), all(row.known_pricing.complete for row in rows),
+            ),
+            observed_budget_usd=observed, upper_usd=upper,
+            exposure_scope=(
+                "whole_call" if upper is not None else "absent" if observed is None else
+                "unverified" if any(row.exposure_scope == "unverified" for row in rows)
+                else "observed_only"
+            ),
+            unresolved=unresolved,
+            status="exact" if not unresolved else "lower_bound" if usage.cost_usd else "unknown",
+            token_usage_complete=all(row.token_usage_complete for row in rows),
+            transport_fault=any(row.transport_fault for row in rows),
+        )
+
+
 class AttemptRecorder:
     """One exclusive, non-resumable run. File names are generated here."""
 
     def __init__(
-        self, run_dir: Path, *, run_id: str, spec_digest: str, routing_digest: str
+        self, run_dir: Path, *, run_id: str, spec_digest: str, routing_digest: str,
+        single_transport_attempt: bool = False, policy_digest: str | None = None,
     ) -> None:
         self._root = Path(run_dir).absolute()
         _require(
@@ -82,10 +152,18 @@ class AttemptRecorder:
             and all(_DIGEST.fullmatch(d) for d in (spec_digest, routing_digest)),
             "invalid_run_identity",
         )
+        _require(
+            type(single_transport_attempt) is bool
+            and (policy_digest is None or bool(_DIGEST.fullmatch(policy_digest))),
+            "invalid_attempt_policy",
+        )
         self._tags = dict(
             schema_version=_SCHEMA, run_id=run_id, spec_digest=spec_digest,
             routing_digest=routing_digest,
+            single_transport_attempt=single_transport_attempt,
+            policy_digest=policy_digest or hash_record((_SCHEMA, single_transport_attempt)),
         )
+        self._accounting: list[CallCost] = []
         self._stack = ExitStack()
         self._dirs: dict[str, int] = {}
         self._routes: dict[str, tuple[CodexBackend, str]] = {}
@@ -96,6 +174,18 @@ class AttemptRecorder:
         self._head: str | None = None
         self._calls = self._dispatches = self._terminals = self._ended = 0
         self._open = False
+
+    @property
+    def single_transport_attempt(self) -> bool:
+        return self._tags["single_transport_attempt"]
+
+    @property
+    def policy_digest(self) -> str:
+        return self._tags["policy_digest"]
+
+    @property
+    def accounting(self) -> tuple[CallCost, ...]:
+        return tuple(self._accounting)
 
     def _latch(self, kind: str) -> None:
         self._failure = self._failure or kind
@@ -254,6 +344,53 @@ def current_call(backend: CodexBackend) -> _Call | None:
     return call
 
 
+@dataclass(frozen=True)
+class _UsageBasis:
+    kind: str
+    evidence: _CodexUsageEvidence
+    pricing_digest: str
+    prefix: bool
+
+
+def record_usage_basis(
+    kind: str, evidence: _CodexUsageEvidence, pricing: Any, *, prefix: bool,
+) -> None:
+    """Retain the cumulative selection before interruption erases its bound."""
+    call = _ACTIVE.get()
+    if call is not None and call._pending is not None:
+        call._pending.bases.append(_UsageBasis(kind, evidence, hash_record(pricing), prefix))
+
+
+def record_zero_boundary(index: int) -> None:
+    """Count the advancing rows before a possible unobserved compaction."""
+    call = _ACTIVE.get()
+    if call is not None and call._pending is not None and call._pending.zero_boundary is None:
+        call._pending.zero_boundary = index
+
+
+def bind_cumulative_responses(responses: tuple[PhysicalUsageResponse, ...]) -> None:
+    """Bind the original counter rows before the telemetry channel sees them."""
+    call = _ACTIVE.get()
+    if call is not None and call._pending is not None:
+        call._pending.cumulative_source = responses
+
+
+def bind_raw_responses(
+    responses: tuple[PhysicalUsageResponse, ...], response_ids: set[str], pricing: Any,
+) -> None:
+    """Bind the exact tuple emitted after identity and replay reconciliation."""
+    call = _ACTIVE.get()
+    if call is None or call._pending is None:
+        return
+    dispatch = call._pending
+    keys = {hash_record(identifier) for identifier in response_ids}
+    dispatch.raw_source = responses if (
+        len(keys) == len(responses) and keys.isdisjoint(call._response_ids)
+        and hash_record(pricing) == call.accounting.dispatches[dispatch.attempt].pricing_digest
+    ) else None
+    call._response_ids.update(keys)
+
+
 # Codex constructs all of these labels itself. A new or unbounded free-text
 # field must never be silently copied into a receipt.
 _ERRORS = {
@@ -271,6 +408,23 @@ _LABELS = {
         "timeout", "stale_conversation", "delegation_forbidden",
     },
 }
+
+
+def _usage_projection(usage: Usage) -> dict[str, int | float] | None:
+    counters = {
+        "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+        "cache_creation_tokens": usage.cache_creation_tokens,
+        "cache_read_tokens": usage.cache_read_tokens,
+    }
+    amount = usage.cost_usd
+    if (
+        usage.cost_bounds is not None
+        or any(type(value) is not int or value < 0 for value in counters.values())
+        or usage.cache_creation_tokens + usage.cache_read_tokens > usage.input_tokens
+        or type(amount) not in (int, float) or amount < 0 or not math.isfinite(amount)
+    ):
+        return None
+    return {**counters, "cost_usd": amount}
 
 
 def _projection(result: InvocationResult | None) -> dict[str, Any] | None:
@@ -297,7 +451,7 @@ def _projection(result: InvocationResult | None) -> dict[str, Any] | None:
         "error_kind": error.kind if error else None,
         "retriable": error.retriable if error else None,
         "completeness": result.completeness,
-        "usage": asdict(result.usage),
+        "usage": _usage_projection(result.usage),
         "pricing_evidence": result.pricing_evidence,
         "feature_profile_digest": trace.feature_profile_digest if trace else None,
         "tool_authority_digest": trace.tool_authority_digest if trace else None,
@@ -320,14 +474,26 @@ class _Call:
         self._last: InvocationResult | None = None
         self._prefix: list[tuple[str, str | None]] = []
         self._retry_debt = False
+        self._response_ids: set[str] = set()
         self._pending: _Dispatch | None = None
         self.failure_usage: tuple[Usage, UsagePricingEvidence] | None = None
+        self._cost = CallCost(
+            run_id=owner._tags["run_id"], logical_call=owner._calls, role=role, model=backend.model,
+        )
+
+    @property
+    def accounting(self) -> CallCost:
+        return self._cost
+
+    def _account(self, item: DispatchCost) -> None:
+        self._cost = self._cost.with_dispatch(item)
+        self.owner._accounting[self._cost.logical_call] = self._cost
 
     def _remember(self, result: InvocationResult | None) -> None:
         """Use one original or joined partial, never a cumulative diagnostic."""
         from .codex import _pricing_evidence_sum, _usage_observed, _usage_sum
 
-        if result is None or not _usage_observed(result):
+        if result is None or _usage_projection(result.usage) is None or not _usage_observed(result):
             return
         usage, pricing = self.failure_usage or (Usage(), None)
         self.failure_usage = (
@@ -341,22 +507,30 @@ class _Call:
         owner, backend = self.owner, self.backend
         with owner._checked():
             _require(
-                not self.tags and _ACTIVE.get() is None and owner._calls == owner._ended,
+                not self.tags and _ACTIVE.get() is None
+                and self._cost.logical_call == owner._calls == owner._ended,
                 "nested_or_reused_call",
             )
             owner._ready()
             owner.check_route(role=self.role, backend=backend)
+            _require(self._cost.model == backend.model, "changed_role")
             # Never nest the qualification API or silently steal its usage.
             with capture_physical_usage("codex"):
                 pass
+            original_digest = hash_record(invocation)
+            if owner.single_transport_attempt:
+                policy = invocation.policy or backend._default_policy
+                invocation = replace(invocation, policy=replace(policy, retry_budget=1))
             self.tags = {
                 "logical_call": owner._calls, "role": self.role, "backend": backend.name,
                 "transport": backend.transport, "model": backend.model,
                 "role_digest": owner._routes[self.role][1],
+                "original_request_digest": original_digest,
                 "request_digest": hash_record(invocation),
                 "feature_profile_digest": feature_profile_digest(backend.features),
                 "tool_authority_digest": backend._attached_tool_authority_digest(),
             }
+            owner._accounting.append(self._cost)
             owner._calls += 1
         token = _ACTIVE.set(self)
         try:
@@ -382,7 +556,8 @@ class _Call:
             raise
         finally:
             _ACTIVE.reset(token)
-        self._end(result, budget=invocation.budget_usd)
+        result = self._end(result, budget=invocation.budget_usd)
+        assert result is not None
         return result
 
     def start(
@@ -396,11 +571,17 @@ class _Call:
                 self._check_bindings()
             owner.check_route(role=self.role, backend=self.backend)
             _require(
-                self._pending is None and attempt == len(self._attempts)
+                self._pending is None and type(attempt) is int and attempt == len(self._attempts)
                 and owner._dispatches < _MAX_DISPATCHES
                 and hash_record(invocation) == self.tags["request_digest"],
                 "dispatch_identity",
             )
+            if owner.single_transport_attempt:
+                _require(
+                    attempt == 0 and not self._cost.dispatches
+                    and policy == invocation.policy and policy.retry_budget == 1,
+                    "single_transport_attempt",
+                )
             if attempt:
                 from .codex import _attempt_proven_unbilled
 
@@ -425,6 +606,10 @@ class _Call:
             })
             owner._dispatches += 1
             self._pending = dispatch
+            self._account(DispatchCost(
+                attempt=attempt, start=dispatch.start_digest,
+                pricing_digest=hash_record(dispatch.pricing),
+            ))
             return dispatch
 
     def _matches_trace(self, result: InvocationResult, requests: int) -> bool:
@@ -475,13 +660,14 @@ class _Call:
     def _end(
         self, result: InvocationResult | None, *, raised_kind: str | None = None,
         budget: float | None = None,
-    ) -> None:
+    ) -> InvocationResult | None:
         owner = self.owner
         with owner._checked():
             if self.failure_usage is None:
                 self._remember(result)
             reconciled = (
                 result is not None and self.failure_usage is not None
+                and _usage_projection(result.usage) is not None
                 and result.usage == self.failure_usage[0]
                 and result.pricing_evidence is not None
                 and result.pricing_evidence.segments == self.failure_usage[1].segments
@@ -491,27 +677,46 @@ class _Call:
                 and self._matches_trace(result, len(self._attempts))
                 and self._matches_terminal(result, budget)
             )
+            original_complete = result is not None and result.completeness.complete
+            if (
+                result is not None and owner.single_transport_attempt
+                and self._cost.transport_fault and self._cost.unresolved
+            ):
+                # One attempt bypasses the adapter's normal retry debt. Keep
+                # the untouched physical result and reconcile it above first.
+                result = replace(
+                    result, completeness=replace(
+                        result.completeness, token_usage_complete=False, cost_complete=False,
+                    ),
+                    pricing_evidence=(
+                        None if result.pricing_evidence is None
+                        else replace(result.pricing_evidence, complete=False)
+                    ),
+                )
             complete = (
                 matched and result is not None and result.completeness.complete
                 and result.pricing_evidence is not None and result.pricing_evidence.complete
-                and owner._failure is None
+                and owner._failure is None and not self._cost.unresolved
             )
             owner._append({
                 **self.tags, "kind": "logical", "terminals": self._attempts,
                 "raised": result is None, "raised_kind": raised_kind,
+                "accounting": self._cost,
                 "result": _projection(result), "complete": complete,
             })
             owner._ended += 1
             if result is not None:
+                _require(_usage_projection(result.usage) is not None, "invalid_usage")
                 _require(bool(self._attempts) and self._pending is None, "uncovered_call")
                 # Never hand an untrusted aggregate to the workflow ledger. Its
                 # exception path retains the known physical debit exactly once.
                 if self.failure_usage is not None:
                     _require(reconciled, "logical_usage_mismatch")
-                if result.completeness.complete and owner._failure is None:
+                if original_complete and owner._failure is None:
                     _require(matched, "logical_mismatch")
                 if not complete:
                     owner._latch("incomplete_logical" if matched else "logical_mismatch")
+            return result
 
 
 class _Dispatch:
@@ -524,6 +729,12 @@ class _Dispatch:
         self.original: InvocationResult | None = None
         self.start_digest: str | None = None
         self.pricing = pricing_for_model(call.backend.model)
+        self.bases: list[_UsageBasis] = []
+        self.zero_boundary: int | None = None
+        self.raw_source: tuple[PhysicalUsageResponse, ...] | None = None
+        self.cumulative_source: tuple[PhysicalUsageResponse, ...] | None = None
+        self.emissions: tuple[PhysicalUsageAttempt, ...] = ()
+        self.settled = self.qualified = False
         self.usage: Any = None
         dirs = call.owner._dirs
         self.debug = _DebugReceipt(dirs[""], dirs[_ARTIFACTS])
@@ -536,41 +747,176 @@ class _Dispatch:
             self.original = await awaitable
             return self.original
 
-    def _qualified(
-        self, result: InvocationResult | None, emissions: tuple[PhysicalUsageAttempt, ...]
-    ) -> bool:
-        from .codex import _attempt_proven_unbilled
+    def _assess(
+        self, diagnostic: InvocationResult | None, *, raised: bool,
+    ) -> tuple[DispatchCost, bool]:
+        """Check the incremental original or joined partial, never its retry prefix."""
+        from .codex import _attempt_proven_unbilled, _codex_usage_cost_upper_bound, _usage_observed
 
-        if result is None or not self.call._matches_trace(result, 1):
-            return False
-        pricing = result.pricing_evidence
-        if pricing is None or not pricing.complete:
-            return False
-        assert result.execution_trace is not None
-        usage_labels = [e.name for e in result.execution_trace.events if e.kind == "usage"]
-        if _attempt_proven_unbilled(result):
-            return (
-                not emissions and len(pricing.segments) == 1
-                and usage_labels == ["unbilled_thread_start"]
-                and result.stop_reason == "error" and getattr(result.error, "kind", None) == "transport"
-            )
+        result = self.original or (self.interrupted[0] if self.interrupted else None)
+        source = "returned" if self.original else "partial" if result else "absent"
+        fault = any(
+            item is not None and getattr(item.error, "kind", None) == "transport"
+            for item in (result, diagnostic)
+        )
+        cost = replace(
+            self.call.accounting.dispatches[self.attempt], source=source,
+            transport_fault=fault,
+        )
+        if result is not None and _usage_projection(result.usage) is None:
+            return replace(cost, basis="invalid_usage"), False
+        observed = result.usage.cost_usd if result and _usage_observed(result) else None
+        if observed is not None:
+            cost = replace(cost, observed_budget_usd=observed, exposure_scope="unverified")
+        if result is not None and not self.call._matches_trace(result, 1):
+            return cost, False
+        pricing = result.pricing_evidence if result else None
+        trace = result.execution_trace if result else None
+        labels = [e.name for e in trace.events if e.kind == "usage"] if trace else []
         if (
-            not result.completeness.complete or usage_labels != ["complete"] or len(emissions) != 1
-            or not emissions[0].complete or not emissions[0].responses
-            or len(emissions[0].responses) != len(pricing.segments)
+            self.original is not None and _attempt_proven_unbilled(self.original)
+            and not self.emissions and not self.bases
+            and pricing is not None and len(pricing.segments) == 1
+            and labels == ["unbilled_thread_start"] and result.stop_reason == "error"
+            and getattr(result.error, "kind", None) == "transport"
         ):
-            return False
-        total = 0.0
-        for row, segment in zip(emissions[0].responses, pricing.segments, strict=True):
+            return replace(
+                cost, basis="unbilled_thread_start", known_pricing=pricing,
+                exposure_scope="whole_call", upper_usd=0.0, unresolved=False,
+                status="exact", token_usage_complete=True,
+            ), True
+        if len(self.emissions) != 1 or (result is not None and pricing is None):
+            return cost, False
+        emission, = self.emissions
+        tail = (
+            result is None or raised or fault or self.original is None or diagnostic is not result
+            or not result.completeness.terminal_complete
+            or getattr(result.error, "kind", None) == "cancellation"
+        )
+        raw = emission.source == "codex_app_server.raw_response_completed.usage.v1"
+        rows = emission.responses
+        prefix_only = False
+        if raw:
+            if (
+                self.bases or (result is None and self.interrupted)
+                or emission.responses is not self.raw_source
+                or hash_record(self.pricing) != cost.pricing_digest
+                or any(row.cache_write_interpretation not in {
+                    "explicit_positive", "raw_response_protocol_default_zero", "raw_response_explicit_zero",
+                } for row in emission.responses)
+            ):
+                return cost, False
+            cost = replace(cost, basis="raw_response")
+            tail |= not emission.complete or pricing is None or not pricing.complete
+        else:
+            # Cumulative 'last' alone cannot prove uniqueness, a replay
+            # baseline, an optional write partition or a safe upper bound.
+            if (
+                result is None or pricing is None or len(self.bases) != 1
+                or rows is not self.cumulative_source
+                or emission.source != "codex_app_server.thread_token_usage_updated.last.v1"
+            ):
+                return cost, False
+            basis, = self.bases
+            evidence = basis.evidence
+            if (
+                basis.pricing_digest != cost.pricing_digest or evidence.usage != result.usage
+                or evidence.pricing_evidence.segments != pricing.segments
+                or basis.kind not in {
+                    "partitioned", "required_only", "resumed_prefix", "resumed_delta",
+                    "aggregate", "unreconciled_baseline",
+                }
+            ):
+                return cost, False
+            cost = replace(cost, basis=basis.kind)
+            # An unchanged zero notification may conceal paid compaction.
+            # A cumulative snapshot alone can never certify free service.
+            tail |= basis.prefix or not observed or any(
+                not row.input_tokens and not row.output_tokens for row in rows
+            )
+            if self.zero_boundary and basis.kind in {"aggregate", "resumed_delta"}:
+                rows = rows[:self.zero_boundary]
+                prefix_only = True
+            elif basis.kind == "aggregate" and evidence.cost_upper_bound and observed:
+                return replace(
+                    cost, exposure_scope="observed_only" if tail else "whole_call",
+                    upper_usd=None if tail else observed,
+                ), False
+            elif basis.kind not in {"partitioned", "required_only", "resumed_prefix"}:
+                # An aggregate resumed delta may span distinct tariff tiers.
+                return cost, False
+
+        if not rows:
+            return cost, False
+        known = exposure = 0.0
+        inputs = outputs = reads = writes = 0
+        segments = []
+        exact = True
+        for row in rows:
             counts = dict(
                 input_tokens=row.input_tokens, output_tokens=row.output_tokens,
                 cache_read_tokens=row.cache_read_tokens,
-                cache_creation_tokens=row.reported_cache_write_tokens or 0,
             )
-            if asdict(segment) != {**counts, "cost_usd": self.pricing.compute_cost(**counts)}:
-                return False
-            total += segment.cost_usd
-        return total == result.usage.cost_usd
+            inputs += row.input_tokens
+            outputs += row.output_tokens
+            reads += row.cache_read_tokens
+            if cost.basis == "required_only" or row.cache_write_interpretation in {
+                "unavailable", "explicit_zero_untrusted",
+            }:
+                amount, certain = _codex_usage_cost_upper_bound(pricing=self.pricing, **counts)
+                exact &= certain
+            else:
+                count = row.reported_cache_write_tokens or 0
+                writes += count
+                amount = self.pricing.compute_cost(cache_creation_tokens=count, **counts)
+                segments.append(UsagePricingSegment(**counts, cache_creation_tokens=count, cost_usd=amount))
+                certain = True
+            exposure += amount
+            if certain:
+                known += amount
+        replay = Usage(
+            input_tokens=inputs, output_tokens=outputs, cache_creation_tokens=writes,
+            cache_read_tokens=reads, cost_usd=exposure,
+        )
+        if result is None or prefix_only:
+            # Interrupted raw emissions and validated growth before an
+            # unchanged notification prove only the selected prefix.
+            return replace(
+                cost, known_usage=replace(replay, cost_usd=known),
+                known_pricing=UsagePricingEvidence(tuple(segments), False),
+                observed_budget_usd=max(exposure, observed or 0.0), exposure_scope="observed_only",
+                status="lower_bound" if known else "unknown",
+            ), False
+        assert pricing is not None
+        if replay != result.usage or tuple(segments) != pricing.segments:
+            return cost, False
+        qualified = (
+            raw and result.completeness.complete and labels == ["complete"]
+            and emission.complete and pricing.complete
+        )
+        unresolved = tail or not exact
+        if not raw and tail:
+            pricing = UsagePricingEvidence(tuple(
+                segment for segment in segments if segment.input_tokens or segment.output_tokens
+            ), False)
+        return replace(
+            cost, known_usage=replace(replay, cost_usd=known),
+            known_pricing=replace(pricing, complete=pricing.complete and not unresolved),
+            exposure_scope="observed_only" if tail else "whole_call",
+            upper_usd=None if tail else exposure, observed_budget_usd=exposure,
+            unresolved=unresolved,
+            status="exact" if not unresolved else "lower_bound" if known else "unknown",
+            token_usage_complete=result.completeness.token_usage_complete and not tail,
+        ), qualified
+
+    def _settle(self, diagnostic: InvocationResult | None, *, raised: bool) -> None:
+        """Save a debit before any diagnostic or terminal write can fail."""
+        if self.settled:
+            return
+        self.emissions = () if self.usage is None else self.usage.freeze().attempts
+        cost, self.qualified = self._assess(diagnostic, raised=raised)
+        self.call._account(cost)
+        self.settled = True
 
     def dump(
         self, *, result: InvocationResult | None, re_raised: bool = False, **kwargs: Any
@@ -579,6 +925,10 @@ class _Dispatch:
         owner = self.call.owner
         try:
             with owner._checked():
+                self._settle(result, raised=re_raised)
+                if result is not None and _usage_projection(result.usage) is None:
+                    self.finish(None, result, raised=re_raised)
+                    raise AttemptReceiptError("invalid_usage")
                 _require(
                     type(kwargs.get("attempt")) is int and kwargs["attempt"] == self.attempt
                     and hash_record(kwargs.get("invocation")) == self.call.tags["request_digest"],
@@ -603,11 +953,11 @@ class _Dispatch:
         call = self.call
         owner = call.owner
         _require(call._pending is self, "crossed_dispatch")
+        self._settle(diagnostic, raised=raised)
         call._pending = None
         result = self.original or (self.interrupted[0] if self.interrupted else None)
         call._remember(result)
         call._last = self.original
-        emissions = () if self.usage is None else self.usage.freeze().attempts
         debug = self.debug
         link = None
         if (
@@ -628,16 +978,18 @@ class _Dispatch:
             }
         complete = (
             link is not None and self.original is not None and diagnostic is self.original
-            and self._qualified(result, emissions)
+            and self.qualified
         )
         terminal = owner._append({
             **call.tags, "kind": "terminal", "start": self.start_digest, "attempt": self.attempt,
             "source": "returned" if self.original else "partial" if result else "absent",
-            "result": _projection(result), "usage_emissions": emissions, "diagnostic": link,
+            "result": _projection(result), "usage_emissions": self.emissions, "diagnostic": link,
+            "accounting": call.accounting.dispatches[self.attempt],
             "complete": complete,
         })
         call._attempts.append(terminal)
         owner._terminals += 1
+        _require(result is None or _usage_projection(result.usage) is not None, "invalid_usage")
         _require(link is not None, "missing_diagnostic")
         if not complete:
             owner._latch("incomplete_dispatch")

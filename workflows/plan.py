@@ -78,7 +78,7 @@ from assay.types.policy import PlanPolicy
 
 from crucible.rubrics import load as load_rubric
 from crucible.rules import available as available_rules
-from crucible.backends._attempt_receipts import AttemptRecorder, AttemptReceiptError
+from crucible.backends._attempt_receipts import AttemptRecorder, AttemptReceiptError, CallCost
 from crucible.backends.codex import CodexBackend, _DEFAULT_EFFORT
 from crucible.backends.config import (
     BackendRouting,
@@ -115,7 +115,7 @@ from ._conversation import (
     ConversationStateError,
     conversation_value_digest,
 )
-from ._outcome import _MANIFEST_SCHEMA, workspace_state_digest
+from ._outcome import _MANIFEST_SCHEMA, record_execution_policy_input, workspace_state_digest
 from ._finding_counts import blocking_findings, finding_counts
 from ._plan_provenance import bind_plan_contract, plan_contract_fingerprint
 from ._plan_validation import (
@@ -173,6 +173,16 @@ _RECORDED_ROLES = {
     "plan_critic": "text",
     "plan_judge": "text",
 }
+_RECORDED_ACCOUNTING = "crucible.plan-recorded-accounting.v1"
+
+
+def _recording_policy_digest(single_transport_attempt: bool) -> str:
+    return str(hash_record({
+        "accounting": _RECORDED_ACCOUNTING,
+        "roles": _RECORDED_ROLES,
+        "single_transport_attempt": single_transport_attempt,
+        "stop_on_transport_error": single_transport_attempt,
+    }))
 
 
 class _CostTrackingBackend:
@@ -307,10 +317,12 @@ class _PlanAttempts:
     spec_digest: str
     routing: BackendRouting
     routing_digest: str
+    single_transport_attempt: bool
     backends: dict[str, CodexBackend]
     planner_toolset: Any
     _pending: bool = field(default=False, init=False)
     _completed: set[str] = field(default_factory=set, init=False)
+    _posted: list[CallCost] = field(default_factory=list, init=False)
 
     def check_bindings(self) -> None:
         # open_run_with_capture reads the initial Spec independently of the
@@ -327,6 +339,9 @@ class _PlanAttempts:
                 and inputs["spec"] == self.spec_digest
                 and inputs["backend_routing"] == self.routing_digest
                 and inputs["backend_features"] == routing_feature_fingerprint(self.routing)
+                and self.recorder.single_transport_attempt is self.single_transport_attempt
+                and inputs["execution_policy"] == self.recorder.policy_digest
+                and self.recorder.policy_digest == _recording_policy_digest(self.single_transport_attempt)
             )
         except (ValueError, TypeError, KeyError, RecursionError):
             raise AttemptReceiptError("invalid recorded planning manifest") from None
@@ -371,10 +386,69 @@ class _PlanAttempts:
             raise AttemptReceiptError("recorded planning role changed")
         return self.recorder.call(role=role, backend=backend, check_bindings=self.check_bindings)
 
+    def _record_cost(self, costs: CostAccumulator, entry: CallCost) -> None:
+        if not entry.dispatches:
+            return
+        # The adapter still gates retries and later calls against its original
+        # budget exposure. Only the independently verified subtotal is spend.
+        costs.record(
+            role=entry.role, usage=entry.known_usage, pricing_evidence=entry.known_pricing,
+            backend_name="codex", model=entry.model,
+        )
+        missing = tuple(name for name, complete in (
+            ("cost_complete", entry.status == "exact"),
+            ("token_usage_complete", entry.token_usage_complete),
+        ) if not complete)
+        if missing:
+            costs.note_accounting_debt(role=entry.role, missing=missing)
+
+    def debit(self, costs: CostAccumulator, role: str, entry: CallCost) -> None:
+        if (
+            entry.run_id != self.run_dir.name or entry.role != role
+            or entry.logical_call != len(self._posted)
+        ):
+            raise AttemptReceiptError("recorded planning debit crossed calls")
+        self._record_cost(costs, entry)
+        self._posted.append(entry)
+
+    def failure_costs(self, costs: CostAccumulator) -> CostAccumulator:
+        # A signal may land between receiving the result and posting all its
+        # counters. Rebuild a diagnostic projection from immutable entries
+        # only in that window. Never add them to a partially posted ledger.
+        entries = self.recorder.accounting
+        if entries == tuple(self._posted):
+            return costs
+        recovered = CostAccumulator()
+        for entry in entries:
+            self._record_cost(recovered, entry)
+        recovered.note_accounting_debt(
+            role="plan_accounting_reconciliation", missing=("cost_complete", "token_usage_complete"),
+        )
+        return recovered
+
+    def known_cost(self) -> float:
+        # Match the accumulator's ordered addition even on a failed debit.
+        total = 0.0
+        for entry in self.recorder.accounting:
+            total += entry.known_usage.cost_usd
+        return total
+
     def finish(self, role: str, result: InvocationResult) -> None:
         self.recorder.verify()
         if not isinstance(result, InvocationResult):
             raise AttemptReceiptError("recorded planning call lacks a typed result")
+        entry = self._posted[-1]
+        if (
+            entry.status != "exact" or not entry.token_usage_complete
+            or entry.known_usage != result.usage or entry.known_pricing != result.pricing_evidence
+        ):
+            raise AttemptReceiptError("recorded planning cost disagrees with result")
+        # Assay may otherwise start a new round for a retriable Planner
+        # error. Leave _pending set even if a caller catches this failure.
+        if self.single_transport_attempt and (entry.transport_fault or (
+            result.error is not None and (result.error.kind == "transport" or result.error.retriable)
+        )):
+            raise AttemptReceiptError("recorded planning transport failed")
         if result.error is None:
             self._completed.add(role)
         self._pending = False
@@ -386,6 +460,8 @@ class _PlanAttempts:
         calls = ledger.get("pricing_evidence_by_call", [])
         if (
             len(calls) != self.recorder.summary()["logical_calls"]
+            or tuple(self._posted) != self.recorder.accounting
+            or costs.total_cost_usd != self.known_cost()
             or (outcome.accepted and (
                 outcome.execution_completeness is None
                 or not outcome.execution_completeness.complete or ledger["rollup_incomplete"]
@@ -418,6 +494,33 @@ class _PlanAttempts:
         if self._pending and evidence.get("complete"):
             return {**evidence, "complete": False, "failure_kind": "workflow"}
         return evidence
+
+    def accounting_summary(self, ledger: dict[str, Any]) -> dict[str, Any]:
+        entries = self.recorder.accounting
+        known = self.known_cost()
+        upper: float | None = 0.0 if entries else None
+        for entry in entries:
+            upper = None if upper is None or entry.upper_usd is None else upper + entry.upper_usd
+        exact = bool(entries) and all(entry.status == "exact" for entry in entries)
+        # A cost reconciliation failure can leave individually priced calls
+        # intact while the run total is still only a known prefix.
+        if any("cost_complete" in debt for debt in ledger["accounting_debt_by_role"].values()):
+            exact = False
+        return {
+            "schema_version": _RECORDED_ACCOUNTING,
+            "policy_digest": self.recorder.policy_digest,
+            "single_transport_attempt": self.recorder.single_transport_attempt,
+            "status": "exact" if exact else "lower_bound" if known > 0 else "unknown",
+            "known_usd": known,
+            "upper_usd": upper,
+            "calls": [{
+                "logical_call": entry.logical_call, "role": entry.role,
+                "status": entry.status, "known_usd": entry.known_usage.cost_usd,
+                "upper_usd": entry.upper_usd, "observed_budget_usd": entry.observed_budget_usd,
+                "exposure_scope": entry.exposure_scope, "unresolved": entry.unresolved,
+                "token_usage_complete": entry.token_usage_complete,
+            } for entry in entries],
+        }
 
 
 class _CompletedPlanCallBackend:
@@ -464,17 +567,19 @@ class _CompletedPlanCallBackend:
                 role=self._role,
                 missing=("cost_complete", "token_usage_complete"),
             )
-            if call is not None and (known := call.failure_usage) is not None:
-                # One logical debit, even if a retry's diagnostic already
-                # included earlier attempts. Preserve the original interrupt.
+            if call is not None and self._attempts is not None:
                 try:
-                    self._costs.record(
-                        role=self._role, usage=known[0], pricing_evidence=known[1],
-                        backend_name=self._backend.name, model=self._backend.model,
-                    )
+                    self._attempts.debit(self._costs, self._role, call.accounting)
                 except BaseException as accounting_error:
                     error.add_note(f"attempt debit failed: {type(accounting_error).__name__}")
             raise
+        if self._attempts is not None:
+            # Debit before verification. The Assay result keeps the original
+            # conservative amount used to enforce the planning budget.
+            assert call is not None
+            self._attempts.debit(self._costs, self._role, call.accounting)
+            self._attempts.finish(self._role, result)
+            return result
         if isinstance(result, InvocationResult):
             self._costs.record(
                 role=self._role,
@@ -501,10 +606,6 @@ class _CompletedPlanCallBackend:
                 role=self._role,
                 missing=("cost_complete", "token_usage_complete"),
             )
-        if self._attempts is not None:
-            # Debit the typed logical result before an evidence failure can
-            # escape. Never charge its physical attempts a second time.
-            self._attempts.finish(self._role, result)
         return result
 
     def __getattr__(self, name: str) -> Any:
@@ -559,6 +660,9 @@ def _plan_accounting_summary(
         result.update(_reference_repair_summaries(reference_repairs))
     if attempts is not None:
         result["attempt_receipts"] = attempts.summary()
+        recorded = attempts.accounting_summary(ledger)
+        result["recorded_accounting"] = recorded
+        result["cost_usd_is_lower_bound"] = recorded["status"] == "lower_bound"
     return result
 
 
@@ -588,11 +692,15 @@ def _plan_failure_accounting(
     reference_repairs: list[dict[str, Any]] | None = None,
     attempts: _PlanAttempts | None = None,
 ) -> FailureTerminal:
+    if attempts is not None:
+        costs = attempts.failure_costs(costs)
     return FailureTerminal(
         status="failed",
         summary_fields=_plan_accounting_summary(
             {}, costs=costs,
-            expected_cost_usd=max(spent_usd, costs.total_cost_usd),
+            expected_cost_usd=(
+                attempts.known_cost() if attempts is not None else max(spent_usd, costs.total_cost_usd)
+            ),
             reference_repairs=reference_repairs,
             attempts=attempts,
         ),
@@ -1651,6 +1759,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "candidates, sessions and control. Read-only Planner source "
              "tools are supported.",
     )
+    p.add_argument(
+        "--single-transport-attempt", action="store_true",
+        help="With --record-attempts, limit each Planner, Critic and Judge "
+             "call to one adapter dispatch. A transport failure stops planning.",
+    )
     p.add_argument("--critic-rubric", default="plan_critic",
                    help="Name of a bundled rubric (under crucible/rubrics/).")
     p.add_argument("--judge-rubric", default="plan_judge",
@@ -1775,6 +1888,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parsed = p.parse_args(argv)
+    if parsed.single_transport_attempt and not parsed.record_attempts:
+        p.error("--single-transport-attempt requires --record-attempts")
     if parsed.record_attempts:
         if parsed.planner_count != 1 or parsed.review_candidate is not None:
             p.error("--record-attempts requires generated planning with --planner-count 1")
@@ -3181,9 +3296,9 @@ def main(argv: list[str] | None = None) -> int:
             corpus,
             "plan",
             provenance_root=project_root,
-            failure_cost_usd=lambda: max(
-                spent_usd,
-                completed_call_costs.total_cost_usd,
+            failure_cost_usd=lambda: (
+                attempts.known_cost() if attempts is not None
+                else max(spent_usd, completed_call_costs.total_cost_usd)
             ),
             failure_terminal=lambda _error: _plan_failure_accounting(
                 completed_call_costs, spent_usd, reference_repairs, attempts,
@@ -3207,6 +3322,8 @@ def main(argv: list[str] | None = None) -> int:
             _recorded_routing_digest(pool.routing) if args.record_attempts else None
         )
         if attempt_routing is not None:
+            policy_digest = _recording_policy_digest(args.single_transport_attempt)
+            record_execution_policy_input(handle.run_dir, execution_policy=policy_digest)
             attempt_manifest = _recorded_manifest(handle.run_dir)
         workflow_resources = terminal_resources.enter_context(ExitStack())
         planner_get_kwargs: dict[str, Any] = {}
@@ -3358,12 +3475,15 @@ def main(argv: list[str] | None = None) -> int:
             recorder = receipt_resources.enter_context(AttemptRecorder(
                 handle.run_dir, run_id=handle.run_dir.name,
                 spec_digest=recorded_spec, routing_digest=attempt_routing,
+                single_transport_attempt=args.single_transport_attempt,
+                policy_digest=policy_digest,
             ))
             attempts = _PlanAttempts(
                 recorder=recorder, run_dir=handle.run_dir,
                 manifest=attempt_manifest,
                 spec_digest=recorded_spec,
                 routing=pool.routing, routing_digest=attempt_routing,
+                single_transport_attempt=args.single_transport_attempt,
                 backends={
                     "plan_planner": planner_backend,
                     args.critic_rubric: critic_backend,
