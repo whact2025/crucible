@@ -5397,6 +5397,31 @@ def test_codex_mcp_route_rejects_hidden_delegation_event(
     )
 
 
+@pytest.mark.parametrize("inputs,cost", [(2499, 0.619992), (2500, 0.62), (2501, 0.620008)])
+def test_codex_budget_gate_at_exact_tariff_and_adjacent_tokens(
+    monkeypatch, tmp_path, inputs, cost,
+):
+    from crucible.backends import pricing
+
+    backend = CodexBackend(model="gpt-5.5")
+    tariff = pricing.ModelPricing(8, 40)
+    monkeypatch.setattr(pricing, "load_pricing", lambda: {backend.model: tariff})
+    result = _drive_codex_invoke_once(
+        backend,
+        Invocation(system="s", user="u", tools=None, max_turns=2, budget_usd=0.62),
+        final_text="done",
+        raw_events=[_token_usage_event(input_tokens=inputs, output_tokens=15_000)],
+        monkeypatch=monkeypatch,
+        tmp_path=tmp_path,
+    )
+    assert result.usage.cost_usd == cost
+    if inputs > 2500:
+        assert result.error is not None and result.error.kind == "budget_exhausted"
+        assert "$0.620008 exceeding remaining budget $0.62" in result.error.message
+    else:
+        assert result.error is None
+
+
 def test_codex_budget_gate_uses_output_including_reasoning_only_once(
     monkeypatch,
     tmp_path,
