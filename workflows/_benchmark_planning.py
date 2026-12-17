@@ -43,6 +43,7 @@ BENCHMARK_PLANNING_BUDGET_SHARE = 0.40
 _VERSION = "crucible.benchmark-planning.v1"
 _EVENT = "benchmark_planning_policy"
 _RECIPE_PATHS = (
+    "common/_usd.py",
     "common/cost.py",
     "common/policies.py",
     "common/policy_loader.py",

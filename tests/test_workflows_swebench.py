@@ -487,6 +487,7 @@ def test_checkpoint_fingerprint_binds_all_backend_runtime_recipes(monkeypatch):
         )
     }
     expected_shared_runtime = {
+        "common/_usd.py",
         "common/authority_io.py",
         "common/process_settlement.py",
         "tools/__init__.py",
@@ -513,6 +514,7 @@ def test_checkpoint_fingerprint_binds_all_backend_runtime_recipes(monkeypatch):
     ) <= observed
 
     for relative in (
+        "common/_usd.py",
         "common/authority_io.py",
         "common/process_settlement.py",
         "backends/claude.py",

@@ -144,6 +144,7 @@ def test_checkpoint_recipe_preserves_hash_callback_and_covers_planning_authority
         "workflows/_plan_source_snapshot.py", "workflows/_plan_provenance.py",
         "workflows/_plan_validation.py", "workflows/_readonly_scheduler.py",
         "workflows/_atomic_persistence.py", "common/read_only_sources.py", "common/cost.py",
+        "common/_usd.py",
     } <= modules.keys()
     assert "rules/read_only_references.py" in recipe["rules"]
     assert {

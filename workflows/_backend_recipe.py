@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 _SHARED_RUNTIME_PATHS = (
+    "common/_usd.py",
     "common/authority_io.py",
     "common/process_settlement.py",
     "tools/__init__.py",

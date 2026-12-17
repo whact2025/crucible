@@ -12,6 +12,7 @@ import logging
 import math
 import re
 from collections.abc import Callable, Mapping
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,6 +36,7 @@ from assay.primitives.review import (
     review as _assay_review,
 )
 
+from crucible.common._usd import remaining_usd, usd
 from crucible.rubrics import (
     active_prior_frontier,
     artifact_finding_ids,
@@ -2660,6 +2662,7 @@ def _finalize_retry_provenance(
     attempts: list[dict[str, Any]],
     terminal_reason: str,
     force_manifest: bool = False,
+    recorded_total: Fraction | None = None,
 ):
     """Attach every paid response-repair attempt without losing final refs."""
 
@@ -2699,7 +2702,10 @@ def _finalize_retry_provenance(
         if execution_completeness_values
         else None
     )
-    total_cost = math.fsum(item["verdict"].cost_usd for item in attempts)
+    total_cost = (
+        math.fsum(item["verdict"].cost_usd for item in attempts)
+        if recorded_total is None else float(recorded_total)
+    )
     total_input_tokens = sum(
         item["verdict"].input_tokens for item in attempts
     )
@@ -3325,6 +3331,7 @@ def review(*args: Any, **kwargs: Any):
     response retry budget sets them.
     """
 
+    recorded_charge: Callable[[Any], Fraction] | None = kwargs.pop("_recorded_charge", None)
     if "response_repair_policy" in kwargs:
         raise TypeError(
             "response_repair_policy is adapter-owned; use "
@@ -3725,7 +3732,14 @@ def review(*args: Any, **kwargs: Any):
 
     original_budget = kwargs.get("budget_usd")
     attempts: list[dict[str, Any]] = []
-    spent_usd = 0.0
+    recorded_total = None if recorded_charge is None else Fraction(0)
+    spent_usd = 0.0 if recorded_charge is None else Fraction(0)
+    limit = (
+        usd(original_budget)
+        if recorded_charge is not None and original_budget is not None
+        else original_budget
+    )
+    remaining = original_budget
     repair_error: str | None = None
     preserved_candidate: Any | None = None
     partial_sources: list[dict[str, Any]] = []
@@ -3962,7 +3976,10 @@ def review(*args: Any, **kwargs: Any):
                 )
             )
         if original_budget is not None:
-            call_kwargs["budget_usd"] = max(0.0, original_budget - spent_usd)
+            call_kwargs["budget_usd"] = (
+                remaining if recorded_charge is not None
+                else max(0.0, original_budget - spent_usd)
+            )
         # Assay can select chunking only after rendering the complete prompt,
         # which can exceed its envelope even when Crucible's retained-source
         # estimate selected the single-prompt path. Delegate the allowance on
@@ -3970,7 +3987,7 @@ def review(*args: Any, **kwargs: Any):
         # at its immutable current-map ledger seam.
         call_kwargs["chunk_response_retry_budget"] = response_retry_budget
         verdict = _assay_review(*call_args, **call_kwargs)
-        spent_usd += (
+        debit = (
             accounting_budget_debit(
                 verdict,
                 policy=kwargs.get("diagnostic_cost_policy"),
@@ -3981,6 +3998,22 @@ def review(*args: Any, **kwargs: Any):
                 verdict, policy=kwargs.get("diagnostic_cost_policy"),
             )
         )
+        if recorded_charge is not None:
+            # Preserve the independently verified charge for provenance. A
+            # selected upper bound still takes precedence for admission.
+            assert recorded_total is not None
+            charge = recorded_charge(verdict)
+            recorded_total += charge
+            spent_usd += (
+                charge if debit == verdict.cost_usd and verdict.cost_bounds is None
+                else max(charge, usd(debit))
+            )
+            if original_budget is not None:
+                remaining = remaining_usd(original_budget, spent_usd)
+            exhausted = remaining == 0.0
+        else:
+            spent_usd += debit
+            exhausted = original_budget is not None and spent_usd >= original_budget
         if _verdict_used_assay_chunk_protocol(verdict):
             # Once Assay proves that this logical review used its chunk
             # protocol, never re-enter the primitive and replay a paid map
@@ -4079,10 +4112,7 @@ def review(*args: Any, **kwargs: Any):
                 # consume one of their schema/contract repair attempts.
                 and effective_response_retry_budget > 0
                 and output_length_retries_used < output_length_retry_budget
-                and (
-                    original_budget is None
-                    or spent_usd < original_budget
-                )
+                and (limit is None or (not exhausted and spent_usd < limit))
             )
             attempts.append({
                 "attempt": attempt,
@@ -4106,6 +4136,7 @@ def review(*args: Any, **kwargs: Any):
             ):
                 return _finalize_retry_provenance(
                     corpus=corpus,
+                    recorded_total=recorded_total,
                     verdict=_without_evidence_error_census(attempts, verdict),
                     attempts=attempts,
                     terminal_reason="accounting_debt_before_retry",
@@ -4124,13 +4155,7 @@ def review(*args: Any, **kwargs: Any):
                 )
                 continue
             deterministic_reason = _deterministic_terminal_reason(verdict)
-            budget_precedence = (
-                _is_budget_terminal(verdict)
-                or (
-                    original_budget is not None
-                    and spent_usd >= original_budget
-                )
-            )
+            budget_precedence = _is_budget_terminal(verdict) or exhausted
             terminal = verdict
             terminal_reason = (
                 "budget_exhausted_after_deterministic_terminal"
@@ -4175,6 +4200,7 @@ def review(*args: Any, **kwargs: Any):
                 )
             return _finalize_retry_provenance(
                 corpus=corpus,
+                recorded_total=recorded_total,
                 verdict=terminal,
                 attempts=attempts,
                 terminal_reason=terminal_reason,
@@ -4474,16 +4500,17 @@ def review(*args: Any, **kwargs: Any):
         if validation_error is None:
             if (
                 attempt > 0
-                and original_budget is not None
-                and spent_usd > original_budget
+                and limit is not None
+                and spent_usd > limit
             ):
                 terminal = _budget_failure_verdict(
                     verdict,
-                    spent=spent_usd,
+                    spent=float(spent_usd),
                     limit=original_budget,
                 )
                 return _finalize_retry_provenance(
                     corpus=corpus,
+                    recorded_total=recorded_total,
                     verdict=terminal,
                     attempts=attempts,
                     terminal_reason="budget_overrun_after_retry",
@@ -4512,6 +4539,7 @@ def review(*args: Any, **kwargs: Any):
                 terminal_reason = "repaired_with_preserved_findings"
             return _finalize_retry_provenance(
                 corpus=corpus,
+                recorded_total=recorded_total,
                 verdict=terminal,
                 attempts=attempts,
                 terminal_reason=terminal_reason,
@@ -4541,6 +4569,7 @@ def review(*args: Any, **kwargs: Any):
             terminal = _without_evidence_error_census(attempts, terminal)
             return _finalize_retry_provenance(
                 corpus=corpus,
+                recorded_total=recorded_total,
                 verdict=terminal,
                 attempts=attempts,
                 terminal_reason="accounting_debt_before_retry",
@@ -4548,10 +4577,7 @@ def review(*args: Any, **kwargs: Any):
             )
 
         if response_retries_used >= effective_response_retry_budget:
-            final_attempt_exhausted_budget = (
-                original_budget is not None
-                and spent_usd >= original_budget
-            )
+            final_attempt_exhausted_budget = exhausted
             can_use_target_ledger_extension = (
                 effective_response_retry_budget > 0
                 and response_retries_used == effective_response_retry_budget
@@ -4616,6 +4642,7 @@ def review(*args: Any, **kwargs: Any):
                 )
             return _finalize_retry_provenance(
                 corpus=corpus,
+                recorded_total=recorded_total,
                 verdict=terminal,
                 attempts=attempts,
                 terminal_reason=(
@@ -4637,7 +4664,7 @@ def review(*args: Any, **kwargs: Any):
                 ),
             )
 
-        if original_budget is not None and spent_usd >= original_budget:
+        if exhausted:
             terminal = (
                 verdict
                 if assay_error is not None
@@ -4646,6 +4673,7 @@ def review(*args: Any, **kwargs: Any):
             terminal = _without_evidence_error_census(attempts, terminal)
             return _finalize_retry_provenance(
                 corpus=corpus,
+                recorded_total=recorded_total,
                 verdict=terminal,
                 attempts=attempts,
                 terminal_reason="budget_exhausted_before_retry",

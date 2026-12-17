@@ -65,8 +65,10 @@ import logging
 import math
 import os
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
+from crucible.common._usd import usd
 from crucible.common.workspace import workspace_root
 
 logger = logging.getLogger(__name__)
@@ -158,6 +160,36 @@ class ModelPricing:
         the base input rate. A missing cache rate falls back to the
         input rate rather than inventing a discount or premium.
         """
+        # Retain the historical per-token arithmetic for adapters whose
+        # reports and replay contracts use binary rates.
+        total = 0.0
+        for count, rate in self._billable_counts(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cache_read_tokens=cache_read_tokens,
+        ):
+            total += count * (rate / 1_000_000.0)
+        return total
+
+    def decimal_response_cost(self, **counts: int) -> Fraction:
+        """Codex dispatches sum response tariffs before projecting to float."""
+
+        return sum(
+            (count * usd(rate) for count, rate in self._billable_counts(**counts)),
+            Fraction(),
+        ) / 1_000_000
+
+    def _billable_counts(
+        self,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        cache_creation_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> tuple[tuple[int, float], ...]:
+        """Select one tier and the same four rate classes for both projections."""
+
         uncached_input = max(
             0,
             input_tokens - cache_creation_tokens - cache_read_tokens,
@@ -188,24 +220,20 @@ class ModelPricing:
         )
         assert input_per_mtok is not None
         assert output_per_mtok is not None
-        input_rate = input_per_mtok / 1_000_000.0
-        output_rate = output_per_mtok / 1_000_000.0
-        cache_write_rate = (
-            input_per_mtok
-            if cache_write_per_mtok is None
-            else cache_write_per_mtok
-        ) / 1_000_000.0
-        cache_read_rate = (
-            input_per_mtok
-            if cache_read_per_mtok is None
-            else cache_read_per_mtok
-        ) / 1_000_000.0
         return (
-            uncached_input * input_rate
-            + cache_creation_tokens * cache_write_rate
-            + cache_read_tokens * cache_read_rate
-            + output_tokens * output_rate
+            (uncached_input, input_per_mtok),
+            (cache_creation_tokens, input_per_mtok if cache_write_per_mtok is None else cache_write_per_mtok),
+            (cache_read_tokens, input_per_mtok if cache_read_per_mtok is None else cache_read_per_mtok),
+            (output_tokens, output_per_mtok),
         )
+
+
+def _response_cost(pricing: ModelPricing, **counts: int) -> Fraction:
+    """Keep tariff precision across a dispatch, honoring custom cost implementations."""
+
+    if type(pricing) is ModelPricing:
+        return pricing.decimal_response_cost(**counts)
+    return usd(pricing.compute_cost(**counts))
 
 
 class PricingConfigurationError(ValueError):

@@ -443,6 +443,22 @@ def test_opus_5_5_pricing_is_the_flat_public_list_rate():
 # ----------------------------------------------------------------------
 
 
+def test_codex_projects_after_pricing_the_entire_response():
+    rates = ModelPricing(
+        input_per_mtok=8, output_per_mtok=40,
+        cache_write_per_mtok=10, cache_read_per_mtok=0.40,
+        long_context_threshold_tokens=2_500,
+        long_context_input_per_mtok=16, long_context_output_per_mtok=60,
+        long_context_cache_write_per_mtok=20, long_context_cache_read_per_mtok=0.80,
+    )
+    assert rates.compute_cost(input_tokens=2_500, output_tokens=15_000) == 0.6200000000000001
+    assert float(rates.decimal_response_cost(input_tokens=2_500, output_tokens=15_000)) == 0.62
+    counts = dict(output_tokens=15_000, cache_creation_tokens=100, cache_read_tokens=100)
+    assert float(rates.decimal_response_cost(input_tokens=2_500, **counts)) == 0.61944
+    assert float(rates.decimal_response_cost(input_tokens=2_501, **counts)) == 0.938896
+    assert float(ModelPricing(3.3e-7, 0).decimal_response_cost(input_tokens=1, output_tokens=0)) == 3.3e-13
+
+
 def test_compute_cost_pure_uncached_input():
     """1M input tokens × $5/M + 1M output × $25/M = $30."""
     p = ModelPricing(input_per_mtok=5.00, output_per_mtok=25.00)

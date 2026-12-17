@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import sys
 from dataclasses import replace
@@ -27,7 +28,9 @@ from assay import (
 )
 from assay.canonical import hash_record
 from crucible.backends import codex, pricing
-from crucible.backends._attempt_receipts import AttemptReceiptError, AttemptRecorder
+from crucible.backends._attempt_receipts import (
+    AttemptReceiptError, AttemptRecorder, CallCost, DispatchCost,
+)
 from crucible.backends._physical_telemetry import PhysicalUsageResponse, emit_physical_usage_attempt
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux mount identity")
@@ -39,7 +42,7 @@ def _reply(backend, *, text="done", tokens=8, error=None, response_id=None):
     counts = dict(
         input_tokens=tokens, output_tokens=2, cache_creation_tokens=0, cache_read_tokens=1,
     )
-    charge = pricing.pricing_for_model(backend.model).compute_cost(**counts)
+    charge = float(pricing.pricing_for_model(backend.model).decimal_response_cost(**counts))
     counters = dict(input_tokens=tokens, output_tokens=2, cached_input=1, cache_write=0)
     codex._harvest_usage_evidence(
         [
@@ -357,10 +360,11 @@ def test_cumulative_bounds_survive_downgrade_and_abort(backend, tmp_path, monkey
     assert cost.known_usage.input_tokens == 200_000
     assert cost.known_usage.cache_read_tokens == 100_000
     assert len(cost.known_pricing.segments) == 1
-    prefix_usd = tariff.compute_cost(input_tokens=100_000, output_tokens=0, cache_read_tokens=100_000)
-    exposure = prefix_usd + tariff.compute_cost(
+    prefix = tariff.decimal_response_cost(input_tokens=100_000, output_tokens=0, cache_read_tokens=100_000)
+    prefix_usd = float(prefix)
+    exposure = float(prefix + tariff.decimal_response_cost(
         input_tokens=100_000, output_tokens=0, cache_creation_tokens=100_000,
-    )
+    ))
     assert cost.known_pricing.usage.cost_usd == prefix_usd
     assert cost.observed_budget_usd == exposure
     assert Decimal(str(prefix_usd)).quantize(Decimal("0.01")) == Decimal("0.20")
@@ -395,6 +399,45 @@ def _harvest_reply(backend, events, *, resumed=False, invalid_basis=False):
             BackendExecutionEvent(1, "usage", "complete" if evidence.token_usage_complete else "partial"),
         ],
     )
+
+
+@pytest.mark.parametrize("inputs,output_rate,expected", [
+    ((100_000, 200_000), 0.0, 0.3),
+    # Each segment projects to 0.1. All three before projection cost 0.30000000000000003.
+    ((100_000,) * 3, 1e-11, 0.30000000000000004),
+])
+def test_dispatch_prices_responses_before_projecting_the_total(
+    backend, tmp_path, monkeypatch, inputs, output_rate, expected,
+):
+    from tests.test_backends_codex import _raw_response_completed_event, _token_usage_event
+
+    tariff = pricing.ModelPricing(1.0, output_rate)
+    monkeypatch.setattr(pricing, "load_pricing", lambda: {backend.model: tariff})
+    events = []
+    total = 0
+    for index, tokens in enumerate(inputs, 1):
+        total += tokens
+        counts = dict(input_tokens=tokens, output_tokens=1, cache_write=0)
+        events.append(_raw_response_completed_event(**counts, response_id=f"r-{index}"))
+        events.append(_token_usage_event(**counts, total_input=total, total_output=index))
+
+    async def once(*args, **kwargs):
+        return _harvest_reply(backend, events)
+
+    monkeypatch.setattr(backend, "_invoke_once", once)
+    with _recorder(tmp_path, strict=True) as recorder:
+        call = recorder.call(role="plan_critic", backend=backend)
+        result = call.invoke(replace(_invocation(), budget_usd=expected))
+        assert result.error is None
+        assert result.usage.cost_usd == expected
+        assert [s.input_tokens for s in result.pricing_evidence.segments] == list(inputs)
+        assert [s.cost_usd for s in result.pricing_evidence.segments] == [
+            tokens / 1_000_000 for tokens in inputs
+        ]
+        assert call.accounting.known_usage == result.usage
+        assert call.accounting.observed_budget_usd == call.accounting.upper_usd == expected
+        assert call.accounting.dispatches[0].basis == "raw_response"
+        recorder.verify()
 
 
 @pytest.mark.parametrize("growth", [0, 50])
@@ -456,9 +499,9 @@ def test_zero_cumulative_notification_cannot_prove_free_service(backend, tmp_pat
             recorder.verify()
     assert cost.upper_usd is None and cost.unresolved and not cost.known_pricing.complete
     assert cost.known_usage.input_tokens == total
-    assert cost.known_usage.cost_usd == pricing.pricing_for_model(backend.model).compute_cost(
+    assert cost.known_usage.cost_usd == float(pricing.pricing_for_model(backend.model).decimal_response_cost(
         input_tokens=total, output_tokens=0, cache_read_tokens=total,
-    )
+    ))
     assert cost.status == ("lower_bound" if total else "unknown")
     assert len(cost.known_pricing.segments) == (1 if total else 0)
     assert all(b"synthetic-secret" not in file.read_bytes() for file in tmp_path.rglob("*.json"))
@@ -550,7 +593,7 @@ def test_retry_retains_individual_terminals_and_existing_debt(backend, tmp_path,
     monkeypatch.setattr(backend, "_invoke_once", once)
     with _recorder(tmp_path) as recorder:
         result = recorder.call(role="plan_critic", backend=backend).invoke(_invocation())
-        assert result.usage.cost_usd == sum(item.usage.cost_usd for item in results)
+        assert result.usage.cost_usd == float(sum(Decimal(str(item.usage.cost_usd)) for item in results))
         first, second = _records(tmp_path, "terminal")
         assert [first["attempt"], second["attempt"]] == [0, 1]
         assert [r["result"]["events"][-1]["name"] for r in (first, second)] == ["error", "end_turn"]
@@ -567,6 +610,57 @@ def test_retry_retains_individual_terminals_and_existing_debt(backend, tmp_path,
         else:
             with pytest.raises(AttemptReceiptError):
                 recorder.verify()
+
+
+@pytest.mark.parametrize("inputs,read_rate,limit,remaining,overrun", [
+    ((100_000, 200_000), 1.0, 0.3, 0.2, False),
+    # One cache read costs 1e-18. The projected total still equals 0.1.
+    ((1, 100_001), 1e-12, 0.1, math.nextafter(0.1, 0.0), True),
+])
+def test_retry_respects_declared_debits_and_keeps_its_debt(
+    backend, tmp_path, monkeypatch, inputs, read_rate, limit, remaining, overrun,
+):
+    tariff = pricing.ModelPricing(1.0, 0.0, cache_read_per_mtok=read_rate)
+    monkeypatch.setattr(pricing, "load_pricing", lambda: {backend.model: tariff})
+    budgets = []
+
+    async def once(*args, **kwargs):
+        index = len(budgets)
+        budgets.append(kwargs["budget_usd_override"])
+        return _reply(
+            backend, tokens=inputs[index],
+            error=TransportError(message="retry") if index == 0 else None,
+        )
+
+    monkeypatch.setattr(backend, "_invoke_once", once)
+    with _recorder(tmp_path) as recorder:
+        call = recorder.call(role="plan_critic", backend=backend)
+        result = call.invoke(replace(_invocation(), budget_usd=limit))
+        assert budgets == [limit, remaining]
+        assert result.usage.cost_usd == limit
+        if overrun:
+            assert result.error is not None and result.error.kind == "budget_exhausted"
+        else:
+            assert result.error is None
+        assert call.failure_usage[0] == call.accounting.known_usage == result.usage
+        assert call.accounting.observed_budget_usd == limit
+        assert call.accounting.unresolved and call.accounting.upper_usd is None
+        assert not result.completeness.cost_complete
+        with pytest.raises(AttemptReceiptError):
+            recorder.verify()
+
+
+def test_call_cost_joins_declared_dispatches_without_rounding_the_prefix():
+    cost = CallCost(run_id="r", logical_call=0, role="plan_critic", model="m")
+    for attempt, amount in enumerate((0.1, 1e-17, 1e-17)):
+        cost = cost.with_dispatch(DispatchCost(
+            attempt=attempt, start=str(attempt), pricing_digest="p",
+            known_usage=Usage(input_tokens=1, cost_usd=amount),
+            observed_budget_usd=amount, exposure_scope="observed_only",
+        ))
+    assert cost.known_usage.cost_usd == cost.observed_budget_usd == 0.10000000000000002
+    assert cost.known_usage.input_tokens == 3
+    assert cost.status == "lower_bound" and cost.upper_usd is None
 
 
 def test_timeout_after_paid_attempt_keeps_incremental_lower_bound(backend, tmp_path, monkeypatch):
@@ -678,9 +772,9 @@ def test_joined_emission_without_typed_result(backend, tmp_path, monkeypatch, ca
 
     cancelled = asyncio.CancelledError("synthetic-cancel")
     calls = []
-    expected = pricing.pricing_for_model(backend.model).compute_cost(
+    expected = float(pricing.pricing_for_model(backend.model).decimal_response_cost(
         input_tokens=8, output_tokens=2, cache_read_tokens=1,
-    )
+    ))
 
     async def once(*args, **kwargs):
         calls.append(1)
