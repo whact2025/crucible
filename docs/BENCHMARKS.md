@@ -508,6 +508,30 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   denominator). The per-task summaries and lifecycle rows show these endings in
   `single_call_classification`; `graded_by_single_call_classification` in
   `summary.json` counts graded tasks only.
+- Policy change: on the OpenAI-compatible backend, the agent-session backend
+  and the app-server transport, the single call's one model call is cut hard
+  at the implementer role's wall of 10,800 seconds instead of the per-call
+  wall (2,700 seconds, or the wall a route sets, when that is shorter) that
+  bounds every cascade call. The cascade implementer's equal 10,800 seconds
+  is a lockout between calls: no new call starts once it is spent, and each
+  call stays bounded by the per-call wall. A single call is the whole task's
+  one call, so a call that is still working is not ended by a bound sized for
+  one cascade call. Inside the single call the per-call wall bounds each
+  request instead (on the agent-session backend, each wait for the session's
+  next message; on the app-server transport, a turn with no event ends at
+  that transport's own shorter bound of one silent turn): a request that gets
+  no answer within its bound ends the call and is not retried, and near the
+  end of the wall a request gets the time left. On the app-server transport
+  this is a change: a silent turn used to be retried and now ends the call. A
+  request that ends with a retriable error is still retried within the retry
+  budget, but its attempts share that bound, measured from its first send (on
+  the session transports, from the last message or event received), so a
+  request that gets no reply ends the call there, retried or not. The
+  deadline settings to compare are therefore the per-call wall for the
+  cascade and the role's wall for the single call. A call given its own
+  invocation policy (for example by `--backend-limit-mode`), a backend that
+  does not read this rule, and a session transport with no bound of one
+  silent turn keep the per-call wall.
 - Policy change: in this mode, a reply cut at the reply limit without a
   tool call no longer ends the call on the OpenAI-compatible backend. It costs
   one turn, the call is told its reply was cut and goes on while turns and
