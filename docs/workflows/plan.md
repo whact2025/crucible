@@ -585,6 +585,69 @@ source policy refuses is never opened; other declarations are still checked.
 Review context capture is unchanged: it stops at the first error and no
 reviewer sees partial evidence.
 
+## Recording single-track Codex attempts
+
+Add `--record-attempts` to a generated `--planner-count 1` run on Linux to
+require evidence for every Planner, Critic and Judge call. The workflow
+checks all three roles before the first dispatch. Each needs its own
+confined `CodexBackend` on the `legacy_app_server` transport with enforcing
+feature admission and a priced model. Use the standard `plan_critic` and
+`plan_judge` rubrics. The Planner can use `--enable-source-tools` with its
+usual read-only permissions. Fixed candidates, planner sessions, recovery,
+cooperative control and skipped validation are unavailable in this mode.
+The Spec must require a Judge. A zero budget is incompatible with
+recording because a recorded run requires at least one dispatch.
+The existing budget and correction rules still apply. Recording preserves
+the requested turn count and the adapter's declared enforcement capability.
+It cannot make an unsupported turn limit enforceable.
+
+Add `--single-transport-attempt` to limit each recorded call to one
+adapter dispatch, including the initial attempt. A transport failure in
+any of the three roles stops the run before another call or Spec change,
+even if a thread start was conclusively unbilled. Without this option the
+adapter retains its ordinary retry policy. The manifest binds the selected
+policy and accounting schema in both modes.
+
+A dispatch can contain several priced responses. Each permitted correction,
+review response repair or later semantic round still uses its existing
+allowance. The same dispatch limit applies to every call in those paths.
+The option grants no additional rounds or budget.
+
+The private `attempt_receipts/` directory in the run holds a start and a
+terminal for each adapter dispatch, followed by a logical result for the
+call including retries. A start reserves one adapter attempt. It cannot
+prove provider acceptance or count turns hidden inside the provider.
+The receipts bind the run, base Spec, resolved routing, role, call and
+attempt order to typed events, usage, pricing and the original SDK
+diagnostics by digest. The workflow checks the full redacted diagnostic
+against the dispatch inputs before truncation and matches the logical
+reply and event sequence to the original attempts. Receipts omit
+prompts, replies, tool arguments and raw diagnostic text. The SDK
+diagnostics themselves remain separate.
+`summary.json` reports counts, completeness, the digest of the last
+receipt and any failure under `attempt_receipts`.
+
+The ledger counts verified charges once per logical call. The
+`recorded_accounting` summary gives the known subtotal (`known_usd`), the
+whole-run upper bound when available (`upper_usd`) and a cost status of
+`exact`, `lower_bound` or `unknown`. When cost is unknown, zero in a numeric
+total means no charge has been established. Earlier known charges remain
+in the subtotal if a later call is interrupted.
+
+Each entry in `recorded_accounting.calls` also shows the budget exposure
+(`observed_budget_usd`) and its scope. A missing cache-write split can
+require a conservative budget debit. This amount can include charges in
+the subtotal. Never add it to that subtotal. After an interruption the
+captured responses may have a bound while the complete call has none.
+Budget checks continue to use the conservative debit.
+
+A missing, altered, incomplete or unclosed record blocks
+further calls and publication. After backend cleanup the workflow checks
+the evidence again under the Corpus lock for every Spec transition,
+including rejection and a final validation veto. It refuses to rebase
+onto a newer Spec. An accepted plan also requires successful calls from
+all three roles. Recording is off by default.
+
 ## Options
 
 `uv run crucible plan --help` reports accepted values, defaults, mutual
@@ -608,8 +671,10 @@ exclusions, and the precise invocation scope.
 | `--planner-recovery-operation` | Exact pending sha256 operation digest to resolve as not started. Requires the evidence and actor flags. |
 | `--planner-session-id` | Enable an opt-in durable workflow-bound planner conversation under this explicit session name. The selected route must declare workflow_bound continuity. --max-turns and --budget-usd become cumulative ceilings for this planner session as well as their ordinary workflow limits. |
 | `--planner-session-state-dir` | Durable planner-session store. Requires --planner-session-id. Default: <spec>/.crucible/planner-sessions. |
+| `--record-attempts` | Require verified Codex attempt receipts for generated planning with --planner-count 1, standard plan roles and full validation. Supports read-only Planner source tools. |
 | `--replace-plan-digest` | With --review-candidate only, replace this exact existing sha256 TierDAG after independent adjudication. Rejection retains the old DAG; publication requires the exact reviewed base Spec. |
 | `--review-candidate` | Review this explicit TierDAG JSON without acquiring or invoking plan_planner. The fixed candidate receives one deterministic gate and one independent Critic/Judge adjudication; a non-pass requires a new invocation with corrected bytes. |
+| `--single-transport-attempt` | With --record-attempts, limit each Planner, Critic and Judge call to one adapter dispatch. A transport failure stops planning. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 
 ## Evidence

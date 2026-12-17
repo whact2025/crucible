@@ -64,6 +64,10 @@ from assay import (
     UsagePricingSegment,
 )
 
+from ._attempt_receipts import (
+    _Dispatch, bind_cumulative_responses, bind_raw_responses, current_call,
+    record_usage_basis, record_zero_boundary,
+)
 from ._classify import (
     RETRIABLE_HTTP_STATUSES,
     TERMINAL_EXCEPTION_NAMES,
@@ -748,7 +752,7 @@ class _InvocationDeadlineExceeded(TimeoutError):
 
 
 async def _retain_attempt_result(
-    awaitable: Any, sink: list[InvocationResult]
+    awaitable: Any, sink: list[InvocationResult], dispatch: _Dispatch | None = None
 ) -> InvocationResult:
     """Keep a normal result even if cancellation/join discards its return.
 
@@ -757,7 +761,7 @@ async def _retain_attempt_result(
     retained copy is only an incomplete diagnostic for the interrupted owner.
     No usage is re-harvested or added here.
     """
-    result = await awaitable
+    result = await awaitable if dispatch is None else await dispatch.receive(awaitable)
     trace = result.execution_trace
     sink[:] = [_replace(
         result,
@@ -2798,6 +2802,13 @@ def _current_usage_updates(
         previous_total = _CodexTokenCounters(0, 0, 0, 0)
 
     for index, update in enumerate(current):
+        if (
+            complete and require_cache_write
+            and _required_counter_values(update.last) == (0, 0, 0)
+            and _required_counter_values(update.total) == _required_counter_values(previous_total)
+        ):
+            # Only the preceding response boundaries were proven to advance.
+            record_zero_boundary(index)
         if index > 0 and update.total == previous_total:
             complete = False
         delta_matches = (
@@ -3205,6 +3216,7 @@ def _incomplete_resumed_usage_from_counters(
     pricing: Any,
     source: str,
     physical_counters: list[_CodexTokenCounters] | None = None,
+    unreconciled_baseline: bool = False,
 ) -> _CodexUsageEvidence:
     """Price a proven resumed-turn prefix without claiming finality."""
 
@@ -3245,22 +3257,15 @@ def _incomplete_resumed_usage_from_counters(
             )
         cost_usd += response_cost
 
-    emit_physical_usage_attempt(
-        backend="codex",
-        source=source,
-        complete=False,
-        responses=tuple(
-            _physical_usage_response(
-                counter,
-                ordinal=ordinal,
-                boundary="cumulative_last",
-            )
-            for ordinal, counter in enumerate(
-                counters if physical_counters is None else physical_counters
-            )
-        ),
+    responses = tuple(
+        _physical_usage_response(counter, ordinal=ordinal, boundary="cumulative_last")
+        for ordinal, counter in enumerate(counters if physical_counters is None else physical_counters)
     )
-    return _CodexUsageEvidence(
+    bind_cumulative_responses(responses)
+    emit_physical_usage_attempt(
+        backend="codex", source=source, complete=False, responses=responses,
+    )
+    evidence = _CodexUsageEvidence(
         usage=Usage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -3276,6 +3281,12 @@ def _incomplete_resumed_usage_from_counters(
             complete=False,
         ),
     )
+    record_usage_basis(
+        "unreconciled_baseline" if unreconciled_baseline else
+        "resumed_prefix" if physical_counters is None else "resumed_delta",
+        evidence, pricing, prefix=True,
+    )
+    return evidence
 
 
 def _current_usage_lower_bound_without_history(
@@ -3468,6 +3479,9 @@ def _current_usage_lower_bound_without_history(
         last_counters,
         pricing=pricing,
         source="codex_app_server.thread_token_usage_updated.last.v1",
+        # A restored row that failed the delta proof above may already
+        # contain part or all of this otherwise plausible suffix.
+        unreconciled_baseline=bool(prefix),
     )
 
 
@@ -3852,6 +3866,15 @@ def _exact_raw_response_usage_evidence(
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=observed_known[1],
     )
+    responses = tuple(
+        _physical_usage_response(
+            counter,
+            ordinal=ordinal,
+            boundary="raw_response_completed",
+        )
+        for ordinal, counter in enumerate(counters)
+    )
+    bind_raw_responses(responses, response_ids, pricing)
     emit_physical_usage_attempt(
         backend="codex",
         source="codex_app_server.raw_response_completed.usage.v1",
@@ -3859,14 +3882,7 @@ def _exact_raw_response_usage_evidence(
         # provider turn itself is terminal. Its retained response rows remain
         # useful, but cannot qualify the physical attempt as complete.
         complete=not force_incomplete,
-        responses=tuple(
-            _physical_usage_response(
-                counter,
-                ordinal=ordinal,
-                boundary="raw_response_completed",
-            )
-            for ordinal, counter in enumerate(counters)
-        ),
+        responses=responses,
     )
     evidence = _CodexUsageEvidence(
         usage=usage,
@@ -3926,6 +3942,9 @@ def _harvest_usage_evidence(
     if any(
         event.get("method") == _RAW_RESPONSE_COMPLETED_METHOD for event in raw_events
     ):
+        # A contradictory raw inventory cannot establish exact attribution
+        # through a second cumulative selection.
+        record_usage_basis("conflict", incomplete, pricing, prefix=True)
         logger.warning(
             "CodexBackend: exact %s evidence did not reconcile with the "
             "bounded cumulative counters; using cumulative accounting",
@@ -3996,6 +4015,7 @@ def _harvest_usage_evidence(
         )
         for ordinal, update in enumerate(current_updates)
     )
+    bind_cumulative_responses(physical_responses)
     emit_physical_usage_attempt(
         backend="codex",
         source="codex_app_server.thread_token_usage_updated.last.v1",
@@ -4045,6 +4065,7 @@ def _harvest_usage_evidence(
                 expected_thread_id=expected_thread_id,
                 identity_complete=identity_complete,
             )
+            record_usage_basis("aggregate", evidence, pricing, prefix=force_incomplete)
             return (
                 _as_incomplete_usage_lower_bound(evidence)
                 if force_incomplete
@@ -4120,6 +4141,10 @@ def _harvest_usage_evidence(
             segments=tuple(segments),
             complete=pricing_complete,
         ),
+    )
+    record_usage_basis(
+        "required_only" if required_only_boundaries else "partitioned",
+        evidence, pricing, prefix=force_incomplete,
     )
     return _as_incomplete_usage_lower_bound(evidence) if force_incomplete else evidence
 
@@ -5222,6 +5247,7 @@ class CodexBackend:
         prior_token_usage_complete = True
         prior_cost_complete = True
 
+        receipt_call = current_call(self)
         for attempt in range(max(1, policy.retry_budget)):
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
@@ -5298,7 +5324,21 @@ class CodexBackend:
                 and resume_thread_id == external_thread_id
             )
 
+            # Reserve outside the transport exception classifier. A failed
+            # publication must never be mistaken for a retriable SDK fault.
+            dispatch = None
+            dump = self._sdk_sink.dump
+            if receipt_call is not None:
+                dispatch = receipt_call.start(
+                    attempt, invocation, interrupted_evidence,
+                    policy=policy, remaining_budget=remaining_budget,
+                )
+                dump = dispatch.dump
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
             try:
+                if dispatch is not None and remaining is not None and remaining <= 0:
+                    raise _InvocationDeadlineExceeded
                 (
                     result,
                     terminal_tool_error,
@@ -5318,6 +5358,7 @@ class CodexBackend:
                                 interrupted_evidence=interrupted_evidence,
                             ),
                             interrupted_evidence,
+                            dispatch,
                         ),
                         remaining,
                     ),
@@ -5501,7 +5542,7 @@ class CodexBackend:
                         opaque_id=conversation_thread_id,
                     ),
                 )
-                self._sdk_sink.dump(
+                dump(
                     invocation=invocation,
                     result=result,
                     started_iso=started_iso,
@@ -5538,7 +5579,7 @@ class CodexBackend:
                             prior_cost_complete=prior_cost_complete,
                         )
                     )
-                    self._sdk_sink.dump(
+                    dump(
                         invocation=invocation,
                         result=diagnostic,
                         started_iso=started_iso,
@@ -5612,7 +5653,7 @@ class CodexBackend:
             # error in the returned result, otherwise transport
             # flakes silently terminate the cascade after one
             # attempt regardless of ``retry_budget``.
-            self._sdk_sink.dump(
+            dump(
                 invocation=invocation,
                 result=result,
                 started_iso=started_iso,

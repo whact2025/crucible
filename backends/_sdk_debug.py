@@ -130,7 +130,7 @@ import stat
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
 
@@ -647,9 +647,35 @@ def _verify_existing_private_artifact_at(
         os.close(fd)
 
 
+@dataclass
+class _DebugReceipt:
+    """One recorder-owned publication under held directories, never text."""
+
+    run_fd: int
+    artifact_fd: int
+    name: str | None = None
+    digest: str | None = None
+    sidecar_digest: str | None = None
+    source_digest: bytes | None = None
+
+    def bind(
+        self, *, invocation: Any, result: Any, traceback_str: str | None,
+        attempt: int, re_raised: bool, backend: str,
+    ) -> None:
+        """Bind dispatch inputs before the sink builds or truncates its diagnostic."""
+        if self.source_digest is not None:
+            raise ValueError("reused SDK receipt")
+        source = _diagnostic_content(invocation, result, traceback_str)
+        expected = _unicode_safe(_redact_payload_content(_json_safe(source)))
+        expected.update(backend=backend, attempt=attempt, re_raised=re_raised)
+        self.source_digest = hashlib.sha256(_canonical_json_bytes(expected)).digest()
+
+
 def _persist_full_redacted_result(
     log_dir: Path,
     result_payload: dict[str, Any],
+    *,
+    receipt: _DebugReceipt | None = None,
 ) -> tuple[str, str]:
     """Publish one deduplicated, content-addressed redacted result artifact."""
 
@@ -661,7 +687,10 @@ def _persist_full_redacted_result(
     }
     encoded = _canonical_json_bytes(sidecar)
     digest = hashlib.sha256(encoded).hexdigest()
-    artifact_dir, artifact_dir_fd = _ensure_private_artifact_dir(log_dir)
+    if receipt is None:
+        artifact_dir, artifact_dir_fd = _ensure_private_artifact_dir(log_dir)
+    else:
+        artifact_dir, artifact_dir_fd = log_dir / "sdk_artifacts", receipt.artifact_fd
     name = f"{digest}.json"
     try:
         try:
@@ -673,8 +702,11 @@ def _persist_full_redacted_result(
                 encoded,
             )
         _verify_directory_path_binding(artifact_dir, artifact_dir_fd)
+        if receipt is not None:
+            os.fsync(artifact_dir_fd)
     finally:
-        os.close(artifact_dir_fd)
+        if receipt is None:
+            os.close(artifact_dir_fd)
     return f"sha256:{digest}", f"sdk_artifacts/{name}"
 
 
@@ -769,6 +801,7 @@ class SdkDebugSink:
         rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
         retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
         reply_reasoning_tokens: Sequence[int | None] | None = None,
+        _receipt: _DebugReceipt | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
 
@@ -788,7 +821,10 @@ class SdkDebugSink:
         if self.log_dir is None:
             return None
         try:
-            self.log_dir.mkdir(parents=True, exist_ok=True)
+            if _receipt is None:
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                _verify_directory_path_binding(self.log_dir, _receipt.run_fd)
             full_payload = _unicode_safe(
                 _redact_payload_content(
                     _json_safe(
@@ -811,13 +847,20 @@ class SdkDebugSink:
                     )
                 )
             )
+            if _receipt is not None:
+                # Check full redacted text before truncation or either write.
+                # Canonical bytes distinguish false from attempt number zero.
+                keys = ("invocation", "result", "traceback", "backend", "attempt", "re_raised")
+                actual = {key: full_payload[key] for key in keys}
+                if hashlib.sha256(_canonical_json_bytes(actual)).digest() != _receipt.source_digest:
+                    return None
             payload, text_captures = _truncate_payload(full_payload)
             full_result_ref: str | None = None
             full_result_path: str | None = None
             full_result = full_payload.get("result")
             if isinstance(full_result, dict):
                 full_result_ref, full_result_path = (
-                    _persist_full_redacted_result(self.log_dir, full_result)
+                    _persist_full_redacted_result(self.log_dir, full_result, receipt=_receipt)
                 )
             payload["text_captures"] = text_captures
             payload["full_redacted_result_ref"] = full_result_ref
@@ -832,13 +875,26 @@ class SdkDebugSink:
                     indent=2,
                 ).encode("utf-8")
                 try:
-                    _write_private_atomic(path, encoded)
+                    if _receipt is None:
+                        _write_private_atomic(path, encoded)
+                    else:
+                        _write_private_atomic_at(_receipt.run_fd, path.name, encoded)
+                        os.fsync(_receipt.run_fd)
+                        _receipt.name = path.name
+                        _receipt.digest = "sha256:" + hashlib.sha256(encoded).hexdigest()
+                        _receipt.sidecar_digest = full_result_ref
                 except FileExistsError:
+                    if _receipt is not None and seq >= 4096:
+                        raise
                     # A different sink/process won this directory-scoped
                     # sequence. Preserve its record and claim the next one.
                     continue
                 return path
         except Exception as exc:
+            if _receipt is not None:
+                # The recorder reports missing evidence without exception
+                # details that could contain prompt or response text.
+                return None
             # No diagnostic serialization or filesystem failure may mask the
             # authoritative provider result. Even logging is best-effort: a
             # hostile custom handler must not turn this boundary into a throw.
@@ -861,23 +917,9 @@ class SdkDebugSink:
             return None
 
 
-def _build_payload(
-    *,
-    invocation: Any,
-    result: Any,
-    started_iso: str,
-    duration_s: float,
-    traceback_str: str | None,
-    re_raised: bool,
-    attempt: int,
-    seq: int,
-    backend: str,
-    finish_reasons: Sequence[str | None] | None = None,
-    stop_exception: Mapping[str, Any] | None = None,
-    rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
-    retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
-    reply_reasoning_tokens: Sequence[int | None] | None = None,
-) -> dict:
+def _diagnostic_content(
+    invocation: Any, result: Any, traceback_str: str | None
+) -> dict[str, Any]:
     inv_payload: dict | None = None
     if invocation is not None:
         inv_payload = {
@@ -921,6 +963,29 @@ def _build_payload(
             "stop_reason": getattr(result, "stop_reason", None),
             "error": err_payload,
         }
+    return {"invocation": inv_payload, "result": result_payload, "traceback": traceback_str}
+
+
+def _build_payload(
+    *,
+    invocation: Any,
+    result: Any,
+    started_iso: str,
+    duration_s: float,
+    traceback_str: str | None,
+    re_raised: bool,
+    attempt: int,
+    seq: int,
+    backend: str,
+    finish_reasons: Sequence[str | None] | None = None,
+    stop_exception: Mapping[str, Any] | None = None,
+    rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
+    retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
+    reply_reasoning_tokens: Sequence[int | None] | None = None,
+) -> dict:
+    content = _diagnostic_content(invocation, result, traceback_str)
+    result_payload = content["result"]
+    if result_payload is not None:
         if finish_reasons is not None:
             result_payload["finish_reasons"] = list(finish_reasons)
         if stop_exception is not None:
@@ -948,9 +1013,7 @@ def _build_payload(
         "started_at": started_iso,
         "duration_s": duration_s,
         "re_raised": re_raised,
-        "invocation": inv_payload,
-        "result": result_payload,
-        "traceback": traceback_str,
+        **content,
     }
 
 
