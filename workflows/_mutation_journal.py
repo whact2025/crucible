@@ -11642,6 +11642,34 @@ def _active_parent_postimage_observation(
     return observation
 
 
+#: The non-executable permission bits a checkout gives a regular file.  Group
+#: write is the one bit in which a checkout's umask (``022`` or ``002``)
+#: varies them and Git records neither, so both are reviewable; the write
+#: tools create ``0o666`` masked by the process umask, which is one of them
+#: under ``022`` or ``002``.  No other non-executable bits are.  No check
+#: reads a umask.
+_CHECKOUT_NON_EXECUTABLE_MODES = frozenset({0o644, 0o664})
+#: A new regular file: a checkout's non-executable mode, or exactly ``0o755``.
+_REVIEWABLE_NEW_FILE_MODES = _CHECKOUT_NON_EXECUTABLE_MODES | {0o755}
+
+
+def _same_reviewable_non_executable_mode(
+    baseline_mode: int,
+    current_mode: int,
+) -> bool:
+    """Whether two regular-file modes agree apart from the executable bits.
+
+    Equal non-executable bits agree, and so do two checkout modes.
+    """
+
+    baseline_bits = baseline_mode & ~0o111
+    current_bits = current_mode & ~0o111
+    return baseline_bits == current_bits or (
+        baseline_bits in _CHECKOUT_NON_EXECUTABLE_MODES
+        and current_bits in _CHECKOUT_NON_EXECUTABLE_MODES
+    )
+
+
 def _assert_reviewable_active_parent_transition(
     relative: str,
     baseline: Mapping[str, object] | None,
@@ -11688,7 +11716,9 @@ def _assert_reviewable_active_parent_transition(
             record_executable = record.mode & 0o111
             baseline_executable = baseline_mode & 0o111
             if (
-                (record.mode & ~0o111) != (baseline_mode & ~0o111)
+                not _same_reviewable_non_executable_mode(
+                    baseline_mode, record.mode,
+                )
                 or (
                     record_executable != baseline_executable
                     and {record_executable, baseline_executable} != {0, 0o111}
@@ -11709,7 +11739,7 @@ def _assert_reviewable_active_parent_transition(
             "active parent new/type-transition postimage has unreviewed xattrs: "
             f"{relative!r}"
         )
-    if record.kind == "file" and record.mode not in {0o644, 0o755}:
+    if record.kind == "file" and record.mode not in _REVIEWABLE_NEW_FILE_MODES:
         raise MutationJournalError(
             "active parent new/type-transition file has an unreviewed mode: "
             f"{relative!r}"
@@ -20871,7 +20901,9 @@ class WorkspaceMutationJournal:
                 if baseline_kind == "file":
                     baseline_mode = int(baseline["mode"])
                     current_mode = int(cast(int | str, current["mode"]))
-                    if (baseline_mode & ~0o111) == (current_mode & ~0o111):
+                    if _same_reviewable_non_executable_mode(
+                        baseline_mode, current_mode,
+                    ):
                         continue
                 elif baseline_kind == "symlink":
                     # Symlink targets are Git-visible; their lstat mode is not
