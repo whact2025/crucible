@@ -84,7 +84,19 @@ a change. A rejected turn is restored whole, writes
 `defender_authority_scope_rejected` with `defender_test_file_edit:<path>`,
 `defender_test_item_edit:<path>` or `defender_test_guard_unavailable`
 violations, and is classified `hard_fail_authority_scope`, as for any other
-authority rejection; a turn that changes no test is untouched. The pinned list
+authority rejection; a turn that changes no test is untouched. When the
+round's recovery turn (build break, no progress or still failing) follows a
+turn classified `hard_fail_authority_scope`, its feedback does not claim the
+prior edits remain applied: under the kind's heading followed by `AFTER A
+REJECTED TURN`, it says the prior turn was rejected and restored whole so
+none of its edits are applied, lists the rejection's violation codes (a test
+guard code with its path when the turn's restore names that path, any other
+violation as its code word only), says a test item inside a production file
+counts as a test, and asks for the production repair again without creating,
+editing or adding any test; the kind's diagnostics follow as before, and its
+event carries `prior_turn_rejected: true`. The kind, the one recovery turn
+and the gates are unchanged; the empty-edit and new-failure turns never
+follow such a turn. The pinned list
 of languages with inline test items is Rust only. For a directory in the scope,
 the test paths named above that lie beneath it are checked one by one; the
 Rust test items of files beneath a directory scope are not read.
