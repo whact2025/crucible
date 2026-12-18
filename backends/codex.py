@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import traceback as _tb
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace as _replace
 from fractions import Fraction
@@ -84,6 +85,7 @@ from ._physical_telemetry import (
     emit_physical_usage_attempt,
 )
 from ._sdk_debug import SdkDebugSink, redact_sdk_text
+from .call_wall import RequestBound, call_wall
 from .pricing import _response_cost
 
 logger = logging.getLogger(__name__)
@@ -754,6 +756,10 @@ class _InvocationDeadlineExceeded(TimeoutError):
     """The adapter's logical wall deadline, not a provider timeout."""
 
 
+class _RequestBoundExceeded(_InvocationDeadlineExceeded):
+    """The turn received no event within the bound its attempts share."""
+
+
 async def _retain_attempt_result(
     awaitable: Any, sink: list[InvocationResult], dispatch: _Dispatch | None = None
 ) -> InvocationResult:
@@ -815,6 +821,51 @@ async def _await_with_deadline(
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     raise _InvocationDeadlineExceeded
+
+
+async def _await_with_request_bound(
+    awaitable: Any,
+    timeout: float | None,
+    bound: RequestBound,
+) -> Any:
+    """As :func:`_await_with_deadline`, also ended when ``bound`` is spent.
+
+    ``bound`` is counted again from each turn event the attempt receives,
+    so only time with no event counts against it.
+    """
+
+    task = asyncio.ensure_future(awaitable)
+    end = None if timeout is None else time.monotonic() + max(0.0, timeout)
+    try:
+        while True:
+            waits = [
+                max(0.0, limit - time.monotonic())
+                for limit in (end, bound.deadline)
+                if limit is not None
+            ]
+            done, _pending = await asyncio.wait(
+                {task},
+                timeout=min(waits) if waits else None,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done:
+                return await task
+            if end is not None and time.monotonic() >= end:
+                exceeded: type[_InvocationDeadlineExceeded] = (
+                    _InvocationDeadlineExceeded
+                )
+                break
+            if bound.spent():
+                exceeded = _RequestBoundExceeded
+                break
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    raise exceeded
 
 
 async def _await_with_terminal_tool_monitor(
@@ -1853,6 +1904,7 @@ def _install_codex_event_capture(
     raw_events: list[dict[str, Any]],
     *,
     forbidden_delegation_events: list[_CodexDelegationSignal] | None = None,
+    on_event: Callable[[], None] | None = None,
 ) -> bool:
     """Capture turn evidence before SDK cleanup and qualify nested failure.
 
@@ -1871,6 +1923,9 @@ def _install_codex_event_capture(
     delegation sink additionally makes the active SDK session fail
     immediately. Provider events are never mutated. Return whether the
     dispatcher wrapper was installed.
+
+    ``on_event``, when given, is called for each event the session receives
+    except the thread's start event (``backends/call_wall.py``).
     """
 
     original = getattr(client, "_apply_event_to_session", None)
@@ -1926,6 +1981,11 @@ def _install_codex_event_capture(
         nonlocal captured_terminal_events
         nonlocal overflow_usage_index, overflow_raw_response_index
         nonlocal overflow_terminal_index
+        if on_event is not None and not (
+            isinstance(event, dict)
+            and dict.get(event, "method") == "thread/started"
+        ):
+            on_event()
         failure = None
         forbidden_delegation = (
             _codex_hidden_delegation_signal(event)
@@ -2057,6 +2117,20 @@ def _validated_timeout_seconds(policy: BackendPolicy) -> float | None:
             "BackendPolicy.timeout_seconds must be None or a finite number > 0"
         )
     return float(value)
+
+
+# The app-server transport's bound of one silent turn: a turn that receives
+# no event for this long raises the SDK's turn-inactivity error.
+_TURN_INACTIVITY_SECONDS = 1800.0
+_SILENT_TURN_ERROR_PREFIX = "CodexTurnInactiveError:"
+
+
+def _turn_inactivity_timeout(request_bound: float | None) -> float:
+    """Return the silent-turn bound, never longer than ``request_bound``."""
+
+    if request_bound is None:
+        return _TURN_INACTIVITY_SECONDS
+    return min(_TURN_INACTIVITY_SECONDS, request_bound)
 
 
 def _conversation_outcome(
@@ -5060,12 +5134,35 @@ class CodexBackend:
             conversation=result.conversation,
         )
 
+    def _call_wall(
+        self,
+        invocation: Invocation,
+        policy: BackendPolicy,
+    ) -> tuple[float | None, float | None]:
+        """Return the call's wall and the bound of one silent turn.
+
+        See ``backends/call_wall.py``. Only the app-server transport runs a
+        call to its role's wall: there a turn that receives no event ends at
+        the turn-inactivity bound, which never exceeds the request bound. A
+        transport without a bound of one silent turn keeps the per-call wall.
+        """
+
+        timeout_seconds = _validated_timeout_seconds(policy)
+        if self.transport != "legacy_app_server":
+            return timeout_seconds, None
+        return call_wall(timeout_seconds, invocation_policy=invocation.policy)
+
     async def _invoke_with_retries(self, invocation: Invocation) -> InvocationResult:
         policy = invocation.policy or self._default_policy
-        timeout_seconds = _validated_timeout_seconds(policy)
+        timeout_seconds, turn_bound = self._call_wall(invocation, policy)
         deadline = (
             None if timeout_seconds is None else time.monotonic() + timeout_seconds
         )
+        # A call that runs to its role's wall: one bound of the time with no
+        # turn event, shared by every attempt of the call.
+        request_bound = None if turn_bound is None else RequestBound(turn_bound)
+        if request_bound is not None:
+            request_bound.restart()
         with self._mcp_lock:
             if self._closed:
                 raise RuntimeError("CodexBackend is closed")
@@ -5150,6 +5247,7 @@ class CodexBackend:
                     mcp_url_override=mcp_url_override,
                     mutation_host=mutation_host,
                     terminal_tool_server=terminal_tool_server,
+                    request_bound=request_bound,
                 )
             except BaseException as exc:
                 provider_error = exc
@@ -5233,8 +5331,13 @@ class CodexBackend:
         mcp_url_override: Any,
         mutation_host: Any | None,
         terminal_tool_server: Any | None,
+        request_bound: RequestBound | None = None,
     ) -> InvocationResult:
         conversation_request = invocation.conversation
+        # Handed to each attempt only when set (backends/call_wall.py).
+        bound_kwargs: dict[str, Any] = (
+            {} if request_bound is None else {"request_bound": request_bound}
+        )
         if conversation_request is not None and conversation_request.mode == "none":
             raise NotImplementedError(
                 "CodexBackend cannot attach provider continuity in "
@@ -5360,28 +5463,33 @@ class CodexBackend:
             try:
                 if dispatch is not None and remaining is not None and remaining <= 0:
                     raise _InvocationDeadlineExceeded
+                if request_bound is not None and request_bound.spent():
+                    raise _RequestBoundExceeded
+                attempt_call = _retain_attempt_result(
+                    self._invoke_once(
+                        invocation,
+                        policy,
+                        resume_thread_id=resume_thread_id,
+                        thread_id_holder=thread_id_holder,
+                        resume_failed_holder=resume_failed_holder,
+                        external_resume=external_resume,
+                        recovery=recovery,
+                        budget_usd_override=remaining_budget,
+                        mcp_url_override=mcp_url_override,
+                        interrupted_evidence=interrupted_evidence,
+                        **bound_kwargs,
+                    ),
+                    interrupted_evidence,
+                    dispatch,
+                )
                 (
                     result,
                     terminal_tool_error,
                 ) = await _await_with_terminal_tool_monitor(
-                    _await_with_deadline(
-                        _retain_attempt_result(
-                            self._invoke_once(
-                                invocation,
-                                policy,
-                                resume_thread_id=resume_thread_id,
-                                thread_id_holder=thread_id_holder,
-                                resume_failed_holder=resume_failed_holder,
-                                external_resume=external_resume,
-                                recovery=recovery,
-                                budget_usd_override=remaining_budget,
-                                mcp_url_override=mcp_url_override,
-                                interrupted_evidence=interrupted_evidence,
-                            ),
-                            interrupted_evidence,
-                            dispatch,
-                        ),
-                        remaining,
+                    _await_with_deadline(attempt_call, remaining)
+                    if request_bound is None
+                    else _await_with_request_bound(
+                        attempt_call, remaining, request_bound,
                     ),
                     terminal_tool_server,
                 )
@@ -5503,7 +5611,7 @@ class CodexBackend:
                             else result.conversation
                         ),
                     )
-            except _InvocationDeadlineExceeded:
+            except _InvocationDeadlineExceeded as exc:
                 # The joined attempt may retain qualified bounded capture even
                 # though buffered chat_once never returned. It is a lower
                 # bound, never evidence that the interrupted turn was free.
@@ -5511,7 +5619,9 @@ class CodexBackend:
                 err = TransportError(
                     http_status=None,
                     message=(
-                        "Codex invocation exhausted its cumulative wall "
+                        "Codex turn received no event within its request bound"
+                        if isinstance(exc, _RequestBoundExceeded)
+                        else "Codex invocation exhausted its cumulative wall "
                         f"deadline after {timeout_seconds}s"
                     ),
                     retriable=False,
@@ -5703,6 +5813,28 @@ class CodexBackend:
                     ),
                 )
                 retriable = False
+            if (
+                retriable
+                and self._call_wall(invocation, policy)[1] is not None
+                and str(getattr(result.error, "message", "")).startswith(
+                    _SILENT_TURN_ERROR_PREFIX
+                )
+            ):
+                # A call that runs to its role's wall: a silent turn ends the
+                # call instead of starting another turn (backends/call_wall.py).
+                result = _replace(
+                    result,
+                    error=_replace(
+                        result.error,
+                        message=(
+                            f"{result.error.message}; automatic retry "
+                            "suppressed: a silent turn ends a call that runs "
+                            "to its role's wall"
+                        ),
+                        retriable=False,
+                    ),
+                )
+                retriable = False
             if retriable and not (
                 prior_token_usage_complete
                 and prior_cost_complete
@@ -5797,11 +5929,21 @@ class CodexBackend:
                     if resume_thread_id
                     else "",
                 )
+                # The backoff counts against the wall and against the
+                # shared turn bound, whichever ends first.
+                backoff_limits = [
+                    end - time.monotonic()
+                    for end in (
+                        deadline,
+                        None if request_bound is None else request_bound.deadline,
+                    )
+                    if end is not None
+                ]
                 try:
-                    if deadline is None:
+                    if not backoff_limits:
                         await asyncio.sleep(backoff)
                     else:
-                        backoff_remaining = deadline - time.monotonic()
+                        backoff_remaining = min(backoff_limits)
                         if backoff_remaining <= 0:
                             raise asyncio.TimeoutError
                         await asyncio.wait_for(
@@ -5810,6 +5952,9 @@ class CodexBackend:
                         )
                 except asyncio.TimeoutError:
                     _append_event(events, "limit", name="deadline")
+                    wall_ended = (
+                        deadline is not None and deadline <= time.monotonic()
+                    )
                     timeout_result = self._result_with_evidence(
                         final_message="",
                         transcript=(),
@@ -5819,8 +5964,12 @@ class CodexBackend:
                         error=TransportError(
                             http_status=None,
                             message=(
-                                "Codex retry backoff exhausted the cumulative "
-                                "invocation wall deadline"
+                                "Codex turn received no event within its "
+                                "request bound"
+                                if request_bound is not None
+                                and not wall_ended
+                                else "Codex retry backoff exhausted the "
+                                "cumulative invocation wall deadline"
                             ),
                             retriable=False,
                         ),
@@ -5925,6 +6074,7 @@ class CodexBackend:
         budget_usd_override: float | None = None,
         mcp_url_override: Any = _MCP_URL_UNSET,
         interrupted_evidence: list[InvocationResult] | None = None,
+        request_bound: RequestBound | None = None,
     ) -> InvocationResult:
         """One pass through a Codex thread chat call.
 
@@ -6111,7 +6261,9 @@ class CodexBackend:
                     env=subprocess_env,
                     connect_timeout=60.0,
                     request_timeout=600.0,
-                    inactivity_timeout=1800.0,
+                    inactivity_timeout=_turn_inactivity_timeout(
+                        self._call_wall(invocation, policy)[1]
+                    ),
                 )
             )
             # Install before ``async with`` starts the receiver task. A
@@ -6123,6 +6275,8 @@ class CodexBackend:
                 forbidden_delegation_events=(
                     forbidden_delegation_events if forbid_hidden_delegation else None
                 ),
+                # Each turn event counts the call's shared bound again.
+                on_event=None if request_bound is None else request_bound.restart,
             )
             async with stdio_client as client:
                 await client.initialize(_codex_initialize_params())

@@ -63,6 +63,7 @@ from ._classify import (
     ClassifiedError,
 )
 from ._sdk_debug import SdkDebugSink, redact_sdk_lines, redact_sdk_text
+from .call_wall import RequestBound, call_wall
 
 logger = logging.getLogger(__name__)
 
@@ -1347,6 +1348,10 @@ class _InvocationDeadlineExceeded(TimeoutError):
     """The adapter's logical wall deadline, not a provider timeout."""
 
 
+class _MessageWaitBoundExceeded(_InvocationDeadlineExceeded):
+    """A wait for the session's next message ran past its bound."""
+
+
 async def _await_with_deadline(
     awaitable: Any,
     timeout: float | None,
@@ -1372,6 +1377,64 @@ async def _await_with_deadline(
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     raise _InvocationDeadlineExceeded
+
+
+def _claude_call_wall(
+    invocation: Invocation,
+    policy: BackendPolicy,
+) -> tuple[float | None, float | None]:
+    """Return the call's wall and the bound of the wait for one message.
+
+    See ``backends/call_wall.py``. The model requests of a session are the
+    CLI's own, so the bound applies to each wait for the session's next
+    message: a session that sends nothing for that long ends as at the wall.
+    """
+
+    return call_wall(
+        _validated_timeout_seconds(policy),
+        invocation_policy=invocation.policy,
+    )
+
+
+def _is_session_start(message: Any) -> bool:
+    """Whether ``message`` is the session's start message."""
+
+    return (
+        type(message).__name__ == "SystemMessage"
+        and getattr(message, "subtype", None) == "init"
+    )
+
+
+async def _messages_with_idle_bound(messages: Any, bound: RequestBound):
+    """Yield ``messages``; a wait past ``bound`` ends as the wall does.
+
+    ``bound`` is shared by every attempt of the call: each wait gets only
+    what is left of it, and each message received counts it again from
+    then, except the session's start message, so a new session started by
+    a retry does not restart it.
+    """
+
+    iterator = messages.__aiter__()
+    try:
+        while True:
+            try:
+                message = await _await_with_deadline(
+                    anext(iterator), max(0.0, bound.left() or 0.0),
+                )
+            except StopAsyncIteration:
+                return
+            except _InvocationDeadlineExceeded:
+                raise _MessageWaitBoundExceeded from None
+            if not _is_session_start(message):
+                bound.restart()
+            yield message
+    finally:
+        close = getattr(iterator, "aclose", None)
+        if callable(close):
+            try:
+                await close()
+            except Exception:  # noqa: BLE001 - preserve the primary result
+                logger.debug("message stream cleanup failed", exc_info=True)
 
 
 async def _iterate_until_tool_dispatch_denial(
@@ -3185,12 +3248,19 @@ class ClaudeBackend:
         invocation: Invocation,
     ) -> InvocationResult:
         policy = invocation.policy or _DEFAULT_POLICY
-        timeout_seconds = _validated_timeout_seconds(policy)
+        timeout_seconds, message_bound = _claude_call_wall(invocation, policy)
         deadline = (
             None
             if timeout_seconds is None
             else time.monotonic() + timeout_seconds
         )
+        # A call that runs to its role's wall: one bound of the wait for the
+        # session's next message, shared by every attempt of the call.
+        request_bound = (
+            None if message_bound is None else RequestBound(message_bound)
+        )
+        if request_bound is not None:
+            request_bound.restart()
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("ClaudeBackend is closed")
@@ -3264,6 +3334,7 @@ class ClaudeBackend:
                     deadline=deadline,
                     mcp_attachment=attachment,
                     mutation_host=mutation_host,
+                    request_bound=request_bound,
                 )
             except BaseException as exc:
                 provider_error = exc
@@ -3348,8 +3419,13 @@ class ClaudeBackend:
         deadline: float | None,
         mcp_attachment: dict[str, Any] | None,
         mutation_host: Any | None,
+        request_bound: RequestBound | None = None,
     ) -> InvocationResult:
         conversation_request = invocation.conversation
+        # Handed to each attempt only when set (backends/call_wall.py).
+        bound_kwargs: dict[str, Any] = (
+            {} if request_bound is None else {"request_bound": request_bound}
+        )
         if (
             conversation_request is not None
             and conversation_request.mode == "none"
@@ -3514,10 +3590,11 @@ class ClaudeBackend:
                         budget_usd_override=provider_budget_usd,
                         max_turns_override=remaining_turns,
                         mcp_attachment_override=mcp_attachment,
+                        **bound_kwargs,
                     ),
                     remaining,
                 )
-            except _InvocationDeadlineExceeded:
+            except _InvocationDeadlineExceeded as exc:
                 # Attribute the cost the cancelled call already incurred.
                 # ``_invoke_once`` publishes per-turn usage to
                 # ``self._partial_usage``; the authoritative final-turn
@@ -3530,7 +3607,10 @@ class ClaudeBackend:
                 err = TransportError(
                     http_status=None,
                     message=(
-                        "Claude wall timeout exhausted its cumulative "
+                        "Claude session sent no message within its request "
+                        "bound"
+                        if isinstance(exc, _MessageWaitBoundExceeded)
+                        else "Claude wall timeout exhausted its cumulative "
                         f"deadline after {timeout_seconds}s"
                     ),
                     retriable=False,
@@ -3827,11 +3907,21 @@ class ClaudeBackend:
                     backoff,
                     f" (resuming session {resume_session_id})" if resume_session_id else "",
                 )
+                # The backoff counts against the wall and against the
+                # shared message bound, whichever ends first.
+                backoff_limits = [
+                    end - time.monotonic()
+                    for end in (
+                        deadline,
+                        None if request_bound is None else request_bound.deadline,
+                    )
+                    if end is not None
+                ]
                 try:
-                    if deadline is None:
+                    if not backoff_limits:
                         await asyncio.sleep(backoff)
                     else:
-                        backoff_remaining = deadline - time.monotonic()
+                        backoff_remaining = min(backoff_limits)
                         if backoff_remaining <= 0:
                             raise asyncio.TimeoutError
                         await asyncio.wait_for(
@@ -3840,6 +3930,9 @@ class ClaudeBackend:
                         )
                 except asyncio.TimeoutError:
                     _append_event(events, "limit", name="deadline")
+                    wall_ended = (
+                        deadline is not None and deadline <= time.monotonic()
+                    )
                     return self._result_with_evidence(
                         final_message="",
                         transcript=(),
@@ -3848,8 +3941,12 @@ class ClaudeBackend:
                         error=TransportError(
                             http_status=None,
                             message=(
-                                "Claude retry backoff exhausted the cumulative "
-                                "invocation wall deadline"
+                                "Claude session sent no message within its "
+                                "request bound"
+                                if request_bound is not None
+                                and not wall_ended
+                                else "Claude retry backoff exhausted the "
+                                "cumulative invocation wall deadline"
                             ),
                             retriable=False,
                         ),
@@ -3967,6 +4064,7 @@ class ClaudeBackend:
         budget_usd_override: float | None | object = _BUDGET_OVERRIDE_UNSET,
         max_turns_override: int | None = None,
         mcp_attachment_override: Any = _MCP_ATTACHMENT_UNSET,
+        request_bound: RequestBound | None = None,
     ) -> InvocationResult:
         """One pass through claude_agent_sdk.query.
 
@@ -4298,6 +4396,19 @@ class ClaudeBackend:
                 sdk_messages,
                 denial_worker,
             )
+            # A call that runs to its role's wall: each wait for the next
+            # message is bounded by what is left of the message bound the
+            # call's attempts share (backends/call_wall.py). Called on its
+            # own, an attempt counts its own bound from here.
+            if request_bound is None:
+                _wall, message_bound = _claude_call_wall(invocation, policy)
+                if message_bound is not None:
+                    request_bound = RequestBound(message_bound)
+                    request_bound.restart()
+            if request_bound is not None:
+                message_stream = _messages_with_idle_bound(
+                    message_stream, request_bound,
+                )
             async for sdk_msg in message_stream:
                 # Capture the session id ASAP (the init SystemMessage
                 # arrives before any work) so a mid-turn transport drop can
@@ -5497,6 +5608,9 @@ class ClaudeBackend:
                     # let post-terminal transport teardown replace the exact
                     # usage and typed error already admitted above.
                     break
+        except _InvocationDeadlineExceeded:
+            # A message wait past its bound ends the call as the wall does.
+            raise
         except Exception as exc:  # noqa: BLE001 — caller classifies
             # Surface the bundled CLI's captured stderr in both the
             # ERROR log (so postmortem grep finds it without unpacking

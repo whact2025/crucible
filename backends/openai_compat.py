@@ -89,6 +89,7 @@ from crucible.tools._dispatch_budget import (
 from ._classify import ClassifiedError, RETRIABLE_HTTP_STATUSES
 from ._sdk_debug import SdkDebugSink
 from .capabilities import toolset_write_names
+from .call_wall import RequestBound, call_wall
 from .call_wall_bound import (
     PendingCallWallBound,
     call_wall_bounds_replay_refusal,
@@ -137,8 +138,10 @@ _CONTROL_POLL_SECONDS = 0.05
 # the request, which its HTTP client applies to the connect, to each read,
 # to each write and to the wait for a connection separately. Only a
 # tool-less single-shot request gets a shorter bound of its own (below);
-# nothing shorter bounds a request of a tool loop, and a reply that keeps
-# arriving is not cut at the wall.
+# outside a role's wall (``backends/call_wall.py``) nothing shorter bounds a
+# request of a tool loop, and a reply that keeps arriving is not cut at the
+# wall. Inside it the call runs to the role's wall and this wall bounds each
+# request instead.
 _DEFAULT_TIMEOUT_SECONDS = 2700.0
 
 # The time bound of one tool-less single-shot request (one completion sent
@@ -1007,7 +1010,16 @@ class _InvocationControl:
         *,
         timeout_seconds: float | None,
         close_event: threading.Event,
+        request_bound: float | None = None,
     ) -> None:
+        # The bound of each request of a call that runs to its role's wall
+        # (``backends/call_wall.py``); ``None`` leaves each request the
+        # remaining wall. The attempts of one request share it: it counts
+        # from the request's first send until a reply is served.
+        self.request_bound = request_bound
+        self.shared_request_bound = (
+            None if request_bound is None else RequestBound(request_bound)
+        )
         if timeout_seconds is None:
             self.deadline: float | None = None
         else:
@@ -1100,6 +1112,8 @@ class _InvocationControl:
         """Name one logical request; its retries share the name."""
 
         self._request_keys += 1
+        if self.shared_request_bound is not None:
+            self.shared_request_bound.clear()
         return f"request-{self._request_keys}"
 
     def arm_server_error_bound(
@@ -1273,8 +1287,8 @@ class _InvocationControl:
             return "deadline"
         return None
 
-    def request_timeout(self) -> float | None:
-        """Return the remaining provider-request timeout.
+    def _remaining_wall(self) -> float | None:
+        """Return what is left of the wall.
 
         Callers must first check :meth:`stopped`; the tiny positive floor
         avoids handing a compatible SDK a zero timeout due solely to clock
@@ -1285,15 +1299,64 @@ class _InvocationControl:
             return None
         return max(self.deadline - time.monotonic(), 1e-6)
 
-    def bounded_request_timeout(self, bound: float | None) -> float | None:
-        """Return the timeout of a request that has a bound of its own.
+    def request_timeout(self) -> float | None:
+        """Return the provider-request timeout of one attempt of a request.
 
-        The smaller of the remaining wall and ``bound``. The bound is kept
-        only when it is the smaller; a call without a wall is not bounded.
+        The remaining wall, or, in a call with a request bound, what is left
+        of the bound the request's attempts share when that is smaller. The
+        bound starts at the request's first send; a retry does not restart
+        it. When it is the smaller, its deadline is kept so the client
+        giving up there ends the call (:meth:`request_bound_expired`).
         """
 
         self.request_bound_deadline = None
-        remaining = self.request_timeout()
+        remaining = self._remaining_wall()
+        shared = self.shared_request_bound
+        if shared is None or remaining is None:
+            return remaining
+        shared.start()
+        left = max(shared.left() or 0.0, 1e-6)
+        if left >= remaining:
+            return remaining
+        self.request_bound_deadline = shared.deadline
+        return left
+
+    def request_served(self) -> None:
+        """A reply was served: the request's bound stops counting."""
+
+        self.request_bound_deadline = None
+        if self.shared_request_bound is not None:
+            self.shared_request_bound.clear()
+
+    def request_bound_stopped(self) -> str | None:
+        """``"deadline"`` once the bound of the request is spent.
+
+        Only a call with a request bound, between the first send of a
+        request and its served reply, has one counting. The stop is not the
+        wall: ``stopped()`` still reports the wall alone.
+        """
+
+        shared = self.shared_request_bound
+        if shared is not None and shared.spent():
+            return "deadline"
+        return None
+
+    def bounded_request_timeout(self, bound: float | None) -> float | None:
+        """Return the timeout of a request that has a bound of its own.
+
+        The smallest of the remaining wall, ``bound`` and the call's request
+        bound. The bound is kept only when it is the smaller; a call without
+        a wall is not bounded.
+        """
+
+        self.request_bound_deadline = None
+        remaining = self._remaining_wall()
+        if self.request_bound is not None:
+            bound = (
+                self.request_bound
+                if bound is None
+                else min(bound, self.request_bound)
+            )
         if bound is None or remaining is None or bound >= remaining:
             return remaining
         self.request_bound_deadline = time.monotonic() + bound
@@ -1316,16 +1379,26 @@ class _InvocationControl:
         )
 
     def wait(self, delay: float) -> str | None:
-        """Wait interruptibly without extending the invocation deadline."""
+        """Wait interruptibly without extending the invocation deadline.
+
+        Nor the bound of the request being retried: a wait counts against
+        it and ends when it is spent.
+        """
 
         remaining_delay = max(0.0, delay)
         while remaining_delay > 0:
-            stopped = self.stopped()
+            stopped = self.stopped() or self.request_bound_stopped()
             if stopped is not None:
                 return stopped
             chunk = min(_CONTROL_POLL_SECONDS, remaining_delay)
-            if self.deadline is not None:
-                chunk = min(chunk, max(0.0, self.deadline - time.monotonic()))
+            shared = self.shared_request_bound
+            for end in (
+                self.deadline,
+                None if shared is None else shared.deadline,
+            ):
+                if end is None:
+                    continue
+                chunk = min(chunk, max(0.0, end - time.monotonic()))
                 if chunk <= 0:
                     return "deadline"
             # Short polling bounds close() latency while retaining the
@@ -1333,7 +1406,7 @@ class _InvocationControl:
             # retry tests.
             time.sleep(chunk)
             remaining_delay -= chunk
-        return self.stopped()
+        return self.stopped() or self.request_bound_stopped()
 
 
 def _mark_prior_attempts_incomplete(
@@ -1777,9 +1850,13 @@ class OpenAIBackend:
 
         pricing_for_model(self.model)
         policy = invocation.policy or self._default_policy
+        wall, request_bound = call_wall(
+            policy.timeout_seconds, invocation_policy=invocation.policy,
+        )
         control = _InvocationControl(
-            timeout_seconds=policy.timeout_seconds,
+            timeout_seconds=wall,
             close_event=self._close_event,
+            request_bound=request_bound,
         )
         control.call_wall_booking = True
         return self._settle_call_wall_bound(
@@ -3345,7 +3422,8 @@ class OpenAIBackend:
             attempt = 1
             request_number = 0
             while attempt <= max(1, policy.retry_budget):
-                stopped = control.stopped()
+                # The wall, or the spent bound of this request's attempts.
+                stopped = control.stopped() or control.request_bound_stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
                 request_kwargs["timeout"] = control.request_timeout()
@@ -3360,10 +3438,16 @@ class OpenAIBackend:
                 )
                 try:
                     response = client.chat.completions.create(**request_kwargs)
+                    control.request_served()
                     control.pending_server_error_bound = None
                     break
                 except BaseException as exc:  # noqa: BLE001
                     stopped = control.stopped()
+                    # The client giving up at the request bound of a call
+                    # that runs to its role's wall ends the call as the wall
+                    # would: an unanswered request is not retried.
+                    if stopped is None and control.request_bound_expired(exc):
+                        stopped = "deadline"
                     if stopped is not None:
                         # The only exit with a request in flight.
                         return stopped_result(
@@ -4495,7 +4579,8 @@ class OpenAIBackend:
         attempt = 1
         request_number = 0
         while attempt <= max(1, policy.retry_budget):
-            stopped = control.stopped()
+            # As in the tool loop: the wall, or this request's spent bound.
+            stopped = control.stopped() or control.request_bound_stopped()
             if stopped is not None:
                 error, _stop_reason = self._control_error(stopped, policy)
                 return None, error
@@ -4517,10 +4602,14 @@ class OpenAIBackend:
             control.arm_server_error_bound(self.model, final_kwargs, max_tokens)
             try:
                 response = client.chat.completions.create(**final_kwargs)
+                control.request_served()
                 control.pending_server_error_bound = None
                 break
             except BaseException as exc:  # noqa: BLE001
                 stopped = control.stopped()
+                # As in the tool loop: the request bound ends the call.
+                if stopped is None and control.request_bound_expired(exc):
+                    stopped = "deadline"
                 if stopped is not None:
                     error, _stop_reason = self._control_error(stopped, policy)
                     return None, error

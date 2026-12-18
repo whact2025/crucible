@@ -40,6 +40,7 @@ from assay.corpus.runs import RunResult
 from assay.corpus.store import Corpus
 from assay.primitives.implement import implement
 
+from crucible.backends.call_wall import role_call_wall
 from crucible.backends.openai_compat import (
     output_limit_continuation,
     read_limit_write_turn,
@@ -437,6 +438,32 @@ def _observed_invocation_usage(result: Any) -> _ObservedInvocationUsage:
     )
 
 
+def _single_call_role_wall_seconds(
+    development_budget_ledger: Any | None,
+    role: str,
+) -> float | None:
+    """Return the role's wall when its budget gives it this one call.
+
+    The caller's development budget allocates ``role`` (the role this
+    workflow dispatches) its calls and its wall. When it allows exactly one
+    call, that call is the role's whole authority for the task (the
+    single-call mode), so it runs to the role's wall instead of the
+    adapter's per-call wall (``backends/call_wall.py``). With no budget (or
+    one that states no role allocations), or a role allowed more than one
+    call, the call keeps the per-call wall.
+    """
+
+    roles = getattr(
+        getattr(development_budget_ledger, "policy", None), "roles", None,
+    )
+    if roles is None:
+        return None
+    allocation = next((item for item in roles if item.role == role), None)
+    if allocation is None or allocation.max_calls != 1:
+        return None
+    return float(allocation.max_wall_seconds)
+
+
 class _TerminalPrecedenceBackend:
     """Observe one exact mutation terminal before Assay's Git callback.
 
@@ -455,12 +482,16 @@ class _TerminalPrecedenceBackend:
         *,
         output_limit_continuation: bool = False,
         read_limit_write_turn: bool = False,
+        role_wall_seconds: float | None = None,
     ) -> None:
         self._backend = backend
         self._settlement_stack = settlement_stack
         # The caller's per-call opt-ins; only the single-call path sets them.
         self._output_limit_continuation = output_limit_continuation
         self._read_limit_write_turn = read_limit_write_turn
+        # The wall of a role given this one call for the whole task; the
+        # call then runs to it instead of the per-call wall.
+        self._role_wall_seconds = role_wall_seconds
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
         self.invocation_started = False
@@ -497,11 +528,11 @@ class _TerminalPrecedenceBackend:
             )
         self.invocation_started = True
         try:
-            if self._output_limit_continuation:
-                with output_limit_continuation():
-                    result = self._invoke_backend(invocation)
+            if self._role_wall_seconds is None:
+                result = self._invoke_with_opt_ins(invocation)
             else:
-                result = self._invoke_backend(invocation)
+                with role_call_wall(self._role_wall_seconds):
+                    result = self._invoke_with_opt_ins(invocation)
         except ToolMutationIndeterminate as error:
             self._retain(error)
             raise
@@ -519,6 +550,12 @@ class _TerminalPrecedenceBackend:
             )
             self._retain(ToolMutationIndeterminate(message))
         return result
+
+    def _invoke_with_opt_ins(self, invocation: Any) -> Any:
+        if self._output_limit_continuation:
+            with output_limit_continuation():
+                return self._invoke_backend(invocation)
+        return self._invoke_backend(invocation)
 
     def _invoke_backend(self, invocation: Any) -> Any:
         # The OpenAI-compatible bridge reads this opt-in; every other backend
@@ -1380,6 +1417,9 @@ def run_implement(
                 ),
                 read_limit_write_turn=(
                     getattr(args, "read_limit_write_turn", False) is True
+                ),
+                role_wall_seconds=_single_call_role_wall_seconds(
+                    development_budget_ledger, "implementer",
                 ),
             )
             backend_name = observed_backend.name
