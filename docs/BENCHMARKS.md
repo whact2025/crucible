@@ -433,12 +433,20 @@ DeepSWE's `--planner-output-limit-continuation on` (off by default) lets each
 competing planner draft go on after a reply cut at its output limit without a
 tool call, up to the adapter's bound of three consecutive cut replies, instead
 of ending the draft on its forced closing reply; the reply that reaches the
-bound still ends it that way. It then raises only the planner's cumulative
+bound still ends it that way. It then raises the planner role's cumulative
 output allowance, to its call ceiling times its per-reply limit times four
-(655,360 for three planners at 16,384), and is bound in the task checkpoint.
-No per-reply limit, call count, USD share, review or pre-review check
-changes, and with the setting off nothing changes. See
-[DeepSWE](workflows/deepswe.md).
+(655,360 for three planners at 16,384), and multiplies its wall-second
+allowance by the same four, from 3,600 s to 14,400 s, and is bound in the
+task checkpoint. No per-reply limit, call count, USD share, review or
+pre-review check changes, and with the setting off nothing changes. The
+wall-second allowance
+is a sum of the planner calls' elapsed times, checked before each planner
+call, and drafts run side by side, so the sum can grow faster than the
+clock. A caller that puts its own time limit on a whole run should set it
+above the planner role's summed allowance when the setting is on. That alone
+does not make the planner role's refusal come first: a planner call already
+running goes on to its end, and the reviews and the rest of the run take
+time of their own. See [DeepSWE](workflows/deepswe.md).
 
 ## Inspect evidence and resume deliberately
 

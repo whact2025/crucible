@@ -96,8 +96,8 @@ on its planner output-limit continuation setting (off by default; see the
 DeepSWE reference) lets each competition draft call go on after a reply cut
 without a tool call, up to the adapter's bound of three consecutive cut
 replies; the reply that reaches the bound ends the call with this forced
-reply and these rules, and the planner's cumulative output allowance is then
-derived from that bound.
+reply and these rules, and the planner role's cumulative output and
+wall-second allowances are then derived from that bound.
 Whenever the ended-with text is not taken, the forced call runs unchanged, and
 its record keeps the slice ids of the text the planner ended with and of the
 forced reply, the reference ids the ended-with text declared, and the slice

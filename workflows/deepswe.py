@@ -477,10 +477,15 @@ def _deepswe_development_budget_policy(
     cumulative output allowance to that limit times its calls.
 
     ``planner_output_limit_continuation`` (the planner drafts run inside the
-    output-limit continuation) sets only the planner's cumulative output
+    output-limit continuation) sets the planner's cumulative output
     allowance to its calls times its per-reply limit times one plus the
-    continuation's bound of consecutive cut replies, so an admitted
-    continuation never leaves a later planner call without allowance.
+    continuation's bound of consecutive cut replies: room for every planner
+    call to end in that many cut replies and its forced closing reply. It
+    also multiplies the whole planner role's wall-second allowance by one
+    plus that bound. Cut replies separated by a tool call are bounded only by
+    the turn limit and ordinary tool-loop output is not derived, so a later
+    planner call can still be refused on its output or wall-second
+    allowance.
     """
 
     validate_competition_admission(planner_count, task_budget_usd)
@@ -494,12 +499,15 @@ def _deepswe_development_budget_policy(
         _PLANNER_CUMULATIVE_OUTPUT_TOKENS,
         planner_calls * planner_reply_tokens,
     )
+    planner_wall_seconds = 3_600.0
     if planner_output_limit_continuation:
         # Each call may end in up to the bound of cut replies plus its one
-        # forced closing reply, each at the per-reply limit.
+        # forced closing reply, each at the per-reply limit; the role's wall
+        # allowance scales by the same factor.
         planner_output_tokens = (
             planner_calls * planner_reply_tokens * (1 + OUTPUT_LIMIT_CUT_BOUND)
         )
+        planner_wall_seconds = 3_600.0 * (1 + OUTPUT_LIMIT_CUT_BOUND)
     critic_calls = (
         _REVIEW_PHYSICAL_CALL_LIMIT
         if planner_count == 1
@@ -521,7 +529,7 @@ def _deepswe_development_budget_policy(
         "architect_planner": (
             planner_calls,
             planner_output_tokens,
-            3_600.0,
+            planner_wall_seconds,
         ),
         # Each draft and optional synthesis, and up to n revised candidates,
         # receives independent review.
@@ -847,8 +855,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="off",
         help="on: each independent planner draft call goes on after a reply "
              "cut at its output limit without a tool call, up to the "
-             "adapter's bound of consecutive cut replies, and the planner's "
-             "cumulative output allowance is raised to cover it; requires "
+             "adapter's bound of consecutive cut replies, and the planner "
+             "role's cumulative output and wall-second allowances are "
+             "derived from that bound; requires "
              "--planner-count 2 or more; bound in the task checkpoint "
              "(default: off).",
     )

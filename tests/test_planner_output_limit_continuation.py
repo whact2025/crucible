@@ -47,6 +47,10 @@ from assay.primitives.plan import _serialize_tier_dag
 _LIMIT = 16_384
 _DEFAULT_ALLOWANCE = 163_840
 _DERIVED_ALLOWANCE = 10 * _LIMIT * (1 + openai_compat.OUTPUT_LIMIT_CUT_BOUND)
+_TODAYS_PLANNER_WALL = 3_600.0
+_DERIVED_PLANNER_WALL = _TODAYS_PLANNER_WALL * (
+    1 + openai_compat.OUTPUT_LIMIT_CUT_BOUND
+)
 
 # The draft call's request bodies and record for one scripted cut-then-forced
 # draft, as the planner path sent and recorded them before the setting existed.
@@ -366,9 +370,15 @@ def test_the_allowance_with_the_setting_on_is_the_derived_figure():
     assert _planner(off).max_output_tokens == _DEFAULT_ALLOWANCE
     assert off == today and off.digest == today.digest
     assert on.digest != today.digest
-    # Nothing else moves: calls, wall, dollars, the other roles and caps.
+    # Only the output and wall allowances move: calls, dollars, the other
+    # roles and caps stay.
     before, after = _planner(today), _planner(on)
-    assert replace(after, max_output_tokens=before.max_output_tokens) == before
+    assert after.max_wall_seconds == _DERIVED_PLANNER_WALL
+    assert replace(
+        after,
+        max_output_tokens=before.max_output_tokens,
+        max_wall_seconds=before.max_wall_seconds,
+    ) == before
     others = {item.role: item for item in today.roles if item.role != "architect_planner"}
     assert others == {
         item.role: item for item in on.roles if item.role != "architect_planner"
@@ -408,10 +418,66 @@ def test_the_derived_allowance_still_refuses_at_its_cap():
     assert summary["exhausted_by"] == "output_tokens"
 
 
+_ADMITTED_PLANNER_COUNTS = range(1, competition.MAX_PLANNER_COUNT + 1)
+
+
+@pytest.mark.parametrize("count", _ADMITTED_PLANNER_COUNTS)
+def test_without_the_setting_the_planner_wall_is_todays(count):
+    today = wf._deepswe_development_budget_policy(12.0, planner_count=count)
+    off = wf._deepswe_development_budget_policy(
+        12.0, planner_count=count, planner_output_limit_continuation=False,
+    )
+
+    assert _planner(off).max_wall_seconds == _TODAYS_PLANNER_WALL
+    assert off == today and off.digest == today.digest
+
+
+@pytest.mark.parametrize("count", range(2, competition.MAX_PLANNER_COUNT + 1))
+def test_with_the_setting_the_planner_wall_is_derived_from_the_cut_bound(count):
+    on = wf._deepswe_development_budget_policy(
+        12.0, planner_count=count, planner_output_limit_continuation=True,
+    )
+
+    assert _planner(on).max_wall_seconds == _TODAYS_PLANNER_WALL * (
+        1 + openai_compat.OUTPUT_LIMIT_CUT_BOUND
+    )
+
+
+@pytest.mark.parametrize("count", _ADMITTED_PLANNER_COUNTS)
+@pytest.mark.parametrize("setting", [False, True])
+def test_the_planner_wall_is_never_below_todays(count, setting):
+    policy = wf._deepswe_development_budget_policy(
+        12.0, planner_count=count, planner_output_limit_continuation=setting,
+    )
+
+    assert _planner(policy).max_wall_seconds >= _TODAYS_PLANNER_WALL
+
+
+@pytest.mark.parametrize("count", range(2, competition.MAX_PLANNER_COUNT + 1))
+@pytest.mark.parametrize("route_limit", [None, 32_768])
+def test_every_other_role_keeps_its_wall_with_the_setting_on(count, route_limit):
+    off, on = (
+        wf._deepswe_development_budget_policy(
+            12.0,
+            planner_count=count,
+            planner_response_max_tokens=route_limit,
+            planner_output_limit_continuation=setting,
+        )
+        for setting in (False, True)
+    )
+    walls_off = {item.role: item.max_wall_seconds for item in off.roles}
+    walls_on = {item.role: item.max_wall_seconds for item in on.roles}
+
+    assert set(walls_off) == set(walls_on)
+    walls_off.pop("architect_planner")
+    walls_on.pop("architect_planner")
+    assert walls_on == walls_off
+
+
 @pytest.mark.parametrize(
     "setting,next_call_admitted", [(True, True), (False, False)],
 )
-def test_an_admitted_continuation_never_locks_out_the_next_planner_call(
+def test_the_derived_allowance_admits_each_draft_ending_at_the_cut_bound(
     setting, next_call_admitted,
 ):
     # Three drafts each end at the worst case the setting admits: three cut
