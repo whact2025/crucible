@@ -10,9 +10,12 @@ request of the call: a request that gets no answer still ends the call at
 it, and near the end of the role's wall a request gets the time left. The
 attempts of one request share that bound: a retry, and the wait before it,
 get only what is left of it; a served reply clears it (on a session, each
-message or event but the start message counts it again). Only
-the single call's proxy enters the block; a cascade call, with the same role
-name, never does. Every stop still restores the workspace.
+message or event but the start message counts it again). The single
+call's proxy enters the block from its ledger; a cascade call, with the same
+role name, never does from a ledger (the tier enters it only for a slice's
+first call when its caller passes a main-call wall; see
+``test_cascade_main_call_role_wall.py``). Every stop still restores the
+workspace.
 
 Clients and sessions are scripted; nothing goes out.
 """
@@ -1281,10 +1284,12 @@ def _users_of(word: str) -> list[str]:
 def test_only_the_single_call_proxy_enters_the_block():
     from crucible.workflows import implement as implement_workflow
 
-    # No cascade workflow (tier, breach, architect, deepswe) names it.
+    # No other cascade workflow (breach, architect, deepswe) names it; the
+    # tier enters it only for a slice's first call, from an explicit figure.
     assert _users_of("role_call_wall") == [
         "backends/call_wall.py",
         "workflows/implement.py",
+        "workflows/tier.py",
     ]
     tree = ast.parse(
         Path(implement_workflow.__file__).read_text(encoding="utf-8")

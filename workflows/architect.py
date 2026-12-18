@@ -163,6 +163,7 @@ from .tier import (
     _load_spec_yaml_policies,
     _resolve_cli_breach_policy,
     run_tier,
+    validate_main_call_wall_seconds,
 )
 
 from crucible.tools._context import ToolContext
@@ -3524,6 +3525,7 @@ def run_architect(
     orchestration_cancel_event: threading.Event | None = None,
     development_budget_policy: DevelopmentBudgetPolicy | None = None,
     planner_output_limit_continuation: bool = False,
+    implementer_main_call_wall_seconds: float | None = None,
 ) -> int:
     """Programmatic entry to crucible's architect workflow.
 
@@ -3562,6 +3564,11 @@ def run_architect(
     ``run_plan_competition``); it requires ``planner_count`` above 1, and off
     every call is as before.
 
+    ``implementer_main_call_wall_seconds`` (default ``None``) is passed to
+    every tier (see ``run_tier``): each slice's first implementer call runs
+    to that wall instead of the per-call wall. Planning is not affected.
+    ``None`` calls every tier exactly as before.
+
     ``orchestration_policy`` plus ``read_only_tasks`` enables the bounded
     ORC-01 planning pilot. It is programmatic and off by default. Every child
     receives a fresh backend/ToolSet/context/debug lease, and its complete
@@ -3581,6 +3588,9 @@ def run_architect(
         raise ValueError("planner_count must be an integer in 1..8")
     if type(max_draft_corrections) is not int or max_draft_corrections not in (0, 1):
         raise ValueError("max_draft_corrections must be 0 or 1")
+    implementer_main_call_wall_seconds = validate_main_call_wall_seconds(
+        implementer_main_call_wall_seconds,
+    )
     if type(planner_output_limit_continuation) is not bool or (
         planner_output_limit_continuation and planner_count == 1
     ):
@@ -3805,6 +3815,7 @@ def run_architect(
         orchestration_cancel_event=orchestration_cancel_event,
         development_budget_ledger=development_budget_ledger,
         planner_output_limit_continuation=planner_output_limit_continuation,
+        implementer_main_call_wall_seconds=implementer_main_call_wall_seconds,
     )
     checkpoints = _ArchitectCheckpointDispatcher(checkpoint_hook)
     corpus = Corpus(args.spec)
@@ -5572,6 +5583,21 @@ def run_architect(
                                 development_budget_ledger
                             ),
                             **deferral_kwargs,
+                            # Passed only when set, so a tier is called
+                            # exactly as before otherwise.
+                            **(
+                                {
+                                    "implementer_main_call_wall_seconds": (
+                                        args.implementer_main_call_wall_seconds
+                                    ),
+                                }
+                                if getattr(
+                                    args,
+                                    "implementer_main_call_wall_seconds",
+                                    None,
+                                ) is not None
+                                else {}
+                            ),
                         )
                     except Exception as exc:  # noqa: BLE001 — child boundary
                         tier_exception = exc

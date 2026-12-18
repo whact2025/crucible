@@ -1195,6 +1195,9 @@ def _build_run_architect_kwargs(
         # tiers. Across invocations ``restart=True`` replays all slices into
         # the newly populated workspace (see above).
         persistent_workspace=True,
+        # Each slice's first implementer call runs to the implementer's wall
+        # per plan unit; every other call keeps the per-call wall.
+        implementer_main_call_wall_seconds=_IMPLEMENTER_ROLE_LIMITS[2],
         # Passed only when on, so Architect is called exactly as before.
         **(
             {"planner_output_limit_continuation": True}
