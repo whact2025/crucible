@@ -102,6 +102,7 @@ from crucible.backends.cost_bounds import (
     EXACT_COST_BOUND_POLICY,
     SERVER_ERROR_BOUND_POLICY,
 )
+from crucible.backends.openai_compat import OUTPUT_LIMIT_CUT_BOUND
 from crucible.backends.pricing import load_pricing, pricing_for_model
 from crucible.common.cost import CostAccumulator, PRICING_EVIDENCE_SCHEMA
 from crucible.common.benchmark_runtime import (
@@ -349,6 +350,12 @@ def _execution_mode(args: argparse.Namespace) -> str | None:
     return SINGLE_CALL_MODE if getattr(args, "single_call", False) else None
 
 
+def _planner_output_limit_continuation(args: argparse.Namespace) -> bool:
+    """Whether ``--planner-output-limit-continuation on`` was given."""
+
+    return getattr(args, "planner_output_limit_continuation", "off") == "on"
+
+
 def _instance_root_name(args: argparse.Namespace) -> str:
     """Return the per-task Corpus parent directory of the execution mode."""
 
@@ -461,12 +468,19 @@ def _deepswe_development_budget_policy(
     *,
     planner_count: int = DEFAULT_PLANNER_COUNT,
     planner_response_max_tokens: int | None = None,
+    planner_output_limit_continuation: bool = False,
 ) -> DevelopmentBudgetPolicy:
     """Freeze DeepSWE's shared 40/50/10 role authority for one task.
 
     ``planner_response_max_tokens`` is the planner route's configured
     per-reply output limit; a limit above 16,384 raises only the planner's
     cumulative output allowance to that limit times its calls.
+
+    ``planner_output_limit_continuation`` (the planner drafts run inside the
+    output-limit continuation) sets only the planner's cumulative output
+    allowance to its calls times its per-reply limit times one plus the
+    continuation's bound of consecutive cut replies, so an admitted
+    continuation never leaves a later planner call without allowance.
     """
 
     validate_competition_admission(planner_count, task_budget_usd)
@@ -476,6 +490,16 @@ def _deepswe_development_budget_policy(
     planner_reply_tokens = max(
         _KIMI_PLANNER_RESPONSE_MAX_TOKENS, planner_response_max_tokens or 0,
     )
+    planner_output_tokens = max(
+        _PLANNER_CUMULATIVE_OUTPUT_TOKENS,
+        planner_calls * planner_reply_tokens,
+    )
+    if planner_output_limit_continuation:
+        # Each call may end in up to the bound of cut replies plus its one
+        # forced closing reply, each at the per-reply limit.
+        planner_output_tokens = (
+            planner_calls * planner_reply_tokens * (1 + OUTPUT_LIMIT_CUT_BOUND)
+        )
     critic_calls = (
         _REVIEW_PHYSICAL_CALL_LIMIT
         if planner_count == 1
@@ -496,10 +520,7 @@ def _deepswe_development_budget_policy(
         # one planner each draft has its own source ledger.
         "architect_planner": (
             planner_calls,
-            max(
-                _PLANNER_CUMULATIVE_OUTPUT_TOKENS,
-                planner_calls * planner_reply_tokens,
-            ),
+            planner_output_tokens,
             3_600.0,
         ),
         # Each draft and optional synthesis, and up to n revised candidates,
@@ -677,6 +698,8 @@ def _validate_single_call_args(
         p.error("--single-call does not accept --planner-tool-result-bytes")
     if args.replan:
         p.error("--single-call does not accept --replan")
+    if _planner_output_limit_continuation(args):
+        p.error("--single-call does not accept --planner-output-limit-continuation")
     if args.diagnostic_cost_policy is not None:
         p.error("--single-call does not accept --diagnostic-cost-policy")
     if args.lifecycle_out is None:
@@ -820,6 +843,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "default: on).",
     )
     p.add_argument(
+        "--planner-output-limit-continuation", choices=("on", "off"),
+        default="off",
+        help="on: each independent planner draft call goes on after a reply "
+             "cut at its output limit without a tool call, up to the "
+             "adapter's bound of consecutive cut replies, and the planner's "
+             "cumulative output allowance is raised to cover it; requires "
+             "--planner-count 2 or more; bound in the task checkpoint "
+             "(default: off).",
+    )
+    p.add_argument(
         "--replan", action="store_true",
         help="Regenerate each task's plan. Accepted plans are otherwise "
              "reused only when their saved execution and planning policy "
@@ -864,6 +897,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         _validate_single_call_args(p, args)
     if args.diagnostic_cost_policy is not None and args.planner_count != 1:
         p.error("diagnostic cost policy requires explicit --planner-count 1")
+    if _planner_output_limit_continuation(args) and args.planner_count < 2:
+        p.error(
+            "--planner-output-limit-continuation on requires --planner-count "
+            "2 or more"
+        )
     if args.implement and args.planner_count > 1:
         assigned = _resolve_child_budget(
             aggregate_budget=args.budget_usd,
@@ -1073,6 +1111,9 @@ def _build_run_architect_kwargs(
                 planner_response_max_tokens=(
                     _configured_planner_response_max_tokens(args)
                 ),
+                planner_output_limit_continuation=(
+                    _planner_output_limit_continuation(args)
+                ),
             )
             if effective_task_budget is not None
             and effective_task_budget > 0
@@ -1143,6 +1184,12 @@ def _build_run_architect_kwargs(
         # tiers. Across invocations ``restart=True`` replays all slices into
         # the newly populated workspace (see above).
         persistent_workspace=True,
+        # Passed only when on, so Architect is called exactly as before.
+        **(
+            {"planner_output_limit_continuation": True}
+            if _planner_output_limit_continuation(args)
+            else {}
+        ),
     )
 
 
@@ -5842,6 +5889,9 @@ def _deepswe_checkpoint_fingerprint(
                 planner_response_max_tokens=(
                     _configured_planner_response_max_tokens(args)
                 ),
+                planner_output_limit_continuation=(
+                    _planner_output_limit_continuation(args)
+                ),
             )
         )
         if child_budget_usd is not None and child_budget_usd > 0
@@ -5889,6 +5939,10 @@ def _deepswe_checkpoint_fingerprint(
             "include_breach": not args.no_include_breach,
             **({"go_test_file_deps": "off"}
                if getattr(args, "go_test_file_deps", "on") == "off" else {}),
+            # Bound only when on: a row made without the setting keeps its
+            # identity, and a row made with it is never taken for one without.
+            **({"planner_output_limit_continuation": "on"}
+               if _planner_output_limit_continuation(args) else {}),
             "replan": args.replan,
             "planner_source_tool_budget": {
                 "call_limit": args.planner_tool_call_limit,

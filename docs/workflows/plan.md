@@ -90,8 +90,14 @@ which a later correction or revision then finds spent sooner. A forced reply
 that is cut again, fenced or refused by the decoder (after the re-ask, when
 one was sent) still ends with the max-turns signal; an end at the turn limit,
 a tool limit or the budget, and every other role, keep their ending as
-before. Planning still never goes on after a cut reply: the re-ask asks for
-the whole plan again after a finished reply.
+before. By default planning never goes on after a cut reply: the re-ask asks
+for the whole plan again after a finished reply. A benchmark run that turns
+on its planner output-limit continuation setting (off by default; see the
+DeepSWE reference) lets each competition draft call go on after a reply cut
+without a tool call, up to the adapter's bound of three consecutive cut
+replies; the reply that reaches the bound ends the call with this forced
+reply and these rules, and the planner's cumulative output allowance is then
+derived from that bound.
 Whenever the ended-with text is not taken, the forced call runs unchanged, and
 its record keeps the slice ids of the text the planner ended with and of the
 forced reply, the reference ids the ended-with text declared, and the slice

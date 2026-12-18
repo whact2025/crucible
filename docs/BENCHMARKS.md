@@ -429,6 +429,17 @@ Convergence limits on active cells do not limit those nested requests. Planner
 source-call and result-byte ceilings apply per planner: each competing draft has
 its own ledger, so a task can dispatch up to the planner count times each limit.
 
+DeepSWE's `--planner-output-limit-continuation on` (off by default) lets each
+competing planner draft go on after a reply cut at its output limit without a
+tool call, up to the adapter's bound of three consecutive cut replies, instead
+of ending the draft on its forced closing reply; the reply that reaches the
+bound still ends it that way. It then raises only the planner's cumulative
+output allowance, to its call ceiling times its per-reply limit times four
+(655,360 for three planners at 16,384), and is bound in the task checkpoint.
+No per-reply limit, call count, USD share, review or pre-review check
+changes, and with the setting off nothing changes. See
+[DeepSWE](workflows/deepswe.md).
+
 ## Inspect evidence and resume deliberately
 
 Read the top-level `summary.json`, `result.json`, and `outcome.json`, then the
