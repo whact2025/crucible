@@ -5667,11 +5667,13 @@ def test_a_cut_reply_inside_and_outside_the_read_limit_write_turn(
     """The write-only turn at the read limit is in the tool loop; the
     reading of a cut reply's visible length is in the tool-free call.
 
-    Inside the turn, a reply cut with no text and no tool call ends the call
-    as the denial did, keeps no empty assistant message and never asks the
-    reading. Outside it, a tool-free call made inside both opt-ins of the one
-    call keeps a cut reply's zero visible count, and keeps no assistant
-    message for a cut reply whose visible length cannot be read.
+    Inside the turn, a reply cut with no text and no tool call gets the one
+    write-only recovery request; that request cut again ends the call as the
+    denial did. Neither keeps an empty assistant message in the transcript
+    and neither asks the reading. Outside it, a tool-free call made inside
+    both opt-ins of the one call keeps a cut reply's zero visible count, and
+    keeps no assistant message for a cut reply whose visible length cannot
+    be read.
     """
 
     from crucible.tools._dispatch_budget import (
@@ -5700,6 +5702,7 @@ def test_a_cut_reply_inside_and_outside_the_read_limit_write_turn(
             finish_reason="tool_calls",
         ),
         _stub_response(None, out_tokens=64, finish_reason="length"),
+        _stub_response(None, out_tokens=64, finish_reason="length"),
     ])
     requests: list[dict] = []
 
@@ -5718,15 +5721,20 @@ def test_a_cut_reply_inside_and_outside_the_read_limit_write_turn(
             system="s", user="u", tools=None, max_turns=30, budget_usd=None,
         ))
 
-    assert len(requests) == 2
+    assert len(requests) == 3
     assert requests[1]["tool_choice"] == "required"
     assert requests[1]["messages"][-1] == {
         "role": "user",
         "content": openai_compat._READ_LIMIT_WRITE_TURN_NUDGE,
     }
+    assert requests[2]["tool_choice"] == "required"
+    assert requests[2]["messages"][-1] == {
+        "role": "user",
+        "content": openai_compat._LENGTH_WRITE_COMPLETION_NUDGE,
+    }
     assert result.stop_reason == "tool_budget_exhausted"
     assert isinstance(result.error, MaxTurnsExceeded)
-    assert result.error.turns_used == 2
+    assert result.error.turns_used == 3
     assert toolset.dispatched == [("lookup", {}), ("lookup", {})]
     assert ("assistant", "") not in [
         (message.role, message.content) for message in result.transcript

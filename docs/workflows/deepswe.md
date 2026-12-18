@@ -769,7 +769,10 @@ that write files and no other call; see
 [Running the benchmark suites](../BENCHMARKS.md). Policy change: at the limit
 of 96 consecutive reads without a successful write the one call gets one
 write-only turn instead of ending, on the OpenAI-compatible backend only
-(`single_call_policy.read_limit_write_turn` names the rule and that backend);
+(`single_call_policy.read_limit_write_turn` names the rule and that backend;
+from rule version 2 a reply of that turn cut at the output limit with no tool
+call gets the one write-only request that follows a cut, reads still refused,
+at most one per call, and a reply that ends by itself still ends the call);
 single calls on every other backend keep the stop at that limit, and no
 cascade call gets the turn. A settled failure after the
 call is recorded with

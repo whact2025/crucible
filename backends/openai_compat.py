@@ -510,6 +510,16 @@ _READ_LIMIT_WRITE_TURN_NUDGE = (
     "the call ends."
 )
 
+# The fixed nudge of the one write-only request that follows a tool-less reply
+# cut at the output limit while a write is still owed. The write-only turn at
+# the read limit gives a cut reply the same request with the same text.
+_LENGTH_WRITE_COMPLETION_NUDGE = (
+    "Bounded implementation completion: the previous response hit its output "
+    "limit before applying a write. Investigation is over. Use one available "
+    "scoped write tool NOW to complete the requested implementation. Do not "
+    "read, test, or ask for another turn."
+)
+
 
 @contextmanager
 def read_limit_write_turn() -> Iterator[None]:
@@ -521,9 +531,13 @@ def read_limit_write_turn() -> Iterator[None]:
     rest of the denied reply runs with its reads refused and its writes
     dispatched, then the next turn offers only the scoped write tools. No
     write in that turn, or a write still refused after the single
-    rejected-write recovery, ends the call as the denial would have. After a
-    successful write the call goes on in its normal loop; a later denial ends
-    it as before.
+    rejected-write recovery, ends the call as the denial would have. A reply
+    of the turn cut at the output limit with no tool call gets instead the
+    one write-only request that follows such a cut elsewhere in the loop,
+    with reads still refused; the call gets at most one such recovery,
+    shared with the rejected-write recovery and with the write-only
+    completion after a cut. After a successful write the call goes on in
+    its normal loop; a later denial ends it as before.
     """
 
     token = _READ_LIMIT_WRITE_TURN.set(True)
@@ -3326,7 +3340,8 @@ class OpenAIBackend:
             write_only_continuation_turn = write_only_continuation_pending
             write_only_continuation_pending = False
             # The opted-in write-only turn at the read limit (or its single
-            # rejected-write recovery); also a write-only continuation turn.
+            # rejected-write or cut-reply recovery); also a write-only
+            # continuation turn.
             read_limit_turn = read_limit_turn_pending
             read_limit_turn_pending = False
             read_limit_denied_in_reply = False
@@ -3649,9 +3664,37 @@ class OpenAIBackend:
             )
             if not tool_calls:
                 if read_limit_turn:
+                    assert read_limit_denial is not None
+                    if (
+                        finish_reason == "length"
+                        and not source_edit_failure_recovery_used
+                        and not length_write_continuation_used
+                        and turn < max_turns - 1
+                        and (
+                            invocation.budget_usd is None
+                            or total_cost_usd < invocation.budget_usd
+                        )
+                    ):
+                        # The write-only turn's reply was cut at the output
+                        # limit: the one write-only request that follows a
+                        # cut, with reads still refused. It spends both
+                        # one-use recovery allowances, so it is the call's
+                        # only one; its own no-write endings end the call
+                        # below.
+                        messages.append(_assistant_text_message(msg, text))
+                        messages.append({
+                            "role": "user",
+                            "content": _LENGTH_WRITE_COMPLETION_NUDGE,
+                        })
+                        source_edit_failure_recovery_used = True
+                        length_write_continuation_used = True
+                        write_only_continuation_pending = True
+                        read_limit_turn_pending = True
+                        next_request_phase = "read_limit_length_recovery"
+                        stop_reason = "max_turns"
+                        continue
                     # The write-only turn at the read limit made no write: the
                     # call ends as it would have at the denial.
-                    assert read_limit_denial is not None
                     return read_limit_result(read_limit_denial, turn + 1)
                 if require_tool_call:
                     # Some compatible gateways ignore ``tool_choice=required``.
@@ -3739,14 +3782,7 @@ class OpenAIBackend:
                     messages.append(_assistant_text_message(msg, text))
                     messages.append({
                         "role": "user",
-                        "content": (
-                            "Bounded implementation completion: the previous "
-                            "response hit its output limit before applying a "
-                            "write. Investigation is over. Use one available "
-                            "scoped write tool NOW to complete the requested "
-                            "implementation. Do not read, test, or ask for "
-                            "another turn."
-                        ),
+                        "content": _LENGTH_WRITE_COMPLETION_NUDGE,
                     })
                     length_write_continuation_used = True
                     write_only_continuation_pending = True
