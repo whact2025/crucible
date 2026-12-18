@@ -328,9 +328,11 @@ SINGLE_CALL_INSTANCE_ROOT = "single_call_instances"
 CASCADE_INSTANCE_ROOT = "instances"
 SINGLE_CALL_WRITE_SCOPE_RULE = "top_level_tracked_roots.v2"
 # The single call's rule at the consecutive-read limit and the one bridge that
-# applies it. Every other backend keeps the stop at that limit.
+# applies it. Every other backend keeps the stop at that limit. v2: a reply of
+# the write-only turn cut at the output limit gets the one bounded write-only
+# recovery request.
 SINGLE_CALL_READ_LIMIT_WRITE_TURN = {
-    "rule": "one_write_only_turn_at_read_limit.v1",
+    "rule": "one_write_only_turn_at_read_limit.v2",
     "bridge": "openai_compat",
 }
 SINGLE_CALL_SETTLEMENT_SCHEMA = "crucible.deepswe.single-call-settlement.v1"

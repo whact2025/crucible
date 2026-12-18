@@ -457,7 +457,7 @@ def test_the_policy_names_the_rule_and_its_bridge():
     from crucible.workflows import deepswe
 
     assert deepswe.SINGLE_CALL_READ_LIMIT_WRITE_TURN == {
-        "rule": "one_write_only_turn_at_read_limit.v1",
+        "rule": "one_write_only_turn_at_read_limit.v2",
         "bridge": OpenAIBackend.name,
     }
 
