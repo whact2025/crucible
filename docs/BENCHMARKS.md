@@ -530,12 +530,10 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
 - Policy change: on the OpenAI-compatible backend, the agent-session backend
   and the app-server transport, the single call's one model call is cut hard
   at the implementer role's wall of 10,800 seconds instead of the per-call
-  wall (2,700 seconds, or the wall a route sets, when that is shorter) that
-  bounds every cascade call. The cascade implementer's equal 10,800 seconds
-  is a lockout between calls: no new call starts once it is spent, and each
-  call stays bounded by the per-call wall. A single call is the whole task's
-  one call, so a call that is still working is not ended by a bound sized for
-  one cascade call. Inside the single call the per-call wall bounds each
+  wall (2,700 seconds, or the wall a route sets, when that is
+  shorter). A single call is the whole task's one call, so a call
+  that is still working is not ended by a bound sized for one cascade
+  call. Inside the single call the per-call wall bounds each
   request instead (on the agent-session backend, each wait for the session's
   next message; on the app-server transport, a turn with no event ends at
   that transport's own shorter bound of one silent turn): a request that gets
@@ -545,12 +543,35 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   request that ends with a retriable error is still retried within the retry
   budget, but its attempts share that bound, measured from its first send (on
   the session transports, from the last message or event received), so a
-  request that gets no reply ends the call there, retried or not. The
-  deadline settings to compare are therefore the per-call wall for the
-  cascade and the role's wall for the single call. A call given its own
-  invocation policy (for example by `--backend-limit-mode`), a backend that
-  does not read this rule, and a session transport with no bound of one
-  silent turn keep the per-call wall.
+  request that gets no reply ends the call there, retried or not. A call
+  given its own invocation policy (for example by `--backend-limit-mode`), a
+  backend that does not read this rule, and a session transport with no
+  bound of one silent turn keep the per-call wall.
+- Policy change: this guide used to say that every cascade call keeps the
+  per-call wall; that is no longer so. In the cascade, the first implementer
+  call of each slice now runs to the same role wall, the implementer's 10,800
+  seconds per plan unit, which the benchmark workflow passes to the tier
+  explicitly. On the same backends and under the same exceptions as the
+  single call, the rule inside it is the single call's: each request keeps
+  the lesser of the per-call wall and what is left, so a request that gets no
+  answer still ends the call at the per-call wall. Every other cascade call
+  keeps the per-call wall: the slice's incomplete-terminal recovery, its
+  edit-now, test-evidence, scope, declared-create and build-feedback retries,
+  review retries, the review-conflict reconciliation, reviews, attack-phase
+  roles, planners and plan reviews. The single call's way of finding its wall
+  (a role allowed exactly one call) does not apply to the cascade, whose
+  implementer is allowed many calls. The implementer's task-wide wall, output
+  and USD allowances are unchanged and are still lockouts between calls: a
+  long first call uses them, and once one is spent no further implementer call
+  of the task starts (in the compact budget class, whose implementer wall
+  allowance is 10,800 seconds, one first call that runs to the wall uses all
+  of it). A first call ended at a request's bound rather than at the wall
+  records no call-wall bound (the session backends record none at either
+  stop), so the run's accounting stays incomplete and the slice's recovery and
+  later paid calls of the tier do not start. The deadline settings to compare
+  are therefore the role wall for the single call and for each cascade slice's
+  first call, with the per-call wall bounding each request in both, and the
+  per-call wall for every other cascade call.
 - Policy change: in this mode, a reply cut at the reply limit without a
   tool call no longer ends the call on the OpenAI-compatible backend. It costs
   one turn, the call is told its reply was cut and goes on while turns and

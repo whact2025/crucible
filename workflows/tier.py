@@ -182,6 +182,7 @@ from crucible.tools.profiles import (
     build_autonomous_implementer_profile,
 )
 from crucible.backends.openai_compat import output_limit_continuation
+from crucible.backends.call_wall import role_call_wall
 from crucible.backends.call_wall_bound import call_wall_bound_call_covered
 from crucible.backends.server_error_bound import server_error_bound_call_covered
 from crucible.backends.tool_authority import (
@@ -1051,6 +1052,13 @@ class _MutationTerminalObservingBackend:
     budget terminal), which the tier restores and recovers from as before.
     A file written in a forced turn counts only if the call then ends
     normally and passes the tier's gates. Every other call is unchanged.
+
+    ``role_wall_seconds`` is set only for a slice's first implementer call,
+    and only when the tier's caller passed a main-call wall. That call then
+    runs inside ``role_call_wall``, entered here on the calling thread
+    around the one backend call and left when it returns or raises: the call
+    runs to that wall while its requests are answered, and each request keeps
+    the lesser of the per-call wall and what is left (``backends/call_wall.py``).
     """
 
     def __init__(
@@ -1059,10 +1067,12 @@ class _MutationTerminalObservingBackend:
         stack: ProviderSettlementExitStack,
         *,
         output_limit_continuation: bool = False,
+        role_wall_seconds: float | None = None,
     ):
         self._backend = backend
         self._stack = stack
         self._output_limit_continuation = output_limit_continuation is True
+        self._role_wall_seconds = role_wall_seconds
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
 
@@ -1089,12 +1099,18 @@ class _MutationTerminalObservingBackend:
         return terminal_error
 
     def invoke(self, invocation: Any) -> Any:
+        role_wall = (
+            nullcontext()
+            if self._role_wall_seconds is None
+            else role_call_wall(self._role_wall_seconds)
+        )
         try:
-            if self._output_limit_continuation:
-                with output_limit_continuation():
+            with role_wall:
+                if self._output_limit_continuation:
+                    with output_limit_continuation():
+                        result = self._backend.invoke(invocation)
+                else:
                     result = self._backend.invoke(invocation)
-            else:
-                result = self._backend.invoke(invocation)
         except ToolMutationIndeterminate as terminal_error:
             self._retain(terminal_error)
             raise
@@ -8285,6 +8301,24 @@ def _verification_skipped_by_policy(args) -> bool:
     )
 
 
+def validate_main_call_wall_seconds(value: object) -> float | None:
+    """Return a slice main-call wall: ``None``, or a finite positive number."""
+
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0
+    ):
+        raise ValueError(
+            "implementer_main_call_wall_seconds must be None or a finite "
+            "positive number"
+        )
+    return float(value)
+
+
 def run_tier(
     *,
     spec: Path,
@@ -8327,6 +8361,7 @@ def run_tier(
     attack_deferral_ledger: Path | None = None,
     owed_attacks: tuple[Mapping[str, object], ...] = (),
     flaky_evidence: _flaky_gate_replay.FlakyEvidenceRecord | None = None,
+    implementer_main_call_wall_seconds: float | None = None,
 ) -> int:
     """Programmatic entry to crucible's tier workflow.
 
@@ -8367,9 +8402,21 @@ def run_tier(
     reviews; ``owed_attacks`` are earlier tiers' deferred attacks this tier's
     breach must observe passing. No command-line flag sets either.
 
+    ``implementer_main_call_wall_seconds`` (default ``None``) bounds each
+    slice's first implementer call by that wall instead of the adapter's
+    per-call wall (``backends/call_wall.py``): the call runs on while its
+    requests are answered, each request keeps the per-call wall as its
+    bound, and an Invocation with its own policy keeps that policy's wall.
+    The incomplete-terminal recovery, every retry, the reviews and the
+    attack phase keep the per-call wall. ``None`` leaves every call as
+    before. No command-line flag sets it.
+
     Returns the same exit code ``main()`` would for the equivalent
     CLI invocation.
     """
+    implementer_main_call_wall_seconds = validate_main_call_wall_seconds(
+        implementer_main_call_wall_seconds,
+    )
     build_retries = validate_nonnegative_int(
         build_retries, name="build_retries",
     )
@@ -8498,6 +8545,7 @@ def run_tier(
         development_budget_ledger=development_budget_ledger,
         attack_deferral_ledger=attack_deferral_ledger,
         owed_attacks=tuple(owed_attacks),
+        implementer_main_call_wall_seconds=implementer_main_call_wall_seconds,
         # The run's base evidence of the shipping gate's flaky replay, in
         # memory only. A caller that runs several tiers of one run passes one
         # record to each; otherwise this tier call keeps its own.
@@ -10829,12 +10877,14 @@ def _run_tier_locked_body(
                 AuthoringFinalizationConstraint | None
             ) = None,
             output_limit_continuation: bool = False,
+            role_wall_seconds: float | None = None,
         ) -> Implementation:
             """Run one paid mutation call with exact TMI settlement semantics.
 
             ``output_limit_continuation`` is passed as true only by the
             implementer's first call, its incomplete-terminal recovery call
             and its build-feedback retries (see the observing proxy).
+            ``role_wall_seconds`` is passed only by the slice's first call.
             """
 
             nonlocal implementer_invocation_ordinal
@@ -10844,6 +10894,7 @@ def _run_tier_locked_body(
                 active_backend,
                 phase1_rollback_stack,
                 output_limit_continuation=output_limit_continuation,
+                role_wall_seconds=role_wall_seconds,
             )
             backend_name = observed_backend.name
             backend_model = (
@@ -13177,6 +13228,10 @@ def _run_tier_locked_body(
                         authoring_finalization_bindings.get(s.id)
                     ),
                     output_limit_continuation=True,
+                    # The caller's main-call wall (None: the per-call wall).
+                    role_wall_seconds=getattr(
+                        args, "implementer_main_call_wall_seconds", None,
+                    ),
                 )
             if journal is not None:
                 impl = _validate_implementation_or_finalize(

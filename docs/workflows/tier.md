@@ -88,6 +88,18 @@ normally and passes the slice gates. Other implementer calls (scope, empty,
 declared-create, declared-test and review-feedback retries) and every review
 call still end at the first cut.
 
+Policy change: a caller may pass `run_tier(implementer_main_call_wall_seconds=...)`
+(Architect passes it on to every tier; no command-line flag sets it). Each
+slice's first implementer call then runs to that wall instead of the
+adapter's per-call wall, under the same rule as the DeepSWE single call: each
+request keeps the lesser of the per-call wall and what is left, so a request
+that gets no answer still ends the call at the per-call wall, and an
+Invocation with its own policy keeps that policy's wall. The incomplete-terminal
+recovery, every retry, every review and the attack phase keep the per-call
+wall. Without the argument every call is as before. The DeepSWE workflow
+passes the implementer's wall per plan unit; see the
+[benchmark guide](../BENCHMARKS.md).
+
 Policy change: every implementer call (the first call and each of its
 retries and recoveries, including the build-feedback and review-feedback
 retries) gets one fixed paragraph appended to its intent: existing tests keep
