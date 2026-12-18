@@ -3090,13 +3090,17 @@ def test_implement_sets_no_output_limit_opt_in_of_its_own(
 
 
 def test_output_limit_opt_in_starts_only_at_the_named_sites():
-    """Only the single call and the cascade's writing calls set the opt-in.
+    """Only the single call, the cascade's writing calls and opted-in planner
+    drafts set the opt-in.
 
     This test first pinned that no tier or breach module could set it. A later
     decision extended the continuation to the cascade's roles that write files
     (the tier implementer's first, recovery and build-feedback calls; the
     breach Test Author and Defender), so the tier and breach observing proxies
-    are now sites as well. No planner, review or other module sets it.
+    are now sites as well. The planner output-limit continuation setting (off
+    by default) added one more: the competition's draft backend, only when the
+    setting is on. Architect and DeepSWE only pass that setting on. No review,
+    other planner call or other module sets it.
     """
 
     import ast
@@ -3123,6 +3127,8 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
     users.sort()
     assert users == [
         "backends/openai_compat.py",
+        "workflows/_plan_competition.py",
+        "workflows/architect.py",
         "workflows/breach.py",
         "workflows/deepswe.py",
         "workflows/implement.py",
@@ -3176,10 +3182,36 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
         call_rest = tier_source[start:tier_source.index("\n", start + 350)]
         assert "output_limit_continuation=True" in call_rest
     # deepswe sets it in exactly one place: the single-call implement args.
+    # Every other mention is the planner setting's own name, which it only
+    # parses, binds and passes on.
     deepswe_source = Path(deepswe.__file__).read_text(encoding="utf-8")
-    assert deepswe_source.count("output_limit_continuation") == 1
+    assert (
+        deepswe_source.count("output_limit_continuation")
+        - deepswe_source.count("planner_output_limit_continuation")
+    ) == 1
     assert "output_limit_continuation=True" in inspect.getsource(
         deepswe._single_call_implement_args
+    )
+    assert len(_entered_opt_ins(Path(deepswe.__file__))) == 0
+    # The planner: the competition's draft backend enters the opt-in once,
+    # only when it was given the setting's count list; Architect only passes
+    # the setting on and enters nothing.
+    from crucible.workflows import _plan_competition as competition_workflow
+    from crucible.workflows import architect as architect_workflow
+
+    assert len(_entered_opt_ins(Path(competition_workflow.__file__))) == 1
+    draft_source = inspect.getsource(
+        competition_workflow._DraftBackend._invoke_draft
+    )
+    assert "if self._continued_cuts is None:" in draft_source
+    assert "with output_limit_continuation():" in draft_source
+    assert len(_entered_opt_ins(Path(architect_workflow.__file__))) == 0
+    architect_source = Path(architect_workflow.__file__).read_text(
+        encoding="utf-8"
+    )
+    assert (
+        architect_source.count("output_limit_continuation")
+        == architect_source.count("planner_output_limit_continuation")
     )
     # implement forwards only what its caller's arguments say, and enters the
     # backend opt-in in exactly one place.

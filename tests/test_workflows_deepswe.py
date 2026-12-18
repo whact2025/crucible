@@ -11684,7 +11684,7 @@ def test_single_call_flag_absent_keeps_the_cascade_namespace(tmp_path: Path):
         "backend_limit_mode", "backend_limit_deadline_seconds",
         "diagnostic_cost_policy", "planner_tool_call_limit",
         "planner_tool_result_bytes", "max_patch_bytes", "no_include_breach",
-        "go_test_file_deps",
+        "go_test_file_deps", "planner_output_limit_continuation",
         "replan", "rerun", "rerun_status", "lifecycle_out", "skip_disk_check",
     }
 

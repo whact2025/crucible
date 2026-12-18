@@ -3523,6 +3523,7 @@ def run_architect(
     read_only_tasks: tuple[ArchitectReadOnlyTask, ...] = (),
     orchestration_cancel_event: threading.Event | None = None,
     development_budget_policy: DevelopmentBudgetPolicy | None = None,
+    planner_output_limit_continuation: bool = False,
 ) -> int:
     """Programmatic entry to crucible's architect workflow.
 
@@ -3556,6 +3557,11 @@ def run_architect(
     correction each competition draft that fails only deterministic checks
     may get; single-track planning keeps its own correction and ignores it.
 
+    ``planner_output_limit_continuation`` (default off) runs each competition
+    draft call inside the adapter's output-limit continuation (see
+    ``run_plan_competition``); it requires ``planner_count`` above 1, and off
+    every call is as before.
+
     ``orchestration_policy`` plus ``read_only_tasks`` enables the bounded
     ORC-01 planning pilot. It is programmatic and off by default. Every child
     receives a fresh backend/ToolSet/context/debug lease, and its complete
@@ -3575,6 +3581,13 @@ def run_architect(
         raise ValueError("planner_count must be an integer in 1..8")
     if type(max_draft_corrections) is not int or max_draft_corrections not in (0, 1):
         raise ValueError("max_draft_corrections must be 0 or 1")
+    if type(planner_output_limit_continuation) is not bool or (
+        planner_output_limit_continuation and planner_count == 1
+    ):
+        raise ValueError(
+            "planner_output_limit_continuation must be a bool and requires "
+            "planner_count above 1"
+        )
     if planning_policy is not None:
         if not isinstance(planning_policy, BenchmarkPlanningPolicy):
             raise TypeError("planning_policy must be BenchmarkPlanningPolicy or None")
@@ -3791,6 +3804,7 @@ def run_architect(
         read_only_tasks=read_only_tasks,
         orchestration_cancel_event=orchestration_cancel_event,
         development_budget_ledger=development_budget_ledger,
+        planner_output_limit_continuation=planner_output_limit_continuation,
     )
     checkpoints = _ArchitectCheckpointDispatcher(checkpoint_hook)
     corpus = Corpus(args.spec)
@@ -4753,6 +4767,15 @@ def run_architect(
                         cancel_event=args.orchestration_cancel_event,
                         reference_repairs=reference_repairs,
                         max_draft_corrections=args.max_draft_corrections,
+                        # Passed only when on, so the competition is called
+                        # exactly as before.
+                        **(
+                            {"planner_output_limit_continuation": True}
+                            if getattr(
+                                args, "planner_output_limit_continuation", False
+                            ) is True
+                            else {}
+                        ),
                     )
                 else:
                     plan_outcome = run_plan(

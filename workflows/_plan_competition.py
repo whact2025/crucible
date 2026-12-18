@@ -59,6 +59,7 @@ from crucible.backends.features import FeatureRequirement
 from crucible.backends.openai_compat import (
     PlannerDraftFinalization,
     PlannerDraftRefusal,
+    output_limit_continuation,
     planner_draft_finalization,
 )
 from crucible.rules import available as available_rules
@@ -398,6 +399,28 @@ def validate_competition_admission(count: int, budget_usd: float | None) -> None
         )
 
 
+_CONTINUATION_REQUEST_PREFIX = "output_limit_continuation_round_"
+
+
+def _continuation_requests(result: Any) -> int:
+    """Count the continuation requests one draft call's trace names.
+
+    Each continued turn is counted once (its first attempt); a result
+    without a trace counts zero. Recorded only; never fails the draft.
+    """
+
+    trace = getattr(result, "execution_trace", None)
+    events = getattr(trace, "events", None) or ()
+    return sum(
+        1
+        for event in events
+        if getattr(event, "kind", None) == "request"
+        and isinstance(getattr(event, "name", None), str)
+        and event.name.startswith(_CONTINUATION_REQUEST_PREFIX)
+        and event.name.endswith("_attempt_1")
+    )
+
+
 class _DraftBackend:
     """Render the existing Assay planner ABI for each exclusive routed lease."""
 
@@ -407,15 +430,29 @@ class _DraftBackend:
         spec: Any,
         toolset: Any,
         finalization: PlannerDraftFinalization | None = None,
+        *,
+        continued_cuts: list[int] | None = None,
     ) -> None:
         self._backend, self._spec, self._toolset = backend, spec, toolset
         self._finalization = finalization
+        # Given only with the planner output-limit continuation setting on:
+        # the draft call then runs inside the adapter's continuation, and the
+        # number of its continuation requests is appended here per call.
+        self._continued_cuts = continued_cuts
 
     def invoke(self, invocation: Invocation):
         if self._finalization is None:
-            return self._invoke(invocation)
+            return self._invoke_draft(invocation)
         with planner_draft_finalization(self._finalization):
+            return self._invoke_draft(invocation)
+
+    def _invoke_draft(self, invocation: Invocation):
+        if self._continued_cuts is None:
             return self._invoke(invocation)
+        with output_limit_continuation():
+            result = self._invoke(invocation)
+        self._continued_cuts.append(_continuation_requests(result))
+        return result
 
     def _invoke(self, invocation: Invocation):
         from . import plan as plan_workflow
@@ -1013,6 +1050,7 @@ def run_plan_competition(
     reference_repairs: list[dict[str, Any]] | None = None,
     max_draft_corrections: int = 1,
     max_plan_revisions: int = 1,
+    planner_output_limit_continuation: bool = False,
 ) -> PlanOutcome:
     """Stage one competition result; never advance Corpus manifest authority.
 
@@ -1094,6 +1132,17 @@ def run_plan_competition(
     not accepted leaves the run's ruling standing; a revised merged plan that
     is refused again gives the run that refusal's status. With 0 the
     competition, its shares and its record are as without revisions.
+
+    ``planner_output_limit_continuation`` (default ``False``) runs each
+    independent draft call inside the adapter's output-limit continuation:
+    a draft reply cut at the output limit without a tool call costs one turn
+    and the draft goes on with its tools, up to the adapter's bound of
+    consecutive cut replies; the reply that reaches the bound ends the call
+    with the forced closing reply and keep rules as before. Corrections,
+    revisions, the synthesis and every review are not opted in. The report
+    then records ``planner_output_limit_continuation`` with each draft's
+    count of continuation requests; with ``False`` nothing is recorded and
+    every call is as before.
     """
     from . import plan as plan_workflow
     from ._plan_selection import (
@@ -1214,6 +1263,9 @@ def run_plan_competition(
     draft_records: dict[str, dict[str, Any]] = {}
     # The as-written natural end of each draft whose fence was unwrapped.
     draft_as_written: dict[str, dict[str, str]] = {}
+    # With the planner output-limit continuation on: per draft, the count of
+    # continuation requests of each of its calls.
+    continued_cuts: dict[str, list[int]] = {}
     calls: list[tuple[Any, Any, Any]] = []
     # Per call, whether it is a recovered server error this run admits. Each
     # flag is appended before its call, under the same lock.
@@ -2602,6 +2654,16 @@ def run_plan_competition(
                     draft_records.setdefault(request.child_id, {}),
                     draft_as_written.setdefault(request.child_id, {}),
                 ),
+                # Passed only when on, so a draft is built exactly as before.
+                **(
+                    {
+                        "continued_cuts": continued_cuts.setdefault(
+                            request.child_id, []
+                        )
+                    }
+                    if planner_output_limit_continuation
+                    else {}
+                ),
             )
 
         try:
@@ -2622,6 +2684,15 @@ def run_plan_competition(
             )
             raise
         report["drafts"] = drafted.to_summary()
+        if planner_output_limit_continuation:
+            # Recorded only with the setting on; absent otherwise.
+            report["planner_output_limit_continuation"] = {
+                "enabled": True,
+                "continued_cuts": {
+                    child_id: sum(counts)
+                    for child_id, counts in sorted(continued_cuts.items())
+                },
+            }
         # The record of each draft whose forced reply after a cut was not kept
         # as written, persisted whatever the status below; absent otherwise.
         cut_records = {

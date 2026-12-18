@@ -48,6 +48,34 @@ routes), counted as at least 16,384 per call: three planners get 163,840 when
 the route states no planner limit or 16,384, and 327,680 at 32,768. It changes
 no call count, per-reply limit, USD share or check before dispatch.
 
+`--planner-output-limit-continuation on` (off by default) runs each
+independent planner draft call inside the adapter's output-limit
+continuation, as the single call and the cascade's writing roles already do:
+a draft reply cut at its output limit without a tool call costs one turn, and
+the draft goes on in the same conversation with its tools and a fixed nudge,
+until the adapter's bound of three consecutive cut replies. The reply that
+reaches the bound ends the call as before: the one forced closing reply, at
+the same per-reply limit, and the same keep and re-ask rules. A draft that
+then ends with text reaches the same strict decode as any other draft.
+Corrections, revisions, the synthesis and every review are not opted in.
+With the setting on, the planner's task-wide output-token ceiling becomes its
+call ceiling times its per-reply limit times four (one plus the bound): three
+planners get 655,360 at 16,384, room for every planner call to end in the
+bound of cut replies and its forced closing reply. The planner role's
+wall-second allowance, 3,600 s summed over its calls (the elapsed times of
+drafts that run side by side are added), is multiplied by the same four, to
+14,400 s, for the whole role. Cut replies separated by a tool call are bounded
+only by the turn limit, so a later planner call can still be refused on its
+output or wall-second allowance. The setting changes no per-reply limit, call
+count, turn limit, USD share, review or check before review. It is bound in
+the task
+checkpoint, Architect's competition record `plan_competition.json` then names
+it under `planner_output_limit_continuation` with each draft's count of
+continuation requests, and with the setting off every request, record and
+identity is as before. Only planner routes served by the tool-loop adapter
+continue; on other backends the setting is recorded and raises only the
+allowances.
+
 The serial task loop does not serialize the active task's draft requests: up
 to three can run concurrently. `--planner-count 1` explicitly selects the
 single-track path and is required for `--diagnostic-cost-policy`; the same task
@@ -826,6 +854,7 @@ exclusions, and the precise invocation scope.
 | `--max-turns` | Turn limit of every planner and implementer invocation, including the one `--single-call` invocation (default 90). |
 | `--no-include-breach` | Disable the breach loop for this run. Default ON via DEEPSWE_BREACH_POLICY.enabled=True. |
 | `--planner-count` | Independent complete proposals per task, 1–8; default 3 sharing one task's planning allowance. Explicit 1 selects the single-track path. |
+| `--planner-output-limit-continuation` | `off` (default) or `on`: whether each independent planner draft call goes on after a reply cut at its output limit without a tool call, up to the adapter's bound of consecutive cut replies, with the planner role's cumulative output and wall-second allowances derived from it. `on` requires `--planner-count` 2 or more, is refused with `--single-call`, and is bound in the task checkpoint. |
 | `--planner-tool-call-limit` | Planner tool call limit. See parser help for accepted values and defaults. |
 | `--planner-tool-result-bytes` | Planner tool result bytes. See parser help for accepted values and defaults. |
 | `--replan` | Explicitly regenerate each task's DAG with the selected planner count and DeepSWE rubric. A changed benchmark planning identity already forces fresh planning during an authorized attempt. |
