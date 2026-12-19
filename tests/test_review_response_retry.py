@@ -2919,7 +2919,7 @@ def test_glm_generic_max_turns_remains_terminal(tmp_path):
     "model",
     ("review-response-retry-model", *_GLM_5_3_NEAR_MISS_MODEL_IDS),
 )
-def test_non_glm_plan_review_output_length_gets_the_general_reask(
+def test_plan_review_output_length_off_the_exact_ids_gets_the_general_reask(
     tmp_path, model,
 ):
     # Every review family on this backend re-asks a cut reply once on every
