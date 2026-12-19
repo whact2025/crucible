@@ -492,8 +492,8 @@ def output_limit_continuation() -> Iterator[None]:
         _OUTPUT_LIMIT_CONTINUATION.reset(token)
 
 
-_READ_LIMIT_WRITE_TURN: ContextVar[bool] = ContextVar(
-    "read_limit_write_turn", default=False,
+_READ_LIMIT_WRITE_TURN: ContextVar[bool | ReadLimitWriteTurnRecord] = (
+    ContextVar("read_limit_write_turn", default=False)
 )
 
 _READ_LIMIT_DENIED_READ = (
@@ -521,8 +521,79 @@ _LENGTH_WRITE_COMPLETION_NUDGE = (
 )
 
 
+class ReadLimitWriteTurnRecord:
+    """What the write-only turn at the read limit did in one call.
+
+    Made by ``read_limit_write_turn(before_any_write=True)`` for the one
+    tool-loop call of its block, and kept by that call alone, across the
+    attempts of the call. It holds counts and words, never content. It also
+    carries the call's own state of that form: whether an accepted write of
+    the call came before the limit (then no turn is given) and whether the
+    turn was given (at most once).
+    """
+
+    def __init__(self) -> None:
+        self.call_wrote = False
+        self.given = False
+        self.denied_at_turn: int | None = None
+        self.write_only_request_sent = False
+        self.reply_cut = False
+        self.cut_recovery_used = False
+        self.rejected_write_recovery_used = False
+        self.writes_accepted = 0
+        self.writes_refused = 0
+        self._files: set[str] = set()
+        # ``ended_at_read_limit``: the turn ended the call with the ending
+        # of the denial; ``returned_to_loop``: a write stood and the call
+        # went on in its loop; ``ended_in_turn``: the call ended in the turn
+        # in another way (its own stop reason and error say which).
+        self.went_on = "ended_in_turn"
+
+    def note_write(self, path: object, *, accepted: bool, in_turn: bool) -> None:
+        """Count one dispatched write of the call."""
+
+        if accepted:
+            self.call_wrote = True
+        if not in_turn:
+            return
+        if accepted:
+            self.writes_accepted += 1
+            if isinstance(path, str) and path:
+                self._files.add(path)
+        else:
+            self.writes_refused += 1
+
+    def as_record(self) -> dict[str, object] | None:
+        """The record of the turn, or ``None`` when no turn was given."""
+
+        if not self.given:
+            return None
+        return {
+            "denied_at_turn": self.denied_at_turn,
+            "write_only_request_sent": self.write_only_request_sent,
+            "reply_cut": self.reply_cut,
+            "cut_recovery_used": self.cut_recovery_used,
+            "rejected_write_recovery_used": self.rejected_write_recovery_used,
+            "writes_accepted": self.writes_accepted,
+            "writes_refused": self.writes_refused,
+            "files_written": len(self._files),
+            "went_on": self.went_on,
+        }
+
+
+def _read_limit_write_turn_evidence(
+    control: _InvocationControl,
+) -> dict[str, object] | None:
+    """The call record's ``read_limit_write_turn``: present once given."""
+
+    record = control.read_limit_write_turn
+    return None if record is None else record.as_record()
+
+
 @contextmanager
-def read_limit_write_turn() -> Iterator[None]:
+def read_limit_write_turn(
+    *, before_any_write: bool = False,
+) -> Iterator[ReadLimitWriteTurnRecord | None]:
     """Opt the tool-loop call made inside this block, on this thread, in.
 
     Without the opt-in a read denied at the limit of consecutive reads ends
@@ -538,11 +609,18 @@ def read_limit_write_turn() -> Iterator[None]:
     shared with the rejected-write recovery and with the write-only
     completion after a cut. After a successful write the call goes on in
     its normal loop; a later denial ends it as before.
+
+    With ``before_any_write`` the turn is given only when the call has made
+    no accepted write before the denial, and the block yields the call's
+    ``ReadLimitWriteTurnRecord``, which the call record keeps once the turn
+    is given. Without it the block yields ``None`` and the call records
+    nothing more.
     """
 
-    token = _READ_LIMIT_WRITE_TURN.set(True)
+    record = ReadLimitWriteTurnRecord() if before_any_write is True else None
+    token = _READ_LIMIT_WRITE_TURN.set(True if record is None else record)
     try:
-        yield
+        yield record
     finally:
         _READ_LIMIT_WRITE_TURN.reset(token)
 
@@ -1073,6 +1151,9 @@ class _InvocationControl:
         # Usage that a server-error reply carried, booked as it is and never
         # bounded; drained into the result of the call.
         self.reported_error_usage: list[tuple[int, int, bool]] = []
+        # The call's record of the write-only turn at the read limit, set
+        # only inside ``read_limit_write_turn(before_any_write=True)``.
+        self.read_limit_write_turn: ReadLimitWriteTurnRecord | None = None
         self._request_keys = 0
         # When the single-shot request in flight was handed its own bound
         # instead of the remaining wall: the time that bound runs out.
@@ -1958,6 +2039,9 @@ class OpenAIBackend:
                         ),
                         rate_limit_replies=control.rate_limit_replies,
                         retry_exceptions=control.retry_exceptions,
+                        read_limit_write_turn=(
+                            _read_limit_write_turn_evidence(control)
+                        ),
                     )
                     return result
                 err = self._classify(exc)
@@ -2049,6 +2133,9 @@ class OpenAIBackend:
                         reply_reasoning_tokens=control.reply_reasoning_tokens,
                         rate_limit_replies=control.rate_limit_replies,
                         retry_exceptions=control.retry_exceptions,
+                        read_limit_write_turn=(
+                            _read_limit_write_turn_evidence(control)
+                        ),
                     )
                     return result
                 _record_retried_transport_error(control, exc, err)
@@ -2061,6 +2148,7 @@ class OpenAIBackend:
                     reply_reasoning_tokens=control.reply_reasoning_tokens,
                     rate_limit_replies=control.rate_limit_replies,
                     retry_exceptions=control.retry_exceptions,
+                    read_limit_write_turn=_read_limit_write_turn_evidence(control),
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
                 logger.info(
@@ -2116,6 +2204,7 @@ class OpenAIBackend:
                 stop_exception=stop_exception,
                 rate_limit_replies=control.rate_limit_replies,
                 retry_exceptions=control.retry_exceptions,
+                read_limit_write_turn=_read_limit_write_turn_evidence(control),
             )
             # Single-shot calls can return a structured retriable error (the
             # empty-completion guard below is the current producer) without
@@ -3075,11 +3164,21 @@ class OpenAIBackend:
         # OUTPUT_LIMIT_CUT_BOUND consecutive cut replies.
         continue_after_cut = _OUTPUT_LIMIT_CONTINUATION.get()
         consecutive_cut_replies = 0
-        # Opt-in (single-call path only): the first denial at the limit of
-        # consecutive reads gives the call one write-only turn instead of
-        # ending it. ``read_limit_denial`` keeps that denial once the turn is
-        # granted; a call gets at most one.
+        # Opt-in (the single call, and a cascade slice's first implementer
+        # call): the first denial at the limit of consecutive reads gives the
+        # call one write-only turn instead of ending it. ``read_limit_denial``
+        # keeps that denial once the turn is granted; a call gets at most one.
         write_turn_at_read_limit = _READ_LIMIT_WRITE_TURN.get()
+        # Its first-call form (``before_any_write``): the turn only for a
+        # call with no accepted write before the denial; the call's record
+        # keeps that state and what the turn did.
+        first_call_turn = (
+            write_turn_at_read_limit
+            if isinstance(write_turn_at_read_limit, ReadLimitWriteTurnRecord)
+            else None
+        )
+        if first_call_turn is not None:
+            control.read_limit_write_turn = first_call_turn
         read_limit_denial: ToolDispatchBudgetExceeded | None = None
         read_limit_turn_pending = False
         turns_taken = 0
@@ -3665,6 +3764,8 @@ class OpenAIBackend:
             if not tool_calls:
                 if read_limit_turn:
                     assert read_limit_denial is not None
+                    if first_call_turn is not None and finish_reason == "length":
+                        first_call_turn.reply_cut = True
                     if (
                         finish_reason == "length"
                         and not source_edit_failure_recovery_used
@@ -3691,10 +3792,14 @@ class OpenAIBackend:
                         write_only_continuation_pending = True
                         read_limit_turn_pending = True
                         next_request_phase = "read_limit_length_recovery"
+                        if first_call_turn is not None:
+                            first_call_turn.cut_recovery_used = True
                         stop_reason = "max_turns"
                         continue
                     # The write-only turn at the read limit made no write: the
                     # call ends as it would have at the denial.
+                    if first_call_turn is not None:
+                        first_call_turn.went_on = "ended_at_read_limit"
                     return read_limit_result(read_limit_denial, turn + 1)
                 if require_tool_call:
                     # Some compatible gateways ignore ``tool_choice=required``.
@@ -4146,6 +4251,13 @@ class OpenAIBackend:
                         if not (
                             write_turn_at_read_limit
                             and read_limit_denial is None
+                            and (
+                                first_call_turn is None
+                                or not (
+                                    first_call_turn.call_wrote
+                                    or first_call_turn.given
+                                )
+                            )
                             and write_tools
                             and not write_only_continuation_turn
                             and turn < max_turns - 1
@@ -4157,6 +4269,9 @@ class OpenAIBackend:
                             return read_limit_result(exc, turn + 1)
                         read_limit_denial = exc
                         read_limit_denied_in_reply = True
+                        if first_call_turn is not None:
+                            first_call_turn.given = True
+                            first_call_turn.denied_at_turn = turn + 1
                         result_str = _READ_LIMIT_DENIED_READ
                     except TerminalToolDispatchError as exc:
                         mutation_indeterminate = isinstance(
@@ -4251,6 +4366,18 @@ class OpenAIBackend:
                         tool_authority_digest=tool_authority_digest,
                     )
                 context_result_bytes += result_bytes
+                if (
+                    first_call_turn is not None
+                    and name in write_names
+                    and name in allowed_tool_names
+                ):
+                    first_call_turn.note_write(
+                        args.get("file_path") if isinstance(args, dict) else None,
+                        accepted=not str(result_str).lstrip().lower().startswith(
+                            "error"
+                        ),
+                        in_turn=read_limit_denied_in_reply or read_limit_turn,
+                    )
                 if name in source_edit_names and name in allowed_tool_names:
                     edit_failed = str(result_str).lstrip().lower().startswith(
                         "error"
@@ -4284,6 +4411,8 @@ class OpenAIBackend:
                 assert read_limit_denial is not None
                 if not turn_source_edit_calls:
                     # No write was called in the write-only turn.
+                    if first_call_turn is not None:
+                        first_call_turn.went_on = "ended_at_read_limit"
                     return read_limit_result(read_limit_denial, turn + 1)
                 if source_edit_unresolved:
                     # The write was refused: the single rejected-write
@@ -4296,6 +4425,8 @@ class OpenAIBackend:
                             and total_cost_usd >= invocation.budget_usd
                         )
                     ):
+                        if first_call_turn is not None:
+                            first_call_turn.went_on = "ended_at_read_limit"
                         return read_limit_result(read_limit_denial, turn + 1)
                     messages.append({
                         "role": "user",
@@ -4311,6 +4442,8 @@ class OpenAIBackend:
                     write_only_continuation_pending = True
                     read_limit_turn_pending = True
                     next_request_phase = "rejected_write_recovery"
+                    if first_call_turn is not None:
+                        first_call_turn.rejected_write_recovery_used = True
             elif read_limit_denied_in_reply and not read_limit_reply_wrote:
                 # The granted denial: the next turn is the one write-only turn.
                 messages.append({
@@ -4320,6 +4453,11 @@ class OpenAIBackend:
                 write_only_continuation_pending = True
                 read_limit_turn_pending = True
                 next_request_phase = "read_limit_write_turn"
+                if first_call_turn is not None:
+                    first_call_turn.write_only_request_sent = True
+            elif read_limit_denied_in_reply and first_call_turn is not None:
+                # A write of the denied reply stood: the call goes on.
+                first_call_turn.went_on = "returned_to_loop"
 
             if (
                 not write_only_continuation_turn
@@ -4387,6 +4525,8 @@ class OpenAIBackend:
                 # Opted in: the write after an output-limit cut succeeded, so
                 # the call returns to its normal loop with the turns it has
                 # left instead of ending.
+                if first_call_turn is not None and read_limit_turn:
+                    first_call_turn.went_on = "returned_to_loop"
                 continue
             if (
                 read_limit_turn
@@ -4397,6 +4537,8 @@ class OpenAIBackend:
                 # The write-only turn at the read limit wrote: the call goes
                 # on in its normal loop with the turns it has left. Its read
                 # counter was reset by the write; a later denial ends it.
+                if first_call_turn is not None:
+                    first_call_turn.went_on = "returned_to_loop"
                 continue
             if (
                 write_only_continuation_turn

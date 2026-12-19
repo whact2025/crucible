@@ -773,8 +773,12 @@ write-only turn instead of ending, on the OpenAI-compatible backend only
 from rule version 2 a reply of that turn cut at the output limit with no tool
 call gets the one write-only request that follows a cut, reads still refused,
 at most one per call, and a reply that ends by itself still ends the call);
-single calls on every other backend keep the stop at that limit, and no
-cascade call gets the turn. A settled failure after the
+single calls on every other backend keep the stop at that limit. Policy
+change: the cascade's first implementer call of each slice now gets the same
+turn on the same backend, once, only when it has made no accepted write in
+the call, and every other cascade call keeps the stop
+(`cascade_policy.read_limit_write_turn` in a cascade sweep's `summary.json`
+names that rule and its backend). A settled failure after the
 call is recorded with
 `status_policy: "permanent"`, so a resume against the required
 `--lifecycle-out` file keeps it instead of calling again. A row that cannot

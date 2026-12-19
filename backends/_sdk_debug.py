@@ -92,6 +92,22 @@ chain of causes only, never from a message) and ``response_received``
 text of an error. It is record only: nothing books, retries or decides on it,
 and ``result.stop_exception`` keeps its meaning (present only on a stop).
 
+``result.read_limit_write_turn`` is present only when the OpenAI-compatible
+backend ran a call inside the first-call form of its write-only turn at the
+read limit and gave that turn: the 1-based turn of the denial
+(``denied_at_turn``), whether the write-only request went out
+(``write_only_request_sent``), whether a tool-less reply of the turn was cut
+at the output limit (``reply_cut``) and whether its one write-only recovery
+was used (``cut_recovery_used``), whether the rejected-write recovery was
+used (``rejected_write_recovery_used``), the counts of accepted and refused
+writes of the turn (``writes_accepted``, ``writes_refused``) and of distinct
+files written (``files_written``), and where the call went on (``went_on``:
+``ended_at_read_limit``, ``returned_to_loop`` or ``ended_in_turn``; the
+result's own stop reason and error say how the call ended). ``went_on`` is the
+word of the attempt that gave the turn; ``result.stop_reason`` is the call's
+ending. It holds counts and words only, never content. It is record only:
+nothing decides on it.
+
 Redaction always happens before truncation or hashing. ``text_captures`` gives
 exact redacted character counts and a SHA-256 for every bounded text field.
 When a result exists, its complete redacted diagnostic projection is stored in
@@ -801,6 +817,7 @@ class SdkDebugSink:
         rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
         retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
         reply_reasoning_tokens: Sequence[int | None] | None = None,
+        read_limit_write_turn: Mapping[str, Any] | None = None,
         _receipt: _DebugReceipt | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
@@ -815,8 +832,9 @@ class SdkDebugSink:
         recorded as ``result.stop_exception``. A backend that passes a
         non-empty ``rate_limit_replies`` has it recorded as
         ``result.rate_limit_replies``, a non-empty ``retry_exceptions``
-        as ``result.retry_exceptions``, and a non-empty
-        ``reply_reasoning_tokens`` as ``result.reply_reasoning_tokens``.
+        as ``result.retry_exceptions``, a non-empty
+        ``reply_reasoning_tokens`` as ``result.reply_reasoning_tokens``, and
+        a ``read_limit_write_turn`` as ``result.read_limit_write_turn``.
         """
         if self.log_dir is None:
             return None
@@ -843,6 +861,7 @@ class SdkDebugSink:
                             rate_limit_replies=rate_limit_replies,
                             retry_exceptions=retry_exceptions,
                             reply_reasoning_tokens=reply_reasoning_tokens,
+                            read_limit_write_turn=read_limit_write_turn,
                         )
                     )
                 )
@@ -982,6 +1001,7 @@ def _build_payload(
     rate_limit_replies: Sequence[Mapping[str, Any]] | None = None,
     retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
     reply_reasoning_tokens: Sequence[int | None] | None = None,
+    read_limit_write_turn: Mapping[str, Any] | None = None,
 ) -> dict:
     content = _diagnostic_content(invocation, result, traceback_str)
     result_payload = content["result"]
@@ -1002,6 +1022,8 @@ def _build_payload(
             result_payload["reply_reasoning_tokens"] = list(
                 reply_reasoning_tokens
             )
+        if read_limit_write_turn is not None:
+            result_payload["read_limit_write_turn"] = dict(read_limit_write_turn)
 
     return {
         "schema_version": _SCHEMA_VERSION,
