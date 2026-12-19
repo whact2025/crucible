@@ -22,12 +22,18 @@ the closed response protocol; it does not invent an extra semantic review round.
 With a positive response retry budget, a reply on the OpenAI-compatible
 backend that was cut at the output limit (`finish_reason=length`) is asked
 again once, in its own slot, while budget remains; the cut text is never parsed
-or accepted as a ruling. Planning-family reviews keep this re-ask for one exact model id only.
-A re-ask that is cut again ends as the same typed backend error, with the
-terminal reason `output_length_exhausted` in the call telemetry.
+or accepted as a ruling. This holds for a review of any family on any model:
+the re-ask asks for one complete replacement object.
+A re-ask that is cut again ends as the same typed backend error; outside the
+planning family its terminal reason in the call telemetry is
+`output_length_exhausted`, and a planning-family review keeps `backend_error`.
+Extending the re-ask to every model of the planning family moved the
+plan-review runtime identity, so a plan kept from before that change is planned
+again once.
 A caller may lower that one re-ask per call with `output_length_retry_budget`
 (an integer from 0 to the shared slot; the default is the slot); with 0 a cut
-ends `output_length_exhausted` at once and the form repairs are unchanged.
+ends at once (`output_length_exhausted`, or `backend_error` for a
+planning-family review) and the form repairs are unchanged.
 The tier's extra request after a gating review cut twice uses 0.
 When a reply is refused on an evidence slot and a retry may still follow, the
 retry's repair envelope keeps the routed `validation_error` unchanged and also

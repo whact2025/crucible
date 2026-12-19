@@ -68,7 +68,7 @@ AUTONOMOUS_REVIEW_CHUNK_CHARS = 80_000
 # The adapter serves many review families, so unrelated runtime repairs must
 # not invalidate accepted plans.  Bump for a semantic change to plan-review
 # selection, source construction, repair, canonicalization, or enforcement.
-PLAN_REVIEW_RUNTIME_ABI = "crucible.plan-review-adapter-runtime.v12"
+PLAN_REVIEW_RUNTIME_ABI = "crucible.plan-review-adapter-runtime.v13"
 
 _REPAIRABLE_ASSAY_OUTPUT_FAILURES = frozenset({
     "parse_failure",
@@ -1922,16 +1922,15 @@ def _retryable_output_length_error(
     loop own that fresh call so aggregate usage, budgets, transcripts, and
     manifests retain every paid attempt.
 
-    Keep this exception exact-backend and exact-error. A review of the
-    planning family keeps the exact GLM-5.3 model-id rule; other reviews on
-    the OpenAI-compatible backend accept every model. Generic max-turn
-    failures, tool loops and other backends remain terminal.
+    Keep this exception exact-backend and exact-error. A review of any
+    family on the OpenAI-compatible backend accepts every model;
+    ``planning_review`` does not narrow it. Generic max-turn failures, tool
+    loops and other backends remain terminal.
     """
 
     glm_5_3 = _is_glm_5_3_backend(backend)
     if (
         getattr(backend, "name", None) != "openai_compat"
-        or (planning_review and not glm_5_3)
         or not _is_output_length_cut(verdict)
     ):
         return None
@@ -3331,8 +3330,9 @@ def review(*args: Any, **kwargs: Any):
     ``output_length_retry_budget`` (default: the shared one-re-ask slot) is
     how many output-limit re-asks this call may make. It is an integer from
     0 to the shared slot, so a caller can only lower it. With 0 a cut reply
-    ends ``output_length_exhausted`` at once, and schema repairs stay as the
-    response retry budget sets them.
+    ends at once (``output_length_exhausted``, or ``backend_error`` for a
+    planning-family review), and schema repairs stay as the response retry
+    budget sets them.
     """
 
     recorded_charge: Callable[[Any], Fraction] | None = kwargs.pop("_recorded_charge", None)
@@ -4098,10 +4098,9 @@ def review(*args: Any, **kwargs: Any):
         elif _all_deterministic_inconclusive(verdict):
             # Assay's backend/budget/coverage diagnostics are already typed,
             # fail-closed, and non-forgeable. The one narrow exception is a
-            # structured response truncated by the provider output limit
-            # (planning reviews: exact GLM-5.3 model ids only). Re-run the
-            # original review through this bounded, fully audited loop; never
-            # parse or salvage the partial.
+            # structured response truncated by the provider output limit, in
+            # every review family. Re-run the original review through this
+            # bounded, fully audited loop; never parse or salvage the partial.
             planning_review = getattr(meta, "family", None) == "planning"
             output_length_error = _retryable_output_length_error(
                 backend=backend,
