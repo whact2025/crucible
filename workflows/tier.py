@@ -5918,6 +5918,518 @@ def _review_retry_gate_verification(
     }
 
 
+@dataclass(frozen=True)
+class _EarlierDeclaredPlan:
+    """The earlier slices a later slice's gate also checks.
+
+    ``verification_directives`` holds the directive objects of the qualifying
+    earlier slices of the same tier, in plan order, followed by the slice's
+    own directive. ``earlier_paths`` maps each normalized path that only an
+    earlier slice declares to the first such slice in plan order.
+    """
+
+    slice_ids: tuple[str, ...]
+    verification_directives: tuple[object, ...]
+    earlier_paths: dict[str, str]
+
+
+def _directive_declared_paths(directive) -> tuple[str, ...]:
+    from crucible.common.runners.declared_verification import (
+        normalize_declared_path,
+    )
+
+    return tuple(
+        normalize_declared_path(path)
+        for path in (
+            *(getattr(directive, "files_in_scope", None) or ()),
+            *(getattr(directive, "creates_paths", None) or ()),
+        )
+    )
+
+
+def _earlier_declared_plan(
+    *,
+    tier,
+    slice_,
+    slice_impls,
+    resumed_slice_ids,
+    spec,
+    bv_gate: str,
+    no_surface: bool,
+    declared_test_diagnostic: bool,
+) -> _EarlierDeclaredPlan | None:
+    """Return what a later slice's gate checks of its tier's earlier slices.
+
+    An earlier slice qualifies when it comes before this slice in the tier's
+    plan order and its own slice gate ended in a success classification in
+    this run (a slice landed by an earlier run does not). Only the declared
+    development gate with the declared verification checkpoint capability
+    takes the earlier slices; every other gate, a slice with no implementer
+    surface and a declared-test diagnostic play keep the slice's own surface.
+    All values come from the Spec's directives, never from model output.
+    """
+
+    if (
+        bv_gate != "dev_verify"
+        or no_surface
+        or declared_test_diagnostic
+        or not _build_verify.supports_declared_verification_checkpoints(spec)
+    ):
+        return None
+    order = [item.id for item in tier.slices]
+    if slice_.id not in order:
+        return None
+    position = order.index(slice_.id)
+    succeeded = {
+        getattr(item, "slice_id", None)
+        for item in slice_impls
+        if str(getattr(item, "classification", "")).startswith("success")
+    }
+    earlier = tuple(
+        item
+        for item in tier.slices[:position]
+        if item.id in succeeded and item.id not in resumed_slice_ids
+    )
+    if not earlier:
+        return None
+    try:
+        own_paths = set(_directive_declared_paths(slice_.directive))
+        earlier_paths: dict[str, str] = {}
+        for item in earlier:
+            for path in _directive_declared_paths(item.directive):
+                if path not in own_paths:
+                    earlier_paths.setdefault(path, item.id)
+    except ValueError:
+        return None
+    return _EarlierDeclaredPlan(
+        slice_ids=tuple(item.id for item in earlier),
+        verification_directives=(
+            *(item.directive for item in earlier),
+            slice_.directive,
+        ),
+        earlier_paths=earlier_paths,
+    )
+
+
+def _earlier_declared_gate_kwargs(
+    plan: _EarlierDeclaredPlan | None,
+) -> dict[str, object]:
+    """Return the slice gate's extra keywords: none without a plan."""
+
+    if plan is None:
+        return {}
+    return {"verification_directives": plan.verification_directives}
+
+
+def _earlier_declared_runner_payload(bv_outcome) -> dict[str, object] | None:
+    runner = getattr(bv_outcome, "dev_verify", None)
+    if runner is None:
+        return None
+    try:
+        payload = json.loads(runner.raw_output.decode("utf-8", errors="replace"))
+    except (RecursionError, TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _earlier_declared_failing_paths(payload) -> tuple[str, ...] | None:
+    """Return the paths of a complete runner-owned failure set, or None."""
+
+    if payload is None:
+        return None
+    try:
+        failure_set = parse_repair_failure_set(
+            payload.get(REPAIR_FAILURE_SET_OUTPUT_KEY),
+        )
+        paths = []
+        for failure in failure_set.failures:
+            identity = json.loads(failure.failure_id)
+            if (
+                not isinstance(identity, list)
+                or not identity
+                or not isinstance(identity[0], str)
+            ):
+                return None
+            paths.append(identity[0])
+    except (RecursionError, TypeError, ValueError):
+        return None
+    return tuple(dict.fromkeys(paths))
+
+
+def _earlier_declared_only_red(bv_outcome, plan: _EarlierDeclaredPlan) -> bool:
+    """Return whether a play is red only on earlier slices' declared files.
+
+    True only when the runner proves it: one ``dev_verify_failed`` play with
+    return code 1 and usable evidence, no surface-wide check of its own, a
+    broad suite with no failure, and a complete runner-owned failure set
+    whose every failing file is one that only an earlier slice declares.
+    """
+
+    runner = getattr(bv_outcome, "dev_verify", None)
+    if (
+        bv_outcome is None
+        or bv_outcome.classification != "dev_verify_failed"
+        or runner is None
+        or runner.returncode != 1
+        or _build_verify._dev_verify_evidence_unavailable(runner)
+    ):
+        return False
+    values = runner.values
+    if (
+        values.get("dev_verify_infrastructure_unavailable", 0.0) != 0.0
+        or values.get("tests_failed", 0.0) != 0.0
+        or values.get("tests_errored", 0.0) != 0.0
+        or any(
+            key.startswith(("dev_verify_go_", "dev_verify_build_setting"))
+            for key in values
+        )
+    ):
+        return False
+    paths = _earlier_declared_failing_paths(
+        _earlier_declared_runner_payload(bv_outcome)
+    )
+    return (
+        bool(paths)
+        and all(path in plan.earlier_paths for path in paths)
+        and values.get("dev_verify_declared_test_files_failed") == float(
+            len(paths)
+        )
+    )
+
+
+_EARLIER_DECLARED_LINE_RE = re.compile(
+    r" status=(?P<status>\S+) .*? comparison=(?P<comparison>\S+) reason="
+)
+
+
+def _earlier_declared_play_record(
+    bv_outcome,
+    plan: _EarlierDeclaredPlan,
+    *,
+    play: int,
+    retry_attempt: int,
+) -> dict[str, object]:
+    """Return the record of one slice gate play that ran earlier files.
+
+    Each earlier file the runner reported is named by its slice id and the
+    first six hexadecimal characters of its path's sha256, never by path.
+    """
+
+    payload = _earlier_declared_runner_payload(bv_outcome) or {}
+    text = payload.get("raw_output")
+    lines = text.splitlines() if isinstance(text, str) else []
+    outcomes: dict[str, dict] = {}
+    reference = payload.get("declared_verification_reference")
+    if isinstance(reference, dict) and isinstance(
+        reference.get("outcomes"), list
+    ):
+        for entry in reference["outcomes"]:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("path"), str)
+                and isinstance(entry.get("outcome"), dict)
+            ):
+                outcomes.setdefault(entry["path"], entry["outcome"])
+    failing = set(_earlier_declared_failing_paths(payload) or ())
+    files: list[dict[str, object]] = []
+    for path, slice_id in plan.earlier_paths.items():
+        prefix = f"path={path} status="
+        found = [line for line in lines if line.startswith(prefix)]
+        outcome = outcomes.get(path)
+        if not found and outcome is None:
+            continue
+        match = (
+            _EARLIER_DECLARED_LINE_RE.match(found[0][len(prefix) - 8:])
+            if len(found) == 1
+            else None
+        )
+        counts: dict[str, int] = {}
+        if outcome is not None:
+            summary_items = outcome.get("summary")
+            if isinstance(summary_items, list):
+                for item in summary_items:
+                    if (
+                        isinstance(item, list)
+                        and len(item) == 2
+                        and isinstance(item[0], str)
+                        and type(item[1]) is int
+                    ):
+                        counts[item[0]] = counts.get(item[0], 0) + item[1]
+        tests_run = outcome.get("tests_run") if outcome is not None else None
+        if match is not None:
+            result = (
+                "failed"
+                if match.group("status") in {"failed", "structurally_invalid"}
+                else "passed"
+            )
+        elif path in failing:
+            result = "failed"
+        else:
+            result = "unknown"
+        files.append({
+            "slice_id": slice_id,
+            "path_sha256_6": hashlib.sha256(
+                path.encode("utf-8")
+            ).hexdigest()[:6],
+            "tests_run": tests_run if type(tests_run) is int else None,
+            "tests_passed": (
+                counts.get("tests_passed", 0) if outcome is not None else None
+            ),
+            "tests_failed": (
+                counts.get("tests_failed", 0) + counts.get("tests_errored", 0)
+                if outcome is not None
+                else None
+            ),
+            "result": result,
+            "comparison": (
+                match.group("comparison") if match is not None else "unknown"
+            ),
+        })
+    earlier_failed = sum(1 for item in files if item["result"] == "failed")
+    only_earlier = _earlier_declared_only_red(bv_outcome, plan)
+    if only_earlier:
+        set_by_earlier = "yes"
+    elif (
+        bv_outcome.classification.startswith("success")
+        or earlier_failed == 0
+    ):
+        set_by_earlier = "no"
+    else:
+        set_by_earlier = "undetermined"
+    return {
+        "play": play,
+        "retry_attempt": retry_attempt,
+        "earlier_slices": list(plan.slice_ids),
+        "classification": bv_outcome.classification,
+        "files": files,
+        "earlier_files_failed": earlier_failed,
+        "only_earlier_red": only_earlier,
+        "classification_set_by_earlier": set_by_earlier,
+    }
+
+
+def _earlier_declared_retry_text(
+    err_text: str,
+    record: dict[str, object] | None,
+) -> tuple[str, tuple[str, ...]]:
+    """Add the failing earlier files to the untrusted retry diagnostic.
+
+    The added key ``earlier_slice_declared_files`` lists, per failing earlier
+    file, its slice id and its run and fail counts, inside the same untrusted
+    JSON block; no path and no instruction is added. Without a failing
+    earlier file the text is returned unchanged.
+    """
+
+    if record is None:
+        return err_text, ()
+    failed = [
+        {
+            "slice_id": item["slice_id"],
+            "tests_run": item.get("tests_run"),
+            "tests_failed": item.get("tests_failed"),
+        }
+        for item in record.get("files", ())
+        if item.get("result") == "failed"
+    ]
+    if not failed:
+        return err_text, ()
+    try:
+        diagnostic = json.loads(err_text)
+    except (RecursionError, TypeError, ValueError):
+        return err_text, ()
+    if not isinstance(diagnostic, dict):
+        return err_text, ()
+    diagnostic["earlier_slice_declared_files"] = failed
+    named = tuple(dict.fromkeys(str(item["slice_id"]) for item in failed))
+    return json.dumps(diagnostic, ensure_ascii=True, sort_keys=True), named
+
+
+def _without_earlier_declared_paths(
+    paths,
+    plan: _EarlierDeclaredPlan | None,
+) -> list[str]:
+    """Drop the paths only earlier slices declare: the base list stays."""
+
+    if plan is None:
+        return list(paths)
+    return [path for path in paths if path not in plan.earlier_paths]
+
+
+def _earlier_declared_summary(
+    plan: _EarlierDeclaredPlan | None,
+    plays: list[dict[str, object]],
+    retries: list[dict[str, object]],
+    red_at_exhaustion: tuple[str, ...],
+) -> dict[str, object]:
+    """Return the slice summary's added keys: none where nothing ran extra.
+
+    A play in which the runner reported no earlier file ran nothing extra
+    and is left out.
+    """
+
+    plays = [play for play in plays if play.get("files")]
+    if plan is None or not plays:
+        return {}
+    added: dict[str, object] = {
+        "earlier_declared_plays": list(plays),
+        "earlier_declared_retries": list(retries),
+    }
+    if red_at_exhaustion:
+        added["earlier_declared_red_at_exhaustion"] = list(red_at_exhaustion)
+    return added
+
+
+# Values of a development gate play that count a failure of a Go check over the
+# declared files; any of them above zero keeps the end-of-retries replay off.
+_EARLIER_DECLARED_REPLAY_GO_FAILURE_KEYS = (
+    "dev_verify_go_added_tests_missing",
+    "dev_verify_go_declared_test_files_absent",
+    "dev_verify_go_declared_test_files_refused",
+    "dev_verify_go_added_test_floor_structural_failures",
+    "dev_verify_go_test_deps_incomplete",
+)
+
+
+def _earlier_declared_failed_slices(
+    bv_outcome,
+    plan: _EarlierDeclaredPlan,
+) -> tuple[str, ...]:
+    """Return the earlier slices whose files a play's record shows failed."""
+
+    record = _earlier_declared_play_record(
+        bv_outcome, plan, play=0, retry_attempt=0,
+    )
+    return tuple(dict.fromkeys(
+        str(item["slice_id"])
+        for item in record["files"]
+        if item["result"] == "failed"
+    ))
+
+
+def _earlier_declared_replay_due(
+    bv_outcome,
+    plan: _EarlierDeclaredPlan | None,
+    *,
+    retries_spent: bool,
+) -> bool:
+    """Return whether the unchanged slice gate is played once more.
+
+    At the end of a later slice's build-feedback retries, the slice gate is
+    played once more, on the same bytes and with the slice's own directive
+    only, when all of these hold for the last play: the retries ended by
+    being spent; the play is ``dev_verify_failed``; the runner cannot show
+    that only earlier slices' files are red; at least one earlier file
+    failed; the broad suite has no failure after its comparison with the
+    clean base, ran tests and is structurally valid; no value marks anything
+    unavailable; no host build, build-setting run or Go declared-file check
+    failed; and every failed declared file is an earlier slice's, so the
+    slice's own declared files passed. A red broad suite or a red own file
+    is never played again. A value that cannot be read means no replay.
+    """
+
+    if plan is None or not retries_spent or bv_outcome is None:
+        return False
+    try:
+        runner = getattr(bv_outcome, "dev_verify", None)
+        build = getattr(bv_outcome, "build", None)
+        if (
+            bv_outcome.classification != "dev_verify_failed"
+            or runner is None
+            or (build is not None and not build.ok)
+            or _build_verify._dev_verify_evidence_unavailable(runner)
+        ):
+            return False
+        values = runner.values
+        if any(
+            key.endswith("_unavailable") and value != 0.0
+            for key, value in values.items()
+        ):
+            return False
+        if (
+            values.get("tests_failed", 0.0) != 0.0
+            or values.get("tests_errored", 0.0) != 0.0
+            or values.get("dev_verify_new_failures", 0.0) != 0.0
+            or values.get("dev_verify_worsened_failures", 0.0) != 0.0
+            or values.get("dev_verify_structurally_valid") != 1.0
+            or not values.get("dev_verify_tests_run", 0.0) > 0.0
+            or values.get("dev_verify_build_setting_runs_failed", 0.0) != 0.0
+            or any(
+                values.get(key, 0.0) != 0.0
+                for key in _EARLIER_DECLARED_REPLAY_GO_FAILURE_KEYS
+            )
+        ):
+            return False
+        if _earlier_declared_only_red(bv_outcome, plan):
+            return False
+        record = _earlier_declared_play_record(
+            bv_outcome, plan, play=0, retry_attempt=0,
+        )
+        earlier_failed = sum(
+            1 for item in record["files"] if item["result"] == "failed"
+        )
+        return earlier_failed > 0 and values.get(
+            "dev_verify_declared_test_files_failed"
+        ) == float(earlier_failed)
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def _earlier_declared_replay_record(
+    bv_outcome,
+    plan: _EarlierDeclaredPlan,
+    *,
+    play: int,
+    retry_attempt: int,
+    earlier_slices_red: tuple[str, ...],
+) -> dict[str, object]:
+    """Return the record of the end-of-retries replay of the slice gate.
+
+    It is a play record that ran no earlier file, marked ``replay``, with the
+    replay's declared-file counts, its broad-suite counts after comparison and
+    its runner wall time; names and counts only, never a path.
+    """
+
+    runner = getattr(bv_outcome, "dev_verify", None)
+    values = runner.values if runner is not None else {}
+
+    def count(key: str) -> int | None:
+        value = values.get(key)
+        if isinstance(value, (int, float)) and float(value).is_integer():
+            return int(value)
+        return None
+
+    return {
+        "play": play,
+        "replay": True,
+        "replay_of_play": play - 1,
+        "retry_attempt": retry_attempt,
+        "earlier_slices": list(plan.slice_ids),
+        "earlier_slices_red": list(earlier_slices_red),
+        "classification": bv_outcome.classification,
+        "files": [],
+        "earlier_files_failed": 0,
+        "only_earlier_red": False,
+        "classification_set_by_earlier": "no",
+        "declared_test_files_run": count("dev_verify_declared_test_files_executed"),
+        "declared_test_files_failed": count("dev_verify_declared_test_files_failed"),
+        "tests_failed": count("tests_failed"),
+        "tests_errored": count("tests_errored"),
+        "duration_s": (
+            round(float(runner.duration_s), 3) if runner is not None else None
+        ),
+    }
+
+
+def _earlier_declared_replay_summary(
+    record: dict[str, object] | None,
+) -> dict[str, object]:
+    """Return the slice summary's replay key: none without a replay."""
+
+    if record is None:
+        return {}
+    return {"earlier_declared_replay": dict(record)}
+
+
 # Appended once to the intent of every implementer call this workflow makes
 # (the first call and each of its retries and recoveries); the plan directive
 # itself is unchanged.
@@ -14227,6 +14739,11 @@ def _run_tier_locked_body(
                     )
 
             bv_outcome = None
+            earlier_plan: _EarlierDeclaredPlan | None = None
+            earlier_plays: list[dict[str, object]] = []
+            earlier_retries: list[dict[str, object]] = []
+            earlier_red_at_exhaustion: tuple[str, ...] = ()
+            earlier_replay: dict[str, object] | None = None
             if not args.skip_build_verify and (
                 impl.classification.startswith("success")
                 or declared_test_diagnostic
@@ -14276,6 +14793,23 @@ def _run_tier_locked_body(
                 # extension is never granted on the reused result.
                 empty_build_retry_used = False
                 reuse_gate_after_empty_retry: dict[str, object] | None = None
+                # A later slice's gate also runs the declared test files of
+                # the tier's earlier slices that passed their own gate in this
+                # run. A cached authoring-finalization result was played on
+                # the slice's own surface only, so it is not reused then.
+                earlier_plan = _earlier_declared_plan(
+                    tier=tier,
+                    slice_=s,
+                    slice_impls=slice_impls,
+                    resumed_slice_ids=resumed_slice_ids,
+                    spec=cur_spec,
+                    bv_gate=bv_gate,
+                    no_surface=no_surface,
+                    declared_test_diagnostic=declared_test_diagnostic,
+                )
+                earlier_retries_spent = False
+                if earlier_plan is not None:
+                    authoring_finalization_gate_cache.pop(s.id, None)
                 while True:
                     empty_build_retry = reuse_gate_after_empty_retry
                     reuse_gate_after_empty_retry = None
@@ -14322,8 +14856,25 @@ def _run_tier_locked_body(
                             writer_epoch_members=_writer_epoch_family(
                                 build_checkpoint
                             ),
+                            **_earlier_declared_gate_kwargs(earlier_plan),
                             **bv_kwargs,
                         )
+                        if earlier_plan is not None:
+                            earlier_plays.append(
+                                _earlier_declared_play_record(
+                                    bv_outcome,
+                                    earlier_plan,
+                                    play=len(earlier_plays) + 1,
+                                    retry_attempt=build_attempt,
+                                )
+                            )
+                            if earlier_plays[-1]["files"]:
+                                handle.write_event({
+                                    "phase": 1,
+                                    "slice_id": s.id,
+                                    "status": "slice_gate_earlier_declared_files",
+                                    **earlier_plays[-1],
+                                })
                     if not _workspace_matches_impl(impl):
                         gate_changed_source = True
                         break
@@ -14348,6 +14899,11 @@ def _run_tier_locked_body(
                         or not _is_model_retriable_build_failure(bv_outcome)
                         or costs.remaining() == 0.0
                     ):
+                        if (
+                            costs.remaining() == 0.0
+                            and _is_model_retriable_build_failure(bv_outcome)
+                        ):
+                            earlier_retries_spent = True
                         break
                     current_failure_signature = (
                         previous_failure_signature
@@ -14381,6 +14937,7 @@ def _run_tier_locked_body(
                                 ),
                             )
                         ):
+                            earlier_retries_spent = True
                             break
                         progress_extensions_used += 1
                         build_retry_limit += 1
@@ -14397,6 +14954,21 @@ def _run_tier_locked_body(
                     previous_failure_snapshot = current_failure_snapshot
                     build_attempt += 1
                     err_text = _build_error_text(bv_outcome)
+                    if earlier_plan is not None:
+                        err_text, named_earlier = _earlier_declared_retry_text(
+                            err_text,
+                            earlier_plays[-1] if earlier_plays else None,
+                        )
+                        earlier_retries.append({
+                            "retry_attempt": build_attempt,
+                            "named_earlier_slices": list(named_earlier),
+                        })
+                        handle.write_event({
+                            "phase": 1,
+                            "slice_id": s.id,
+                            "status": "slice_gate_earlier_declared_retry",
+                            **earlier_retries[-1],
+                        })
                     logger.info(
                         "tier %s: slice %s %s — re-implementing with build "
                         "feedback (retry %d/%d)",
@@ -14659,6 +15231,7 @@ def _run_tier_locked_body(
                             ),
                         }
                     else:
+                        earlier_retries_spent = True
                         break
                 if (
                     not declared_test_diagnostic
@@ -14667,13 +15240,127 @@ def _run_tier_locked_body(
                         _NONAUTHORIZING_TERMINAL_MUTATION_CLASSES
                     )
                 ):
+                    impl_class_before_gate = impl.classification
                     impl = _replace(
                         impl,
                         classification=bv_outcome.classification,
                     )
+                    # Retries spent, and the last play red only on files the
+                    # tier's earlier slices declare: the slice keeps the
+                    # disposition its own surface gives it. The final
+                    # shipping play still runs every one of those files.
+                    if (
+                        earlier_plan is not None
+                        and earlier_retries_spent
+                        and earlier_plays
+                        and not gate_changed_source
+                        and impl_class_before_gate.startswith("success")
+                        and not any(
+                            key in (impl.artifacts or {})
+                            for key in (
+                                _BUILD_RETRY_BUDGET_TERMINAL_RESTORATION_ARTIFACT,
+                                _BUILD_RETRY_LIMIT_TERMINAL_RESTORATION_ARTIFACT,
+                            )
+                        )
+                        and _workspace_matches_impl(impl)
+                        and _earlier_declared_only_red(bv_outcome, earlier_plan)
+                    ):
+                        impl = _replace(impl, classification="success")
+                        earlier_red_at_exhaustion = tuple(dict.fromkeys(
+                            earlier_plan.earlier_paths[path]
+                            for path in (
+                                _earlier_declared_failing_paths(
+                                    _earlier_declared_runner_payload(bv_outcome)
+                                )
+                                or ()
+                            )
+                        ))
+                        handle.write_event({
+                            "phase": 1,
+                            "slice_id": s.id,
+                            "status": "slice_gate_earlier_declared_red_at_exhaustion",
+                            "earlier_declared_red_at_exhaustion": list(
+                                earlier_red_at_exhaustion
+                            ),
+                        })
+                    # Retries spent and an earlier file red where the runner
+                    # cannot show it is the only red: the unchanged slice
+                    # gate (own directive only) is played once more on the
+                    # same bytes and its class is the slice's class.
+                    if (
+                        earlier_plan is not None
+                        and not earlier_red_at_exhaustion
+                        and earlier_plays
+                        and not gate_changed_source
+                        and impl_class_before_gate.startswith("success")
+                        and not any(
+                            key in (impl.artifacts or {})
+                            for key in (
+                                _BUILD_RETRY_BUDGET_TERMINAL_RESTORATION_ARTIFACT,
+                                _BUILD_RETRY_LIMIT_TERMINAL_RESTORATION_ARTIFACT,
+                            )
+                        )
+                        and _workspace_matches_impl(impl)
+                        and _earlier_declared_replay_due(
+                            bv_outcome,
+                            earlier_plan,
+                            retries_spent=earlier_retries_spent,
+                        )
+                    ):
+                        replay_red_slices = _earlier_declared_failed_slices(
+                            bv_outcome, earlier_plan,
+                        )
+                        bv_outcome = _build_verify.build_and_verify(
+                            cur_spec,
+                            slice_id=s.id,
+                            cwd=cwd,
+                            log_dir=run_dir,
+                            slice_directive=s.directive,
+                            extra_parameters=extra_parameters,
+                            gate=bv_gate,
+                            writer_epoch_members=_writer_epoch_family(
+                                _ensure_gate_checkpoint()
+                            ),
+                            **bv_kwargs,
+                        )
+                        impl = _replace(
+                            impl,
+                            classification=bv_outcome.classification,
+                        )
+                        if not _workspace_matches_impl(impl):
+                            gate_changed_source = True
+                        earlier_replay = _earlier_declared_replay_record(
+                            bv_outcome,
+                            earlier_plan,
+                            play=len(earlier_plays) + 1,
+                            retry_attempt=build_attempt,
+                            earlier_slices_red=replay_red_slices,
+                        )
+                        handle.write_event({
+                            "phase": 1,
+                            "slice_id": s.id,
+                            "status": "slice_gate_earlier_declared_replay",
+                            **earlier_replay,
+                        })
+                        if (
+                            bv_outcome.classification.startswith("success")
+                            and not gate_changed_source
+                        ):
+                            earlier_red_at_exhaustion = replay_red_slices
+                            handle.write_event({
+                                "phase": 1,
+                                "slice_id": s.id,
+                                "status": "slice_gate_earlier_declared_red_at_exhaustion",
+                                "earlier_declared_red_at_exhaustion": list(
+                                    earlier_red_at_exhaustion
+                                ),
+                            })
                 # Where a JS/TS attack file is placed (Phase 3).
                 breach_executed_test_paths.extend(
-                    breach_workflow.executed_declared_test_paths(bv_outcome)
+                    _without_earlier_declared_paths(
+                        breach_workflow.executed_declared_test_paths(bv_outcome),
+                        earlier_plan,
+                    )
                 )
 
             if gate_checkpoint is not None:
@@ -15011,6 +15698,15 @@ def _run_tier_locked_body(
                 phase_summary_record["first_call_read_limit_write_turn"] = (
                     first_call_turn_record
                 )
+            phase_summary_record.update(_earlier_declared_summary(
+                earlier_plan,
+                earlier_plays,
+                earlier_retries,
+                earlier_red_at_exhaustion,
+            ))
+            phase_summary_record.update(
+                _earlier_declared_replay_summary(earlier_replay)
+            )
             summary["phase_1_slices"].append(phase_summary_record)
             handle.write_event(
                 {
