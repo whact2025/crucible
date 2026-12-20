@@ -675,6 +675,23 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   file included, cannot be changed by that slice, so such a failure is fixed in in-scope source or left
   failing (see [tier.md](workflows/tier.md)). The single call has no such
   retry and does not get it.
+- In a DeepSWE cascade tier with more than one slice, a later slice's gate
+  also runs the declared test files of the tier's earlier slices that passed
+  their own gate in this run, so a break of an earlier slice's file is fed
+  back to the later slice's build-feedback retries instead of first showing
+  at the final shipping play. That play is unchanged. A first pass of a tier
+  of n slices with one test file each runs n(n-1)/2 more per-file plays, and
+  each retry play of the k-th slice runs k-1 more (see
+  [tier.md](workflows/tier.md)). The single call has no slice gates. In the
+  cases listed there (see [tier.md](workflows/tier.md)) a broken earlier file
+  can still end the later slice and halt the tier.
+- When such a later slice's retries are spent with only a broken earlier file
+  red but the runner cannot show it (for example, the repository's broad
+  suite has failures that also fail on the clean base), the slice's own gate,
+  unchanged, is played once more on the same bytes and its class is taken.
+  This costs one further slice-gate play for that slice, only on that path; a
+  last play with a new broad-suite failure or a failing own file is never
+  played again (see [tier.md](workflows/tier.md)).
 - The write scope is every tracked top-level entry, so the call cannot create a
   new top-level file. Submodules are left out; a directory that holds one is
   narrowed to its other tracked entries.

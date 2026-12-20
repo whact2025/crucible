@@ -210,6 +210,88 @@ rejection, a limit with any other gap), a run under the diagnostic cost
 policy, a multi-step tier and a tier outside benchmark mode restore the whole
 step as before.
 
+Policy change: on the declared development gate (`dev_verify`) with the
+declared verification checkpoint capability, the slice gate of a slice that
+is not first in its tier also runs the declared test files of the tier's
+earlier slices whose own slice gate ended in a success class in this run, in
+plan order, ahead of the slice's own files; this holds for its first play
+and for every play after a build-feedback retry. The surface comes from the
+plan's directives only. The broad suite still runs once per play, and each
+file is compared with the clean base exactly as the final shipping play
+compares it. A failing earlier file makes the play a model-retriable
+`dev_verify_failed` handled by the existing retry loop: the retry limit, the
+progress extension, the write scope and the fixed out-of-scope sentence are
+unchanged, and the untrusted diagnostic gains `earlier_slice_declared_files`
+(the earlier slice's id and the file's run and fail counts, no path). When
+the retries are spent (the retry limit is reached, a retry ends without a
+usable attempt and no further retry is allowed, or the budget is at zero)
+and the runner's complete failure set shows that the only red is earlier
+slices' files (no failure in the broad suite, the slice's own declared files
+passing, no other check red), the slice keeps the class its own files give
+it, is kept and accepted, and its record carries
+`earlier_declared_red_at_exhaustion`; the tier then goes on to its later
+slices, the attack phase and the final shipping play, which is unchanged and
+still refuses on such a file. Any other red at the end of the retries ends
+the slice as before, except for the replay of the next paragraph. A red
+earlier file can still end a later slice and halt the tier where, before
+this change, that slice's gate passed: when an earlier file has no usable
+clean base, when the declared-file plays cannot run at all, or when the
+play's time limit runs out during the declared-file plays because the
+earlier files ran first (the play is classed `dev_verify_unavailable`, which
+halts at once with no retry, so the replay is never reached); when one
+earlier file's own play ends in a runner
+error (the play stays `dev_verify_failed`, the retries are spent on it, and
+the record cannot read that file's result, so the replay is barred); when a
+build-feedback retry's own change leaves another
+check red (the slice's own declared files, the broad suite or the build)
+when the retries end; when a retry ends on a terminal, a restoration or
+accounting debt; and when the runner cannot show that the earlier files are
+the only red and the last play fails a further bar of the replay (a Go
+declared-file check or a build-setting run that counted a failure, a value
+that marks something unavailable, or an earlier file whose result the record
+cannot read). The slice summary's
+`earlier_declared_plays` (per play: the earlier slices, per file its slice
+id, a six-character path digest, its run, passed and failed counts, its
+result and comparison word, and whether the earlier files set the class) and
+`earlier_declared_retries` (per retry: the earlier slices its text named),
+and the `slice_gate_earlier_declared_files` and
+`slice_gate_earlier_declared_retry` events record it. Cost: in a tier whose
+slices each declare one test file, a first pass runs n(n-1)/2 more per-file
+plays for n slices, and each retry play of the k-th slice runs k-1 more; a
+slice that has an authoring-finalization gate result does not reuse it.
+After a slice kept with `earlier_declared_red_at_exhaustion`, each later
+slice of the tier runs the same red file and can spend its build-feedback
+retries on it. Nothing extra runs for the first slice, in a single-slice
+tier, for a slice whose earlier slices did not pass their gate in this run
+or were landed by an earlier run, for a slice with no implementer surface,
+for a declared-test diagnostic play, on any other gate, or for a runner
+without the capability; there the call and the records are as before.
+
+Replay at the end of the retries: when the retries are spent, the last play
+is `dev_verify_failed`, the runner cannot show that only earlier files are
+red (for example, the broad suite has failures that also fail on the clean
+base, so it passes only by comparison and the runner emits no complete
+failure set), at least one earlier file failed, and the last play's broad
+suite has no failure after its comparison with the clean base, ran tests and
+is structurally valid, nothing is marked unavailable, no build,
+build-setting run or Go declared-file check counted a failure, and every
+failed declared file is an earlier slice's, the slice gate is played once
+more: the unchanged slice gate with the slice's own directive only, on the
+same bytes, with no implementer call, write or restore in between. Its class
+is the slice's class. When it is green the slice is kept and accepted with
+`earlier_declared_red_at_exhaustion`; when it is red the slice ends as a
+slice whose gate is red at the end of its retries ends (restored, the tier
+halted); `dev_verify_unavailable` is restored and halted as a slice no gate
+judged. A last play whose broad suite has a failure after the comparison, or
+whose own declared file failed, is never played again. The slice summary's
+`earlier_declared_replay` and the `slice_gate_earlier_declared_replay` event
+record the replay as a play marked `replay`, with the play it follows, its
+class, the earlier slices that were red, its declared-file and broad-suite
+counts and its runner wall time `duration_s`, by names and counts only; an
+ordinary play has no `replay` key and is listed in `earlier_declared_plays`.
+Cost: one further slice-gate play (one broad suite and the slice's own
+declared files) for such a slice, only on that path, and no model call.
+
 A review-feedback retry does not always re-implement every slice. It
 re-implements, in declaration order, the writable slices whose
 `files_in_scope` or `creates_paths` hold a path the gating findings name in
