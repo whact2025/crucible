@@ -435,6 +435,32 @@ the digests of both texts, the authority digest and a digest of the active
 clause view; a refused reply records none. The retry budget and exhaustion
 are unchanged.
 
+A semantic-inconclusive entailment answer fails the whole round closed, with
+one exception. When the entailment review spends every bounded re-ask
+(`retries_exhausted`, with no budget, Assay, transport or output-limit ending)
+and the last attempt's whole contract-error list is exactly the
+semantic-inconclusive clause for points the program itself routed to the
+exact-root recheck (`exact_root_recheck_routed`, from an additive,
+unsupported or directive-conflict relation), each such point falls back alone
+to its recorded filtered relation. It is never admitted or run and never
+recorded as not entailed: its record keeps its original relation as the
+classification, with `routed_recheck_fallback:
+routed_recheck_inconclusive_fallback` and the count of asks in
+`entailment_asks`, and `authority_repairs` records
+`fall_back_routed_recheck_inconclusive`. The other points' rulings from that
+same last attempt pass the unchanged entailment validation over the remaining
+points; nothing else is relaxed. The persisted entailment verdict stays the
+contract-failure verdict, and no refused finding reaches the Test Author, the
+Defender or the Judge. The round record and the breach summary then carry
+`routed_recheck_fallback` with `admission_status: partially_admitted` and
+`fallback_count`; such a round is never fully attacked, and its points left
+unruled were never run. A round where every point falls back or is filtered
+ends `no_attacks` as an all-filtered round does, with that marker; the breach
+status words are unchanged. Every other inconclusive answer (including one on
+a point the authority ruled compatible, or on a point routed because the whole
+authority reply was inconclusive), any other contract error, and a structural
+error with nothing admitted keep the whole-round fail-closed ending.
+
 When the attack-authority or entailment review ends because its reply was cut
 at the output limit again after its one re-ask, the round is skipped as
 `round_skipped_authority_inconclusive` with `round_cause: output_limit` and an
