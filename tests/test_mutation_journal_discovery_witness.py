@@ -3384,8 +3384,11 @@ class _MappedHeadFlicker:
         self.head = head
         self.monkeypatch = monkeypatch
         self.moved = False
+        #: ``HEAD`` was still the file of the first store when stopped.
+        self.same_file = False
 
     def start(self) -> Undo:
+        inode = os.lstat(self.head).st_ino
         view, good, stamp = _mapped_first_byte(self.head)
 
         def store(value: bytes) -> None:
@@ -3400,8 +3403,31 @@ class _MappedHeadFlicker:
             self.moved = _stamp(self.head) != stamp
             store(good)
             view.close()
+            self.same_file = os.lstat(self.head).st_ino == inode
 
         return stop
+
+
+def _expect_next_bracket_call_from_memory_unless_stamped(
+    inside: _StateInside,
+    flicker: _MappedHeadFlicker,
+) -> None:
+    """``_expect_next_bracket_call_from_memory``, excused by a moved stamp.
+
+    Where a store through the mapping moved a stamp of ``HEAD`` after all,
+    the witness differs, nothing is remembered and the bracket call behind
+    the question asks Git, as it must: the state the test is about was not
+    reached.  Only this requirement is excused, and only while ``HEAD`` is
+    still the file the stores were made in.  The test then ends as it does
+    when the requirement holds: it settles what it began and is skipped at
+    its end for the moved stamp.  Every other assertion fails as before.
+    """
+
+    try:
+        _expect_next_bracket_call_from_memory(inside)
+    except _NotFromMemory:
+        if not (flicker.moved and flicker.same_file):
+            raise
 
 
 # ------------------------------------- a state made inside a journal operation
@@ -4162,7 +4188,7 @@ def test_rollback_is_not_recorded_on_a_store_git_saw_only_once(
         assert "rolled_back" not in trace.records(inside.event)
         assert transaction.target.read_bytes() == transaction.baseline
         _expect_remembered_inside(inside, transaction.root)
-        _expect_next_bracket_call_from_memory(inside)
+        _expect_next_bracket_call_from_memory_unless_stamped(inside, flicker)
         assert transaction.journal.restore()
     if flicker.moved:
         pytest.skip("the file system stamped a store through the mapping")
@@ -4205,7 +4231,7 @@ def test_selective_restore_does_not_return_on_a_store_git_saw_only_once(
             trace.records(inside.event),
         )
         _expect_remembered_inside(inside, transaction.root)
-        _expect_next_bracket_call_from_memory(inside)
+        _expect_next_bracket_call_from_memory_unless_stamped(inside, flicker)
         assert transaction.journal.restore()
     if flicker.moved:
         pytest.skip("the file system stamped a store through the mapping")
@@ -4264,7 +4290,7 @@ def test_no_settlement_state_is_recorded_on_a_store_git_saw_only_once(
             trace.records(inside.event),
         )
         _expect_remembered_inside(inside, transaction.root)
-        _expect_next_bracket_call_from_memory(inside)
+        _expect_next_bracket_call_from_memory_unless_stamped(inside, flicker)
         if operation == "commit":
             assert transaction.journal.settle_or_restore(transaction.corpus)
         else:
@@ -4376,7 +4402,7 @@ def test_rollback_writes_nothing_on_a_store_git_saw_only_once(
             transaction.baseline if file_restored else transaction.written
         )
         _expect_remembered_inside(inside, transaction.root)
-        _expect_next_bracket_call_from_memory(inside)
+        _expect_next_bracket_call_from_memory_unless_stamped(inside, flicker)
         assert transaction.journal.restore()
     if flicker.moved:
         pytest.skip("the file system stamped a store through the mapping")
@@ -4586,7 +4612,7 @@ def test_nested_journal_is_not_rolled_back_on_a_store_git_saw_only_once(
         assert trace.records(inside.event) == []
         assert {_durable_state(item) for item in nested} == {"invoking"}
         _expect_remembered_inside(inside, outer)
-        _expect_next_bracket_call_from_memory(inside)
+        _expect_next_bracket_call_from_memory_unless_stamped(inside, flicker)
         assert journal.restore()
     if flicker.moved:
         pytest.skip("the file system stamped a store through the mapping")
@@ -4636,7 +4662,7 @@ def test_recovery_writes_no_source_on_a_store_git_saw_only_once(
         detail for kind, detail in trace.events[inside.event:] if kind == "stage"
     ]
     _expect_remembered_inside(inside, source)
-    _expect_next_bracket_call_from_memory(inside)
+    _expect_next_bracket_call_from_memory_unless_stamped(inside, flicker)
     assert getattr(_apply(recovery), "status") == "recovered"
     if flicker.moved:
         pytest.skip("the file system stamped a store through the mapping")
