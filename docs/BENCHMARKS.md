@@ -692,6 +692,17 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   This costs one further slice-gate play for that slice, only on that path; a
   last play with a new broad-suite failure or a failing own file is never
   played again (see [tier.md](workflows/tier.md)).
+- A write the write tools refuse because the write-authorization check refuses
+  its path now says why. The tool result keeps its start, `Error: cannot
+  resolve write path for '<path>'`, and adds one fixed sentence, "The path is
+  outside the write scope of this call.", then the call's write scope and
+  exact write scope as JSON lists (an empty one as `[]`). The same sentence is
+  given for a path outside the scope, a path missing from a non-empty exact
+  scope, a denied path and a path that does not normalize; a scope entry at or
+  under a denied path is not listed. A refusal for another reason (a symbolic
+  or hard link, version-control metadata, a resolver error) keeps its text.
+  This reaches every role that holds the write tools, the single call
+  included, on the in-process tools and the isolated mutation host alike.
 - The write scope is every tracked top-level entry, so the call cannot create a
   new top-level file. Submodules are left out; a directory that holds one is
   narrowed to its other tracked entries.
