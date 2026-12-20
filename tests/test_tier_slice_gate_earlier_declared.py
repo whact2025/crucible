@@ -672,6 +672,7 @@ def _retry_diagnostic(prompt: str) -> dict:
 # --- (a) (b) (c) (e) (k) (m): a red play, a named retry, a green repair --------
 
 
+@pytest.mark.timeout(600)
 def test_later_slice_that_breaks_an_earlier_file_gets_a_named_retry(
     tmp_path, monkeypatch,
 ):
@@ -743,6 +744,7 @@ def test_later_slice_that_breaks_an_earlier_file_gets_a_named_retry(
     assert "earlier_declared_retries" not in run.row("s0")
 
 
+@pytest.mark.timeout(600)
 def test_retry_text_widens_no_scope_and_holds_no_path_as_instruction(
     tmp_path, monkeypatch,
 ):
@@ -759,6 +761,7 @@ def test_retry_text_widens_no_scope_and_holds_no_path_as_instruction(
     assert tier_workflow._OUT_OF_SCOPE_BUILD_RETRY_SENTENCE in trusted
 
 
+@pytest.mark.timeout(600)
 def test_new_earlier_file_absent_on_the_clean_base_is_compared_as_settlement(
     tmp_path, monkeypatch,
 ):
@@ -781,6 +784,7 @@ def test_new_earlier_file_absent_on_the_clean_base_is_compared_as_settlement(
 # --- (f) (j): the exhaustion path, settlement as today -------------------------
 
 
+@pytest.mark.timeout(600)
 def test_spent_retries_on_an_earlier_file_only_keep_the_slice_accepted(
     tmp_path, monkeypatch,
 ):
@@ -830,6 +834,7 @@ def test_spent_retries_on_an_earlier_file_only_keep_the_slice_accepted(
     assert changed.outcome.get("terminal_class") == base.outcome.get("terminal_class")
 
 
+@pytest.mark.timeout(600)
 def test_retries_that_change_nothing_on_an_earlier_file_only_keep_the_slice(
     tmp_path, monkeypatch,
 ):
@@ -869,6 +874,7 @@ def test_retries_that_change_nothing_on_an_earlier_file_only_keep_the_slice(
     assert changed.outcome.get("detail_status") == base.outcome.get("detail_status")
 
 
+@pytest.mark.timeout(600)
 def test_settlement_play_is_unchanged_when_every_new_play_is_green(
     tmp_path, monkeypatch,
 ):
@@ -900,6 +906,7 @@ def test_settlement_play_is_unchanged_when_every_new_play_is_green(
 # --- (g): no weakening -----------------------------------------------------------
 
 
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     ("own_red", "broad_red"),
     [
@@ -928,6 +935,7 @@ def test_any_other_red_at_exhaustion_ends_the_slice_as_today(
     )
 
 
+@pytest.mark.timeout(600)
 def test_own_red_without_the_change_halts_the_same_way(tmp_path, monkeypatch):
     plan = {"s1": {1: "break", 2: "break", 3: "break"}}
     changed = _run(
@@ -947,6 +955,7 @@ def test_own_red_without_the_change_halts_the_same_way(tmp_path, monkeypatch):
 # --- (h): signature, snapshot and the empty retry ---------------------------------
 
 
+@pytest.mark.timeout(600)
 def test_failure_snapshot_and_signature_take_the_earlier_file_in(
     tmp_path, monkeypatch,
 ):
@@ -980,6 +989,7 @@ def test_failure_snapshot_and_signature_take_the_earlier_file_in(
     assert tier_workflow._is_model_retriable_build_failure(outcome)
 
 
+@pytest.mark.timeout(600)
 def test_empty_retry_still_reuses_the_gate_result(tmp_path, monkeypatch):
     run = _run(
         tmp_path, monkeypatch,
@@ -1001,6 +1011,7 @@ def test_empty_retry_still_reuses_the_gate_result(tmp_path, monkeypatch):
 # --- (d) (i): nothing extra where the change does not act --------------------------
 
 
+@pytest.mark.timeout(600)
 def test_single_slice_tier_runs_nothing_extra(tmp_path, monkeypatch):
     run = _run(tmp_path, monkeypatch, tiers=(("s0",),))
 
@@ -1014,6 +1025,7 @@ def test_single_slice_tier_runs_nothing_extra(tmp_path, monkeypatch):
     })
 
 
+@pytest.mark.timeout(600)
 def test_earlier_tier_files_are_never_added(tmp_path, monkeypatch):
     run = _run(tmp_path, monkeypatch, tiers=(("a0",), ("b0", "b1")))
 
@@ -1024,6 +1036,7 @@ def test_earlier_tier_files_are_never_added(tmp_path, monkeypatch):
     ]
 
 
+@pytest.mark.timeout(600)
 def test_first_slice_and_unchanged_runs_match_the_base(tmp_path, monkeypatch):
     changed = _run(tmp_path / "changed", monkeypatch)
     base = _run(tmp_path / "base", monkeypatch, base_behaviour=True)
@@ -1111,6 +1124,7 @@ def _stub_gate_run(
     return calls
 
 
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     ("runners", "extra_parameters"),
     [
@@ -1312,6 +1326,7 @@ def _no_replay_record(run: _Run) -> None:
     assert not run.events("slice_gate_earlier_declared_replay")
 
 
+@pytest.mark.timeout(600)
 def test_replay_keeps_a_slice_red_only_on_an_earlier_file_over_preexisting_failures(
     tmp_path, monkeypatch,
 ):
@@ -1429,6 +1444,7 @@ def test_replay_keeps_a_slice_red_only_on_an_earlier_file_over_preexisting_failu
     assert changed.outcome.get("detail_status") == base.outcome.get("detail_status")
 
 
+@pytest.mark.timeout(600)
 def test_no_replay_when_the_last_play_has_a_new_broad_failure(tmp_path, monkeypatch):
     changed = _run(
         tmp_path / "changed", monkeypatch, plan=_REPLAY_PLAN,
@@ -1456,6 +1472,7 @@ def test_no_replay_when_the_last_play_has_a_new_broad_failure(tmp_path, monkeypa
     _same_end(changed, before)
 
 
+@pytest.mark.timeout(600)
 def test_no_replay_when_the_own_declared_file_is_red(tmp_path, monkeypatch):
     changed = _run(
         tmp_path / "changed", monkeypatch, plan=_REPLAY_PLAN,
@@ -1477,6 +1494,7 @@ def test_no_replay_when_the_own_declared_file_is_red(tmp_path, monkeypatch):
     _same_end(changed, before)
 
 
+@pytest.mark.timeout(600)
 def test_a_red_replay_ends_the_slice_as_a_red_slice_gate(tmp_path, monkeypatch):
     changed = _run(
         tmp_path / "changed", monkeypatch, plan=_REPLAY_PLAN,
@@ -1516,6 +1534,7 @@ def test_a_red_replay_ends_the_slice_as_a_red_slice_gate(tmp_path, monkeypatch):
     assert before.row("s1")["classification"] == "dev_verify_failed"
 
 
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     ("plan", "own_red", "inject", "plays_expected", "status"),
     [
@@ -1568,6 +1587,7 @@ def test_no_replay_where_a_bar_of_the_replay_fails(
     assert "earlier_declared_red_at_exhaustion" not in row
 
 
+@pytest.mark.timeout(600)
 def test_no_replay_when_the_runner_proves_only_earlier_files_red(
     tmp_path, monkeypatch,
 ):
@@ -1586,6 +1606,7 @@ def test_no_replay_when_the_runner_proves_only_earlier_files_red(
     _no_replay_record(run)
 
 
+@pytest.mark.timeout(600)
 def test_single_slice_tier_red_on_its_own_file_plays_no_replay(tmp_path, monkeypatch):
     changed = _run(
         tmp_path / "changed", monkeypatch, tiers=(("s0",),),
@@ -1604,6 +1625,7 @@ def test_single_slice_tier_red_on_its_own_file_plays_no_replay(tmp_path, monkeyp
     _same_end(changed, before)
 
 
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     ("runners", "extra_parameters"),
     [
