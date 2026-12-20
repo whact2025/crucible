@@ -1055,3 +1055,28 @@ def test_system_block_cache_marker_unchanged():
     assert isinstance(system, list) and len(system) == 1
     assert system[0]["cache_control"] == {"type": "ephemeral"}
     assert system[0]["text"] == "sys text"
+
+
+def test_openai_compat_direct_loop_echoes_declared_arguments_and_dispatches_as_received(
+    monkeypatch, tmp_path,
+):
+    from .test_backends_openai_compat import _bridge_echo_play
+
+    result, sent, toolset = _bridge_echo_play(
+        monkeypatch, tmp_path, {}, direct=True,
+    )
+
+    assert len(sent) == 2
+    assert sent[1]["messages"][2] == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "probe_find", "arguments": '{"needle_key":"v1"}'},
+        }],
+    }
+    assert toolset.dispatched == [
+        ("probe_find", {"needle_key": "v1", "made up key": "v2"}),
+    ]
+    assert result.stop_reason == "end_turn"

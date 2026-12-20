@@ -44,7 +44,9 @@ Payload shape:
                   "cache_creation_tokens": ..., "cache_read_tokens": ...},
         "pricing_evidence": {"segments": [...], "complete": false},
         "stop_reason": "end_turn",
-        "error": null | {"kind": "...", "message": "...", "retriable": ..., "http_status": ...},
+        "error": null | {"kind": "...", "message": "...", "retriable": ..., "http_status": ...,
+                         "provider_error_type": ..., "provider_error_code": ...,
+                         "provider_error_field": ...},
         "finish_reasons": ["stop", "length", ...]
       },
       "text_captures": [...],
@@ -107,6 +109,27 @@ result's own stop reason and error say how the call ended). ``went_on`` is the
 word of the attempt that gave the turn; ``result.stop_reason`` is the call's
 ending. It holds counts and words only, never content. It is record only:
 nothing decides on it.
+
+``result.tool_call_arguments`` is present only when the OpenAI-compatible
+backend's tool loop received a tool call in the call: one entry per call, in
+order, with exactly ``raw_length`` (characters of the received arguments
+text, ``0`` when absent), ``strict_parse`` (it parses as one JSON text without
+a NaN or infinity constant), ``top_type`` (``object``, ``array``, ``string``,
+``number``, ``boolean``, ``null`` or ``invalid``), ``undeclared_keys`` and
+``non_identifier_keys`` (counts of top-level keys outside the tool's declared
+parameters and of keys that are not identifiers, ``null`` where they do not
+apply), ``duplicate_keys`` (keys repeated inside one object, at any depth),
+``lone_surrogate``, ``echo`` (how the call's arguments were echoed in later
+requests: ``restricted``, ``whole``, ``empty_decode_error``,
+``empty_not_object``, ``empty_dumps_error`` or ``parse_raised``) and
+``echo_changed`` (the echoed text differs from the received one). When the
+call ended on a provider's HTTP error reply, ``result.error`` also holds
+``provider_error_type``, ``provider_error_code`` and ``provider_error_field``:
+short tokens (``"unfit"`` for a value that is not one, ``null`` when absent)
+and the request field the reply named, rebuilt from numbers and a closed list
+of words, never past a call's own arguments. Both hold no key, value or
+message text. They are record only: nothing sends, books, retries or decides
+on them.
 
 Redaction always happens before truncation or hashing. ``text_captures`` gives
 exact redacted character counts and a SHA-256 for every bounded text field.
@@ -178,6 +201,12 @@ _SENSITIVE_ENV_RE = re.compile(
     r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)"
 )
 _SURROGATE_RE = re.compile(r"[\uD800-\uDFFF]")
+# The fixed fields a provider's error reply adds to ``result.error``.
+_PROVIDER_ERROR_FIELDS = (
+    "provider_error_type",
+    "provider_error_code",
+    "provider_error_field",
+)
 _LINK_SETTLE_ATTEMPTS = 20
 _LINK_SETTLE_DELAY_S = 0.001
 
@@ -818,6 +847,8 @@ class SdkDebugSink:
         retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
         reply_reasoning_tokens: Sequence[int | None] | None = None,
         read_limit_write_turn: Mapping[str, Any] | None = None,
+        tool_call_arguments: Sequence[Mapping[str, Any]] | None = None,
+        provider_error: Mapping[str, Any] | None = None,
         _receipt: _DebugReceipt | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
@@ -835,6 +866,9 @@ class SdkDebugSink:
         as ``result.retry_exceptions``, a non-empty
         ``reply_reasoning_tokens`` as ``result.reply_reasoning_tokens``, and
         a ``read_limit_write_turn`` as ``result.read_limit_write_turn``.
+        A backend that passes a non-empty ``tool_call_arguments`` has it
+        recorded as ``result.tool_call_arguments``, and one that passes a
+        ``provider_error`` has its fields written into ``result.error``.
         """
         if self.log_dir is None:
             return None
@@ -862,6 +896,8 @@ class SdkDebugSink:
                             retry_exceptions=retry_exceptions,
                             reply_reasoning_tokens=reply_reasoning_tokens,
                             read_limit_write_turn=read_limit_write_turn,
+                            tool_call_arguments=tool_call_arguments,
+                            provider_error=provider_error,
                         )
                     )
                 )
@@ -1002,6 +1038,8 @@ def _build_payload(
     retry_exceptions: Sequence[Mapping[str, Any]] | None = None,
     reply_reasoning_tokens: Sequence[int | None] | None = None,
     read_limit_write_turn: Mapping[str, Any] | None = None,
+    tool_call_arguments: Sequence[Mapping[str, Any]] | None = None,
+    provider_error: Mapping[str, Any] | None = None,
 ) -> dict:
     content = _diagnostic_content(invocation, result, traceback_str)
     result_payload = content["result"]
@@ -1024,6 +1062,15 @@ def _build_payload(
             )
         if read_limit_write_turn is not None:
             result_payload["read_limit_write_turn"] = dict(read_limit_write_turn)
+        if tool_call_arguments:
+            result_payload["tool_call_arguments"] = [
+                dict(entry) for entry in tool_call_arguments
+            ]
+        error_payload = result_payload.get("error")
+        if provider_error is not None and isinstance(error_payload, dict):
+            error_payload.update(
+                (key, provider_error.get(key)) for key in _PROVIDER_ERROR_FIELDS
+            )
 
     return {
         "schema_version": _SCHEMA_VERSION,

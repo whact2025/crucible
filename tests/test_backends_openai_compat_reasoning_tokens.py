@@ -619,3 +619,116 @@ def test_the_debug_record_module_describes_the_key():
     doc = _sdk_debug.__doc__ or ""
     assert f"result.{_KEY}" in doc
     assert "completion_tokens_details.reasoning_tokens" in doc
+
+
+# ----------------------------------------------------------------------
+# The tool-call echo beside the reasoning it carries
+# ----------------------------------------------------------------------
+
+
+_ECHO_KEYS = (
+    "tool_call_arguments",
+    "provider_error_type",
+    "provider_error_code",
+    "provider_error_field",
+)
+
+
+def _reasoning_tool_round(usage, *, reasoning_fields):
+    reply = _response(
+        "",
+        usage,
+        tool_calls=[SimpleNamespace(
+            id="c1",
+            type="function",
+            function=SimpleNamespace(
+                name="lookup", arguments='{ "made_up" : [1, 2.50] }',
+            ),
+        )],
+    )
+    for name, value in reasoning_fields.items():
+        setattr(reply.choices[0].message, name, value)
+    return reply
+
+
+@pytest.mark.parametrize(
+    "reasoning_fields",
+    [
+        {"reasoning_content": "opaque-reasoning-state"},
+        {"provider_specific_fields": {"reasoning_content": "opaque-reasoning-state"}},
+    ],
+    ids=["attribute", "provider_fields"],
+)
+def test_echo_keeps_the_reasoning_field_and_the_reasoning_count(
+    monkeypatch, tmp_path, reasoning_fields,
+):
+    usage = _sdk_usage(CompletionTokensDetails(reasoning_tokens=5))
+    play = _play(
+        monkeypatch,
+        tmp_path,
+        [
+            _reasoning_tool_round(usage, reasoning_fields=reasoning_fields),
+            _response("DONE", _sdk_usage(CompletionTokensDetails(reasoning_tokens=3))),
+        ],
+        tools=True,
+        max_turns=5,
+    )
+
+    assert play.sent[1]["messages"][2] == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "c1",
+            "type": "function",
+            # A tool without declared properties: the whole object, canonical.
+            "function": {"name": "lookup", "arguments": '{"made_up":[1,2.5]}'},
+        }],
+        "reasoning_content": "opaque-reasoning-state",
+    }
+    result = _records(tmp_path)[-1]["result"]
+    assert result[_KEY] == [5, 3]
+    assert result["tool_call_arguments"] == [{
+        "raw_length": len('{ "made_up" : [1, 2.50] }'),
+        "strict_parse": True,
+        "top_type": "object",
+        "undeclared_keys": None,
+        "non_identifier_keys": 0,
+        "duplicate_keys": 0,
+        "lone_surrogate": False,
+        "echo": "whole",
+        "echo_changed": True,
+    }]
+    assert "opaque-reasoning-state" not in json.dumps(result)
+    assert play.result.stop_reason == "end_turn"
+
+
+@pytest.mark.parametrize("key", _ECHO_KEYS)
+def test_no_reader_of_the_echo_record_outside_the_record_and_the_dump(key):
+    import assay
+    import crucible
+
+    crucible_root = Path(crucible.__file__).resolve().parent
+    assay_root = Path(assay.__file__).resolve().parent
+    writers = {
+        crucible_root / "backends" / "openai_compat.py",
+        crucible_root / "backends" / "_sdk_debug.py",
+    }
+    found = set()
+    for root in (crucible_root, assay_root):
+        for path in root.rglob("*.py"):
+            relative = path.relative_to(root).parts
+            if any(part.startswith(".") or part == "tests" for part in relative):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if key in text:
+                found.add(path)
+    assert found == writers
+
+
+def test_the_debug_record_module_describes_the_echo_record():
+    doc = _sdk_debug.__doc__ or ""
+    assert "result.tool_call_arguments" in doc
+    for field in (
+        "provider_error_type", "provider_error_code", "provider_error_field",
+    ):
+        assert field in doc
