@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import ctypes
 import errno
+import json
 import logging
 import os
 import secrets
@@ -43,6 +44,7 @@ from .._dispatch_budget import ToolMutationIndeterminate
 from .._paths import (
     _VCS_METADATA_COMPONENTS,
     _context_relative,
+    _write_is_authorized,
     resolve_for_read,
     resolve_for_write,
 )
@@ -285,6 +287,69 @@ def _publish_text_atomic(
             pass
 
 
+_WRITE_SCOPE_REFUSAL_SENTENCE = "The path is outside the write scope of this call."
+
+
+def _names_vcs_metadata(file_path: object) -> bool:
+    """Whether the role's path names version-control metadata lexically."""
+
+    if not isinstance(file_path, str):
+        return False
+    return any(
+        part.casefold() in _VCS_METADATA_COMPONENTS
+        for part in file_path.replace("\\", "/").split("/")
+    )
+
+
+def _listed_write_scope(ctx: ToolContext, entries: Any) -> list[Any]:
+    """Scope entries as held, without any entry at or under a denied one."""
+
+    def forms(entry: Any) -> set[str]:
+        held = {entry} if isinstance(entry, str) else set()
+        normalized = _context_relative(ctx, entry)
+        return held if normalized is None else held | {normalized}
+
+    denied = [
+        form
+        for rendered in getattr(ctx, "write_deny_scope", ())
+        for form in forms(rendered)
+    ]
+    return [
+        entry
+        for entry in entries
+        if not any(
+            form == root or form.startswith(root.rstrip("/") + "/")
+            for form in forms(entry)
+            for root in denied
+        )
+    ]
+
+
+def _refused_write_text(ctx: ToolContext, file_path: str) -> str:
+    """The tool result of a write path that ``resolve_for_write`` refused.
+
+    A refusal of the write-authorization check (out of scope, outside the
+    exact scope, under the deny scope, or a path that does not normalize)
+    gets one reason sentence, the same for each, and the call's write scope
+    and exact write scope; no denied entry is listed.  Every other refusal
+    (a link, version-control metadata, a resolver error) keeps the text.
+    """
+
+    refused = f"Error: cannot resolve write path for '{file_path}'"
+    if (
+        _names_vcs_metadata(file_path)
+        or _write_is_authorized(ctx, file_path) is not None
+    ):
+        return refused
+    scope = _listed_write_scope(ctx, getattr(ctx, "write_scope", ()))
+    exact = _listed_write_scope(ctx, getattr(ctx, "write_exact_scope", ()))
+    return (
+        f"{refused}. {_WRITE_SCOPE_REFUSAL_SENTENCE} "
+        f"Write scope: {json.dumps(scope, default=repr)}; "
+        f"exact write scope: {json.dumps(exact, default=repr)}."
+    )
+
+
 @builder.tool(
     description=(
         "Write content to a source file. Provide the COMPLETE file "
@@ -349,7 +414,7 @@ def _write_source_impl(
 
     path = resolve_for_write(ctx, file_path)
     if path is None:
-        return f"Error: cannot resolve write path for '{file_path}'"
+        return _refused_write_text(ctx, file_path)
     observed_sha256: str | None = None
     if path.is_file():
         try:
@@ -492,7 +557,7 @@ def _apply_patch_impl(
     patched = original.replace(before, after, 1)
     write_path = resolve_for_write(ctx, file_path)
     if write_path is None:
-        return f"Error: cannot resolve write path for '{file_path}'"
+        return _refused_write_text(ctx, file_path)
     expected_current_sha256 = hashlib.sha256(
         original.encode("utf-8")
     ).hexdigest()
@@ -1874,7 +1939,7 @@ def materialize_artifact(
         return "Error: replace must be an explicit boolean"
 
     if resolve_for_write(ctx, destination_path) is None:
-        return f"Error: cannot resolve write path for '{destination_path}'"
+        return _refused_write_text(ctx, destination_path)
 
     normalized_source = _context_relative(ctx, source_path)
     normalized_destination = _context_relative(ctx, destination_path)

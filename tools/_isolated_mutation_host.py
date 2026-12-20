@@ -2513,6 +2513,68 @@ def _resolve_for_write(context: MutationContextSpec, relative: str) -> str | Non
     return _write_is_authorized(context, relative)
 
 
+_WRITE_SCOPE_REFUSAL_SENTENCE = "The path is outside the write scope of this call."
+
+
+def _names_vcs_metadata(file_path: object) -> bool:
+    """Whether the role's path names version-control metadata lexically."""
+
+    if not isinstance(file_path, str):
+        return False
+    return any(
+        part.casefold() in _VCS_METADATA_COMPONENTS
+        for part in file_path.replace("\\", "/").split("/")
+    )
+
+
+def _listed_write_scope(
+    context: MutationContextSpec,
+    entries: tuple[str, ...],
+) -> list[str]:
+    """Scope entries as held, without any entry at or under a denied one."""
+
+    def forms(entry: str) -> set[str]:
+        held = {entry} if isinstance(entry, str) else set()
+        normalized = _context_relative(context, entry)
+        return held if normalized is None else held | {normalized}
+
+    denied = [
+        form
+        for rendered in context.write_deny_scope
+        for form in forms(rendered)
+    ]
+    return [
+        entry
+        for entry in entries
+        if not any(
+            form == root or form.startswith(root.rstrip("/") + "/")
+            for form in forms(entry)
+            for root in denied
+        )
+    ]
+
+
+def _refused_write_text(context: MutationContextSpec, file_path: str) -> str:
+    """The tool result of a write path the authorization check refused.
+
+    Every ``None`` of ``_resolve_for_write`` is that check's refusal, so each
+    gets one reason sentence and the call's write scope and exact write
+    scope; no denied entry is listed.  A path naming version-control metadata
+    keeps the text, as in the in-process tools.
+    """
+
+    refused = f"Error: cannot resolve write path for '{file_path}'"
+    if _names_vcs_metadata(file_path):
+        return refused
+    scope = _listed_write_scope(context, context.write_scope)
+    exact = _listed_write_scope(context, context.write_exact_scope)
+    return (
+        f"{refused}. {_WRITE_SCOPE_REFUSAL_SENTENCE} "
+        f"Write scope: {json.dumps(scope, default=repr)}; "
+        f"exact write scope: {json.dumps(exact, default=repr)}."
+    )
+
+
 def _exact_declared_delete_target(
     context: MutationContextSpec,
     relative: str,
@@ -3658,7 +3720,7 @@ def _write_source_from_spec(
 ) -> str:
     normalized = _resolve_for_write(context, file_path)
     if normalized is None:
-        return f"Error: cannot resolve write path for '{file_path}'"
+        return _refused_write_text(context, file_path)
     observed_sha256: str | None = None
     try:
         original_bytes, _ = _read_bound_bytes(context, normalized)
@@ -3758,7 +3820,7 @@ def _apply_patch_from_spec(
     patched = original.replace(before, after, 1)
     normalized_write = _resolve_for_write(context, file_path)
     if normalized_write is None:
-        return f"Error: cannot resolve write path for '{file_path}'"
+        return _refused_write_text(context, file_path)
     expected_current_sha256 = hashlib.sha256(original.encode("utf-8")).hexdigest()
     if normalized_write != normalized_read:
         try:
