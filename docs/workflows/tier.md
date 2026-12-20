@@ -100,6 +100,35 @@ wall. Without the argument every call is as before. The DeepSWE workflow
 passes the implementer's wall per plan unit; see the
 [benchmark guide](../BENCHMARKS.md).
 
+Policy change: a caller may pass
+`run_tier(implementer_first_call_read_limit_write_turn=True)` (Architect
+passes it on to every tier; no command-line flag sets it). Each slice's first
+implementer call then runs inside the OpenAI-compatible adapter's write-only
+turn at the limit of consecutive reads, in its first-call form: a first call
+that reaches `implementer_read_call_limit` consecutive reads with no accepted
+write in the call gets one turn that offers only its scoped write tools, once,
+inside its own turn limit, wall and budget. A turn whose reply writes nothing
+ends the call as the limit does, and the edit-now retry follows as before. A
+call that the wall, a request bound or a request that failed for good ends
+inside the turn, before any write, keeps that transport class and is admitted
+to the edit-now retry, as the same call is without the turn; the retry is still
+sent only when the run's accounting is complete or covered by an admitted
+request bound, which a request ended at its own request bound never is, and a
+request in flight at the wall is only when the call-wall bound is admitted. The
+retry keeps its own turn limit and per-call wall. A call ended before the read
+limit, a turn that made an accepted write, a cancelled call, incomplete
+diagnostic evidence and a request refused for its content get no such retry.
+After a
+write the call goes on, and its own ending decides as for any first call: an
+ending by itself goes to every gate, a limit ending keeps its class and is
+restored. The incomplete-terminal recovery, every retry, every review, the
+attack phase and other adapters keep the stop at the limit. When the turn was
+given, the call record keeps `result.read_limit_write_turn` and the slice's
+summary record and phase-1 event keep `first_call_read_limit_write_turn`, with
+the call's stop reason and class and `slice_went_on` (what the tier did next).
+Without the argument every call is as before. The DeepSWE workflow turns it
+on; see the [benchmark guide](../BENCHMARKS.md).
+
 Policy change: every implementer call (the first call and each of its
 retries and recoveries, including the build-feedback and review-feedback
 retries) gets one fixed paragraph appended to its intent: existing tests keep

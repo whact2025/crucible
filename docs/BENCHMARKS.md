@@ -603,8 +603,57 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   once. After a successful write the call goes on; a later read limit ends it
   as before. The call gets this turn once. `summary.json` names the rule and
   its backend in `single_call_policy.read_limit_write_turn`. Single calls on
-  every other backend keep the stop at that limit, and no cascade call gets
-  the turn.
+  every other backend keep the stop at that limit.
+- Policy change: this guide used to say that no cascade call gets this turn;
+  that is no longer so. In the cascade, the first implementer call of each
+  slice now gets the same write-only turn at the same limit, on the
+  OpenAI-compatible backend only, with one more condition: only when that call
+  has made no accepted write before the denial. The benchmark workflow turns
+  it on for the tier explicitly, and `summary.json` names the rule and its
+  backend in `cascade_policy.read_limit_write_turn`. The turn is given at most
+  once per call, offers only the call's scoped write tools under the same
+  write scope, and spends one of the call's own turns inside its turn limit,
+  its wall and its budget; the limit stays 96. If the turn's reply writes
+  nothing, the call ends as the denial did before, with the same class, and
+  the slice's edit-now retry follows as before. If the call's wall, a request
+  bound or a request that failed for good ends the call inside the turn before
+  any write, the call keeps that ending's transport class and is admitted to
+  the same edit-now retry, as the same call was without the turn. The retry's
+  accounting check is unchanged: the retry is sent only when every call of the
+  run is accounted for, exactly or within an admitted request bound. A wall
+  reached between requests leaves the call accounted for; a request in flight
+  at the wall is accounted for only when the run admits the call-wall bound; a
+  request ended at its own request bound, and a failed request that no
+  admitted bound covers, leave the call's accounting incomplete, and then no
+  retry is sent and the slice keeps its own result. The retry keeps its own
+  turn limit and its own per-call wall. No other ending of the turn is
+  admitted: a call ended before the read limit, a turn that made an accepted
+  write, a cancelled call, a call with incomplete diagnostic evidence, and a
+  request refused for its content get no such retry. A reply of the turn that
+  reports the implementer
+  protocol's terminal BLOCKED does not stop that retry; the slice record keeps
+  it as `reply_disposition`. If it writes and the call then ends
+  by itself, its result goes through every gate as any first call's result does.
+  If it writes and the call later ends on a limit (its turn limit, the read
+  limit a second time, its wall, a request bound or the budget), the call
+  keeps the limit class it has today and its files are restored to their state
+  before the call, as for any first call that wrote and then ended on a limit,
+  so those bytes reach no gate. Every other cascade call keeps the stop at the
+  limit: the slice's incomplete-terminal recovery, its edit-now,
+  test-evidence, scope, declared-create and build-feedback retries, review
+  retries, the review-conflict reconciliation, reviews, attack-phase roles,
+  planners and plan reviews; so does every other backend. When the turn was
+  given, the call's `sdk_<seq>_openai_compat.json` record keeps
+  `result.read_limit_write_turn` (the turn of the denial, whether the
+  write-only request went out, whether a tool-less reply of the turn was cut
+  at the output limit and whether its one recovery was used, whether the
+  rejected-write recovery was used, the counts of accepted and refused writes
+  and of files written, and where the call went on), and the slice's record in
+  the tier summary keeps
+  `first_call_read_limit_write_turn` with the same fields, the call's stop
+  reason and class and what the tier did next. The two paths' main calls now
+  get the same turn at the same limit, except that the single call also gets
+  it after an earlier accepted write in the call.
 - `--lifecycle-out` is required in this mode. Resuming does not repeat a call:
   a task whose one invocation was made and settled is kept as recorded,
   failures included. A row that cannot prove the call was never made, a call

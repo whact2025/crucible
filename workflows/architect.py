@@ -163,6 +163,7 @@ from .tier import (
     _load_spec_yaml_policies,
     _resolve_cli_breach_policy,
     run_tier,
+    validate_first_call_read_limit_write_turn,
     validate_main_call_wall_seconds,
 )
 
@@ -3526,6 +3527,7 @@ def run_architect(
     development_budget_policy: DevelopmentBudgetPolicy | None = None,
     planner_output_limit_continuation: bool = False,
     implementer_main_call_wall_seconds: float | None = None,
+    implementer_first_call_read_limit_write_turn: bool = False,
 ) -> int:
     """Programmatic entry to crucible's architect workflow.
 
@@ -3569,6 +3571,12 @@ def run_architect(
     to that wall instead of the per-call wall. Planning is not affected.
     ``None`` calls every tier exactly as before.
 
+    ``implementer_first_call_read_limit_write_turn`` (default ``False``) is
+    passed to every tier (see ``run_tier``): each slice's first implementer
+    call gets the one write-only turn at the read limit when it has made no
+    accepted write. Planning is not affected. ``False`` calls every tier
+    exactly as before.
+
     ``orchestration_policy`` plus ``read_only_tasks`` enables the bounded
     ORC-01 planning pilot. It is programmatic and off by default. Every child
     receives a fresh backend/ToolSet/context/debug lease, and its complete
@@ -3590,6 +3598,11 @@ def run_architect(
         raise ValueError("max_draft_corrections must be 0 or 1")
     implementer_main_call_wall_seconds = validate_main_call_wall_seconds(
         implementer_main_call_wall_seconds,
+    )
+    implementer_first_call_read_limit_write_turn = (
+        validate_first_call_read_limit_write_turn(
+            implementer_first_call_read_limit_write_turn,
+        )
     )
     if type(planner_output_limit_continuation) is not bool or (
         planner_output_limit_continuation and planner_count == 1
@@ -3816,6 +3829,9 @@ def run_architect(
         development_budget_ledger=development_budget_ledger,
         planner_output_limit_continuation=planner_output_limit_continuation,
         implementer_main_call_wall_seconds=implementer_main_call_wall_seconds,
+        implementer_first_call_read_limit_write_turn=(
+            implementer_first_call_read_limit_write_turn
+        ),
     )
     checkpoints = _ArchitectCheckpointDispatcher(checkpoint_hook)
     corpus = Corpus(args.spec)
@@ -5596,6 +5612,19 @@ def run_architect(
                                     "implementer_main_call_wall_seconds",
                                     None,
                                 ) is not None
+                                else {}
+                            ),
+                            **(
+                                {
+                                    "implementer_first_call_read_limit_write_turn": (
+                                        True
+                                    ),
+                                }
+                                if getattr(
+                                    args,
+                                    "implementer_first_call_read_limit_write_turn",
+                                    False,
+                                ) is True
                                 else {}
                             ),
                         )
