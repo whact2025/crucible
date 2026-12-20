@@ -311,6 +311,30 @@ and is not of a scope category; its rubric says so, and for every other
 finding, every `diff_scope` finding included, it rules actionable or
 inconclusive.
 
+Policy change: when this tier's attack phase admitted attacks that its
+post-fix gate observed passing, ended with exit 0 and the Judge's `proceed`
+after a green post-fix gate in its last round, left no accounting debt in
+the phase or the tier, and a path of the request's write scope
+(`files_in_scope` and `creates_paths`) is named, as the same string, in that
+accepting round's `defender_files_modified` list, the review-feedback
+retry's request and the review-conflict reconciliation's request each end
+with one fixed text. When the round's repair role ran, that list is
+cumulative: it names every path of its scope that differs from `HEAD` in the
+shared workspace after its turn, possibly by a change of an earlier tier, so
+the text says nothing about which step changed which file. The text states
+the number of admitted
+attacks the post-fix gate observed passing, that the last round's post-fix
+gate was green and its Judge passed, that if the review passes the tier is
+accepted only after its final gate observes each of them passing, and the
+program-placed attack test files a stat finds present in the working tree,
+in the program's order (none listed when none is found). It holds no attack
+specification, finding or model text; the list is not written into it and
+only decides whether it is sent. The plan directive, the
+retry and reconciliation directives, the journals begun with them, every
+other implementer call and every gate, review, authority and restore
+decision are unchanged; when any of these facts does not hold, both requests
+are as before.
+
 Before a gating `diff_scope` verdict reaches that retry, on the
 predecessor-relative path, the program measures where the findings' cited
 lines lie. Every diff line an evidence excerpt of the reviewed input touches

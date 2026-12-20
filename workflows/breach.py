@@ -142,6 +142,7 @@ from crucible.tools._dispatch_budget import ProgressBoundedMutatingToolSet
 from crucible.tools.profiles import build_breach_defender_profile
 from crucible.rubrics import contract as rubric_contract
 from crucible.rubrics import load as load_rubric
+from crucible.rubrics import validate_verdict_contract
 
 from . import _attack_deferral, _build_verify, _outcome
 from ._args import (
@@ -218,6 +219,7 @@ from ._run import (
 from ._review import (
     AUTONOMOUS_REVIEW_CHUNK_CHARS,
     OUTPUT_LENGTH_EXHAUSTED_REASON,
+    _contract_failure_verdict,
     is_output_length_exhausted_verdict,
     output_length_cut_visible_chars,
     review,
@@ -1427,6 +1429,16 @@ _BREACH_ENTAILMENT_CANDIDATE_CLASSIFICATIONS = frozenset({
     "compatible",
     "semantic_uncertainty_routed",
     "exact_root_recheck_routed",
+})
+# A point the program itself routed to the exact-root recheck that is still
+# semantically inconclusive when the entailment review's bounded re-asks are
+# spent falls back alone to its recorded filtered relation under this class
+# word. It is never admitted, never run and never recorded as not entailed.
+_ROUTED_RECHECK_INCONCLUSIVE_FALLBACK = "routed_recheck_inconclusive_fallback"
+_ROUTED_RECHECK_FALLBACK_RELATIONS = frozenset({
+    "additive",
+    "directive_conflict",
+    "unsupported",
 })
 _BREACH_SEVERITY_RANK = {
     "Low": 0,
@@ -7308,7 +7320,9 @@ def _validate_attack_entailment_verdict(
     their already-bound full root clauses, then deterministically validates the
     complete oracle/root bindings. Non-entailed attacks are safely filtered
     and malformed siblings may be isolated, but any semantic-inconclusive
-    relation fails the entire admission gate closed.
+    relation fails this validation of the reply closed. The one later
+    exception is applied by the caller, never here: see
+    ``_routed_recheck_inconclusive_fallback``.
     """
 
     prior_errors = list(structural_admission.errors)
@@ -7425,9 +7439,7 @@ def _validate_attack_entailment_verdict(
             )
         if relation == "inconclusive":
             invalid_attack_ids.add(attack_id)
-            fatal_error(
-                f"attack {attack_id!r} semantic entailment was inconclusive"
-            )
+            fatal_error(_attack_entailment_inconclusive_error(attack_id))
             continue
         if relation not in _BREACH_ATTACK_ENTAILMENT_RELATIONS:
             attack_error(
@@ -7647,6 +7659,28 @@ def _attack_entailment_response_contract_errors(
             f"attack {record['attack_id']!r}" in error for error in candidate_errors
         )
     }
+    ledger = _attack_entailment_repair_ledger(
+        breaker_findings=breaker_findings,
+        structural_admission=structural_admission,
+        implicated=implicated,
+    )
+    return tuple(dict.fromkeys((*candidate_errors, *ledger)))
+
+
+def _attack_entailment_inconclusive_error(attack_id: str) -> str:
+    """The validator's line for one semantic-inconclusive entailment."""
+
+    return f"attack {attack_id!r} semantic entailment was inconclusive"
+
+
+def _attack_entailment_repair_ledger(
+    *,
+    breaker_findings: tuple[Finding, ...],
+    structural_admission: _AttackAdmissionOutcome,
+    implicated: set[str],
+) -> list[str]:
+    """Exact copy guidance for the implicated attacks, in record order."""
+
     ledger: list[str] = []
     findings = {
         finding.id: finding
@@ -7701,7 +7735,291 @@ def _attack_entailment_response_contract_errors(
             # Long clauses remain available in the retained input packet.
             if len(guidance) <= 1_900:
                 ledger.append(guidance)
-    return tuple(dict.fromkeys((*candidate_errors, *ledger)))
+    return ledger
+
+
+def _semantic_inconclusive_rubric_error(
+    rubric_name: str,
+    attack_ids: tuple[str, ...],
+) -> str:
+    """The rubric's semantic-inconclusive clause for exactly these ids."""
+
+    return (
+        f"{rubric_name}: semantic inconclusive findings require response "
+        f"repair; ids={sorted(attack_ids, key=repr)!r}"
+    )
+
+
+def _routed_recheck_inconclusive_ids(
+    *,
+    breaker_findings: tuple[Finding, ...],
+    structural_admission: _AttackAdmissionOutcome,
+    candidate: Verdict,
+    recorded_errors: tuple[str, ...],
+    artifact_text: str,
+) -> tuple[str, ...] | None:
+    """Return the routed ids whose inconclusive answer is the only defect.
+
+    ``candidate`` is the entailment review's last refused attempt and
+    ``recorded_errors`` the whole contract-error list the review recorded for
+    it. The fallback trigger holds only when that list EQUALS, as an ordered
+    tuple, the semantic-inconclusive clause recomputed with the same functions
+    for the attempt's inconclusive ids: the rubric's one error naming exactly
+    those ids, one validator line per id, and the repair-ledger lines for
+    exactly those ids, deduplicated in insertion order. Every such id must be
+    a point the program itself routed to the exact-root recheck from a
+    filtered relation, and the attempt must cover every raised id. Any other
+    line, id, route or omission returns ``None``.
+    """
+
+    expected_ids = {finding.id for finding in structural_admission.admitted_findings}
+    observed_ids = [finding.id for finding in candidate.findings]
+    if (
+        not expected_ids
+        or len(observed_ids) != len(set(observed_ids))
+        or set(observed_ids) != expected_ids
+    ):
+        return None
+    inconclusive_ids = tuple(
+        finding.id
+        for finding in candidate.findings
+        if finding.source != "deterministic"
+        and finding.category == "inconclusive"
+    )
+    if not inconclusive_ids:
+        return None
+    records = {
+        record.get("attack_id"): record
+        for record in structural_admission.records
+    }
+    routes = {
+        repair.get("attack_id"): repair
+        for repair in structural_admission.repairs
+        if repair.get("operation") == "route_exact_root_recheck_to_entailment"
+    }
+    for attack_id in inconclusive_ids:
+        record = records.get(attack_id)
+        route = routes.get(attack_id)
+        if (
+            record is None
+            or route is None
+            or record.get("classification") != "exact_root_recheck_routed"
+            or record.get("original_authority_relation")
+            not in _ROUTED_RECHECK_FALLBACK_RELATIONS
+            or route.get("after") != "exact_root_recheck_routed"
+            or route.get("before") != record.get("original_authority_relation")
+        ):
+            return None
+    validator_errors = _attack_entailment_response_contract_errors(
+        breaker_findings=breaker_findings,
+        structural_admission=structural_admission,
+        verdict=candidate,
+    )
+    expected_validator_errors = tuple(dict.fromkeys((
+        *(
+            _attack_entailment_inconclusive_error(attack_id)
+            for attack_id in sorted(inconclusive_ids)
+        ),
+        *_attack_entailment_repair_ledger(
+            breaker_findings=breaker_findings,
+            structural_admission=structural_admission,
+            implicated=set(inconclusive_ids),
+        ),
+    )))
+    rubric_clause = _semantic_inconclusive_rubric_error(
+        candidate.rubric, inconclusive_ids,
+    )
+    rubric_errors = validate_verdict_contract(
+        candidate.rubric,
+        candidate,
+        current_artifact=artifact_text,
+    )
+    if (
+        validator_errors != expected_validator_errors
+        or rubric_errors != (rubric_clause,)
+        or tuple(recorded_errors) != tuple(dict.fromkeys((
+            rubric_clause, *expected_validator_errors,
+        )))
+    ):
+        return None
+    return tuple(sorted(inconclusive_ids))
+
+
+def _routed_recheck_fallback_admission(
+    *,
+    breaker_findings: tuple[Finding, ...],
+    structural_admission: _AttackAdmissionOutcome,
+    candidate: Verdict,
+    fallback_ids: tuple[str, ...],
+    asks: int,
+) -> _AttackAdmissionOutcome | None:
+    """Admit the other points of the last attempt through the unchanged gate.
+
+    Each fallback point returns to its recorded original relation under its
+    own class word and leaves the candidate set; the remaining points' rulings
+    from the same last attempt pass ``_validate_attack_entailment_verdict``
+    unchanged, over the remaining ids only. Any inconclusive result, and any
+    error with nothing admitted, returns ``None`` so the caller keeps the
+    whole-round fail-closed outcome.
+    """
+
+    fallback = set(fallback_ids)
+    records: list[dict[str, object]] = []
+    repairs: list[dict[str, object]] = []
+    for record in structural_admission.records:
+        attack_id = record.get("attack_id")
+        if attack_id not in fallback:
+            records.append(record)
+            continue
+        original = record["original_authority_relation"]
+        records.append({
+            **record,
+            "classification": original,
+            "routed_recheck_fallback": _ROUTED_RECHECK_INCONCLUSIVE_FALLBACK,
+            "entailment_asks": asks,
+        })
+        repairs.append({
+            "operation": "fall_back_routed_recheck_inconclusive",
+            "attack_id": attack_id,
+            "before": "exact_root_recheck_routed",
+            "after": original,
+            "basis": (
+                "entailment_retries_exhausted_routed_semantic_inconclusive"
+            ),
+            "entailment_asks": asks,
+        })
+    remaining = dataclasses.replace(
+        structural_admission,
+        admitted_findings=tuple(
+            finding for finding in structural_admission.admitted_findings
+            if finding.id not in fallback
+        ),
+        records=tuple(records),
+        repairs=(*structural_admission.repairs, *repairs),
+    )
+    outcome = _validate_attack_entailment_verdict(
+        breaker_findings=breaker_findings,
+        structural_admission=remaining,
+        verdict=dataclasses.replace(
+            candidate,
+            findings=tuple(
+                finding for finding in candidate.findings
+                if finding.id not in fallback
+            ),
+        ),
+    )
+    if outcome.status == "inconclusive" or (
+        outcome.errors and not outcome.admitted_findings
+    ):
+        return None
+    return dataclasses.replace(outcome, status="partially_admitted")
+
+
+def _routed_recheck_inconclusive_fallback(
+    *,
+    corpus: Corpus,
+    breaker_findings: tuple[Finding, ...],
+    structural_admission: _AttackAdmissionOutcome,
+    verdict: Verdict,
+    last_candidate: tuple[Verdict, tuple[str, ...]] | None,
+    artifact_text: str,
+) -> tuple[_AttackAdmissionOutcome, int] | None:
+    """The one exception to a whole-round fail-closed entailment ending.
+
+    It acts only when the entailment review ended ``retries_exhausted`` with
+    no budget, Assay, transport or output-limit ending, its persisted verdict
+    is the contract-failure verdict built from the last candidate the
+    response validator received, and that attempt's whole contract-error list
+    is the semantic-inconclusive clause on points the program routed to the
+    exact-root recheck. The review's persisted verdict is never changed; the
+    other points' rulings of that attempt are used only here, at the
+    admission gate, after the unchanged per-point validation. Returns the
+    admission outcome and the fallback count, or ``None``.
+
+    This re-reads the review's last refused attempt: it is the one exception
+    to the review's rule that refused findings are never carried and that
+    partial salvage stays off with a response validator. Only the other
+    points' rulings that pass the unchanged validation are used, and only
+    here.
+    """
+
+    if last_candidate is None:
+        return None
+    candidate, validator_errors = last_candidate
+    if is_budget_failure_verdict(verdict) or is_transport_failure_verdict(verdict):
+        return None
+    manifest_ref = verdict.artifacts.get("review_retry_manifest")
+    if manifest_ref is None:
+        return None
+    try:
+        manifest = json.loads(corpus.get_artifact(manifest_ref))
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    attempts = manifest.get("attempts")
+    if (
+        manifest.get("terminal_reason") != "retries_exhausted"
+        or not isinstance(attempts, list)
+        or not attempts
+        or not isinstance(attempts[-1], dict)
+    ):
+        return None
+    prefix = tuple(candidate.coverage.omissions)
+    omissions = tuple(verdict.coverage.omissions)
+    recorded = omissions[len(prefix):]
+    if omissions[: len(prefix)] != prefix or not recorded:
+        return None
+    # The persisted verdict must be exactly the contract-failure verdict of
+    # this candidate and this list, apart from the provenance fields the
+    # retry ending sets; so the candidate is the review's last attempt.
+    rebuilt = dataclasses.replace(
+        _contract_failure_verdict(candidate, recorded),
+        cost_usd=verdict.cost_usd,
+        input_tokens=verdict.input_tokens,
+        output_tokens=verdict.output_tokens,
+        cache_creation_tokens=verdict.cache_creation_tokens,
+        cache_read_tokens=verdict.cache_read_tokens,
+        execution_completeness=verdict.execution_completeness,
+        pricing_evidence=verdict.pricing_evidence,
+        cost_bounds=verdict.cost_bounds,
+        transcript_ref=verdict.transcript_ref,
+        artifacts=verdict.artifacts,
+    )
+    provenance_keys = {"review_call_telemetry", "review_retry_manifest"}
+    if (
+        rebuilt != verdict
+        or set(verdict.artifacts) - set(candidate.artifacts) != provenance_keys
+        or any(
+            verdict.artifacts[key] != value
+            for key, value in candidate.artifacts.items()
+        )
+        or attempts[-1].get("validation_error") != (
+            "Rubric-specific response contract failed: " + "; ".join(recorded)
+        )
+        or attempts[-1].get("decision") != candidate.decision
+        or not set(validator_errors) <= set(recorded)
+    ):
+        return None
+    fallback_ids = _routed_recheck_inconclusive_ids(
+        breaker_findings=breaker_findings,
+        structural_admission=structural_admission,
+        candidate=candidate,
+        recorded_errors=recorded,
+        artifact_text=artifact_text,
+    )
+    if fallback_ids is None:
+        return None
+    outcome = _routed_recheck_fallback_admission(
+        breaker_findings=breaker_findings,
+        structural_admission=structural_admission,
+        candidate=candidate,
+        fallback_ids=fallback_ids,
+        asks=len(attempts),
+    )
+    if outcome is None:
+        return None
+    return outcome, len(fallback_ids)
 
 
 def _validate_round_attack_identities(
@@ -9811,6 +10129,10 @@ class _RoundState:
     authority_admissions: tuple[dict[str, object], ...] = ()
     authority_errors: tuple[str, ...] = ()
     authority_repairs: tuple[dict[str, object], ...] = ()
+    # Set only on a round whose entailment gate let program-routed points
+    # that stayed inconclusive fall back alone (the round is never fully
+    # attacked): the admission word and the count of such points.
+    routed_recheck_fallback: dict[str, object] | None = None
     defender_classification: str = "not_run"
     defender_files_modified: tuple[str, ...] = ()
     defender_diff_ref: ContentHash | None = None
@@ -9991,6 +10313,8 @@ def _round_state_summary(state: _RoundState) -> dict[str, object]:
         summary["defender_block_reason"] = dict(state.defender_block_reason)
     if state.round_cause is not None:
         summary["round_cause"] = state.round_cause
+    if state.routed_recheck_fallback is not None:
+        summary["routed_recheck_fallback"] = dict(state.routed_recheck_fallback)
     if state.breaker_cut_without_text is not None:
         summary["breaker_cut_without_text"] = dict(
             state.breaker_cut_without_text
@@ -14223,6 +14547,18 @@ def _main(
                 "rounds": round_rows,
                 "version": spec.version,
             }
+            fallback_counts = [
+                int(state.routed_recheck_fallback["fallback_count"])
+                for state in terminal_rounds
+                if state.routed_recheck_fallback is not None
+            ]
+            if fallback_counts:
+                # Never read as fully attacked: program-routed points that
+                # stayed inconclusive were left unruled and never run.
+                summary["routed_recheck_fallback"] = {
+                    "admission_status": "partially_admitted",
+                    "fallback_count": sum(fallback_counts),
+                }
             accounting_error = tool_mutation_terminal_accounting_errors.get(
                 id(terminal_error)
             )
@@ -15688,16 +16024,26 @@ def _main(
                     )
                     assert attack_entailment_rubric is not None
 
+                    # The last complete candidate this validator refused or
+                    # accepted, kept (never changed) for the one fallback of
+                    # ``_routed_recheck_inconclusive_fallback``.
+                    entailment_last_candidate: list[
+                        tuple[Verdict, tuple[str, ...]]
+                    ] = []
+
                     def validate_attack_entailment_response(
                         candidate,
                         breaker_findings=execution_candidates,
                         admission=structural_admission,
+                        last_candidate=entailment_last_candidate,
                     ):
-                        return _attack_entailment_response_contract_errors(
+                        errors = _attack_entailment_response_contract_errors(
                             breaker_findings=breaker_findings,
                             structural_admission=admission,
                             verdict=candidate,
                         )
+                        last_candidate[:] = [(candidate, errors)]
+                        return errors
 
                     def canonicalize_attack_entailment_response(
                         candidate: Verdict,
@@ -15796,6 +16142,28 @@ def _main(
                         ),
                         output_limit=entailment_output_limit,
                     )
+                    if (
+                        admission.status == "inconclusive"
+                        and not entailment_output_limit
+                        and not is_transport_failure_verdict(entailment_verdict)
+                    ):
+                        fallback = _routed_recheck_inconclusive_fallback(
+                            corpus=corpus,
+                            breaker_findings=execution_candidates,
+                            structural_admission=structural_admission,
+                            verdict=entailment_verdict,
+                            last_candidate=(
+                                entailment_last_candidate[0]
+                                if entailment_last_candidate else None
+                            ),
+                            artifact_text=entailment_artifact_text,
+                        )
+                        if fallback is not None:
+                            admission, fallback_count = fallback
+                            state.routed_recheck_fallback = {
+                                "admission_status": "partially_admitted",
+                                "fallback_count": fallback_count,
+                            }
                     citation_repairs = _bound_location_citation_repairs(
                         corpus,
                         entailment_verdict,
@@ -19225,6 +19593,18 @@ def _main(
             "rounds": [_round_state_summary(s) for s in rounds],
             "version": spec.version,
         }
+        fallback_counts = [
+            int(s.routed_recheck_fallback["fallback_count"])
+            for s in rounds
+            if s.routed_recheck_fallback is not None
+        ]
+        if fallback_counts:
+            # Never read as fully attacked: program-routed points that stayed
+            # inconclusive were left unruled and never run.
+            summary["routed_recheck_fallback"] = {
+                "admission_status": "partially_admitted",
+                "fallback_count": sum(fallback_counts),
+            }
         if final_finding is not None:
             summary["final_finding"] = {
                 "id": final_finding.id,
