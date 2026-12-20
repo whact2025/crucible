@@ -718,7 +718,7 @@ def test_plan_review_runtime_abi_moves_for_evidence_slot_feedback(
     spec = _spec()
     current = _fingerprint(spec)
     assert provenance_module.review_module.PLAN_REVIEW_RUNTIME_ABI == (
-        "crucible.plan-review-adapter-runtime.v12"
+        "crucible.plan-review-adapter-runtime.v13"
     )
     monkeypatch.setattr(
         provenance_module.review_module,
@@ -733,3 +733,30 @@ def test_plan_review_runtime_abi_moves_for_evidence_slot_feedback(
         previous.component_digests["review.runtime_abi"]
         != current.component_digests["review.runtime_abi"]
     )
+
+
+def test_plan_review_runtime_abi_moves_for_planning_output_length_reask(
+    monkeypatch,
+) -> None:
+    """A cut planning-family review on any model now gets the one re-ask."""
+
+    spec = _spec()
+    current = _fingerprint(spec)
+    assert provenance_module.review_module.PLAN_REVIEW_RUNTIME_ABI == (
+        "crucible.plan-review-adapter-runtime.v13"
+    )
+    monkeypatch.setattr(
+        provenance_module.review_module,
+        "PLAN_REVIEW_RUNTIME_ABI",
+        "crucible.plan-review-adapter-runtime.v12",
+    )
+
+    previous = _fingerprint(spec)
+
+    assert previous != current
+    differing = {
+        key
+        for key in current.component_digests
+        if current.component_digests[key] != previous.component_digests[key]
+    }
+    assert differing == {"review.runtime_abi"}

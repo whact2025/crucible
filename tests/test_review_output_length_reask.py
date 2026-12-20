@@ -3,11 +3,11 @@
 
 """Re-ask of a review reply cut at the output limit, on every model.
 
-On the OpenAI-compatible backend a non-planning review whose reply ended with
+On the OpenAI-compatible backend a review of any family whose reply ended with
 ``finish_reason=length`` gets one fresh call in its own slot. The cut text is
-never parsed or accepted. A second cut ends as the same typed backend error
-whose terminal reason names the output cut. Planning-family reviews keep the
-exact model-id rule, and calls without a cut are unchanged.
+never parsed or accepted. A second cut ends as the same typed backend error;
+outside the planning family its terminal reason names the output cut. Calls
+without a cut are unchanged.
 """
 
 from __future__ import annotations
@@ -39,7 +39,10 @@ from tests.test_review_response_retry import (
     _call_telemetry,
     _glm_sequence_backend,
     _pass_response,
+    _plan_judge_context,
+    _plan_judge_response,
     _plan_target_ledger_context,
+    _reply_with_accounting_debt,
     _retry_manifest,
 )
 
@@ -226,12 +229,12 @@ def test_other_backends_get_no_reask(tmp_path):
     assert "review_retry_manifest" not in verdict.artifacts
 
 
-# --- planning reviews keep the exact model-id rule -------------------------
+# --- planning reviews take the same re-ask on every model --------------------
 
 
-def test_plan_judge_cut_on_another_model_stays_terminal(tmp_path):
+def test_plan_judge_cut_on_another_model_is_reasked_once(tmp_path):
     corpus = Corpus(tmp_path / "corpus")
-    backend = _open_backend(_cut())
+    backend = _open_backend(_cut(), _cut())
 
     verdict = review(
         _PLAN_ARTIFACT,
@@ -243,8 +246,12 @@ def test_plan_judge_cut_on_another_model_stays_terminal(tmp_path):
     )
 
     assert verdict.decision == "inconclusive"
-    assert len(backend.invocations) == 1
-    assert "review_retry_manifest" not in verdict.artifacts
+    assert len(backend.invocations) == 2
+    manifest = _retry_manifest(corpus, verdict)
+    assert manifest["attempts"][0]["validation_error"] == _NEW_FEEDBACK
+    assert manifest["attempts"][1]["validation_error"] is None
+    # The planning family keeps its exhausted-cut terminal reason.
+    assert manifest["terminal_reason"] == "backend_error"
     assert _call_telemetry(corpus, verdict)["terminal_reason"] == (
         "backend_error"
     )
@@ -275,11 +282,11 @@ def test_plan_judge_on_existing_model_keeps_its_reask_and_reason(tmp_path):
     ["plan_critic", "plan_judge", "plan_selection"],
 )
 @pytest.mark.parametrize(
-    ("model", "eligible"),
-    [(_OPEN_MODEL, False), (_EXISTING_MODEL, True)],
+    ("model", "expected"),
+    [(_OPEN_MODEL, _NEW_FEEDBACK), (_EXISTING_MODEL, _EXISTING_FEEDBACK)],
 )
-def test_planning_family_predicate_keeps_the_model_id_rule(
-    rubric_name, model, eligible,
+def test_planning_family_predicate_accepts_every_model(
+    rubric_name, model, expected,
 ):
     assert contract(rubric_name).family == "planning"
     backend = SimpleNamespace(name="openai_compat", model=model)
@@ -301,17 +308,17 @@ def test_planning_family_predicate_keeps_the_model_id_rule(
         planning_review=True,
     )
 
-    assert (feedback is not None) is eligible
+    assert feedback == expected
     assert review_module._retryable_output_length_error(
         backend=backend,
         verdict=verdict,
         planning_review=False,
-    ) is not None
+    ) == expected
 
 
-def test_plan_review_runtime_identity_does_not_move():
+def test_plan_review_runtime_identity_moves_for_the_widened_reask():
     assert review_module.PLAN_REVIEW_RUNTIME_ABI == (
-        "crucible.plan-review-adapter-runtime.v12"
+        "crucible.plan-review-adapter-runtime.v13"
     )
 
 
@@ -695,19 +702,20 @@ def test_output_slot_keyword_can_only_lower_the_shared_slot(
 @pytest.mark.parametrize("extra_slot", [False, True], ids=["as_built", "teeth"])
 @pytest.mark.parametrize(
     ("model", "requests"),
-    [(_EXISTING_MODEL, 2), (_OPEN_MODEL, 1)],
+    [(_EXISTING_MODEL, 2), (_OPEN_MODEL, 2)],
     ids=["exact_model", "other_model"],
 )
 def test_planning_review_triple_cut_makes_at_most_two_requests(
     tmp_path, monkeypatch, model, requests, extra_slot,
 ):
     """A guard of unchanged behaviour; widening the shared slot turns it red,
-    so it would fail if a planning review gained a second re-ask."""
+    so it would fail if a planning review gained a second re-ask. The
+    other-model case is the same bound for a model outside the exact ids."""
 
     more = 0
     if extra_slot:
         monkeypatch.setattr(review_module, "_OUTPUT_LENGTH_RETRY_BUDGET", 2)
-        more = 1 if model == _EXISTING_MODEL else 0
+        more = 1
     backend = _open_backend(_cut(), _cut(), _cut(), model=model)
 
     verdict = review(
@@ -721,3 +729,478 @@ def test_planning_review_triple_cut_makes_at_most_two_requests(
 
     assert verdict.decision == "inconclusive"
     assert len(backend.invocations) == requests + more
+
+
+# --- every planning-family rubric, through the real review call ---------------
+
+_PLANNING_RUBRICS = (
+    "deepswe_plan_critic",
+    "plan_critic",
+    "plan_judge",
+    "plan_selection",
+    "swebench_plan_critic",
+)
+_RULED_PLANNING_RUBRICS = ("plan_critic", "plan_judge", "plan_selection")
+_PLAN_INTENT = "Load configuration values"
+_PLAN_DONE = "Validate alias mappings"
+_PLAN_CRITIC_SOURCES = [
+    "artifact",
+    "context:spec_intent",
+    "context:spec_constraints",
+    "context:spec_done_criteria",
+]
+_PLAN_JUDGE_SOURCES = [
+    *_PLAN_CRITIC_SOURCES,
+    "context:prior_critic_findings",
+    "context:prior_judge_findings",
+]
+_ENVELOPE_MARK = "BEGIN_UNTRUSTED_RESPONSE_REPAIR_ENVELOPE"
+
+
+def _planning_call(rubric_name: str) -> tuple[bytes, dict[str, object]]:
+    """Return the artifact and context keywords for one planning rubric."""
+
+    if rubric_name == "plan_selection":
+        return _ARTIFACT, {}
+    if rubric_name == "plan_judge":
+        return _PLAN_ARTIFACT, {"context": _plan_judge_context()}
+    if rubric_name == "plan_critic":
+        return _PLAN_ARTIFACT, {"context": {
+            "spec_intent": _PLAN_INTENT,
+            "spec_constraints": "[]",
+            "spec_done_criteria": _PLAN_DONE,
+        }}
+    return _PLAN_ARTIFACT, {"context": {"spec_intent": _PLAN_INTENT}}
+
+
+def _plan_critic_ruling() -> str:
+    excerpts = {
+        "artifact": "tiers",
+        "context:spec_intent": _PLAN_INTENT,
+        "context:spec_done_criteria": _PLAN_DONE,
+    }
+    results = []
+    for index, criterion_id in enumerate(
+        load("plan_critic").required_criteria
+    ):
+        sources = ["artifact"]
+        if criterion_id == "intent_coverage":
+            sources.append("context:spec_intent")
+        elif criterion_id == "done_criteria_coverage":
+            sources.append("context:spec_done_criteria")
+        results.append({
+            "criterion_id": criterion_id,
+            "outcome": "satisfied",
+            "reasoning": "Checked against the retained plan.",
+            "evidence": [
+                {
+                    "source_id": source,
+                    "kind": "source_quote",
+                    "location": source,
+                    "excerpt": excerpts[source],
+                }
+                for source in sources
+            ],
+            "headline": index == 0,
+        })
+    return json.dumps({
+        "schema_version": "assay.review.v2",
+        "decision": "pass",
+        "reasoning": "The complete plan covers the intent.",
+        "coverage": {
+            "complete": True,
+            "sources_reviewed": _PLAN_CRITIC_SOURCES,
+            "omissions": [],
+        },
+        "findings": [],
+        "criterion_results": results,
+    })
+
+
+def _plan_judge_ruling() -> str:
+    return _plan_judge_response(
+        decision="revise",
+        disposition="confirmed",
+        sources_reviewed=_PLAN_JUDGE_SOURCES,
+    )
+
+
+def _plan_selection_ruling() -> str:
+    evidence = [{
+        "source_id": "artifact",
+        "kind": "source_quote",
+        "location": "artifact",
+        "excerpt": "ORIGINAL REVIEW INPUT",
+    }]
+    return json.dumps({
+        "schema_version": "assay.review.v2",
+        "decision": "pass",
+        "reasoning": "Compared the complete input.",
+        "coverage": {
+            "complete": True,
+            "sources_reviewed": ["artifact"],
+            "omissions": [],
+        },
+        "findings": [{
+            "id": "plan_selection",
+            "criterion_id": "plan_choice",
+            "severity": "Low",
+            "confidence": 1.0,
+            "disposition": "addressed",
+            "category": "selected",
+            "targets": [],
+            "evidence": evidence,
+            "proposal": {
+                "action": "Choose the complete plan.",
+                "replacement": "made-up selection payload",
+            },
+            "attack_spec": None,
+        }],
+        "criterion_results": [{
+            "criterion_id": "plan_choice",
+            "outcome": "satisfied",
+            "reasoning": "Compared the complete input.",
+            "evidence": evidence,
+            "headline": True,
+        }],
+    })
+
+
+_RULINGS = {
+    "plan_critic": (_plan_critic_ruling, "pass"),
+    "plan_judge": (_plan_judge_ruling, "revise"),
+    "plan_selection": (_plan_selection_ruling, "pass"),
+}
+
+
+def _envelope_feedback(feedback: str) -> str:
+    """The exact bytes the re-ask's repair envelope carries for ``feedback``."""
+
+    digest = hashlib.sha256(feedback.encode("utf-8")).hexdigest()
+    return (
+        '"validation_error":' + json.dumps(feedback, ensure_ascii=False)
+        + ',"validation_error_sha256":"sha256:' + digest + '"'
+    )
+
+
+def _plan_review(rubric_name: str, backend, corpus: Corpus, **kwargs):
+    artifact, call = _planning_call(rubric_name)
+    return review(
+        artifact,
+        load(rubric_name),
+        backend=backend,
+        corpus=corpus,
+        **call,
+        **kwargs,
+    )
+
+
+def test_every_named_planning_rubric_is_planning_family():
+    assert {
+        rubric for rubric in _PLANNING_RUBRICS
+        if contract(rubric).family == "planning"
+    } == set(_PLANNING_RUBRICS)
+
+
+@pytest.mark.parametrize("rubric_name", _RULED_PLANNING_RUBRICS)
+def test_planning_cut_on_another_model_is_reasked_and_the_reask_rules(
+    tmp_path, rubric_name,
+):
+    ruling, decision = _RULINGS[rubric_name]
+    corpus = Corpus(tmp_path / "corpus")
+    private_partial = "MADE_UP_CUT_TEXT_NEVER_REPLAYED"
+    backend = _open_backend(
+        _cut(private_partial),
+        _Reply(ruling(), 0.20),
+    )
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus,
+        budget_usd=1.0,
+        response_retry_budget=2,
+    )
+
+    assert len(backend.invocations) == 2
+    assert verdict.decision == decision
+    assert all(
+        finding.category != "backend_error" for finding in verdict.findings
+    )
+    first, second = backend.invocations
+    assert _ENVELOPE_MARK not in first.user
+    assert second.user.count(_ENVELOPE_MARK) == 1
+    assert second.user.count(_envelope_feedback(_NEW_FEEDBACK)) == 1
+    assert _envelope_feedback(_EXISTING_FEEDBACK) not in second.user
+    assert private_partial not in second.system
+    assert private_partial not in second.user
+    manifest = _retry_manifest(corpus, verdict)
+    assert manifest["terminal_reason"] == "repaired"
+    assert [
+        attempt["validation_error"] for attempt in manifest["attempts"]
+    ] == [_NEW_FEEDBACK, None]
+
+
+@pytest.mark.parametrize(
+    ("model", "feedback"),
+    [(_OPEN_MODEL, _NEW_FEEDBACK), (_EXISTING_MODEL, _EXISTING_FEEDBACK)],
+    ids=["other_model", "exact_model"],
+)
+@pytest.mark.parametrize("rubric_name", _PLANNING_RUBRICS)
+def test_planning_cut_twice_ends_as_the_typed_backend_error(
+    tmp_path, rubric_name, model, feedback,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut(), _cut(), model=model)
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus, response_retry_budget=2,
+    )
+
+    assert len(backend.invocations) == 2
+    assert verdict.decision == "inconclusive"
+    assert [finding.id for finding in verdict.findings] == [
+        "backend_max_turns"
+    ]
+    assert verdict.findings[0].source == "deterministic"
+    assert verdict.findings[0].category == "backend_error"
+    assert is_transport_failure_verdict(verdict)
+    assert backend.invocations[1].user.count(_envelope_feedback(feedback)) == 1
+    manifest = _retry_manifest(corpus, verdict)
+    assert [
+        attempt["validation_error"] for attempt in manifest["attempts"]
+    ] == [feedback, None]
+    assert manifest["terminal_reason"] == "backend_error"
+    assert _call_telemetry(corpus, verdict)["terminal_reason"] == (
+        "backend_error"
+    )
+    assert not is_output_length_exhausted_verdict(verdict, corpus=corpus)
+
+
+@pytest.mark.parametrize("rubric_name", _RULED_PLANNING_RUBRICS)
+def test_complete_object_in_a_cut_planning_reply_is_never_a_ruling(
+    tmp_path, rubric_name,
+):
+    ruling, _decision = _RULINGS[rubric_name]
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut(ruling()), _cut(ruling()))
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus, response_retry_budget=2,
+    )
+
+    assert len(backend.invocations) == 2
+    assert verdict.decision == "inconclusive"
+    assert [finding.id for finding in verdict.findings] == [
+        "backend_max_turns"
+    ]
+    assert ruling() not in backend.invocations[1].user
+    assert ruling() not in backend.invocations[1].system
+
+
+# --- the gates hold for a planning review of another model ---------------------
+
+
+@pytest.mark.parametrize("rubric_name", _PLANNING_RUBRICS)
+def test_planning_cut_without_a_retry_budget_sends_no_reask(
+    tmp_path, rubric_name,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut())
+
+    verdict = _plan_review(rubric_name, backend, corpus)
+
+    assert len(backend.invocations) == 1
+    assert verdict.decision == "inconclusive"
+    assert "review_retry_manifest" not in verdict.artifacts
+    assert _call_telemetry(corpus, verdict)["terminal_reason"] == (
+        "backend_error"
+    )
+
+
+@pytest.mark.parametrize("rubric_name", _PLANNING_RUBRICS)
+def test_planning_cut_without_remaining_usd_sends_no_reask(
+    tmp_path, rubric_name,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut(cost_usd=0.10))
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus,
+        budget_usd=0.10,
+        response_retry_budget=2,
+    )
+
+    assert len(backend.invocations) == 1
+    assert verdict.decision == "inconclusive"
+    assert _call_telemetry(corpus, verdict)["terminal_reason"] == (
+        "budget_exhausted_after_deterministic_terminal"
+    )
+
+
+@pytest.mark.parametrize("rubric_name", _PLANNING_RUBRICS)
+def test_planning_cut_with_a_zero_output_slot_sends_no_reask(
+    tmp_path, rubric_name,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut())
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus,
+        response_retry_budget=2,
+        output_length_retry_budget=0,
+    )
+
+    assert len(backend.invocations) == 1
+    assert verdict.decision == "inconclusive"
+    # The planning family keeps its exhausted-cut terminal reason.
+    assert _call_telemetry(corpus, verdict)["terminal_reason"] == (
+        "backend_error"
+    )
+
+
+@pytest.mark.parametrize("rubric_name", _PLANNING_RUBRICS)
+def test_planning_cut_with_accounting_debt_stops_before_the_reask(
+    tmp_path, rubric_name,
+):
+    debt = _reply_with_accounting_debt("cut reply", cost_usd=0.10)
+    backend = _open_backend(
+        _Reply(
+            debt.final,
+            debt.cost_usd,
+            MaxTurnsExceeded(
+                turns_used=1,
+                turns_limit=1,
+                message="server returned finish_reason=length",
+            ),
+            debt.completeness,
+            debt.execution_trace,
+        ),
+        _Reply(json.dumps(_pass_response()), 0.20),
+    )
+    corpus = Corpus(tmp_path / "corpus")
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus,
+        budget_usd=1.0,
+        response_retry_budget=2,
+    )
+
+    assert len(backend.invocations) == 1
+    assert verdict.decision == "inconclusive"
+    assert _retry_manifest(corpus, verdict)["terminal_reason"] == (
+        "accounting_debt_before_retry"
+    )
+    telemetry = _call_telemetry(corpus, verdict)
+    assert telemetry["terminal_reason"] == "accounting_debt_before_retry"
+    assert [item["repair_cause"] for item in telemetry["attempts"]] == [
+        _NEW_FEEDBACK
+    ]
+
+
+@pytest.mark.parametrize("rubric_name", _PLANNING_RUBRICS)
+def test_planning_turn_limit_that_is_not_a_cut_sends_no_reask(
+    tmp_path, rubric_name,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_Reply(
+        "",
+        0.10,
+        MaxTurnsExceeded(
+            turns_used=5,
+            turns_limit=5,
+            message="review exhausted its configured turns",
+        ),
+    ))
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus, response_retry_budget=2,
+    )
+
+    assert len(backend.invocations) == 1
+    assert [finding.id for finding in verdict.findings] == [
+        "backend_max_turns"
+    ]
+    assert "review_retry_manifest" not in verdict.artifacts
+
+
+@pytest.mark.parametrize("rubric_name", _PLANNING_RUBRICS)
+def test_planning_cut_on_another_backend_sends_no_reask(
+    tmp_path, rubric_name,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    backend = _open_backend(_cut())
+    backend.name = "review-response-retry-stub"
+
+    verdict = _plan_review(
+        rubric_name, backend, corpus, response_retry_budget=2,
+    )
+
+    assert len(backend.invocations) == 1
+    assert verdict.decision == "inconclusive"
+    assert "review_retry_manifest" not in verdict.artifacts
+
+
+def test_planning_predicate_refuses_a_cut_beside_another_finding():
+    """Decision-function pin: a second finding beside the cut gets no re-ask."""
+
+    length_finding = SimpleNamespace(
+        id="backend_max_turns",
+        source="deterministic",
+        category="backend_error",
+        evidence=(SimpleNamespace(
+            excerpt="server returned finish_reason=length",
+        ),),
+    )
+    other_finding = SimpleNamespace(
+        id="made_up_other_finding",
+        source="deterministic",
+        category="backend_error",
+        evidence=(),
+    )
+    backend = SimpleNamespace(name="openai_compat", model=_OPEN_MODEL)
+    for findings in ((length_finding, other_finding), (other_finding,)):
+        verdict = SimpleNamespace(decision="inconclusive", findings=findings)
+        for planning_review in (True, False):
+            assert review_module._retryable_output_length_error(
+                backend=backend,
+                verdict=verdict,
+                planning_review=planning_review,
+            ) is None
+
+
+# --- a re-asked reply passes the same validation as a first reply ------------
+
+
+@pytest.mark.parametrize("rubric_name", _RULED_PLANNING_RUBRICS)
+def test_reasked_planning_reply_is_refused_as_a_first_reply_is(
+    tmp_path, rubric_name,
+):
+    after_cut = _open_backend(_cut(), _malformed(), _malformed(), _malformed())
+    first = _open_backend(_malformed(), _malformed(), _malformed())
+    cut_corpus = Corpus(tmp_path / "cut")
+    first_corpus = Corpus(tmp_path / "first")
+
+    reasked = _plan_review(
+        rubric_name, after_cut, cut_corpus, response_retry_budget=2,
+    )
+    direct = _plan_review(
+        rubric_name, first, first_corpus, response_retry_budget=2,
+    )
+
+    assert len(after_cut.invocations) == 4
+    assert len(first.invocations) == 3
+    assert reasked.decision == direct.decision == "inconclusive"
+    assert [finding.id for finding in reasked.findings] == [
+        finding.id for finding in direct.findings
+    ]
+    reasked_manifest = _retry_manifest(cut_corpus, reasked)
+    direct_manifest = _retry_manifest(first_corpus, direct)
+    assert reasked_manifest["attempts"][0]["validation_error"] == _NEW_FEEDBACK
+    assert [
+        attempt["validation_error"]
+        for attempt in reasked_manifest["attempts"][1:]
+    ] == [
+        attempt["validation_error"] for attempt in direct_manifest["attempts"]
+    ]
+    assert reasked_manifest["terminal_reason"] == (
+        direct_manifest["terminal_reason"]
+    )

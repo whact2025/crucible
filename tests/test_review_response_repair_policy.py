@@ -2044,12 +2044,13 @@ def test_glm_review_gates_are_exact_to_the_glm_5_3_model_ids(model, enabled):
                 rollout="auto",
                 chunk_protocol=False,
             ) is not None,
-            # A planning review keeps the exact model-id rule.
-            review_module._retryable_output_length_error(
+            # Every model gets the planning re-ask; only the exact model ids
+            # get their own feedback text.
+            "concise" in (review_module._retryable_output_length_error(
                 backend=backend,
                 verdict=length_verdict,
                 planning_review=True,
-            ) is not None,
+            ) or ""),
             review_module._glm_plan_decision_consistency_error(
                 backend=backend,
                 rubric_name="plan_judge",
@@ -2062,6 +2063,11 @@ def test_glm_review_gates_are_exact_to_the_glm_5_3_model_ids(model, enabled):
 
     assert review_module._GLM_5_3_MODEL_IDS == frozenset(_GLM_5_3_MODEL_IDS)
     assert gates(backend) == (enabled, enabled, enabled)
+    assert review_module._retryable_output_length_error(
+        backend=backend,
+        verdict=length_verdict,
+        planning_review=True,
+    ) is not None
 
 
 @pytest.mark.parametrize("model", _GLM_5_3_MODEL_IDS)

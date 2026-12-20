@@ -2919,27 +2919,33 @@ def test_glm_generic_max_turns_remains_terminal(tmp_path):
     "model",
     ("review-response-retry-model", *_GLM_5_3_NEAR_MISS_MODEL_IDS),
 )
-def test_non_glm_plan_review_output_length_remains_terminal(tmp_path, model):
-    # Planning-family reviews keep the exact model-id rule; other reviews on
-    # this backend re-ask a cut reply on every model.
+def test_plan_review_output_length_off_the_exact_ids_gets_the_general_reask(
+    tmp_path, model,
+):
+    # Every review family on this backend re-asks a cut reply once on every
+    # model; a model outside the exact ids gets the complete-object text.
     backend = _glm_sequence_backend(
-        _Reply(
-            "truncated",
-            0.10,
-            MaxTurnsExceeded(
-                turns_used=1,
-                turns_limit=1,
-                message="server returned finish_reason=length",
-            ),
+        *(
+            _Reply(
+                "truncated",
+                0.10,
+                MaxTurnsExceeded(
+                    turns_used=1,
+                    turns_limit=1,
+                    message="server returned finish_reason=length",
+                ),
+            )
+            for _ in range(2)
         ),
         model=model,
     )
+    corpus = Corpus(tmp_path / "corpus")
 
     verdict = review(
         _PLAN_ARTIFACT,
         load("plan_judge"),
         backend=backend,
-        corpus=Corpus(tmp_path / "corpus"),
+        corpus=corpus,
         context=_plan_target_ledger_context(),
         response_retry_budget=2,
     )
@@ -2948,8 +2954,13 @@ def test_non_glm_plan_review_output_length_remains_terminal(tmp_path, model):
     assert [finding.id for finding in verdict.findings] == [
         "backend_max_turns"
     ]
-    assert len(backend.invocations) == 1
-    assert "review_retry_manifest" not in verdict.artifacts
+    assert len(backend.invocations) == 2
+    manifest = _retry_manifest(corpus, verdict)
+    assert manifest["attempts"][0]["validation_error"] == (
+        "backend output ended with finish_reason=length before a complete "
+        "structured response object; return one complete replacement object"
+    )
+    assert manifest["terminal_reason"] == "backend_error"
 
 
 @pytest.mark.parametrize(
