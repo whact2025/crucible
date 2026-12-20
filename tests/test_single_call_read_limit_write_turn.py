@@ -414,13 +414,18 @@ def test_the_opt_in_starts_only_in_the_single_call_implement_args():
                 ):
                     users.append(path.relative_to(root).as_posix())
     users.sort()
-    # The tier and breach workflows never name it: the cascade's calls do
-    # not run inside it.
+    # The breach workflow never names it. The tier enters only its
+    # first-call form, and Architect only passes that setting on (see
+    # tests/test_cascade_first_call_read_limit_write_turn.py); the call
+    # record names its field.
     assert users == [
+        "backends/_sdk_debug.py",
         "backends/openai_compat.py",
         "tools/_dispatch_budget.py",
+        "workflows/architect.py",
         "workflows/deepswe.py",
         "workflows/implement.py",
+        "workflows/tier.py",
     ]
     assert "read_limit_write_turn=True" in inspect.getsource(
         deepswe._single_call_implement_args

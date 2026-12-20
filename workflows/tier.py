@@ -181,7 +181,11 @@ from crucible.tools.profiles import (
     build_exact_create_recovery_profile,
     build_autonomous_implementer_profile,
 )
-from crucible.backends.openai_compat import output_limit_continuation
+from crucible.backends.openai_compat import (
+    ReadLimitWriteTurnRecord,
+    output_limit_continuation,
+    read_limit_write_turn,
+)
 from crucible.backends.call_wall import role_call_wall
 from crucible.backends.call_wall_bound import call_wall_bound_call_covered
 from crucible.backends.server_error_bound import server_error_bound_call_covered
@@ -1035,6 +1039,21 @@ def _observed_mutation_terminal_usage(result: Any) -> Any:
     )
 
 
+def _keep_first_call_turn(
+    records: list[dict[str, object]],
+    turn_record: ReadLimitWriteTurnRecord | None,
+    result: Any,
+) -> None:
+    """Append a given first-call turn's record and the call's stop reason."""
+
+    given = None if turn_record is None else turn_record.as_record()
+    if given is not None:
+        records.append({
+            **given,
+            "call_stop_reason": getattr(result, "stop_reason", None),
+        })
+
+
 class _MutationTerminalObservingBackend:
     """Latch returned TMI before Assay enters provider/Git tail work.
 
@@ -1059,6 +1078,17 @@ class _MutationTerminalObservingBackend:
     around the one backend call and left when it returns or raises: the call
     runs to that wall while its requests are answered, and each request keeps
     the lesser of the per-call wall and what is left (``backends/call_wall.py``).
+
+    ``read_limit_write_turn_records`` is a list only for a slice's first
+    implementer call, and only when the tier's caller turned the first
+    call's write-only turn at the read limit on. That call then runs inside
+    the adapter's ``read_limit_write_turn`` opt-in in its first-call form,
+    entered here on the calling thread around the one backend call and left
+    when it returns or raises: a call that reaches the limit of consecutive
+    reads with no accepted write gets one write-only turn, once. When the
+    turn was given, its record and the call's stop reason are appended to
+    the list. Adapters other than the OpenAI-compatible one ignore the
+    opt-in and keep the stop at the limit.
     """
 
     def __init__(
@@ -1068,11 +1098,13 @@ class _MutationTerminalObservingBackend:
         *,
         output_limit_continuation: bool = False,
         role_wall_seconds: float | None = None,
+        read_limit_write_turn_records: list[dict[str, object]] | None = None,
     ):
         self._backend = backend
         self._stack = stack
         self._output_limit_continuation = output_limit_continuation is True
         self._role_wall_seconds = role_wall_seconds
+        self._read_limit_write_turn_records = read_limit_write_turn_records
         self.terminal_error: ToolMutationIndeterminate | None = None
         self.terminal_result: Any | None = None
 
@@ -1104,13 +1136,24 @@ class _MutationTerminalObservingBackend:
             if self._role_wall_seconds is None
             else role_call_wall(self._role_wall_seconds)
         )
+        turn_records = self._read_limit_write_turn_records
+        first_call_turn = (
+            nullcontext()
+            if turn_records is None
+            else read_limit_write_turn(before_any_write=True)
+        )
+        result: Any = None
         try:
-            with role_wall:
-                if self._output_limit_continuation:
-                    with output_limit_continuation():
+            with role_wall, first_call_turn as turn_record:
+                try:
+                    if self._output_limit_continuation:
+                        with output_limit_continuation():
+                            result = self._backend.invoke(invocation)
+                    else:
                         result = self._backend.invoke(invocation)
-                else:
-                    result = self._backend.invoke(invocation)
+                finally:
+                    if turn_records is not None:
+                        _keep_first_call_turn(turn_records, turn_record, result)
         except ToolMutationIndeterminate as terminal_error:
             self._retain(terminal_error)
             raise
@@ -5229,6 +5272,49 @@ def _needs_empty_implementation_retry(impl: Implementation, directive) -> bool:
     )
 
 
+# The one class of a first call that ended inside its write-only turn at the
+# read limit and is still admitted to the edit-now retry: the call's wall, a
+# request bound or a request that failed for good, each of which ends the call
+# with the adapter's transport error.  The retry classes above stay as they
+# are; adding this class there would admit every transport ending.
+_FIRST_CALL_TURN_ENDING_RETRY_CLASS = "hard_fail_transport"
+
+
+def _first_call_turn_ending_needs_empty_implementation_retry(
+    impl: Implementation,
+    directive,
+    *,
+    turn_records: list[dict[str, object]] | None,
+    parent_journal,
+) -> bool:
+    """Admit a first call that ended inside its write-only turn, unwritten.
+
+    Without the turn the same call ends at the read limit with the turn-limit
+    class and gets the edit-now retry.  With the turn given, the turn's own
+    request can be ended by the call's wall, a request bound or a request
+    that failed for good; the call then ends with the transport class.  This
+    admits exactly that call to the same retry: the turn was given
+    (``turn_records`` is non-empty only then), the call ended inside the
+    turn (it did not go back to its loop), the turn accepted no write, the
+    call left no local change in its scope and no scope escape, and its class
+    is the transport class.  Every other check of the retry loop still
+    applies.  ``parent_journal`` is the slice's journal; without one nothing
+    is admitted.
+    """
+
+    if not turn_records or parent_journal is None:
+        return False
+    turn = turn_records[0]
+    return bool(
+        (directive.files_in_scope or directive.creates_paths)
+        and turn.get("went_on") != "returned_to_loop"
+        and turn.get("writes_accepted") == 0
+        and not impl.scope_escapes
+        and impl.classification == _FIRST_CALL_TURN_ENDING_RETRY_CLASS
+        and not parent_journal.locally_changed_scope_paths()
+    )
+
+
 def _has_complete_diagnostic_recovery_evidence(
     impl: Implementation, *, limit_mode: str | None,
 ) -> bool:
@@ -8319,6 +8405,16 @@ def validate_main_call_wall_seconds(value: object) -> float | None:
     return float(value)
 
 
+def validate_first_call_read_limit_write_turn(value: object) -> bool:
+    """Return the first-call read-limit write-turn setting: a bool."""
+
+    if type(value) is not bool:
+        raise ValueError(
+            "implementer_first_call_read_limit_write_turn must be a bool"
+        )
+    return value
+
+
 def run_tier(
     *,
     spec: Path,
@@ -8362,6 +8458,7 @@ def run_tier(
     owed_attacks: tuple[Mapping[str, object], ...] = (),
     flaky_evidence: _flaky_gate_replay.FlakyEvidenceRecord | None = None,
     implementer_main_call_wall_seconds: float | None = None,
+    implementer_first_call_read_limit_write_turn: bool = False,
 ) -> int:
     """Programmatic entry to crucible's tier workflow.
 
@@ -8411,11 +8508,34 @@ def run_tier(
     attack phase keep the per-call wall. ``None`` leaves every call as
     before. No command-line flag sets it.
 
+    ``implementer_first_call_read_limit_write_turn`` (default ``False``)
+    runs each slice's first implementer call inside the OpenAI-compatible
+    adapter's write-only turn at the read limit, in its first-call form: a
+    first call that reaches ``implementer_read_call_limit`` consecutive reads
+    with no accepted write gets one turn that offers only its scoped write
+    tools, once, inside its own turn limit, wall and budget. A turn that
+    writes nothing ends the call as the limit does, and the edit-now retry
+    follows; a call that the wall, a request bound or a request that failed
+    for good ends inside the turn, before any write, is admitted to that
+    retry as it would be without the turn, and the retry's accounting check
+    still decides whether it is sent; no other ending of the turn is
+    admitted.
+    After a write the call goes on, and its own ending decides as for any
+    first call. The slice record keeps
+    ``first_call_read_limit_write_turn`` when the turn was given. Every
+    other call, and every other adapter, keeps the stop at the limit.
+    ``False`` leaves every call as before. No command-line flag sets it.
+
     Returns the same exit code ``main()`` would for the equivalent
     CLI invocation.
     """
     implementer_main_call_wall_seconds = validate_main_call_wall_seconds(
         implementer_main_call_wall_seconds,
+    )
+    implementer_first_call_read_limit_write_turn = (
+        validate_first_call_read_limit_write_turn(
+            implementer_first_call_read_limit_write_turn,
+        )
     )
     build_retries = validate_nonnegative_int(
         build_retries, name="build_retries",
@@ -8546,6 +8666,9 @@ def run_tier(
         attack_deferral_ledger=attack_deferral_ledger,
         owed_attacks=tuple(owed_attacks),
         implementer_main_call_wall_seconds=implementer_main_call_wall_seconds,
+        implementer_first_call_read_limit_write_turn=(
+            implementer_first_call_read_limit_write_turn
+        ),
         # The run's base evidence of the shipping gate's flaky replay, in
         # memory only. A caller that runs several tiers of one run passes one
         # record to each; otherwise this tier call keeps its own.
@@ -10878,13 +11001,17 @@ def _run_tier_locked_body(
             ) = None,
             output_limit_continuation: bool = False,
             role_wall_seconds: float | None = None,
+            read_limit_write_turn_records: (
+                list[dict[str, object]] | None
+            ) = None,
         ) -> Implementation:
             """Run one paid mutation call with exact TMI settlement semantics.
 
             ``output_limit_continuation`` is passed as true only by the
             implementer's first call, its incomplete-terminal recovery call
             and its build-feedback retries (see the observing proxy).
-            ``role_wall_seconds`` is passed only by the slice's first call.
+            ``role_wall_seconds`` and ``read_limit_write_turn_records`` are
+            passed only by the slice's first call.
             """
 
             nonlocal implementer_invocation_ordinal
@@ -10895,6 +11022,7 @@ def _run_tier_locked_body(
                 phase1_rollback_stack,
                 output_limit_continuation=output_limit_continuation,
                 role_wall_seconds=role_wall_seconds,
+                read_limit_write_turn_records=read_limit_write_turn_records,
             )
             backend_name = observed_backend.name
             backend_model = (
@@ -13158,6 +13286,15 @@ def _run_tier_locked_body(
                     classification="hard_fail_incomplete_evidence",
                 )
 
+            # The records of the first call's write-only turn at the read
+            # limit, kept only when the tier's caller turned it on.
+            first_call_turns: list[dict[str, object]] | None = (
+                []
+                if getattr(
+                    args, "implementer_first_call_read_limit_write_turn", False,
+                ) is True
+                else None
+            )
             if no_surface:
                 empty_diff_ref = corpus.put_artifact(
                     b"",
@@ -13232,6 +13369,7 @@ def _run_tier_locked_body(
                     role_wall_seconds=getattr(
                         args, "implementer_main_call_wall_seconds", None,
                     ),
+                    read_limit_write_turn_records=first_call_turns,
                 )
             if journal is not None:
                 impl = _validate_implementation_or_finalize(
@@ -13250,10 +13388,38 @@ def _run_tier_locked_body(
                     )
                 )
                 if completion_disposition != _IMPLEMENTER_COMPLETION_CLEAR:
-                    terminal_implementer_dispositions[s.id] = (
-                        completion_disposition
-                    )
+                    if (
+                        first_call_turns
+                        and first_call_turns[0]["went_on"]
+                        != "returned_to_loop"
+                        and completion_disposition
+                        == _IMPLEMENTER_COMPLETION_BLOCKED
+                    ):
+                        # The reply of the write-only turn at the read limit
+                        # is not the call's report: the call ended inside the
+                        # turn, where without the turn it ended at the limit.
+                        first_call_turns[0]["reply_disposition"] = (
+                            completion_disposition
+                        )
+                    else:
+                        terminal_implementer_dispositions[s.id] = (
+                            completion_disposition
+                        )
             incomplete_terminal_recovery: dict[str, object] | None = None
+            first_call_classification = impl.classification
+            # A first call that ended inside its write-only turn at the read
+            # limit with no write goes to the edit-now retry, as the same call
+            # without the turn does; decided here, before any recovery, on
+            # this call's own result only.
+            first_call_impl = impl
+            first_call_turn_ending_retry = (
+                _first_call_turn_ending_needs_empty_implementation_retry(
+                    impl,
+                    s.directive,
+                    turn_records=first_call_turns,
+                    parent_journal=phase1_journals.get(s.id),
+                )
+            )
             # Scope-escape recovery (before the cheap gates). assay tags an
             # implementer diff that touches files OUTSIDE files_in_scope as
             # ``hard_fail_scope_escape``; that otherwise rolls back + halts
@@ -13454,7 +13620,13 @@ def _run_tier_locked_body(
                 else 0
             )
             while (
-                _needs_empty_implementation_retry(impl, s.directive)
+                (
+                    _needs_empty_implementation_retry(impl, s.directive)
+                    or (
+                        first_call_turn_ending_retry
+                        and impl is first_call_impl
+                    )
+                )
                 and _has_complete_diagnostic_recovery_evidence(
                     impl, limit_mode=args.backend_limit_mode,
                 )
@@ -13497,6 +13669,38 @@ def _run_tier_locked_body(
                     ),
                 )
                 impl = _fail_closed_incomplete_accounting(retry_impl)
+
+            # Record only: where the slice went after a first call whose
+            # write-only turn at the read limit was given.  Nothing above
+            # read it, and nothing below decides on it.
+            first_call_turn_record: dict[str, object] | None = None
+            if first_call_turns:
+                recovered = bool(
+                    incomplete_terminal_recovery is not None
+                    and incomplete_terminal_recovery["retry_attempted"]
+                )
+                slice_went_on = [
+                    *(["scope_escape_retry"] if escape_attempt else []),
+                    *(
+                        []
+                        if incomplete_terminal_recovery is None
+                        else [
+                            "incomplete_terminal_recovery"
+                            if recovered
+                            else "restored_without_recovery"
+                        ]
+                    ),
+                    *(
+                        ["edit_now_retry"]
+                        if empty_attempt > (1 if recovered else 0)
+                        else []
+                    ),
+                ]
+                first_call_turn_record = {
+                    **first_call_turns[0],
+                    "call_classification": first_call_classification,
+                    "slice_went_on": slice_went_on or ["with_its_own_result"],
+                }
 
             initially_missing_create_paths = (
                 _missing_declared_create_paths(
@@ -14803,6 +15007,10 @@ def _run_tier_locked_body(
             if phase_verification_record is not None:
                 phase_summary_record.update(phase_verification_record)
                 phase_summary_record["classification"] = impl.classification
+            if first_call_turn_record is not None:
+                phase_summary_record["first_call_read_limit_write_turn"] = (
+                    first_call_turn_record
+                )
             summary["phase_1_slices"].append(phase_summary_record)
             handle.write_event(
                 {
@@ -14833,6 +15041,15 @@ def _run_tier_locked_body(
                     ),
                     "declared_test_diagnostic": (
                         declared_test_diagnostic_record
+                    ),
+                    **(
+                        {
+                            "first_call_read_limit_write_turn": (
+                                first_call_turn_record
+                            ),
+                        }
+                        if first_call_turn_record is not None
+                        else {}
                     ),
                 }
             )

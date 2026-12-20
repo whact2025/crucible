@@ -335,6 +335,14 @@ SINGLE_CALL_READ_LIMIT_WRITE_TURN = {
     "rule": "one_write_only_turn_at_read_limit.v2",
     "bridge": "openai_compat",
 }
+# The cascade's rule at the same limit and the one bridge that applies it:
+# each slice's first implementer call gets the same write-only turn, once,
+# only when it has made no accepted write. Every other cascade call, and every
+# other backend, keeps the stop at that limit.
+CASCADE_FIRST_CALL_READ_LIMIT_WRITE_TURN = {
+    "rule": "one_write_only_turn_at_read_limit_first_call_no_write.v1",
+    "bridge": "openai_compat",
+}
 SINGLE_CALL_SETTLEMENT_SCHEMA = "crucible.deepswe.single-call-settlement.v1"
 _SINGLE_CALL_ATTESTATION_TIER_ID = "__deepswe_single_call__"
 _SINGLE_CALL_FAILURE_PHASE = "single_call"
@@ -1198,6 +1206,10 @@ def _build_run_architect_kwargs(
         # Each slice's first implementer call runs to the implementer's wall
         # per plan unit; every other call keeps the per-call wall.
         implementer_main_call_wall_seconds=_IMPLEMENTER_ROLE_LIMITS[2],
+        # Each slice's first implementer call gets the one write-only turn at
+        # the read limit when it has made no accepted write
+        # (CASCADE_FIRST_CALL_READ_LIMIT_WRITE_TURN).
+        implementer_first_call_read_limit_write_turn=True,
         # Passed only when on, so Architect is called exactly as before.
         **(
             {"planner_output_limit_continuation": True}
@@ -5537,6 +5549,12 @@ def _emit_summary(
                 _graded_by_single_call_classification(task_summaries)
             ),
         })
+    else:
+        payload["cascade_policy"] = {
+            "read_limit_write_turn": dict(
+                CASCADE_FIRST_CALL_READ_LIMIT_WRITE_TURN
+            ),
+        }
     handle.write_summary(payload)
     return handle.run_dir / "summary.json"
 
