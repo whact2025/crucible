@@ -2514,6 +2514,92 @@ def _owed_attack_appendix(
     )
 
 
+# Appended last to the review-feedback retry's and the reconciliation's
+# intent when this tier's attack phase was accepted with admitted attacks
+# observed passing and the request's write scope names a path of the
+# accepting round's cumulative ``defender_files_modified`` list: the in-scope
+# paths that differ from HEAD in the shared workspace at that round, possibly
+# by a change of an earlier tier. It states run facts and the final gate's
+# re-proof only, and nothing about which step changed which file; the plan
+# directive (and so the resume identity) is unchanged.
+_JUDGED_REPAIR_INSTRUCTION = """
+
+## ADVERSARIAL PHASE OF THIS TIER
+
+Before this attempt, this tier's adversarial phase admitted attacks, and its
+post-fix gate observed {count} of them passing. In the phase's last round,
+that gate's last run was green and the round's judge passed.
+If the review passes, the tier is accepted only after its final gate observes
+each of those attacks passing.
+"""
+_JUDGED_REPAIR_PATHS = """
+Attack test files the program placed that are present in the working tree:
+{paths}
+"""
+
+
+def _judged_repair_appendix(
+    breach_record: object,
+    *,
+    admitted_attack_ids: tuple[str, ...],
+    tier_accounting_debt: bool,
+    write_scope: tuple[str, ...],
+    cwd: str,
+    attack_test_paths: tuple[str, ...],
+) -> str | None:
+    """The attack-phase text, or ``None`` unless every run fact holds.
+
+    The facts are the tier's own attack-phase record and accounting: an
+    admitted attack the post-fix gate observed passing, exit 0 with the
+    Judge's ``proceed``, the accepting round's post-fix gate green, no debt
+    in the phase or the tier, and a path of this request's write scope named,
+    as the same string, in the accepting round's ``defender_files_modified``.
+    When the round's repair role ran, that list is cumulative: every path
+    of its scope that differs from HEAD in the shared workspace after its
+    turn, possibly by a change of an earlier tier, so the text claims
+    nothing about which step changed which file. Listed attack test files
+    are named only when a stat finds them as files under ``cwd``.
+    """
+
+    if not admitted_attack_ids or tier_accounting_debt:
+        return None
+    if not isinstance(breach_record, Mapping):
+        return None
+    rounds = breach_record.get("rounds")
+    accepting = rounds[-1] if isinstance(rounds, list) and rounds else None
+    reconciliation = breach_record.get("cost_reconciliation")
+    if (
+        breach_record.get("exit_code") != 0
+        or breach_record.get("status") != "proceed"
+        or not isinstance(accepting, Mapping)
+        or not isinstance(reconciliation, Mapping)
+        or reconciliation.get("accounting_debt") != []
+    ):
+        return None
+    post_fix = accepting.get("post_fix_classification")
+    changed = accepting.get("defender_files_modified")
+    if (
+        not isinstance(post_fix, str)
+        or not post_fix.startswith("success")
+        or not isinstance(changed, list)
+        or not set(write_scope) & {
+            path for path in changed if isinstance(path, str)
+        }
+    ):
+        return None
+    text = _JUDGED_REPAIR_INSTRUCTION.format(count=len(admitted_attack_ids))
+    present = tuple(
+        path
+        for path in dict.fromkeys(attack_test_paths)
+        if (Path(cwd) / path).is_file()
+    )
+    if present:
+        text += _JUDGED_REPAIR_PATHS.format(
+            paths="\n".join(f"- {path}" for path in present),
+        )
+    return text
+
+
 _AUTHORING_FINALIZATION_ARTIFACT = "authoring_finalization_evidence"
 _AUTHORING_FINALIZATION_VERIFICATION_ARTIFACT = (
     "authoring_finalization_verification_evidence"
@@ -11516,6 +11602,7 @@ def _run_tier_locked_body(
             read_limit_write_turn_records: (
                 list[dict[str, object]] | None
             ) = None,
+            judged_repair_appendix: str | None = None,
         ) -> Implementation:
             """Run one paid mutation call with exact TMI settlement semantics.
 
@@ -11597,6 +11684,11 @@ def _run_tier_locked_body(
                 invocation_directive = _replace(
                     invocation_directive,
                     intent=invocation_directive.intent + owed_appendix,
+                )
+            if judged_repair_appendix is not None:
+                invocation_directive = _replace(
+                    invocation_directive,
+                    intent=invocation_directive.intent + judged_repair_appendix,
                 )
 
             def _checkpoint_authoring_result(
@@ -18823,6 +18915,16 @@ def _run_tier_locked_body(
                         authoring_finalization=(
                             authoring_finalization_bindings.get(s.id)
                         ),
+                        judged_repair_appendix=_judged_repair_appendix(
+                            summary.get("phase_3_breach"),
+                            admitted_attack_ids=admitted_breach_attack_ids,
+                            tier_accounting_debt=(
+                                _costs_have_accounting_debt(costs)
+                            ),
+                            write_scope=ctx.write_scope,
+                            cwd=cwd,
+                            attack_test_paths=breach_test_relatives,
+                        ),
                     )
                     if checkpoint is not None:
                         retry_impl = _validate_implementation_or_finalize(
@@ -19541,6 +19643,24 @@ def _run_tier_locked_body(
                                     authoring_finalization=(
                                         authoring_finalization_bindings.get(
                                             s.id
+                                        )
+                                    ),
+                                    judged_repair_appendix=(
+                                        _judged_repair_appendix(
+                                            summary.get("phase_3_breach"),
+                                            admitted_attack_ids=(
+                                                admitted_breach_attack_ids
+                                            ),
+                                            tier_accounting_debt=(
+                                                _costs_have_accounting_debt(
+                                                    costs
+                                                )
+                                            ),
+                                            write_scope=ctx.write_scope,
+                                            cwd=cwd,
+                                            attack_test_paths=(
+                                                breach_test_relatives
+                                            ),
                                         )
                                     ),
                                 )
