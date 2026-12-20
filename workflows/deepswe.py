@@ -49,6 +49,11 @@ and ``--dry-run`` validation modes. ``--implement --single-call`` is the
 single-call comparison: step 4 is replaced by ONE implementer invocation
 (no planning, review, breach or retry) whose candidate steps 5-7 capture,
 replay and grade unchanged, in a separate per-task Corpus root.
+``--implement --kept-suite-retry DIR`` starts each task from the candidate a
+single-call run kept for it, plays the visible development suite on it once
+in a separate checkout, and makes at most one further implementer invocation
+when that play shows new or worsened failures; steps 5-7 are again
+unchanged.
 
 The per-task Corpus is stable across attempts, but every attempt gets a
 fresh workspace populated from the image. Existing lineage therefore forces
@@ -141,6 +146,7 @@ from crucible.products.deepswe.dev_verify_overrides import (
 from crucible.products.deepswe.instance_container import (
     InstanceContainerSetupError,
     RustToolchainUnavailable,
+    _rust_build_output_directory,
     capture_model_patch_from_container,
     check_disk_headroom,
     docker_available,
@@ -221,6 +227,7 @@ from crucible.workflows._args import (
     validate_backend_limit_args,
 )
 from crucible.workflows import _outcome
+from crucible.workflows import _kept_suite
 from crucible.workflows._backend_recipe import backend_recipe_identity
 from crucible.workflows._development_budget import (
     DevelopmentBudgetPolicy,
@@ -352,11 +359,36 @@ _SINGLE_CALL_LIFECYCLE_KEYS = (
     "single_call_classification",
     "single_call_terminal_class",
 )
+# ``--kept-suite-retry``: each task starts from a kept single-call candidate,
+# plays the visible development suite once in a separate checkout, and makes
+# at most one further implementer invocation.
+KEPT_SUITE_MODE = "kept_suite"
+KEPT_SUITE_INSTANCE_ROOT = "kept_suite_instances"
+_KEPT_SUITE_FAILURE_PHASE = "kept_suite"
+_KEPT_SUITE_RECORD_FAILURE_PHASE = "kept_suite_record"
+_KEPT_SUITE_SEED_TIER_ID = "__deepswe_kept_suite_seed__"
+_KEPT_SUITE_PLAY_TIER_ID = "__deepswe_kept_suite_play__"
+_KEPT_SUITE_RETRY_TIER_ID = "__deepswe_kept_suite_retry__"
+KEPT_SUITE_PLAY_DIR = "kept-suite-play"
+# The runner values the play's verdict reads; only these are recorded.
+_KEPT_SUITE_PLAY_VALUE_KEYS = (
+    "dev_verify_baseline_attempted",
+    "dev_verify_baseline_passed",
+    "dev_verify_baseline_unavailable",
+    "dev_verify_infrastructure_unavailable",
+    "dev_verify_source_unusable",
+    "dev_verify_candidate_incomparable",
+    "dev_verify_preexisting_failures",
+    "dev_verify_new_failures",
+    "dev_verify_worsened_failures",
+)
 
 
 def _execution_mode(args: argparse.Namespace) -> str | None:
-    """Return ``"single_call"`` for ``--single-call``; ``None`` for the cascade."""
+    """Return the execution mode word; ``None`` for the cascade."""
 
+    if getattr(args, "kept_suite_retry", None) is not None:
+        return KEPT_SUITE_MODE
     return SINGLE_CALL_MODE if getattr(args, "single_call", False) else None
 
 
@@ -369,6 +401,8 @@ def _planner_output_limit_continuation(args: argparse.Namespace) -> bool:
 def _instance_root_name(args: argparse.Namespace) -> str:
     """Return the per-task Corpus parent directory of the execution mode."""
 
+    if _execution_mode(args) == KEPT_SUITE_MODE:
+        return KEPT_SUITE_INSTANCE_ROOT
     return (
         SINGLE_CALL_INSTANCE_ROOT
         if _execution_mode(args) == SINGLE_CALL_MODE
@@ -727,6 +761,64 @@ def _validate_single_call_args(
     args.no_include_breach = True
 
 
+def _validate_kept_suite_args(
+    p: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> None:
+    """Refuse cascade-only knobs and force breach off for ``--kept-suite-retry``.
+
+    An explicit value equal to a parser default is inert and accepted.
+    """
+
+    if not args.implement:
+        p.error("--kept-suite-retry requires --implement")
+    if args.single_call:
+        p.error("--kept-suite-retry does not accept --single-call")
+    budget = args.budget_usd_per_instance
+    if budget is None or not budget > 0:
+        p.error("--kept-suite-retry requires a positive --budget-usd-per-instance")
+    if args.planner_count != DEFAULT_PLANNER_COUNT:
+        p.error("--kept-suite-retry does not accept --planner-count")
+    if args.planner_tool_call_limit != DEFAULT_PLANNER_TOOL_CALL_LIMIT:
+        p.error("--kept-suite-retry does not accept --planner-tool-call-limit")
+    if args.planner_tool_result_bytes != DEFAULT_PLANNER_TOOL_RESULT_BYTES:
+        p.error("--kept-suite-retry does not accept --planner-tool-result-bytes")
+    if args.replan:
+        p.error("--kept-suite-retry does not accept --replan")
+    if _planner_output_limit_continuation(args):
+        p.error(
+            "--kept-suite-retry does not accept --planner-output-limit-continuation"
+        )
+    if args.diagnostic_cost_policy is not None:
+        p.error("--kept-suite-retry does not accept --diagnostic-cost-policy")
+    if args.lifecycle_out is None:
+        # The lifecycle row is what keeps a settled ungraded retry from being
+        # made again on resume.
+        p.error("--kept-suite-retry requires --lifecycle-out")
+    args.no_include_breach = True
+
+
+def _validate_kept_suite_dir(
+    p: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> None:
+    """Refuse a kept-record folder that is absent or overlaps the run's roots.
+
+    Runs on resolved paths. The record folder must not lie inside, equal or
+    contain the ``--spec`` root or the dataset folder (whose task folders
+    hold material a model must never see). No message prints a path.
+    """
+
+    kept = Path(args.kept_suite_retry)
+    if not kept.is_dir():
+        p.error("--kept-suite-retry requires an existing directory")
+    dataset = Path(args.dataset)
+    dataset_root = dataset if dataset.is_dir() else dataset.parent
+    for other in (Path(args.spec), dataset_root):
+        if kept == other or kept.is_relative_to(other) or other.is_relative_to(kept):
+            p.error("--kept-suite-retry must not overlap --spec or --dataset")
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="crucible-workflow-deepswe")
     p.add_argument(
@@ -784,8 +876,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run the cascade per task (plan → tier → breach → review "
              "→ verify) in a serial task loop.",
     )
-    # --single-call (below) is the only alternative execution: one implementer
-    # invocation captured and graded by the cascade's own code.
+    # --single-call and --kept-suite-retry (below) are the alternative
+    # executions; both are captured and graded by the cascade's own code.
     p.add_argument(
         "--single-call", action="store_true", dest="single_call",
         help="With --implement: attempt each task with ONE implementer "
@@ -794,6 +886,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "it with the cascade's own code. Requires a positive "
              "--budget-usd-per-instance and --lifecycle-out. Use a --spec "
              "root and --lifecycle-out file of its own.",
+    )
+    p.add_argument(
+        "--kept-suite-retry", type=Path, default=None, dest="kept_suite_retry",
+        metavar="DIR",
+        help="With --implement: start each task from the candidate a "
+             "--single-call run kept for it (read from DIR/<task_id>/), "
+             "play the visible development suite on it once in a separate "
+             "checkout and container, and make at most ONE further "
+             "implementer invocation, only when that play shows new or "
+             "worsened failures; the result is captured, replayed and "
+             "graded with the cascade's own code. Requires a positive "
+             "--budget-usd-per-instance and --lifecycle-out; refuses "
+             "--single-call and the planner options. Use a --spec root and "
+             "--lifecycle-out file of its own.",
     )
     # Cascade knobs.
     p.add_argument(
@@ -813,7 +919,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--max-turns", type=positive_int_arg, default=90,
         help="Turn limit of every planner and implementer invocation, "
-             "including the one --single-call invocation (default 90). "
+             "including the one --single-call invocation and the one "
+             "--kept-suite-retry invocation (default 90). "
              "Default 90 gives the planner headroom to finish "
              "investigating and emit a TierDAG before the cap.",
     )
@@ -912,6 +1019,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = p.parse_args(argv)
     validate_backend_limit_args(p, args)
+    if args.kept_suite_retry is not None:
+        _validate_kept_suite_args(p, args)
     if args.single_call:
         _validate_single_call_args(p, args)
     if args.diagnostic_cost_policy is not None and args.planner_count != 1:
@@ -938,10 +1047,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("diagnostic upper-bound pilot requires a fresh task, not a rerun")
     # Establish trusted path roots once. Downstream secure dirfd/openat reads
     # reject relative roots rather than re-resolving attacker-controlled paths.
-    for field in ("spec", "dataset", "backend_config", "lifecycle_out"):
+    for field in (
+        "spec", "dataset", "backend_config", "lifecycle_out", "kept_suite_retry",
+    ):
         value = getattr(args, field, None)
         if value is not None:
             setattr(args, field, Path(value).expanduser().resolve())
+    if args.kept_suite_retry is not None:
+        _validate_kept_suite_dir(p, args)
     return args
 
 
@@ -2201,6 +2314,66 @@ def _consume_single_call_started_marker(
             f"single-call task {inst.task_id!r} started its one invocation "
             "in an earlier run that recorded no result; to attempt this task "
             f"alone again, run with --task-id {inst.task_id} --rerun"
+        )
+    marker.unlink()
+    _fsync_directory(task_root)
+
+
+def _kept_suite_retry_marker_path(task_root: Path) -> Path:
+    """Return the durable "retry started" marker of one kept-suite task.
+
+    ``task_root`` is ``<spec>/kept_suite_instances/<task_id>``, the parent of
+    the task's Corpus.
+    """
+
+    return task_root / _kept_suite.RETRY_STARTED_MARKER
+
+
+def _persist_kept_suite_retry_marker(
+    task_root: Path,
+    *,
+    inst: DeepSWEInstance,
+    operation_id: str,
+    kept_candidate_sha256: str,
+) -> None:
+    """Durably record that the one further invocation is about to start.
+
+    Written after every refusal and immediately before the call, never
+    earlier, so a row that never reached the call leaves no marker.
+    """
+
+    payload = _kept_suite.retry_started_payload(
+        task_id=inst.task_id,
+        ext_id=inst.ext_id,
+        operation_id=operation_id,
+        kept_candidate_sha256=kept_candidate_sha256,
+    )
+    write_atomic_bytes(
+        _kept_suite_retry_marker_path(task_root),
+        (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+
+def _consume_kept_suite_retry_marker(
+    task_root: Path,
+    *,
+    inst: DeepSWEInstance,
+    rerun_authorized: bool,
+) -> None:
+    """Refuse to start a task whose earlier further call left no settled record.
+
+    The kept-suite twin of the single-call marker consumption: only an
+    explicit re-run may attempt the task again, and it consumes the marker.
+    """
+
+    marker = _kept_suite_retry_marker_path(task_root)
+    if not os.path.lexists(marker):
+        return
+    if not rerun_authorized:
+        raise _LifecycleIdentityConflict(
+            f"kept-suite task {inst.task_id!r} started its one further "
+            "invocation in an earlier run that recorded no result; to attempt "
+            f"this task alone again, run with --task-id {inst.task_id} --rerun"
         )
     marker.unlink()
     _fsync_directory(task_root)
@@ -3753,6 +3926,726 @@ def _run_single_call_authoring(
     return int(rc), error, settlement
 
 
+_KEPT_RECORD_ERRORS = {
+    "kept_record_unreadable": (
+        "the kept record or its patch could not be read; no container was "
+        "started"
+    ),
+    "kept_record_incomplete": (
+        "the kept record lacks {missing} required field(s); no container was "
+        "started"
+    ),
+    "kept_record_invalid": (
+        "the kept record is not a valid kept single-call record; no container "
+        "was started"
+    ),
+    "kept_record_mismatch": "the kept record does not match this task: {field}",
+}
+
+
+def _record_kept_record_failure(
+    summary: dict[str, Any],
+    error: _kept_suite.KeptRecordError,
+) -> None:
+    """Record a refused kept record: a fixed sentence, counts and one word."""
+
+    summary.update({
+        "rc": 2,
+        "authoring_status": "failed",
+        "status": "setup_failed",
+        "failure_phase": _KEPT_SUITE_RECORD_FAILURE_PHASE,
+        "failure_kind": error.end,
+        "kept_suite_end": error.end,
+        "kept_suite_calls_new": 0,
+        "error": _KEPT_RECORD_ERRORS[error.end].format(
+            missing=int(error.missing), field=error.field,
+        ),
+    })
+
+
+def _kept_suite_play_paths(
+    *,
+    workspace_root: Path,
+    task_log_root: Path,
+    task_run_dir: Path,
+) -> tuple[Path, Path, Path]:
+    """(play checkout, play container /logs, play runner log folder)."""
+
+    return (
+        workspace_root / KEPT_SUITE_PLAY_DIR,
+        task_log_root / KEPT_SUITE_PLAY_DIR,
+        task_run_dir / KEPT_SUITE_PLAY_DIR,
+    )
+
+
+def _kept_suite_registration(
+    summary: dict[str, Any],
+    key: str,
+    register_container: Callable[[str], None] | None,
+) -> Callable[[str], None]:
+    """A registration callback that writes each registered container id
+    into ``summary[key]`` first, then calls ``register_container`` when it
+    is not None. The last registration of a start is its container (a
+    module-cache probe registers earlier), so a container that fails its
+    readiness proof after it started is still known to the cleanup."""
+
+    def _register(reference: str) -> None:
+        summary[key] = reference
+        if register_container is not None:
+            register_container(reference)
+
+    return _register
+
+
+def _apply_kept_candidate(
+    workspace: Path,
+    candidate: DeepSWECandidate,
+    *,
+    expected_base_commit: str,
+    max_bytes: int,
+) -> CandidateApplyReport:
+    """Apply the kept candidate's bytes to one clean checkout (host Git)."""
+
+    return prepare_candidate_replay(
+        workspace,
+        candidate,
+        expected_base_commit=expected_base_commit,
+        max_bytes=max_bytes,
+    )
+
+
+def _run_kept_suite_play(
+    spec: Any,
+    *,
+    cwd: Path,
+    log_dir: Path,
+    parameters: dict[str, Any],
+) -> Any:
+    """Play the visible development suite once on the play checkout.
+
+    Returns the gate's ``BuildVerifyOutcome``; the gate module is imported
+    here, lazily, as the other development plays of this workflow do.
+    """
+
+    from crucible.workflows import _build_verify  # noqa: PLC0415
+
+    return _build_verify.build_and_verify(
+        spec,
+        slice_id=_kept_suite.PLAY_SLICE_ID,
+        cwd=str(cwd),
+        log_dir=log_dir,
+        extra_parameters=dict(parameters),
+        gate="dev_verify",
+    )
+
+
+def _kept_suite_harness_end(
+    summary: dict[str, Any],
+    end: str,
+    *,
+    status: str,
+    failure_phase: str = _KEPT_SUITE_FAILURE_PHASE,
+    error: str | None = None,
+) -> None:
+    """Record an end after which the row is never graded."""
+
+    summary.update({
+        "rc": 2,
+        "status": status,
+        "failure_phase": failure_phase,
+        "failure_kind": end,
+        "kept_suite_end": end,
+    })
+    if error is not None:
+        summary["error"] = error[:500]
+
+
+def _attest_kept_suite_checkout(
+    *,
+    inst: DeepSWEInstance,
+    args: argparse.Namespace,
+    instance_corpus: Corpus,
+    host_workspace: Path,
+    tier_id: str,
+    operation_id: str,
+) -> dict[str, Any]:
+    """Attest the graded checkout; raise when the attestation is unproven."""
+
+    from crucible.workflows.tier import (  # noqa: PLC0415
+        attest_mutation_journal_settlement,
+    )
+
+    attestation = attest_mutation_journal_settlement(
+        corpus=instance_corpus,
+        cwd=host_workspace,
+        tier_id=tier_id,
+        operation_id=operation_id,
+        task_id=inst.task_id,
+        ext_id=inst.ext_id,
+        expected_base_commit=inst.base_commit_hash,
+        max_patch_bytes=args.max_patch_bytes,
+    )
+    return _validate_tier_mutation_settlement(
+        attestation,
+        inst=inst,
+        host_workspace=host_workspace,
+        tier_id=tier_id,
+        operation_id=operation_id,
+        tier_run_dir=None,
+        max_patch_bytes=args.max_patch_bytes,
+    )
+
+
+def _record_kept_suite_retry_cost(
+    *,
+    inst: DeepSWEInstance,
+    run_dir: Path,
+    cost: CostAccumulator,
+    summary: dict[str, Any],
+    operation_id: str,
+) -> None:
+    """Read the further call's cost back under keys of its own.
+
+    ``cost_usd`` holds the further call's dollars only; the kept call's
+    figures stay under their own keys.
+    """
+
+    child_run_dir: Path | None = None
+    try:
+        call_costs, typed_child, child_run_dir = _architect_run_cost(
+            run_dir, operation_id, workflow="implement",
+        )
+        if typed_child is not None:
+            summary["kept_suite_retry_run_id"] = typed_child.run_id
+            summary["kept_suite_retry_terminal_class"] = (
+                typed_child.terminal_class.value
+            )
+        if child_run_dir is not None:
+            summary["kept_suite_retry_run_dir"] = str(child_run_dir)
+        if call_costs is not None:
+            call_costs = _implement_child_costs(call_costs)
+            summary["cost_usd"] = _rollup_architect_cost(
+                cost, call_costs, task_id=inst.task_id,
+            )
+            server_error_fields = _server_error_row_fields(
+                call_costs, summary["cost_usd"],
+            )
+            summary["cost_incomplete"] = bool(
+                call_costs.get("rollup_incomplete", False)
+            ) and server_error_fields is None
+            if server_error_fields is not None:
+                summary.update(server_error_fields)
+            if _implement_child_declares_accounting_debt(child_run_dir):
+                summary["cost_incomplete"] = True
+                cost.note_unloaded_ref()
+            if _cost_summary_has_pricing_extension(call_costs):
+                summary["kept_suite_retry_costs"] = call_costs
+        else:
+            logger.warning(
+                "deepswe: task %s - no kept-suite retry cost summary found; "
+                "aggregate budget is no longer trustworthy", inst.task_id,
+            )
+            summary["cost_incomplete"] = True
+    except Exception as exc:  # noqa: BLE001 - cost reporting must not fail the task
+        logger.warning(
+            "deepswe: task %s kept-suite retry cost rollup failed (%s); "
+            "aggregate budget is no longer trustworthy",
+            inst.task_id, exc,
+        )
+        summary["cost_incomplete"] = True
+    child_summary = _architect_run_summary(child_run_dir)
+    if child_summary is not None:
+        classification = child_summary.get("classification")
+        if isinstance(classification, str) and classification:
+            summary["kept_suite_retry_classification"] = classification
+
+
+def _run_kept_suite_row(
+    *,
+    inst: DeepSWEInstance,
+    args: argparse.Namespace,
+    run_dir: Path,
+    cost: CostAccumulator,
+    summary: dict[str, Any],
+    record: _kept_suite.KeptRecord,
+    instance_corpus: Corpus,
+    instance_spec_dir: Path,
+    host_workspace: Path,
+    play_root: Path,
+    play_log_dir: Path,
+    play_run_log: Path,
+    authoring_id: str,
+    base_commit: str,
+    container_scope: str,
+    settlement_labels: Callable[..., dict[str, str]],
+    register_container: Callable[[str], None] | None,
+    gate_parameters: dict[str, Any],
+    guard_undecided: bool,
+    quota_exceeded: Callable[[], bool],
+) -> tuple[int, Exception | None, dict[str, Any]] | None:
+    """Run the kept steps of ``--kept-suite-retry`` for one task.
+
+    ``inst`` carries the full base commit. Seeds the graded checkout from
+    the kept candidate, plays the visible development suite once in the
+    separate play checkout, and makes at most one further implementer
+    invocation. Returns ``None`` after recording an end after which the row
+    is never graded, otherwise ``(rc, error, settlement)``; the settlement's
+    ``final_attestation`` is what the capture gate compares.
+    """
+
+    from crucible.workflows import implement as implement_workflow  # noqa: PLC0415
+    from crucible.workflows._development_budget import (  # noqa: PLC0415
+        DevelopmentBudgetLedger,
+    )
+
+    # 1. The kept call's facts, under keys of their own.
+    summary.update({
+        "kept_suite_record_sha256": record.record_sha256,
+        "kept_suite_source_summary_sha256": record.source_summary_sha256,
+        "kept_suite_sweep_summary_sha256": record.sweep_summary_sha256,
+        "kept_suite_kept_candidate_sha256": record.candidate_sha256,
+        "kept_suite_kept_cost_usd": record.cost_usd,
+        "kept_suite_kept_cost_upper_bound_usd": record.cost_upper_bound_usd,
+        "kept_suite_kept_cost_incomplete": record.cost_incomplete,
+        "kept_suite_kept_policy": dict(record.single_call_policy),
+        "kept_suite_implementer_route_sha256": canonical_fingerprint(
+            _effective_deepswe_backend_pricing_identity(args=args)["roles"][
+                "implementer"
+            ]
+        ),
+        "kept_suite_calls_new": 0,
+        "kept_suite_retry_operation_id": None,
+        "kept_suite_verdict": None,
+        "kept_suite_end": None,
+        "cost_incomplete": False,
+    })
+
+    # 2. Seed the graded checkout and prove it renders as the kept patch.
+    seed_started = time.monotonic()
+    seed_record: dict[str, Any] = {
+        "apply_status": None,
+        "render_matched": False,
+        "replay_status": None,
+        "seconds": 0.0,
+    }
+
+    def _seed_unproven(error: str) -> None:
+        seed_record["seconds"] = time.monotonic() - seed_started
+        summary["kept_suite_seed"] = dict(seed_record)
+        _kept_suite_harness_end(
+            summary, "kept_seed_unproven", status="setup_failed", error=error,
+        )
+        summary["authoring_status"] = "failed"
+
+    try:
+        kept_candidate = candidate_from_image_patch(
+            record.patch,
+            files_modified=(),
+            raw_diff_bytes=len(record.patch),
+            max_bytes=args.max_patch_bytes,
+        )
+        seed_apply = _apply_kept_candidate(
+            host_workspace,
+            kept_candidate,
+            expected_base_commit=base_commit,
+            max_bytes=args.max_patch_bytes,
+        )
+    except Exception as exc:  # noqa: BLE001 - typed harness end
+        _seed_unproven(f"{type(exc).__name__}: {exc}")
+        return None
+    seed_record["apply_status"] = seed_apply.status.value
+    if seed_apply.status != CandidateApplyStatus.APPLIED:
+        _seed_unproven("the kept candidate did not apply to the graded checkout")
+        return None
+    try:
+        seed_render_id = start_patch_render_container(
+            inst,
+            host_workspace=host_workspace,
+            container_name=managed_container_name(
+                prefix="deepswe",
+                scope=container_scope,
+                task_id=inst.task_id,
+                phase="kept-seed-render",
+            ),
+            labels=settlement_labels(phase="kept-seed-patch-render"),
+            register_container=_kept_suite_registration(
+                summary, "kept_suite_seed_render_container_id",
+                register_container,
+            ),
+        )
+        summary["kept_suite_seed_render_container_id"] = seed_render_id
+        summary["render_container_ids"].append(seed_render_id)
+        try:
+            rendered = capture_model_patch_from_container(
+                seed_render_id,
+                base_commit=base_commit,
+                max_bytes=args.max_patch_bytes,
+            )
+        finally:
+            stop_instance_container_strict(seed_render_id)
+            summary["kept_suite_seed_render_container_id"] = None
+    except Exception as exc:  # noqa: BLE001 - typed harness end
+        _seed_unproven(f"{type(exc).__name__}: {exc}")
+        return None
+    seed_record["render_matched"] = rendered == record.patch
+    if not seed_record["render_matched"]:
+        _seed_unproven("the seeded checkout does not render as the kept patch")
+        return None
+    try:
+        seed_replay = prove_image_replay(
+            kept_candidate,
+            seed_apply,
+            rendered,
+            expected_base_commit=base_commit,
+            max_bytes=args.max_patch_bytes,
+        )
+    except Exception as exc:  # noqa: BLE001 - typed harness end
+        _seed_unproven(f"{type(exc).__name__}: {exc}")
+        return None
+    seed_record["replay_status"] = seed_replay.status.value
+    if seed_replay.status != PristineReplayStatus.PASSED:
+        _seed_unproven("the seeded checkout's replay proof did not pass")
+        return None
+    try:
+        seed_attestation = _attest_kept_suite_checkout(
+            inst=inst,
+            args=args,
+            instance_corpus=instance_corpus,
+            host_workspace=host_workspace,
+            tier_id=_KEPT_SUITE_SEED_TIER_ID,
+            operation_id="kept-suite-seed",
+        )
+    except Exception as exc:  # noqa: BLE001 - typed harness end
+        _seed_unproven(f"{type(exc).__name__}: {exc}")
+        return None
+    seed_record["seconds"] = time.monotonic() - seed_started
+    summary["kept_suite_seed"] = dict(seed_record)
+
+    # 3. The play: once, in the separate checkout and its own container.
+    play_started = time.monotonic()
+    outcome: Any = None
+    play_raised = False
+    try:
+        play_apply = _apply_kept_candidate(
+            play_root,
+            kept_candidate,
+            expected_base_commit=base_commit,
+            max_bytes=args.max_patch_bytes,
+        )
+        if play_apply.status != CandidateApplyStatus.APPLIED:
+            raise InstanceContainerSetupError(
+                "the kept candidate did not apply to the play checkout"
+            )
+        play_id = start_authoring_container(
+            inst,
+            host_logs_dir=play_log_dir,
+            host_workspace=play_root,
+            container_name=managed_container_name(
+                prefix="deepswe",
+                scope=container_scope,
+                task_id=inst.task_id,
+                phase="kept-suite-play",
+            ),
+            labels=settlement_labels(phase="kept-suite-play"),
+            register_container=_kept_suite_registration(
+                summary, "kept_suite_play_container_id", register_container,
+            ),
+        )
+        summary["kept_suite_play_container_id"] = play_id
+        play_parameters = {
+            **gate_parameters,
+            "deepswe_metadata": {
+                **gate_parameters["deepswe_metadata"],
+                "container_id": play_id,
+                "logs_dir": str(play_log_dir),
+            },
+        }
+        outcome = _run_kept_suite_play(
+            instance_corpus.latest_spec(),
+            cwd=play_root,
+            log_dir=play_run_log,
+            parameters=play_parameters,
+        )
+    except Exception as exc:  # noqa: BLE001 - the play's verdict is play_error
+        play_raised = True
+        outcome = None
+        logger.warning(
+            "deepswe: task %s kept-suite play raised %s: %s",
+            inst.task_id, type(exc).__name__, exc,
+        )
+    play = _kept_suite.suite_play_from_outcome(
+        outcome, raised=play_raised, seconds=time.monotonic() - play_started,
+    )
+    verdict = _kept_suite.suite_verdict(play)
+    summary["kept_suite_verdict"] = verdict
+    summary["kept_suite_play"] = {
+        "verdict": verdict,
+        "classification": play.classification,
+        "returncode": play.returncode,
+        "values": {
+            key: play.values[key]
+            for key in _KEPT_SUITE_PLAY_VALUE_KEYS
+            if key in play.values
+        },
+        "seconds": play.seconds,
+    }
+
+    # 4. Play cleanup, before any further step and any model call.
+    try:
+        play_container = summary.get("kept_suite_play_container_id")
+        if play_container is not None:
+            stop_instance_container_strict(play_container)
+            summary["kept_suite_play_container_id"] = None
+        remove_rust_build_output_directory(play_root)
+        _kept_suite.remove_play_checkout(play_root)
+    except Exception as exc:  # noqa: BLE001 - typed harness end
+        summary["cleanup_errors"].append(
+            f"kept-suite play: {type(exc).__name__}: {exc}"[:500]
+        )
+        _kept_suite_harness_end(
+            summary, "suite_cleanup_failed", status="candidate_failed",
+        )
+        return None
+    if quota_exceeded():
+        _kept_suite_harness_end(
+            summary,
+            "suite_storage_exceeded",
+            status="storage_quota_exceeded",
+            failure_phase="storage_quota",
+        )
+        return None
+
+    # 5. The graded checkout is still the seed.
+    try:
+        play_attestation = _attest_kept_suite_checkout(
+            inst=inst,
+            args=args,
+            instance_corpus=instance_corpus,
+            host_workspace=host_workspace,
+            tier_id=_KEPT_SUITE_PLAY_TIER_ID,
+            operation_id="kept-suite-play",
+        )
+    except Exception as exc:  # noqa: BLE001 - typed harness end
+        _kept_suite_harness_end(
+            summary,
+            "seed_changed_unexpectedly",
+            status="candidate_failed",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return None
+    if not _kept_suite.workspace_equal(seed_attestation, play_attestation):
+        _kept_suite_harness_end(
+            summary, "seed_changed_unexpectedly", status="candidate_failed",
+        )
+        return None
+
+    # 6. Failing ids: read from this play only, filtered on the checkout.
+    read_ids = (
+        _kept_suite.read_failing_ids(play.raw_output)
+        if verdict == "regressed"
+        else ()
+    )
+    admitted = _kept_suite.admissible_failing_ids(read_ids, host_workspace)
+    summary["kept_suite_failing_ids_read"] = len(read_ids)
+    summary["kept_suite_failing_ids_admitted"] = len(admitted)
+    summary["kept_suite_failing_ids_dropped"] = len(read_ids) - len(admitted)
+
+    # 7. Write roots of the one further call. A scope that cannot be read
+    # admits no call; the row is still graded as the kept candidate.
+    try:
+        roots, dropped = _single_call_write_roots(
+            host_workspace, inst.base_commit_hash,
+        )
+    except Exception as exc:  # noqa: BLE001 - no scope admits no retry
+        roots, dropped = (), ()
+        _append_secondary_failure(
+            summary,
+            phase=_KEPT_SUITE_FAILURE_PHASE,
+            kind="write_scope_unreadable",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    summary["kept_suite_write_roots"] = list(roots)
+    summary["kept_suite_write_roots_dropped"] = list(dropped)
+
+    # 8. Admission.
+    remaining = _kept_suite.remaining_budget(record)
+    summary["kept_suite_remaining_budget_usd"] = remaining
+    kept_settlement = _kept_suite.settlement_payload(
+        seed_attestation=seed_attestation,
+        play_attestation=play_attestation,
+        verdict=verdict,
+        final_attestation=play_attestation,
+    )
+
+    def _graded_as_kept(end: str) -> tuple[int, None, dict[str, Any]]:
+        summary.update({
+            "kept_suite_end": end,
+            "rc": 0,
+            "authoring_status": "kept_candidate",
+            "status": "verification_pending",
+        })
+        return 0, None, kept_settlement
+
+    refusal = _kept_suite.retry_admission(
+        verdict=verdict,
+        guard_undecided=guard_undecided,
+        kept_cost_incomplete=record.cost_incomplete,
+        remaining_budget_usd=remaining,
+        admissible_ids=len(admitted),
+        write_roots=len(roots),
+    )
+    if refusal is not None:
+        return _graded_as_kept(refusal)
+
+    # 9. The retry: the single call's call with one new intent.
+    spec = instance_corpus.latest_spec()
+    if spec is None:
+        raise RuntimeError("kept-suite task Corpus has no Spec")
+    directive = dataclasses.replace(
+        _single_call_directive(spec, roots),
+        intent=_kept_suite.retry_intent(spec.intent, admitted),
+    )
+    ledger = DevelopmentBudgetLedger(
+        _single_call_development_budget_policy(remaining)
+    )
+    impl_args = _single_call_implement_args(
+        args, instance_spec_dir=instance_spec_dir, budget_usd=remaining,
+    )
+    operation_id = _kept_suite.retry_operation_id(
+        inst.task_id, record.candidate_sha256,
+    )
+
+    # 10. Storage, then the marker, then the call; nothing earlier writes it.
+    if quota_exceeded():
+        _kept_suite_harness_end(
+            summary,
+            "suite_storage_exceeded",
+            status="storage_quota_exceeded",
+            failure_phase="storage_quota",
+        )
+        return None
+    try:
+        _persist_kept_suite_retry_marker(
+            instance_spec_dir.parent,
+            inst=inst,
+            operation_id=operation_id,
+            kept_candidate_sha256=record.candidate_sha256,
+        )
+    except OSError:
+        # The write may have failed after the file was placed; no call is
+        # made, so a marker left here would claim a call that never started.
+        try:
+            _kept_suite_retry_marker_path(instance_spec_dir.parent).unlink(
+                missing_ok=True,
+            )
+        except OSError as exc:
+            _append_secondary_failure(
+                summary,
+                phase=_KEPT_SUITE_FAILURE_PHASE,
+                kind="retry_marker_unremoved",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        return _graded_as_kept("retry_refused_marker_unwritable")
+    summary["kept_suite_retry_operation_id"] = operation_id
+    summary["kept_suite_calls_new"] = 1
+    error: Exception | None = None
+    try:
+        with _outcome.child_operation(
+            run_dir,
+            operation_id=operation_id,
+            workflow="implement",
+        ):
+            rc = implement_workflow.run_implement(
+                impl_args,
+                cwd=host_workspace,
+                directive=directive,
+                system_prompt=DEEPSWE_SYSTEM_PROMPT,
+                development_budget_ledger=ledger,
+                container_id=authoring_id,
+                container_workdir="/app",
+                read_call_limit=SINGLE_CALL_READ_CALL_LIMIT,
+            )
+    except Exception as exc:  # noqa: BLE001 - account before returning
+        error = exc
+        rc = 3
+        logger.warning(
+            "deepswe: task %s kept-suite retry raised %s: %s; recovering its "
+            "run cost before halting",
+            inst.task_id, type(exc).__name__, exc,
+        )
+
+    # 11. The checkout after the call.
+    retry_attestation: dict[str, Any] | None
+    try:
+        retry_attestation = _attest_kept_suite_checkout(
+            inst=inst,
+            args=args,
+            instance_corpus=instance_corpus,
+            host_workspace=host_workspace,
+            tier_id=_KEPT_SUITE_RETRY_TIER_ID,
+            operation_id=operation_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - the end records it unproven
+        retry_attestation = None
+        _append_secondary_failure(
+            summary,
+            phase=_KEPT_SUITE_FAILURE_PHASE,
+            kind="retry_attestation_unproven",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+    # 12. The further call's cost, under its own keys.
+    _record_kept_suite_retry_cost(
+        inst=inst,
+        run_dir=run_dir,
+        cost=cost,
+        summary=summary,
+        operation_id=operation_id,
+    )
+    summary["development_budget"] = ledger.to_summary()
+
+    # 13. The end.
+    end = _kept_suite.retry_end(
+        raised=error is not None,
+        rc=int(rc),
+        attested=retry_attestation is not None,
+        changed=(
+            retry_attestation is not None
+            and not _kept_suite.workspace_equal(
+                seed_attestation, retry_attestation,
+            )
+        ),
+    )
+    summary["kept_suite_end"] = end
+    summary["rc"] = int(rc)
+    summary["authoring_status"] = (
+        "error" if error is not None else "passed" if rc == 0 else "failed"
+    )
+    summary["status"] = "cascade_error" if error is not None else "verification_pending"
+    if error is not None:
+        summary["error"] = f"{type(error).__name__}: {error}"[:500]
+    if rc != 0 or error is not None:
+        summary["failure_phase"] = _KEPT_SUITE_FAILURE_PHASE
+        summary["failure_kind"] = (
+            type(error).__name__
+            if error is not None
+            else summary.get("kept_suite_retry_classification")
+            or "kept_suite_retry_failed"
+        )
+    if end in _kept_suite.HARNESS_ENDS or retry_attestation is None:
+        summary["status"] = "candidate_failed"
+        if summary.get("failure_phase") is None:
+            summary["failure_phase"] = _KEPT_SUITE_FAILURE_PHASE
+            summary["failure_kind"] = end
+        return None
+    return int(rc), error, _kept_suite.settlement_payload(
+        seed_attestation=seed_attestation,
+        play_attestation=play_attestation,
+        verdict=verdict,
+        final_attestation=retry_attestation,
+    )
+
+
 def _run_task_cascade(
     inst: DeepSWEInstance,
     *,
@@ -3896,6 +4789,21 @@ def _run_task_cascade(
     single_call_mode = _execution_mode(args) == SINGLE_CALL_MODE
     if single_call_mode:
         summary["execution_mode"] = SINGLE_CALL_MODE
+    kept_suite_mode = _execution_mode(args) == KEPT_SUITE_MODE
+    if kept_suite_mode:
+        summary.update({
+            "execution_mode": KEPT_SUITE_MODE,
+            "kept_suite_end": None,
+            "kept_suite_verdict": None,
+            "kept_suite_calls_new": 0,
+            "kept_suite_retry_operation_id": None,
+            "kept_suite_seed_render_container_id": None,
+            "kept_suite_play_container_id": None,
+        })
+    kept_record: _kept_suite.KeptRecord | None = None
+    kept_play_root: Path | None = None
+    kept_play_log_dir: Path | None = None
+    kept_play_run_log: Path | None = None
     if getattr(args, "diagnostic_cost_policy", None) is not None:
         summary.update({
             "diagnostic_cost_policy": args.diagnostic_cost_policy,
@@ -3914,12 +4822,56 @@ def _run_task_cascade(
     verifier_patch: VerifierPatchReport | None = None
     tests_identity: DeepSWETestsTreeIdentity | None = None
     try:
+        if kept_suite_mode:
+            # The kept record is judged before any container starts.
+            try:
+                kept_record = _kept_suite.load_kept_record(
+                    args.kept_suite_retry,
+                    inst.task_id,
+                    max_patch_bytes=args.max_patch_bytes,
+                )
+                _kept_suite.check_record_before_containers(
+                    kept_record,
+                    budget_usd=summary["budget_usd"],
+                    max_turns=args.max_turns,
+                    read_call_limit=SINGLE_CALL_READ_CALL_LIMIT,
+                    development_budget_digest=(
+                        _single_call_development_budget_policy(
+                            args.budget_usd_per_instance,
+                        ).digest
+                    ),
+                )
+            except _kept_suite.KeptRecordError as exc:
+                _record_kept_record_failure(summary, exc)
+                return summary
+            summary["kept_suite_read_limit_write_turn_differs"] = (
+                kept_record.single_call_policy.get("read_limit_write_turn")
+                != dict(SINGLE_CALL_READ_LIMIT_WRITE_TURN)
+            )
         validate_competition_admission(args.planner_count, assigned_task_budget)
         immutable_image = pull_image(inst.docker_image)
         inst = dataclasses.replace(inst, docker_image=immutable_image)
         summary["image_digest"] = immutable_image
+        if kept_record is not None:
+            try:
+                _kept_suite.check_record_observed(
+                    kept_record, field="image_digest", observed=immutable_image,
+                )
+            except _kept_suite.KeptRecordError as exc:
+                _record_kept_record_failure(summary, exc)
+                return summary
         tests_identity = fingerprint_task_tests_tree(args.dataset, inst.task_id)
         summary["tests_source_identity"] = tests_identity.to_payload()
+        if kept_record is not None:
+            try:
+                _kept_suite.check_record_observed(
+                    kept_record,
+                    field="tests_source",
+                    observed=tests_identity.to_payload(),
+                )
+            except _kept_suite.KeptRecordError as exc:
+                _record_kept_record_failure(summary, exc)
+                return summary
         # Fail fast, before any container or provider spend, on a whitelist
         # the grade could never be bound to. The live tree is not authority:
         # the inventory that binds the reward is read from the private
@@ -3979,6 +4931,14 @@ def _run_task_cascade(
             )
         checkout_inst = dataclasses.replace(inst, base_commit_hash=base_commit)
         summary["base_commit"] = base_commit
+        if kept_record is not None:
+            try:
+                _kept_suite.check_record_observed(
+                    kept_record, field="base_commit", observed=base_commit,
+                )
+            except _kept_suite.KeptRecordError as exc:
+                _record_kept_record_failure(summary, exc)
+                return summary
         # Per-task Corpus + starter Spec persistence. Existing lineage is
         # retained for audit, while ``restart`` below guarantees its landed
         # slices are replayed into this run's fresh workspace. The Spec's
@@ -4019,17 +4979,92 @@ def _run_task_cascade(
             labels=_settlement_labels(phase="grading-workspace-population"),
             register_container=register_container,
         )
+        if kept_suite_mode:
+            # The play checkout lies outside every mount of the authoring and
+            # baseline containers and every folder of graded or hidden
+            # material. It is populated before the storage quota is entered,
+            # so its size is part of the quota's baseline.
+            play_root, play_log_dir, play_run_log = _kept_suite_play_paths(
+                workspace_root=workspace_root,
+                task_log_root=task_log_root,
+                task_run_dir=task_run_dir,
+            )
+            protected_paths = (
+                host_workspace,
+                host_workspace / ".git",
+                _rust_build_output_directory(host_workspace),
+                authoring_log_dir,
+                baseline_workspace,
+                _rust_build_output_directory(baseline_workspace),
+                baseline_log_dir,
+                verifier_workspace,
+                grading_workspace,
+                instance_log_dir,
+                private_root,
+                instance_spec_dir,
+            )
+            if not _kept_suite.play_paths_outside_mounts(
+                (
+                    play_root,
+                    play_log_dir,
+                    play_run_log,
+                    _rust_build_output_directory(play_root),
+                ),
+                protected_paths,
+            ):
+                summary.update({
+                    "rc": 2,
+                    "authoring_status": "failed",
+                    "status": "setup_failed",
+                    "failure_phase": _KEPT_SUITE_FAILURE_PHASE,
+                    "failure_kind": "suite_play_misplaced",
+                    "kept_suite_end": "suite_play_misplaced",
+                    "error": (
+                        "the suite play checkout would overlap a mounted or "
+                        "graded folder; no play was started"
+                    ),
+                })
+                return summary
+            # Bound only once the placement is proven: the cleanup removes
+            # this folder and never a folder the check refused.
+            kept_play_root = play_root
+            kept_play_log_dir = play_log_dir
+            kept_play_run_log = play_run_log
+            kept_play_root.mkdir(parents=True, exist_ok=True)
+            kept_play_log_dir.mkdir(parents=True, exist_ok=True)
+            populate_workspace_from_image(
+                inst.docker_image,
+                kept_play_root,
+                base_commit=base_commit,
+                labels=_settlement_labels(phase="kept-suite-play-population"),
+                register_container=register_container,
+            )
         summary["checkpoint_fingerprint"] = _deepswe_checkpoint_fingerprint(
             inst,
             args=args,
             child_budget_usd=summary["budget_usd"],
             tests_identity=tests_identity,
+            # A kept-suite row binds the bytes it loaded, not a second read.
+            kept_record_digests=(
+                None
+                if kept_record is None
+                else {
+                    "record_sha256": f"sha256:{kept_record.record_sha256}",
+                    "patch_sha256": f"sha256:{kept_record.candidate_sha256}",
+                }
+            ),
         )
 
         def _kill_active_container() -> None:
             for container_id in {
                 candidate_id
-                for candidate_id in (active_container_id, baseline_id, render_id)
+                for candidate_id in (
+                    active_container_id,
+                    baseline_id,
+                    render_id,
+                    summary.get("kept_suite_seed_render_container_id"),
+                    summary.get("kept_suite_play_container_id"),
+                )
                 if candidate_id is not None
             }:
                 subprocess.run(
@@ -4550,6 +5585,41 @@ def _run_task_cascade(
             if single_call is None:
                 return summary
             rc, architect_error, single_call_settlement = single_call
+        elif kept_suite_mode:
+            if (
+                kept_record is None
+                or kept_play_root is None
+                or kept_play_log_dir is None
+                or kept_play_run_log is None
+            ):
+                raise RuntimeError("kept-suite row reached its steps unprepared")
+            kept = _run_kept_suite_row(
+                inst=checkout_inst,
+                args=args,
+                run_dir=run_dir,
+                cost=cost,
+                summary=summary,
+                record=kept_record,
+                instance_corpus=instance_corpus,
+                instance_spec_dir=instance_spec_dir,
+                host_workspace=host_workspace,
+                play_root=kept_play_root,
+                play_log_dir=kept_play_log_dir,
+                play_run_log=kept_play_run_log,
+                authoring_id=authoring_id,
+                base_commit=base_commit,
+                container_scope=container_scope,
+                settlement_labels=_settlement_labels,
+                register_container=register_container,
+                gate_parameters=kwargs["extra_parameters"],
+                guard_undecided=GATE_SETTING_PATHS_SUMMARY_KEY in summary,
+                quota_exceeded=lambda: (
+                    storage_quota is not None and storage_quota.exceeded
+                ),
+            )
+            if kept is None:
+                return summary
+            rc, architect_error, single_call_settlement = kept
         else:
             operation_id = _architect_operation_id(inst.task_id)
             summary["architect_operation_id"] = operation_id
@@ -4770,7 +5840,7 @@ def _run_task_cascade(
         capture_attestation = summary["mutation_journal_settlement"][
             "capture_attestation"
         ]
-        if not single_call_mode:
+        if not (single_call_mode or kept_suite_mode):
             settled_tiers = summary["mutation_journal_settlement"]["tiers_executed"]
             summary["architect_tiers_executed"] = settled_tiers
             summary["zero_tier_settlement_proven"] = settled_tiers == 0
@@ -5241,6 +6311,12 @@ def _run_task_cascade(
             cleanup_calls.append((render_id, None, "render"))
         if verifier_id:
             cleanup_calls.append((verifier_id, None, "verifier"))
+        for kept_key, kept_label in (
+            ("kept_suite_seed_render_container_id", "kept-seed-render"),
+            ("kept_suite_play_container_id", "kept-suite-play"),
+        ):
+            if summary.get(kept_key):
+                cleanup_calls.append((summary[kept_key], None, kept_label))
         if summary["container_id"]:
             cleanup_calls.append((None, inst.docker_image, "image"))
         for container_id, image, label in cleanup_calls:
@@ -5264,6 +6340,22 @@ def _run_task_cascade(
                     "deepswe: task %s cleanup failed (%s)",
                     inst.task_id, message,
                 )
+        if kept_play_root is not None:
+            # The play checkout, removed again as a second line after its
+            # own removal in the row (a no-op when that removal succeeded).
+            for kept_remove in (
+                remove_rust_build_output_directory,
+                _kept_suite.remove_play_checkout,
+            ):
+                try:
+                    kept_remove(kept_play_root)
+                except OSError as exc:
+                    message = f"kept-suite play: {exc}"[:500]
+                    summary["cleanup_errors"].append(message)
+                    logger.error(
+                        "deepswe: task %s cleanup failed (%s)",
+                        inst.task_id, message,
+                    )
         if summary["cleanup_errors"]:
             _preserve_architect_primary(
                 summary,
@@ -5549,6 +6641,25 @@ def _emit_summary(
                 _graded_by_single_call_classification(task_summaries)
             ),
         })
+    elif _execution_mode(args) == KEPT_SUITE_MODE:
+        # The kept-suite retry has no planner and no Architect outcome; its
+        # one further call holds the single call's authority.
+        payload.pop("planner_count")
+        payload.pop("graded_by_architect_outcome")
+        payload.update({
+            "execution_mode": KEPT_SUITE_MODE,
+            "single_call_policy": _single_call_policy_summary(args),
+            "kept_suite_policy": {
+                "max_retry_calls": _kept_suite.MAX_RETRY_CALLS,
+                "failing_ids_max_count": 20,
+                "failing_id_max_chars": 300,
+                "retry_block_digest": _kept_suite.retry_block_digest(),
+                "failing_ids_schema": _kept_suite.FAILING_IDS_SCHEMA,
+            },
+            "graded_by_kept_suite_end": (
+                _graded_by_kept_suite_end(task_summaries)
+            ),
+        })
     else:
         payload["cascade_policy"] = {
             "read_limit_write_turn": dict(
@@ -5596,6 +6707,21 @@ def _graded_by_single_call_classification(
     return dict(sorted(counts.items()))
 
 
+def _graded_by_kept_suite_end(
+    task_summaries: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Count graded tasks by the kept-suite end each recorded."""
+
+    counts: dict[str, int] = {}
+    for summary in task_summaries:
+        if summary.get("status") not in _GRADED_TASK_STATUSES:
+            continue
+        end = summary.get("kept_suite_end")
+        key = end if isinstance(end, str) and end else "unknown"
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 # Rows of the graded-task table, keyed on the Architect detail status a task
 # recorded (``complete`` is every tier accepted); any other status, or none,
 # goes to ``other_or_unknown``.
@@ -5637,6 +6763,7 @@ def _is_typed_setup_refusal(summary: dict[str, Any]) -> bool:
         summary.get("status") == "setup_failed"
         and summary.get("architect_operation_id") is None
         and summary.get("single_call_operation_id") is None
+        and summary.get("kept_suite_retry_operation_id") is None
         and summary.get("architect_terminal_class") is None
         and (summary.get("failure_phase"), summary.get("failure_kind"))
         in _TYPED_SETUP_REFUSALS
@@ -5815,6 +6942,7 @@ def _task_failure_is_unjudged(summary: dict[str, Any]) -> bool:
         return (
             summary.get("architect_operation_id") is None
             and summary.get("single_call_operation_id") is None
+            and summary.get("kept_suite_retry_operation_id") is None
             and summary.get("status") in _UNJUDGED_SETUP_STATUSES
         )
     return (
@@ -5901,8 +7029,13 @@ def _deepswe_checkpoint_fingerprint(
     args: argparse.Namespace,
     child_budget_usd: float | None,
     tests_identity: DeepSWETestsTreeIdentity | None = None,
+    kept_record_digests: dict[str, str | None] | None = None,
 ) -> str:
-    """Bind a lifecycle record to every input that can affect its result."""
+    """Bind a lifecycle record to every input that can affect its result.
+
+    ``kept_record_digests`` are the digests of the kept record and patch
+    bytes a kept-suite row already loaded; without them the files are read.
+    """
 
     crucible_root = Path(__file__).resolve().parents[1]
     product_root = crucible_root / "products" / "deepswe"
@@ -5912,10 +7045,14 @@ def _deepswe_checkpoint_fingerprint(
     assay_root = crucible_root.parent / "assay"
     backend_pricing = _effective_deepswe_backend_pricing_identity(args=args)
     single_call = _execution_mode(args) == SINGLE_CALL_MODE
+    kept_suite = _execution_mode(args) == KEPT_SUITE_MODE
+    # The kept-suite retry is the single call's call: the same one-call
+    # authority and block, plus keys of its own.
+    one_call = single_call or kept_suite
     development_budget_policy = (
         (
             _single_call_development_budget_policy(child_budget_usd)
-            if single_call
+            if one_call
             else _deepswe_development_budget_policy(
                 child_budget_usd, planner_count=args.planner_count,
                 planner_response_max_tokens=(
@@ -5953,7 +7090,7 @@ def _deepswe_checkpoint_fingerprint(
             **({"diagnostic_cost_policy": args.diagnostic_cost_policy}
                if getattr(args, "diagnostic_cost_policy", None) is not None else {}),
             **({
-                "execution_mode": SINGLE_CALL_MODE,
+                "execution_mode": _execution_mode(args),
                 "implementer_read_call_limit": SINGLE_CALL_READ_CALL_LIMIT,
                 "single_call_write_scope_rule": SINGLE_CALL_WRITE_SCOPE_RULE,
                 # A row made before or without the read-limit write turn is
@@ -5964,7 +7101,22 @@ def _deepswe_checkpoint_fingerprint(
                 # A resume recomputes child_budget_usd from the row itself,
                 # so bind the requested ceiling too: changing it halts.
                 "budget_usd_per_instance": args.budget_usd_per_instance,
-            } if single_call else {}),
+            } if one_call else {}),
+            **({
+                "kept_suite": {
+                    "record": (
+                        dict(kept_record_digests)
+                        if kept_record_digests is not None
+                        else _kept_suite.record_digests(
+                            args.kept_suite_retry, inst.task_id,
+                        )
+                    ),
+                    "retry_block": _kept_suite.retry_block_digest(),
+                    "failing_ids_schema": _kept_suite.FAILING_IDS_SCHEMA,
+                    "max_retry_calls": _kept_suite.MAX_RETRY_CALLS,
+                    "play_slice_id": _kept_suite.PLAY_SLICE_ID,
+                },
+            } if kept_suite else {}),
             "planning_envelope": _deepswe_planning_envelope(
                 child_budget_usd, planner_count=args.planner_count,
             ),
@@ -6001,7 +7153,13 @@ def _deepswe_checkpoint_fingerprint(
                 "single_call_workflow": file_digest(
                     workflow_root / "implement.py"
                 ),
-            } if single_call else {}),
+            } if one_call else {}),
+            **({
+                "kept_suite_workflow": file_digest(workflow_root / "_kept_suite.py"),
+                "kept_suite_failing_ids": file_digest(
+                    common_runner_root / "repair_progress.py"
+                ),
+            } if kept_suite else {}),
             "architect_workflow": file_digest(workflow_root / "architect.py"),
             "planning_contract": planning_recipe_identity(
                 crucible_root, digest_file=file_digest,
@@ -6223,6 +7381,37 @@ def _is_settled_single_call_terminal(value: dict[str, Any]) -> bool:
     )
 
 
+def _kept_suite_retry_recorded(value: dict[str, Any]) -> bool:
+    """Whether a kept-suite row may hold its one further invocation.
+
+    The retry's operation id is recorded immediately before the call, and a
+    row whose accounting was not settled cannot prove that no call started.
+    """
+
+    return value.get("execution_mode") == KEPT_SUITE_MODE and (
+        value.get("kept_suite_retry_operation_id") is not None
+        or value.get("cost_incomplete") is not False
+    )
+
+
+def _is_settled_kept_suite_terminal(value: dict[str, Any]) -> bool:
+    """Whether a non-graded kept-suite terminal with a made retry is kept.
+
+    Once the further invocation was made and its cost settled, a plain
+    re-run reuses the failure instead of calling again.
+    """
+
+    operation_id = value.get("kept_suite_retry_operation_id")
+    return bool(
+        value.get("execution_mode") == KEPT_SUITE_MODE
+        and isinstance(operation_id, str)
+        and operation_id.startswith(_kept_suite.RETRY_OPERATION_PREFIX)
+        and value.get("status") in _LIFECYCLE_RETRYABLE_STATUSES
+        and value.get("cost_incomplete") is False
+        and value.get("diagnostic_cost_policy") is None
+    )
+
+
 def _task_status_policy(summary: dict[str, Any]) -> str:
     """Classify what a later run may do with one task result.
 
@@ -6239,6 +7428,8 @@ def _task_status_policy(summary: dict[str, Any]) -> str:
         return "permanent"
     if _is_settled_single_call_terminal(summary):
         return "permanent"
+    if _is_settled_kept_suite_terminal(summary):
+        return "permanent"
     return "retryable"
 
 
@@ -6252,9 +7443,11 @@ def _checkpoint_is_reusable(
         return False
     policy = record.get("status_policy")
     if policy == "permanent":
-        return _is_proven_permanent_preimplementation_terminal(
-            record
-        ) or _is_settled_single_call_terminal(record)
+        return (
+            _is_proven_permanent_preimplementation_terminal(record)
+            or _is_settled_single_call_terminal(record)
+            or _is_settled_kept_suite_terminal(record)
+        )
     return policy == "reusable"
 
 
@@ -6383,7 +7576,11 @@ def _lifecycle_record(summary: dict[str, Any]) -> dict[str, Any]:
         record.update({
             field: summary.get(field) for field in _CALL_WALL_ROW_FIELDS
         })
-    if summary.get("execution_mode") is not None:
+    if summary.get("execution_mode") == KEPT_SUITE_MODE:
+        record.update({
+            field: summary.get(field) for field in _kept_suite.LIFECYCLE_KEYS
+        })
+    elif summary.get("execution_mode") is not None:
         record.update({
             field: summary.get(field) for field in _SINGLE_CALL_LIFECYCLE_KEYS
         })
@@ -6705,6 +7902,61 @@ def _validate_call_wall_row(value: dict[str, Any], *, line_number: int) -> None:
         )
 
 
+def _validate_kept_suite_lifecycle_fields(
+    value: dict[str, Any],
+    *,
+    line_number: int,
+) -> None:
+    """Refuse a kept-suite row whose execution identity is contradictory.
+
+    Beside a typed end, a row may carry no end: a stop in the shared set-up
+    (no call, no operation id), an exception that left the kept steps (with
+    or without the recorded call), or an escaped exception whose call count
+    is unknown and whose cost is therefore incomplete.
+    """
+
+    operation_id = value.get("kept_suite_retry_operation_id")
+    end = value.get("kept_suite_end")
+    verdict = value.get("kept_suite_verdict")
+    calls = value.get("kept_suite_calls_new")
+    calls_valid = calls is None or (
+        type(calls) is int and calls in (0, 1)
+    )
+    if (
+        any(
+            field in value
+            for field in (
+                "single_call_operation_id",
+                "single_call_classification",
+                "single_call_terminal_class",
+            )
+        )
+        or value.get("architect_operation_id") is not None
+        or value.get("architect_terminal_class") is not None
+        or "architect_costs" in value
+        or (
+            operation_id is not None
+            and (
+                not isinstance(operation_id, str)
+                or not operation_id.startswith(_kept_suite.RETRY_OPERATION_PREFIX)
+            )
+        )
+        or (end is not None and end not in _kept_suite.ENDS)
+        or (verdict is not None and verdict not in _kept_suite.VERDICTS)
+        or not calls_valid
+        or (calls == 1 and operation_id is None)
+        or (operation_id is not None and calls != 1)
+        or (
+            calls is None
+            and (operation_id is not None or value.get("cost_incomplete") is not True)
+        )
+    ):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has contradictory "
+            "kept-suite execution identity"
+        )
+
+
 def _validate_lifecycle_record(
     value: Any,
     *,
@@ -6801,7 +8053,9 @@ def _validate_lifecycle_record(
             or status_policy != "diagnostic_only"
         ):
             raise ValueError("diagnostic lifecycle authority is missing or contradictory")
-    if set(_SINGLE_CALL_LIFECYCLE_KEYS).intersection(value):
+    if value.get("execution_mode") == KEPT_SUITE_MODE:
+        _validate_kept_suite_lifecycle_fields(value, line_number=line_number)
+    elif set(_SINGLE_CALL_LIFECYCLE_KEYS).intersection(value):
         operation_id = value.get("single_call_operation_id")
         if (
             value.get("execution_mode") != SINGLE_CALL_MODE
@@ -6820,6 +8074,13 @@ def _validate_lifecycle_record(
                 f"lifecycle JSONL line {line_number} has contradictory "
                 "single-call execution identity"
             )
+    if value.get("execution_mode") != KEPT_SUITE_MODE and set(
+        _kept_suite.LIFECYCLE_KEYS[1:]
+    ).intersection(value):
+        raise ValueError(
+            f"lifecycle JSONL line {line_number} has contradictory "
+            "kept-suite execution identity"
+        )
     if (
         status_policy == "reusable"
         and value["status"] not in _LIFECYCLE_REUSABLE_STATUSES
@@ -6864,6 +8125,7 @@ def _validate_lifecycle_record(
     if status_policy == "permanent" and not (
         _is_proven_permanent_preimplementation_terminal(value)
         or _is_settled_single_call_terminal(value)
+        or _is_settled_kept_suite_terminal(value)
     ):
         raise ValueError(
             f"lifecycle JSONL line {line_number} has unproven permanent policy"
@@ -7202,7 +8464,9 @@ def _load_hidden_oracle_checkpoint(
     there, so one mode's one-shot authority never becomes the other's.
     """
 
-    if instance_root not in {CASCADE_INSTANCE_ROOT, SINGLE_CALL_INSTANCE_ROOT}:
+    if instance_root not in {
+        CASCADE_INSTANCE_ROOT, SINGLE_CALL_INSTANCE_ROOT, KEPT_SUITE_INSTANCE_ROOT,
+    }:
         raise ValueError(f"unknown DeepSWE instance root {instance_root!r}")
     checkpoint = _read_hidden_oracle_checkpoint(
         spec_root, inst, instance_root=instance_root,
@@ -7212,6 +8476,8 @@ def _load_hidden_oracle_checkpoint(
     requested_mode = (
         SINGLE_CALL_MODE
         if instance_root == SINGLE_CALL_INSTANCE_ROOT
+        else KEPT_SUITE_MODE
+        if instance_root == KEPT_SUITE_INSTANCE_ROOT
         else None
     )
     if checkpoint.get("execution_mode") != requested_mode:
@@ -7653,6 +8919,18 @@ def _execute_task_with_checkpoint(
                         f"with --task-id {inst.task_id} --rerun (--rerun-status "
                         f"{current['status']} re-runs every row of that status)"
                     )
+                if (
+                    _kept_suite_retry_recorded(current)
+                    and not explicitly_rerun_current
+                    and current["status"] not in _LIFECYCLE_REUSABLE_STATUSES
+                ):
+                    raise _LifecycleIdentityConflict(
+                        f"kept-suite task {inst.task_id!r} may already have "
+                        "made its one further invocation and cannot be reused "
+                        "as recorded; to attempt this task alone again, run "
+                        f"with --task-id {inst.task_id} --rerun (--rerun-status "
+                        f"{current['status']} re-runs every row of that status)"
+                    )
 
         if oracle_checkpoint is not None:
             oracle_inst = dataclasses.replace(
@@ -7717,6 +8995,23 @@ def _execute_task_with_checkpoint(
         if _execution_mode(args) == SINGLE_CALL_MODE:
             _consume_single_call_started_marker(
                 args.spec / SINGLE_CALL_INSTANCE_ROOT / inst.task_id,
+                inst=inst,
+                rerun_authorized=bool(
+                    args.rerun
+                    or (
+                        current is not None
+                        and current["status"] in set(args.rerun_status)
+                    )
+                    or (
+                        oracle_checkpoint is not None
+                        and oracle_checkpoint["status"]
+                        in set(args.rerun_status)
+                    )
+                ),
+            )
+        elif _execution_mode(args) == KEPT_SUITE_MODE:
+            _consume_kept_suite_retry_marker(
+                args.spec / KEPT_SUITE_INSTANCE_ROOT / inst.task_id,
                 inst=inst,
                 rerun_authorized=bool(
                     args.rerun

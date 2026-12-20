@@ -417,11 +417,14 @@ def test_the_opt_in_starts_only_in_the_single_call_implement_args():
     # The breach workflow never names it. The tier enters only its
     # first-call form, and Architect only passes that setting on (see
     # tests/test_cascade_first_call_read_limit_write_turn.py); the call
-    # record names its field.
+    # record names its field. The kept-candidate module names only the
+    # kept record's policy field and the summary key that says the two
+    # policies differ; it imports and enters nothing.
     assert users == [
         "backends/_sdk_debug.py",
         "backends/openai_compat.py",
         "tools/_dispatch_budget.py",
+        "workflows/_kept_suite.py",
         "workflows/architect.py",
         "workflows/deepswe.py",
         "workflows/implement.py",

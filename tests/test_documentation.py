@@ -327,3 +327,10 @@ def test_benchmark_guide_names_the_single_call_comparison() -> None:
     guide = (ROOT / "docs" / "BENCHMARKS.md").read_text(encoding="utf-8")
     assert "--single-call" in guide
     assert "Single-call comparison" in guide
+
+
+def test_benchmark_guide_names_the_kept_suite_retry() -> None:
+    """The benchmark guide documents the kept-candidate suite retry option."""
+    guide = (ROOT / "docs" / "BENCHMARKS.md").read_text(encoding="utf-8")
+    assert "--kept-suite-retry" in guide
+    assert "Kept-candidate suite retry" in guide

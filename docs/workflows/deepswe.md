@@ -224,8 +224,8 @@ summary counts tolerated entry checks in `tasks_entry_check_tolerated`. The
 recorded ids are read by nothing else: no later gate, comparison or replay
 uses them, nor `units` or `leftover_plays`, and the runner's
 `failing_parents` field is read only by the entry check; no gate on code a
-model wrote changes. The cascade and
-`--single-call` run the same entry check, so both follow this rule.
+model wrote changes. The cascade, `--single-call` and `--kept-suite-retry`
+run the same entry check, so all three follow this rule.
 
 For Go, the entry check's play is unavailable, not red, when the Go tool
 could not fetch a module: a network-failure phrase and a remote-module phrase
@@ -283,11 +283,11 @@ checks the form only: one such line per entry, the exact number of
 `none-stated-yet` entries, no listed code file, a `cd /app` head on every
 command entry, and a closed list of words no comment of the module uses.
 
-Before the first check's first play, in the cascade and `--single-call`
-alike, the workflow reads the paths the task's gate settings name and judges
-each against the populated candidate checkout on the host. It reads the
-configured command (or, without one, the language default), the task's
-probe profile (its folder, setup command and executable) and the
+Before the first check's first play, in the cascade, `--single-call` and
+`--kept-suite-retry` alike, the workflow reads the paths the task's gate
+settings name and judges each against the populated candidate checkout on
+the host. It reads the configured command (or, without one, the language
+default), the task's probe profile (its folder, setup command and executable) and the
 repository's Go form (from its fields: the root and its excluded package
 folders, never its rendered text). In a command it follows `cd /app` and
 `cd /app/<folder>` (that folder is read) and reads a word that holds a `/`
@@ -787,6 +787,31 @@ changed `--budget-usd-per-instance` halts the resume with
 `lifecycle_identity_conflict`. Only `--rerun` or `--rerun-status` authorizes a
 new invocation; `--task-id <task> --rerun` limits it to the halted task.
 
+With `--kept-suite-retry DIR` (see
+[Running the benchmark suites](../BENCHMARKS.md)), each task summary and
+lifecycle record carries `execution_mode: "kept_suite"`. Per-task Corpora live
+under `<spec>/kept_suite_instances/<task_id>/corpus/`, and a
+`kept_suite_retry_started.json` marker next to the Corpus is written and
+fsynced before the one further call, never earlier. The task summary adds the
+`kept_suite_*` fields: the kept record's digests and the kept call's cost and
+policy (never overwritten), whether the kept call's read-limit write-turn rule
+differs from this run's, a digest of this run's implementer route, the ids
+of the seed render and play containers while they may be running, the seed
+record (apply and replay status, whether the render matched, seconds) and the
+play record (verdict, class, exit code, the comparison values only, seconds),
+counts of failing ids read, admitted and dropped (never the ids), the verdict,
+the end (`null` for a row that stopped in the shared set-up or on an
+unexpected error), `kept_suite_calls_new` (0 or 1; `null` only on a row whose
+exception escaped the task), the remaining budget, the write roots, and the
+further call's operation id, run id, run directory, terminal class,
+classification and costs (with physical pricing only). The lifecycle
+record adds the operation id, verdict, end, call count, kept candidate digest,
+kept cost and upper bound, source summary digest, classification and terminal
+class. A settled failure after the further call is recorded with
+`status_policy: "permanent"`, so a resume keeps it instead of calling again.
+`include_breach` is false. The development runner's failing ids are read for
+the further call's intent in this mode, besides their other uses.
+
 The development runner has a second mode, base evidence, that only the tier's
 shipping-gate flaky replay uses, and only with that replay's switch on (it is
 on; see `docs/workflows/tier.md`), so it runs only after a red shipping play
@@ -853,12 +878,13 @@ exclusions, and the precise invocation scope.
 | `--dry-run` | Print the selected task plan without running the cascade. |
 | `--go-test-file-deps` | `on` (default) or `off`: whether each Go development gate checks that every added test file its surface declares builds without the other test files the cascade added. `off` is bound in the task checkpoint. |
 | `--implement` | Run the cascade per task (plan → tier → breach → review → verify) in a serial task loop. |
+| `--kept-suite-retry` | With `--implement`: start each task from a kept single-call candidate in `DIR/<task_id>/`, play the visible development suite once on it in a separate checkout, and make at most one further implementer invocation when new or worsened failures show; graded by the cascade's capture, replay and hidden verifier. Requires `--budget-usd-per-instance` and `--lifecycle-out`; refuses `--single-call`, planner, replan and diagnostic options; forces breach off. |
 | `--language` | Whitelist by language (typescript / python / go / rust / javascript); case-insensitive; repeatable. |
 | `--lifecycle-out` | If set, checkpoint one durable lifecycle record per task (`{task_id, ext_id, status, rc, wall_seconds, ...}`) in JSONL format. Repeated runs repair a torn tail, skip already-recorded task identities, and never add duplicate rows. This is a LIFECYCLE report, not a leaderboard predictions JSONL — model.patch capture from /logs/artifacts/model.patch is a separate concern not exposed by this flag. |
 | `--limit` | Cap the post-filter task count (default: no cap). |
 | `--list` | Print the filtered task list (task_id\trepo\tlanguage\tcategory) and exit. No cascade work. |
 | `--max-patch-bytes` | Absolute candidate/model.patch byte cap (default: 64 MiB; bounded above by 512 MiB). |
-| `--max-turns` | Turn limit of every planner and implementer invocation, including the one `--single-call` invocation (default 90). |
+| `--max-turns` | Turn limit of every planner and implementer invocation, including the one `--single-call` invocation and the one `--kept-suite-retry` invocation (default 90). |
 | `--no-include-breach` | Disable the breach loop for this run. Default ON via DEEPSWE_BREACH_POLICY.enabled=True. |
 | `--planner-count` | Independent complete proposals per task, 1–8; default 3 sharing one task's planning allowance. Explicit 1 selects the single-track path. |
 | `--planner-output-limit-continuation` | `off` (default) or `on`: whether each independent planner draft call goes on after a reply cut at its output limit without a tool call, up to the adapter's bound of consecutive cut replies, with the planner role's cumulative output and wall-second allowances derived from it. `on` requires `--planner-count` 2 or more, is refused with `--single-call`, and is bound in the task checkpoint. |
