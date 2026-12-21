@@ -131,6 +131,19 @@ of words, never past a call's own arguments. Both hold no key, value or
 message text. They are record only: nothing sends, books, retries or decides
 on them.
 
+``result.output_limit_continuation_requests`` and
+``result.forced_write_continue_returns`` are integers present only when the
+OpenAI-compatible backend's tool loop counted at least one in the call: the
+number of times the call went on in the same conversation after a reply cut at
+the output limit, and the number of times it returned to its normal loop after
+an accepted write in a write-only turn that followed such a cut (the turn
+granted after the cut, or its rejected-write recovery). A return from any
+other write-only turn is not counted, so the second count can be lower than
+the call's returns to its loop, never higher. Both count over the whole call,
+across its attempts, as of the attempt the record belongs to. A missing key
+reads as zero only for a version that writes these keys. They are record
+only: nothing books, bounds, retries or decides on them.
+
 Redaction always happens before truncation or hashing. ``text_captures`` gives
 exact redacted character counts and a SHA-256 for every bounded text field.
 When a result exists, its complete redacted diagnostic projection is stored in
@@ -849,6 +862,8 @@ class SdkDebugSink:
         read_limit_write_turn: Mapping[str, Any] | None = None,
         tool_call_arguments: Sequence[Mapping[str, Any]] | None = None,
         provider_error: Mapping[str, Any] | None = None,
+        output_limit_continuation_requests: int = 0,
+        forced_write_continue_returns: int = 0,
         _receipt: _DebugReceipt | None = None,
     ) -> Path | None:
         """Write one sdk_<seq>.json. No-op when log_dir is None.
@@ -869,6 +884,9 @@ class SdkDebugSink:
         A backend that passes a non-empty ``tool_call_arguments`` has it
         recorded as ``result.tool_call_arguments``, and one that passes a
         ``provider_error`` has its fields written into ``result.error``.
+        A non-zero ``output_limit_continuation_requests`` or
+        ``forced_write_continue_returns`` is recorded under the same name in
+        ``result``; a zero writes nothing.
         """
         if self.log_dir is None:
             return None
@@ -898,6 +916,12 @@ class SdkDebugSink:
                             read_limit_write_turn=read_limit_write_turn,
                             tool_call_arguments=tool_call_arguments,
                             provider_error=provider_error,
+                            output_limit_continuation_requests=(
+                                output_limit_continuation_requests
+                            ),
+                            forced_write_continue_returns=(
+                                forced_write_continue_returns
+                            ),
                         )
                     )
                 )
@@ -1040,6 +1064,8 @@ def _build_payload(
     read_limit_write_turn: Mapping[str, Any] | None = None,
     tool_call_arguments: Sequence[Mapping[str, Any]] | None = None,
     provider_error: Mapping[str, Any] | None = None,
+    output_limit_continuation_requests: int = 0,
+    forced_write_continue_returns: int = 0,
 ) -> dict:
     content = _diagnostic_content(invocation, result, traceback_str)
     result_payload = content["result"]
@@ -1066,6 +1092,14 @@ def _build_payload(
             result_payload["tool_call_arguments"] = [
                 dict(entry) for entry in tool_call_arguments
             ]
+        if output_limit_continuation_requests:
+            result_payload["output_limit_continuation_requests"] = int(
+                output_limit_continuation_requests
+            )
+        if forced_write_continue_returns:
+            result_payload["forced_write_continue_returns"] = int(
+                forced_write_continue_returns
+            )
         error_payload = result_payload.get("error")
         if provider_error is not None and isinstance(error_payload, dict):
             error_payload.update(
