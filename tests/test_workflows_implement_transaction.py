@@ -3097,7 +3097,10 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
     decision extended the continuation to the cascade's roles that write files
     (the tier implementer's first, recovery and build-feedback calls; the
     breach Test Author and Defender), so the tier and breach observing proxies
-    are now sites as well. The planner output-limit continuation setting (off
+    are now sites as well. A later change added the tier's edit-now retry
+    after an empty first call, which must write the whole scoped
+    implementation as the recovery call does: four tier sites. The planner
+    output-limit continuation setting (off
     by default) added one more: the competition's draft backend, only when the
     setting is on. Architect and DeepSWE only pass that setting on. No review,
     other planner call or other module sets it.
@@ -3194,13 +3197,15 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
         "breach_test_author",
         "breach_defender",
     })
-    # Tier passes it as true at exactly three call sites: the first call,
-    # the incomplete-terminal recovery call and the build-feedback retry.
+    # Tier passes it as true at exactly four call sites: the first call, the
+    # incomplete-terminal recovery call, the edit-now retry after an empty
+    # first call and the build-feedback retry.
     tier_source = Path(tier_workflow.__file__).read_text(encoding="utf-8")
-    assert tier_source.count("output_limit_continuation=True") == 3
+    assert tier_source.count("output_limit_continuation=True") == 4
     for anchor in (
         'phase="initial_implementer"',
         '__incomplete_terminal_retry_1"',
+        '__empty_retry_{empty_attempt}"',
         '__build_retry_{build_attempt}"',
     ):
         assert tier_source.count(anchor) == 1

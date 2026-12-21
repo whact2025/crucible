@@ -617,9 +617,11 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   budget remain (also after the one write-only completion that follows a cut),
   and the third consecutive cut reply ends it as a turn stop, as before. In the
   cascade, the calls that write files go on the same way: the implementer's
-  first call, its incomplete-terminal recovery call and its build-feedback
-  retries, and the breach Test Author (with its bounded completion and repair
+  first call, its incomplete-terminal recovery call, its edit-now retry after
+  an empty first call and its build-feedback retries, and the breach Test
+  Author (with its bounded completion and repair
   turn) and Defender. Every other cascade call keeps ending at the first cut.
+  An edit-now retry that ends on a limit is still discarded, as before.
   Each request's finish reason
   is in the call's `sdk_<seq>_openai_compat.json` record as
   `result.finish_reasons`. The same record keeps
