@@ -590,6 +590,37 @@ def _read_limit_write_turn_evidence(
     return None if record is None else record.as_record()
 
 
+def _continuation_count_evidence(control: _InvocationControl) -> dict[str, int]:
+    """The call record's two continuation counts (written when not zero)."""
+
+    return {
+        "output_limit_continuation_requests": (
+            control.output_limit_continuation_requests
+        ),
+        "forced_write_continue_returns": control.forced_write_continue_returns,
+    }
+
+
+# The write-only turns granted after a reply cut at the output limit.
+_CUT_RECOVERY_PHASES = frozenset({
+    "length_write_recovery", "read_limit_length_recovery",
+})
+
+
+def _closes_cut_recovery_turn(request_phase: str, read_limit_turn: bool) -> bool:
+    """Whether a write-only turn that returns to the loop follows a cut.
+
+    True for the write-only turn granted after a cut reply and for the
+    rejected-write recovery granted after that turn's refused write. The
+    read-limit turn's own rejected-write recovery and every write-only turn
+    granted with no cut of its own are not counted, so the count errs low.
+    """
+
+    return request_phase in _CUT_RECOVERY_PHASES or (
+        request_phase == "rejected_write_recovery" and not read_limit_turn
+    )
+
+
 @contextmanager
 def read_limit_write_turn(
     *, before_any_write: bool = False,
@@ -1154,6 +1185,13 @@ class _InvocationControl:
         # The call's record of the write-only turn at the read limit, set
         # only inside ``read_limit_write_turn(before_any_write=True)``.
         self.read_limit_write_turn: ReadLimitWriteTurnRecord | None = None
+        # Record only, over the whole call: the continuations decided after a
+        # reply cut at the output limit, and the returns to the loop that
+        # close a write-only turn following such a cut (see
+        # ``_closes_cut_recovery_turn``). Nothing books, bounds or decides on
+        # them.
+        self.output_limit_continuation_requests = 0
+        self.forced_write_continue_returns = 0
         self._request_keys = 0
         # When the single-shot request in flight was handed its own bound
         # instead of the remaining wall: the time that bound runs out.
@@ -2050,6 +2088,7 @@ class OpenAIBackend:
                         read_limit_write_turn=(
                             _read_limit_write_turn_evidence(control)
                         ),
+                        **_continuation_count_evidence(control),
                     )
                     return result
                 err = self._classify(exc)
@@ -2147,6 +2186,7 @@ class OpenAIBackend:
                         read_limit_write_turn=(
                             _read_limit_write_turn_evidence(control)
                         ),
+                        **_continuation_count_evidence(control),
                     )
                     return result
                 _record_retried_transport_error(control, exc, err)
@@ -2161,6 +2201,7 @@ class OpenAIBackend:
                     retry_exceptions=control.retry_exceptions,
                     **_echo_record_evidence(control, result),
                     read_limit_write_turn=_read_limit_write_turn_evidence(control),
+                    **_continuation_count_evidence(control),
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
                 logger.info(
@@ -2218,6 +2259,7 @@ class OpenAIBackend:
                 retry_exceptions=control.retry_exceptions,
                 **_echo_record_evidence(control, result),
                 read_limit_write_turn=_read_limit_write_turn_evidence(control),
+                **_continuation_count_evidence(control),
             )
             # Single-shot calls can return a structured retriable error (the
             # empty-completion guard below is the current producer) without
@@ -3930,6 +3972,7 @@ class OpenAIBackend:
                         break
                     # Opted in: the cut reply costs this turn and the call
                     # goes on in the same conversation with all its tools.
+                    control.output_limit_continuation_requests += 1
                     messages.append(_assistant_text_message(msg, text))
                     messages.append({
                         "role": "user",
@@ -4558,6 +4601,8 @@ class OpenAIBackend:
                 # left instead of ending.
                 if first_call_turn is not None and read_limit_turn:
                     first_call_turn.went_on = "returned_to_loop"
+                if _closes_cut_recovery_turn(request_phase, read_limit_turn):
+                    control.forced_write_continue_returns += 1
                 continue
             if (
                 read_limit_turn
@@ -4570,6 +4615,8 @@ class OpenAIBackend:
                 # counter was reset by the write; a later denial ends it.
                 if first_call_turn is not None:
                     first_call_turn.went_on = "returned_to_loop"
+                if _closes_cut_recovery_turn(request_phase, read_limit_turn):
+                    control.forced_write_continue_returns += 1
                 continue
             if (
                 write_only_continuation_turn

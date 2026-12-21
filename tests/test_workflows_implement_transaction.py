@@ -3126,6 +3126,7 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
                     users.append(path.relative_to(root).as_posix())
     users.sort()
     assert users == [
+        "backends/_sdk_debug.py",
         "backends/openai_compat.py",
         "workflows/_plan_competition.py",
         "workflows/architect.py",
@@ -3148,6 +3149,32 @@ def test_output_limit_opt_in_starts_only_at_the_named_sites():
                 for item in node.items
             )
         ]
+
+    # The adapter's debug record carries a count of how many times a reply cut
+    # at the output limit was continued. That count field is the only reason
+    # the debug module holds the name: it records requests and starts nothing.
+    # So every mention there is part of the field's name, and the module
+    # neither enters nor passes the opt-in, nor imports or defines it.
+    debug_path = root / "backends" / "_sdk_debug.py"
+    debug_source = debug_path.read_text(encoding="utf-8")
+    field_mentions = debug_source.count("output_limit_continuation_requests")
+    assert field_mentions > 0
+    assert debug_source.count("output_limit_continuation") == field_mentions
+    assert "output_limit_continuation=True" not in debug_source
+    assert len(_entered_opt_ins(debug_path)) == 0
+    for node in ast.walk(ast.parse(debug_source)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                assert alias.name.split(".")[-1] != "output_limit_continuation"
+                assert alias.asname != "output_limit_continuation"
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            assert node.name != "output_limit_continuation"
+        elif isinstance(node, ast.Name):
+            assert node.id != "output_limit_continuation"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr != "output_limit_continuation"
 
     from crucible.workflows import breach as breach_workflow
     from crucible.workflows import tier as tier_workflow

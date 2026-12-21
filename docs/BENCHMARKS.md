@@ -622,7 +622,20 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   turn) and Defender. Every other cascade call keeps ending at the first cut.
   Each request's finish reason
   is in the call's `sdk_<seq>_openai_compat.json` record as
-  `result.finish_reasons`.
+  `result.finish_reasons`. The same record keeps
+  `result.output_limit_continuation_requests`, the number of times the call
+  went on in the same conversation after such a cut reply, and
+  `result.forced_write_continue_returns`, the number of times it returned to
+  its normal loop after an accepted write in a write-only turn that followed a
+  cut reply (the write-only completion after the cut, its one rejected-write
+  recovery, or the recovery after a cut reply of the write-only turn at the
+  read limit). A return from any other write-only turn is not counted, so the
+  second count can be lower than the call's returns to its loop, never
+  higher. Each key is written only when its count is not zero, so a call with
+  no such cut writes the same record as before, and a missing key reads as
+  zero only for a version that writes these keys. Both count over the whole
+  call, across its attempts, and are record only: nothing books, bounds,
+  retries or decides on them.
 - Policy change: in this mode, on the OpenAI-compatible backend only, the first
   read denied at the limit of 96 consecutive reads without a successful write
   no longer ends the call. The rest of that reply runs with its reads refused
