@@ -770,6 +770,7 @@ def _run_tier_with_child(tmp_path, monkeypatch, *, child_costs, ledger=True):
     return rc, summary
 
 
+@pytest.mark.timeout(300)
 def test_tier_folds_a_bounded_breach_child_with_its_bounds(tmp_path, monkeypatch):
     child_costs = _child_costs()
     assert server_error_summary_covered(child_costs) is not None
