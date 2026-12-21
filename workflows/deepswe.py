@@ -6659,6 +6659,22 @@ def _emit_summary(
             "graded_by_kept_suite_end": (
                 _graded_by_kept_suite_end(task_summaries)
             ),
+            # The kept calls' own figures; the totals above hold the
+            # further calls only.
+            "kept_suite_kept_cost_total_usd": float(sum(
+                (
+                    s["kept_suite_kept_cost_usd"]
+                    for s in task_summaries
+                    if isinstance(s.get("kept_suite_kept_cost_usd"), (int, float))
+                    and not isinstance(s.get("kept_suite_kept_cost_usd"), bool)
+                ),
+                0.0,
+            )),
+            "kept_suite_kept_cost_incomplete_tasks": sum(
+                1
+                for s in task_summaries
+                if s.get("kept_suite_kept_cost_incomplete") is True
+            ),
         })
     else:
         payload["cascade_policy"] = {
@@ -7912,7 +7928,10 @@ def _validate_kept_suite_lifecycle_fields(
     Beside a typed end, a row may carry no end: a stop in the shared set-up
     (no call, no operation id), an exception that left the kept steps (with
     or without the recorded call), or an escaped exception whose call count
-    is unknown and whose cost is therefore incomplete.
+    is unknown and whose cost is therefore incomplete. A typed end names a
+    made call exactly when the row carries the further call's operation id.
+    The kept cost's incomplete flag and the write-turn difference flag are
+    None or a bool; the implementer route digest is None or a string.
     """
 
     operation_id = value.get("kept_suite_retry_operation_id")
@@ -7922,6 +7941,9 @@ def _validate_kept_suite_lifecycle_fields(
     calls_valid = calls is None or (
         type(calls) is int and calls in (0, 1)
     )
+    kept_cost_incomplete = value.get("kept_suite_kept_cost_incomplete")
+    route_digest = value.get("kept_suite_implementer_route_sha256")
+    write_turn_differs = value.get("kept_suite_read_limit_write_turn_differs")
     if (
         any(
             field in value
@@ -7949,6 +7971,19 @@ def _validate_kept_suite_lifecycle_fields(
         or (
             calls is None
             and (operation_id is not None or value.get("cost_incomplete") is not True)
+        )
+        or (
+            end is not None
+            and (end in _kept_suite.RETRY_MADE_ENDS) != (operation_id is not None)
+        )
+        or (
+            kept_cost_incomplete is not None
+            and not isinstance(kept_cost_incomplete, bool)
+        )
+        or (route_digest is not None and not isinstance(route_digest, str))
+        or (
+            write_turn_differs is not None
+            and not isinstance(write_turn_differs, bool)
         )
     ):
         raise ValueError(

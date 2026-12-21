@@ -1127,4 +1127,7 @@ LIFECYCLE_KEYS: tuple[str, ...] = (
     "kept_suite_source_summary_sha256",
     "kept_suite_retry_classification",
     "kept_suite_retry_terminal_class",
+    "kept_suite_kept_cost_incomplete",
+    "kept_suite_implementer_route_sha256",
+    "kept_suite_read_limit_write_turn_differs",
 )

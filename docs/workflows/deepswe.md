@@ -807,8 +807,13 @@ further call's operation id, run id, run directory, terminal class,
 classification and costs (with physical pricing only). The lifecycle
 record adds the operation id, verdict, end, call count, kept candidate digest,
 kept cost and upper bound, source summary digest, classification and terminal
-class. A settled failure after the further call is recorded with
-`status_policy: "permanent"`, so a resume keeps it instead of calling again.
+class, then `kept_suite_kept_cost_incomplete`,
+`kept_suite_implementer_route_sha256` and
+`kept_suite_read_limit_write_turn_differs`. The lifecycle validator refuses a
+row whose end names a made further call without its operation id, or an end
+that names no made call with one. A settled failure after the further call is
+recorded with `status_policy: "permanent"`, so a resume keeps it instead of
+calling again.
 `include_breach` is false. The development runner's failing ids are read for
 the further call's intent in this mode, besides their other uses.
 

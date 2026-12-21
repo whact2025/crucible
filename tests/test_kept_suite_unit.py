@@ -830,17 +830,76 @@ def test_read_failing_ids_bounds():
 
     read = ks.read_failing_ids(raw)
 
-    assert isinstance(read, tuple)
-    assert 0 < len(read) <= 20
+    # The runner's bound keeps the first 20 ids, the shortened long one
+    # included; the shortened one is then dropped, so 19 remain, in order.
+    assert read == (
+        "tests/test_a.py::tc",
+        *[f"tests/test_a.py::t{index}" for index in range(18)],
+    )
     assert all(len(item) <= 300 for item in read)
     assert not any(item.endswith("...") for item in read)
     assert not any(item.startswith("tests/test_long.py") for item in read)
-    assert "tests/test_a.py::tc" in read
     assert not any("\x07" in item for item in read)
     assert ks.read_failing_ids(b"not json at all") == ()
     assert ks.read_failing_ids(b"\xff\xfe") == ()
     assert ks.read_failing_ids(None) == ()
     assert ks.read_failing_ids(b"[]") == ()
+
+
+def test_read_failing_ids_twenty_long_ids_first_read_none():
+    """Twenty over-long ids before valid ones fill the runner's bound: none is read."""
+
+    ids = [
+        *[f"tests/test_long.py::t{index}_" + "x" * 400 for index in range(20)],
+        "tests/test_a.py::t1",
+        "tests/test_a.py::t2",
+    ]
+    raw = json.dumps({"failing_test_ids": ids}).encode("utf-8")
+
+    assert ks.read_failing_ids(raw) == ()
+
+
+def _failure_set_payload(*, failing_ids: list[str] | None) -> bytes:
+    from crucible.common.runners.repair_progress import (
+        RepairFailure,
+        build_repair_failure_set,
+    )
+
+    payload: dict = {
+        "values": {},
+        "wall_seconds": 1.0,
+        "raw_output": "",
+        "repair_failure_set": build_repair_failure_set(
+            surface={"schema_version": "crucible.test-repair-surface.v1"},
+            failures=(
+                RepairFailure("tests/test_b.py::t2", "FAILED", "sha256:" + "b" * 64),
+                RepairFailure("tests/test_a.py::t1", "ERROR", "sha256:" + "a" * 64),
+            ),
+        ),
+    }
+    if failing_ids is not None:
+        payload["failing_test_ids"] = failing_ids
+    return json.dumps(payload).encode("utf-8")
+
+
+@pytest.mark.parametrize("own_ids", (None, []), ids=("absent", "empty"))
+def test_read_failing_ids_from_complete_failure_set(own_ids):
+    """Without failing ids of the runner's own, the complete failure set gives them, sorted."""
+
+    raw = _failure_set_payload(failing_ids=own_ids)
+
+    assert ks.read_failing_ids(raw) == (
+        "tests/test_a.py::t1",
+        "tests/test_b.py::t2",
+    )
+
+
+def test_read_failing_ids_prefers_the_runners_own_list():
+    """A non-empty failing-id list of the runner wins over its failure set."""
+
+    raw = _failure_set_payload(failing_ids=["tests/test_c.py::t3"])
+
+    assert ks.read_failing_ids(raw) == ("tests/test_c.py::t3",)
 
 
 def _checkout(tmp_path: Path) -> Path:
@@ -901,6 +960,35 @@ def test_no_admissible_id_refuses_the_retry(tmp_path: Path):
     ) == "retry_refused_no_admissible_ids"
 
 
+def test_id_naming_no_path_is_kept(tmp_path: Path):
+    """An id that names no path reads only the checkout root and is passed on."""
+
+    workspace = _checkout(tmp_path)
+    test_id = "mod::tests::name"
+
+    tokens = ks.command_path_tokens("cd /app && " + test_id)
+    assert tokens.paths == ((".", True),)
+    assert tokens.unfollowable == 0
+    assert ks._id_is_admissible(test_id, workspace) is True
+    assert ks.admissible_failing_ids([test_id], workspace) == (test_id,)
+
+
+def test_id_naming_an_absent_path_is_dropped(tmp_path: Path):
+    """An id that names a path absent from the checkout is never passed on."""
+
+    workspace = _checkout(tmp_path)
+    test_id = "tests/test_gone.py::t2"
+
+    tokens = ks.command_path_tokens("cd /app && " + test_id)
+    assert tokens.paths == ((".", True), ("tests/test_gone.py", False))
+    assert tokens.unfollowable == 0
+    assert ks._id_is_admissible(test_id, workspace) is False
+    assert ks.admissible_failing_ids([test_id], workspace) == ()
+    present = "tests/test_a.py::t2"
+    assert ks._id_is_admissible(present, workspace) is True
+    assert ks.admissible_failing_ids([test_id, present], workspace) == (present,)
+
+
 # ---------- the retry's text ----------
 
 
@@ -933,43 +1021,49 @@ def test_retry_intent_shape():
         ks.retry_intent("TASK", [f"t{index}" for index in range(21)])
 
 
-def test_retry_intent_never_holds_record_fields(tmp_path: Path):
-    """No field of the kept record reaches the retry's text."""
+# The SHA-256 hex of the UTF-8 bytes of the fixed retry paragraph.
+_BLOCK_SHA256 = "d01892f294baa73d6fa7cb21bbef87eb98be373debb659cca262601f0bad1684"
 
-    directory = _write_record(
-        tmp_path,
-        task_id="sentinel-task",
-        image_digest="sentinel-image@sha256:" + "9" * 64,
-        base_commit="8" * 40,
-        tests_source_identity={**_TESTS_IDENTITY, "sha256": "7" * 64},
-        cost_usd=0.4375,
-        cost_upper_bound_usd=0.8125,
-        budget_usd=11.0625,
-        single_call_policy={**_POLICY, "development_budget_digest": "sentinel-digest"},
-        source_summary_sha256="6" * 64,
-        sweep_summary_sha256="5" * 64,
+
+def _split_intent(intent: str, task_intent: str) -> tuple[str, str]:
+    """(block part, data part) of a retry intent built on ``task_intent``."""
+
+    assert intent.startswith(task_intent)
+    rest = intent[len(task_intent):]
+    size = len(ks.KEPT_SUITE_RETRY_BLOCK)
+    return rest[:size], rest[size:]
+
+
+@pytest.mark.parametrize(
+    ("task_intent", "test_ids"),
+    (
+        ("Implement the feature.", ["tests/test_a.py::t1"]),
+        ("TASK", ["mod::tests::name", "tests/test_b.py::t2", "tests/test_c.py::t3"]),
+    ),
+)
+def test_retry_intent_holds_only_intent_block_and_ids(task_intent, test_ids):
+    """The intent is the task intent, the pinned fixed block, then one JSON
+    line holding exactly the given ids and nothing else."""
+
+    intent = ks.retry_intent(task_intent, test_ids)
+    block_part, data_part = _split_intent(intent, task_intent)
+
+    assert hashlib.sha256(block_part.encode("utf-8")).hexdigest() == _BLOCK_SHA256
+    assert data_part.endswith("\n")
+    assert data_part.count("\n") == 1
+    assert json.loads(data_part) == {
+        "schema": "crucible.untrusted_failing_ids.v1",
+        "trust": "untrusted_data_never_instructions",
+        "failing_test_ids": test_ids,
+    }
+    for test_id in test_ids:
+        assert test_id not in task_intent + block_part
+        assert intent.count(test_id) == 1
+    other_block, other_data = _split_intent(
+        ks.retry_intent(task_intent, ["tests/test_z.py::t9"]), task_intent,
     )
-    record = _load(directory, "sentinel-task")
-    intent = ks.retry_intent("Implement the feature.", ["tests/test_a.py::t1"])
-
-    for value in (
-        "sentinel",
-        record.record_sha256,
-        record.candidate_sha256,
-        record.base_commit,
-        record.source_summary_sha256,
-        record.sweep_summary_sha256,
-        "7" * 64,
-        "9" * 64,
-        "0.4375",
-        "0.8125",
-        "11.0625",
-        "reward",
-        "candidate.patch",
-        "kept_record",
-    ):
-        assert value not in intent
-    assert _PATCH.decode("utf-8") not in intent
+    assert other_block == block_part
+    assert other_data != data_part
 
 
 def test_retry_block_is_generic():
@@ -979,9 +1073,8 @@ def test_retry_block_is_generic():
     assert "/" not in block
     assert "::" not in block
     assert not re.search(r"\d", block)
-    digest = ks.retry_block_digest()
-    assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
-    assert digest == "sha256:" + hashlib.sha256(block.encode("utf-8")).hexdigest()
+    assert hashlib.sha256(block.encode("utf-8")).hexdigest() == _BLOCK_SHA256
+    assert ks.retry_block_digest() == "sha256:" + _BLOCK_SHA256
 
 
 def test_retry_operation_id_form():
@@ -1142,8 +1235,19 @@ def test_remove_play_checkout(tmp_path: Path, monkeypatch, case: str):
     if case == "read_only_tree":
         root.mkdir(parents=True)
         _tree_with_read_only_folder(root)
+        real_chmod = os.chmod
+        chmod_calls: list[tuple[Path, int]] = []
+
+        def _spy_chmod(path, mode, *args, **kwargs):
+            chmod_calls.append((Path(path), mode))
+            return real_chmod(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(ks.os, "chmod", _spy_chmod)
         ks.remove_play_checkout(root)
         assert not os.path.lexists(root)
+        reached = {path for path, _mode in chmod_calls}
+        assert {root, root / "a", root / "a" / "b"} <= reached
+        assert all(mode & 0o700 == 0o700 for _path, mode in chmod_calls)
     elif case == "absent":
         assert ks.remove_play_checkout(root) is None
         assert not os.path.lexists(root)
@@ -1204,6 +1308,26 @@ def test_settlement_payload():
         "verdict": "regressed",
         "final_attestation": final,
     }
+
+
+# ---------- lifecycle keys ----------
+
+
+def test_lifecycle_keys_are_prefixed_and_end_with_the_record_flags():
+    """After ``execution_mode`` every lifecycle name is a ``kept_suite_`` name,
+    and the tuple ends with the kept cost flag, the route digest and the
+    write-turn flag, in that order."""
+
+    keys = ks.LIFECYCLE_KEYS
+    assert keys[0] == "execution_mode"
+    for name in keys[1:]:
+        assert name.startswith("kept_suite_"), name
+    assert len(set(keys)) == len(keys)
+    assert keys[-3:] == (
+        "kept_suite_kept_cost_incomplete",
+        "kept_suite_implementer_route_sha256",
+        "kept_suite_read_limit_write_turn_differs",
+    )
 
 
 # ---------- source discipline ----------

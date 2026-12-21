@@ -790,20 +790,29 @@ touched by it.
 - When the play shows new or worsened failures against the unchanged
   repository, and the gate-settings path guard left no `undecided` record, the
   kept call's cost is complete, budget remains, at least one failing test id
-  names only paths present in the repository, and the write scope is not
-  empty (a scope that cannot be read counts as empty), ONE further
-  implementer invocation is made. It is the single call in
-  every respect (system prompt, tools, turn limit, read bound, wall,
-  container) except its intent, which adds one fixed paragraph and at most 20
-  failing test ids as untrusted data; no test output is given. When the
-  runner lists no failing ids of its own, the ids come from its complete
-  failure set, so they may include tests that already failed on the unchanged
-  repository. Its budget is the task budget minus the kept call's upper-bound
-  cost.
+  was kept by the id check below, and the write scope is not empty (a scope
+  that cannot be read counts as empty), ONE further implementer invocation is
+  made. It is this run's single call in every respect (system prompt, tools,
+  turn limit, read bound, wall, container) except its intent, which adds one
+  fixed paragraph and at most 20 failing test ids as untrusted data; no test
+  output is given. When the kept call's read-limit write-turn rule differs
+  from this run's, the row says so in
+  `kept_suite_read_limit_write_turn_differs`. Its budget is the task budget
+  minus the kept call's upper-bound cost. When the runner lists no failing ids
+  of its own, the ids come from its complete failure set, so they may include
+  tests that already failed on the unchanged repository. Each failing test id
+  is judged on the graded checkout by the path guard's rule: an id that names
+  a path absent from the repository is dropped, and so is one whose path the
+  rule cannot read or judge (outside the checkout, escaping it, or holding a
+  quote, glob, bracket or space); an id that names no path (no `/` before its
+  first `::` and no code-file suffix, such as `mod::tests::name`) is kept. A
+  name that starts with `-` or `@` or holds `:` is not read, and is kept when
+  it has no `/` (dropped when it has one).
 - Otherwise no call is made and the kept candidate is graded as it is. A
-  candidate that does not build, a play whose development settings are
-  unavailable, and failing ids that name no file present in the repository
-  (for example Go import paths) never lead to a further call.
+  candidate that does not build and a play whose development settings are
+  unavailable never lead to a further call; nor does a play whose failing ids
+  are all dropped (for example ids made of import paths that are not files of
+  the repository).
 - Every row that reached the play and did not end in a harness end is
   captured, replayed and graded once by the cascade's code. A further call
   that does not succeed must leave the checkout at the kept candidate (its
@@ -830,11 +839,20 @@ touched by it.
   that may hold the call (one with the call's operation id, or with
   incomplete accounting), stops with `lifecycle_identity_conflict` until
   `--task-id <task> --rerun` (or `--rerun-status <status>` for every row of
-  that status).
+  that status). A rerun is a new attempt from the same kept candidate; it may
+  make a further call again, and an earlier further call, finished or
+  interrupted, is neither counted nor costed in the new row.
 - Use a `--spec` root and `--lifecycle-out` file of its own; `summary.json`
   omits `planner_count` and `graded_by_architect_outcome` and adds
   `execution_mode`, `single_call_policy` (the further call's authority),
-  `kept_suite_policy` and `graded_by_kept_suite_end`.
+  `kept_suite_policy`, `graded_by_kept_suite_end`,
+  `kept_suite_kept_cost_total_usd` (the sum of the tasks'
+  `kept_suite_kept_cost_usd`) and `kept_suite_kept_cost_incomplete_tasks` (the
+  number of tasks whose kept cost is incomplete). The totals of this mode's
+  summary (`cost_total_usd`, `cost_upper_bound_usd`, `budget_remaining_usd`
+  and `cost_incomplete`) cover the further calls only, and each row's
+  `wall_seconds` is this run's time without the kept call's; the kept calls'
+  dollars are in `kept_suite_kept_cost_total_usd`.
 
 Repeat the same command against the same Corpus to resume. Preserve dataset,
 route-source bytes, policies, recipe, image identity, and budget inputs;

@@ -41,8 +41,6 @@ from tests.test_workflows_deepswe import (
 )
 
 _DROP = object()
-# Every kept_suite_end a row of this file reached; the last test checks them.
-_ENDS_REACHED: list[str | None] = []
 _PLAY_CID = "kept-suite-play-cid"
 _SEED_RENDER_CID = "kept-seed-render-cid"
 _RUNNER = "crucible.products.deepswe.runners.deepswe_dev_verify"
@@ -318,7 +316,16 @@ def _patch_kept_task(
     if box is not None:
         box["inst"] = inst
         box["fixture"] = fixture
+        box["ns"] = ns
     return ns, inst, fixture
+
+
+def _known_end(summary: dict) -> str | None:
+    """The row's end, asserted to be a word of the closed tuple or no end."""
+
+    end = summary.get("kept_suite_end")
+    assert end is None or end in ks.ENDS, end
+    return end
 
 
 def _run_kept_task(tmp_path: Path, monkeypatch, *, box: dict | None = None, **kwargs):
@@ -327,16 +334,20 @@ def _run_kept_task(tmp_path: Path, monkeypatch, *, box: dict | None = None, **kw
     ns, inst, fixture = _patch_kept_task(tmp_path, monkeypatch, box=box, **kwargs)
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd").resolve()
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    end = summary.get("kept_suite_end")
-    _ENDS_REACHED.append(end)
-    assert end is None or end in ks.ENDS
+    _known_end(summary)
     if box is not None and box.get("failure") is not None:
         raise box["failure"]
     return summary, fixture, inst, run_dir
 
 
-def _kept_editing_run_implement(box: dict, *, classification="success", rc=0, edit=True):
-    """The retry's fake implement call; it checks the call's identity."""
+def _kept_editing_run_implement(
+    box: dict, *, classification="success", rc=0, edit=True, raise_on_entry=None,
+):
+    """The retry's fake implement call; it checks the call's identity.
+
+    ``raise_on_entry``, when given, is raised after the call is counted and
+    the marker read, before any check, write or publication.
+    """
 
     from crucible.products.deepswe.prompts import DEEPSWE_SYSTEM_PROMPT
     from crucible.products.deepswe.spec_synthesis import synthesize_starter_spec
@@ -359,6 +370,8 @@ def _kept_editing_run_implement(box: dict, *, classification="success", rc=0, ed
         box["marker"] = (
             json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else None
         )
+        if raise_on_entry is not None:
+            raise raise_on_entry
         box["seen_before"] = (Path(cwd) / "pkg" / "mod.py").read_text(encoding="utf-8")
         box["intent"] = directive.intent
         box["kwargs"] = {
@@ -525,6 +538,12 @@ def _refusal_case(tmp_path: Path, row: str) -> tuple[list[str], str]:
     if row == "overlap_spec":
         (tmp_path / "s").mkdir()
         return _kept_argv(tmp_path, manifest, tmp_path / "s"), overlap
+    if row == "overlap_contains_both":
+        # DIR is the common parent of the --spec root and the dataset folder:
+        # it equals neither and lies inside neither, it contains both.
+        assert manifest.parent != tmp_path
+        assert manifest.parent.is_relative_to(tmp_path)
+        return _kept_argv(tmp_path, manifest, tmp_path), overlap
     assert row == "overlap_dataset"
     inside = manifest.parent / "kept"
     inside.mkdir()
@@ -546,6 +565,7 @@ def _refusal_case(tmp_path: Path, row: str) -> tuple[list[str], str]:
         "lifecycle_out",
         "directory_absent",
         "overlap_spec",
+        "overlap_contains_both",
         "overlap_dataset",
     ),
 )
@@ -604,7 +624,7 @@ def test_kept_suite_forces_breach_off(tmp_path: Path, monkeypatch):
 
     run_dir = _prepare_parent_run(tmp_path / "row" / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert len(preflight_calls) == 1
     assert preflight_calls[0]["clean_listing_callback"] is None
@@ -718,16 +738,23 @@ def test_kept_record_mismatch_after_pull_and_fill(
 # ---------- rows without a retry ----------
 
 
-def test_kept_suite_row_is_graded_once_without_retry(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    "kept_cost_incomplete", (False, True), ids=("kept_cost_settled", "kept_cost_incomplete"),
+)
+def test_kept_suite_row_is_graded_once_without_retry(
+    tmp_path: Path, monkeypatch, kept_cost_incomplete,
+):
     """A clean play grades the kept candidate once and never overwrites the kept figures."""
 
     box: dict = {}
     summary, fixture, inst, run_dir = _run_kept_task(
-        tmp_path, monkeypatch,
+        tmp_path, monkeypatch, box=box,
         play_outcome=_clean_outcome(),
         fake_run_implement=_no_call(box),
+        record_overrides={"cost_incomplete": kept_cost_incomplete},
     )
     record = fixture.seen["record"]
+    assert record["cost_incomplete"] is kept_cost_incomplete
 
     assert summary["execution_mode"] == "kept_suite"
     assert summary["kept_suite_verdict"] == "no_regression_match"
@@ -770,9 +797,33 @@ def test_kept_suite_row_is_graded_once_without_retry(tmp_path: Path, monkeypatch
     # The play checkout and its container are gone; the graded one remains.
     assert not (run_dir / "workspaces" / inst.task_id / "kept-suite-play").exists()
     assert _PLAY_CID in fixture.calls["strict_stop"]
+    assert summary["kept_suite_kept_cost_incomplete"] is kept_cost_incomplete
+    assert summary["kept_suite_implementer_route_sha256"] == wf.canonical_fingerprint(
+        wf._effective_deepswe_backend_pricing_identity(args=box["ns"])["roles"]["implementer"]
+    )
+    # Every summary key of the mode is set on a row without a further call,
+    # except the keys only the further call fills.
+    call_only = {
+        "kept_suite_retry_run_id",
+        "kept_suite_retry_run_dir",
+        "kept_suite_retry_terminal_class",
+        "kept_suite_retry_classification",
+        "kept_suite_retry_costs",
+    }
+    assert call_only <= set(ks.SUMMARY_KEYS)
+    assert set(ks.SUMMARY_KEYS) - call_only <= set(summary)
     record_row = wf._validate_lifecycle_record(wf._lifecycle_record(summary), line_number=1)
     assert record_row["execution_mode"] == "kept_suite"
     assert record_row["status_policy"] == "reusable"
+    for key in (
+        "kept_suite_kept_cost_incomplete",
+        "kept_suite_implementer_route_sha256",
+        "kept_suite_read_limit_write_turn_differs",
+    ):
+        assert record_row[key] == summary[key], key
+    assert record_row["kept_suite_kept_cost_incomplete"] is kept_cost_incomplete
+    assert isinstance(record_row["kept_suite_implementer_route_sha256"], str)
+    assert record_row["kept_suite_read_limit_write_turn_differs"] is False
 
 
 def test_kept_suite_seed_mismatch_is_unproven(tmp_path: Path, monkeypatch):
@@ -796,7 +847,7 @@ def test_kept_suite_seed_mismatch_is_unproven(tmp_path: Path, monkeypatch):
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert summary["kept_suite_end"] == "kept_seed_unproven"
     assert summary["failure_kind"] == "kept_seed_unproven"
@@ -808,6 +859,106 @@ def test_kept_suite_seed_mismatch_is_unproven(tmp_path: Path, monkeypatch):
     assert fixture.seen["play_start"] == []
     assert box.get("called", 0) == 0
     assert fixture.verifier_calls == 0
+
+
+@pytest.mark.parametrize("checkout", ("candidate", "kept-suite-play"))
+def test_kept_suite_apply_refusal_per_checkout(tmp_path: Path, monkeypatch, checkout):
+    """A kept candidate that does not apply ends the row by the checkout it was refused on.
+
+    On the graded checkout the seed is unproven and nothing is played; on the
+    play checkout the play's verdict is an error, no play container starts,
+    and the kept candidate is graded with no further call.
+    """
+
+    box: dict = {}
+    ns, inst, fixture = _patch_kept_task(
+        tmp_path, monkeypatch,
+        play_outcome=_regressed_outcome(),
+        fake_run_implement=_no_call(box),
+    )
+    applying = wf._apply_kept_candidate
+    refused: list[Path] = []
+
+    def _apply(workspace, candidate, *, expected_base_commit, max_bytes):
+        if Path(workspace).name == checkout:
+            refused.append(Path(workspace))
+            return wf.CandidateApplyReport(
+                status=wf.CandidateApplyStatus.PATCH_APPLY_FAILED,
+                base_commit=expected_base_commit,
+                candidate_sha256=candidate.sha256,
+                error="patch does not apply",
+            )
+        return applying(
+            workspace, candidate,
+            expected_base_commit=expected_base_commit, max_bytes=max_bytes,
+        )
+
+    monkeypatch.setattr(wf, "_apply_kept_candidate", _apply)
+    from crucible.common.cost import CostAccumulator
+
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd").resolve()
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
+    _known_end(summary)
+
+    assert len(refused) == 1
+    assert refused[0].resolve() == run_dir / "workspaces" / inst.task_id / checkout
+    assert fixture.seen["play_start"] == []
+    assert fixture.seen["play"] == []
+    if checkout == "candidate":
+        assert summary["kept_suite_end"] == "kept_seed_unproven"
+        assert summary["failure_kind"] == "kept_seed_unproven"
+        assert summary["failure_phase"] == "kept_suite"
+        assert summary["status"] == "setup_failed"
+        assert summary["rc"] == 2
+        assert summary["kept_suite_seed"]["apply_status"] == "patch_apply_failed"
+        assert summary["kept_suite_seed"]["render_matched"] is False
+        assert "seed_render" not in fixture.seen
+        assert box.get("called", 0) == 0
+        assert fixture.verifier_calls == 0
+    else:
+        assert summary["kept_suite_seed"]["apply_status"] == "applied"
+        assert summary["kept_suite_verdict"] == "play_error"
+        assert summary["kept_suite_end"] == "suite_play_error"
+        _assert_graded_kept_without_call(summary, fixture, box, tmp_path, inst)
+
+
+def test_kept_suite_play_delegates_to_the_dev_verify_gate(tmp_path: Path, monkeypatch):
+    """The play seam runs the development gate once, under its own slice id, on the play checkout."""
+
+    from crucible.workflows import _build_verify as build_verify_module
+
+    real_play = wf._run_kept_suite_play
+    box: dict = {}
+    ns, inst, fixture = _patch_kept_task(
+        tmp_path, monkeypatch,
+        play_outcome=_clean_outcome(),
+        fake_run_implement=_no_call(box),
+    )
+    monkeypatch.setattr(wf, "_run_kept_suite_play", real_play)
+    gate_calls: list[dict] = []
+
+    def _build_and_verify(spec, **kwargs):
+        gate_calls.append({"spec": spec, **kwargs})
+        return _clean_outcome()
+
+    monkeypatch.setattr(build_verify_module, "build_and_verify", _build_and_verify)
+    from crucible.common.cost import CostAccumulator
+
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd").resolve()
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
+    _known_end(summary)
+
+    (call,) = gate_calls
+    assert call["spec"] is not None
+    assert call["slice_id"] == ks.PLAY_SLICE_ID
+    assert call["gate"] == "dev_verify"
+    assert Path(call["cwd"]).resolve() == (
+        run_dir / "workspaces" / inst.task_id / "kept-suite-play"
+    )
+    assert call["extra_parameters"]["deepswe_metadata"]["container_id"] == _PLAY_CID
+    assert summary["kept_suite_verdict"] == "no_regression_match"
+    assert summary["kept_suite_end"] == "suite_no_regression"
+    _assert_graded_kept_without_call(summary, fixture, box, tmp_path, inst)
 
 
 # ---------- the play ----------
@@ -916,7 +1067,7 @@ def test_kept_suite_play_population_precedes_the_quota(tmp_path: Path, monkeypat
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
     events = fixture.calls["events"]
 
     assert events.index("populate:grading") < events.index("populate:kept-suite-play")
@@ -977,7 +1128,7 @@ def test_kept_suite_storage_trip_during_play_is_a_harness_end(tmp_path: Path, mo
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert ["docker", "kill", _PLAY_CID] in docker_calls
     assert summary["kept_suite_end"] == "suite_storage_exceeded"
@@ -1011,7 +1162,7 @@ def test_kept_suite_seed_render_stop_failure_is_torn_down(tmp_path: Path, monkey
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert summary["kept_suite_end"] == "kept_seed_unproven"
     assert summary["kept_suite_seed_render_container_id"] == _SEED_RENDER_CID
@@ -1048,7 +1199,7 @@ def test_kept_suite_play_container_registered_before_readiness(tmp_path: Path, m
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert summary["kept_suite_verdict"] == "play_error"
     assert summary["kept_suite_end"] == "suite_play_error"
@@ -1087,7 +1238,7 @@ def test_kept_suite_cleanup_failure_ends_without_a_call(tmp_path: Path, monkeypa
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert summary["kept_suite_end"] == "suite_cleanup_failed"
     assert summary["failure_kind"] == "suite_cleanup_failed"
@@ -1373,7 +1524,7 @@ def test_kept_suite_marker_unwritable_refuses_the_call(
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert summary["kept_suite_end"] == "retry_refused_marker_unwritable"
     _assert_graded_kept_without_call(summary, fixture, box, tmp_path, inst)
@@ -1396,7 +1547,7 @@ def test_kept_suite_unreadable_write_scope_refuses_the_call(tmp_path: Path, monk
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert summary["kept_suite_verdict"] == "regressed"
     assert summary["kept_suite_end"] == "retry_refused_write_scope_empty"
@@ -1436,6 +1587,173 @@ def test_kept_suite_retry_changed_is_graded_with_its_cost(tmp_path: Path, monkey
     record = wf._validate_lifecycle_record(wf._lifecycle_record(summary), line_number=1)
     assert record["kept_suite_calls_new"] == 1
     assert record["status_policy"] == "reusable"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("failed_changed", "unchanged", "raised"),
+)
+def test_kept_suite_further_call_ends(tmp_path: Path, monkeypatch, case):
+    """Each way the further call can end decides the row's end and whether it is graded.
+
+    A call that returns non-zero and leaves the checkout changed is never
+    graded; a call that returns zero and changes nothing is graded once at
+    the kept candidate; a call that raises before any write is graded at the
+    kept candidate under the end of a raised call.
+    """
+
+    box: dict = {}
+    fake = {
+        "failed_changed": lambda: _kept_editing_run_implement(
+            box, classification="hard_fail_max_turns", rc=1, edit=True,
+        ),
+        "unchanged": lambda: _kept_editing_run_implement(box, rc=0, edit=False),
+        "raised": lambda: _kept_editing_run_implement(
+            box, raise_on_entry=RuntimeError("provider unreachable"),
+        ),
+    }[case]()
+    summary, fixture, inst, run_dir = _run_kept_task(
+        tmp_path, monkeypatch, box=box,
+        play_outcome=_regressed_outcome(),
+        fake_run_implement=fake,
+    )
+    graded = run_dir / "workspaces" / inst.task_id / "candidate"
+
+    assert box["called"] == 1
+    assert summary["kept_suite_calls_new"] == 1
+    assert summary["kept_suite_retry_operation_id"] == ks.retry_operation_id(
+        inst.task_id, fixture.seen["record"]["candidate_sha256"],
+    )
+    assert _marker(tmp_path, inst.task_id).exists()
+    if case == "failed_changed":
+        assert summary["kept_suite_end"] == "retry_failed_changed"
+        assert summary["status"] == "candidate_failed"
+        assert summary["rc"] == 1
+        assert summary["authoring_status"] == "failed"
+        assert summary["failure_phase"] == "kept_suite"
+        assert summary["failure_kind"] == "hard_fail_max_turns"
+        assert summary["kept_suite_retry_classification"] == "hard_fail_max_turns"
+        assert summary["hidden_invocation_measurement_ref"] is None
+        assert fixture.verifier_calls == 0
+        assert "verifier" not in fixture.calls
+        assert (graded / "pkg" / "mod.py").read_text(encoding="utf-8") == "after\n"
+    elif case == "unchanged":
+        assert summary["kept_suite_end"] == "retry_unchanged"
+        assert summary["rc"] == 0
+        assert summary["authoring_status"] == "passed"
+        assert summary["status"] == "resolved"
+        assert fixture.verifier_calls == 1
+        assert (graded / "pkg" / "mod.py").read_text(encoding="utf-8") == "seeded\n"
+    else:
+        assert summary["kept_suite_end"] == "retry_error"
+        assert summary["rc"] == 3
+        assert summary["authoring_status"] == "error"
+        assert summary["failure_phase"] == "authoring"
+        assert summary["failure_kind"] == "RuntimeError"
+        assert summary["status"] == "resolved"
+        assert fixture.verifier_calls == 1
+        assert (graded / "pkg" / "mod.py").read_text(encoding="utf-8") == "seeded\n"
+
+
+def test_kept_suite_call_raising_on_entry_is_counted(tmp_path: Path, monkeypatch):
+    """A further call that raises before any provider request still counts as made.
+
+    The marker is on disk when the call is entered, the call is counted, and
+    the end is the one of a raised call.
+    """
+
+    box: dict = {}
+    summary, fixture, inst, _run_dir = _run_kept_task(
+        tmp_path, monkeypatch, box=box,
+        play_outcome=_regressed_outcome(),
+        fake_run_implement=_kept_editing_run_implement(
+            box, raise_on_entry=RuntimeError("stopped before any request"),
+        ),
+    )
+
+    assert box["called"] == 1
+    assert box["marker"] == ks.retry_started_payload(
+        task_id=inst.task_id,
+        ext_id=inst.ext_id,
+        operation_id=summary["kept_suite_retry_operation_id"],
+        kept_candidate_sha256=fixture.seen["record"]["candidate_sha256"],
+    )
+    assert _marker(tmp_path, inst.task_id).exists()
+    assert summary["kept_suite_calls_new"] == 1
+    assert summary["kept_suite_end"] == "retry_error"
+
+
+def test_kept_suite_storage_exceeded_before_the_call(tmp_path: Path, monkeypatch):
+    """A storage limit reached after the play's clean-up and before the call ends the row.
+
+    No marker is written, no call is made and nothing is graded.
+    """
+
+    from crucible.common.storage_quota import StorageQuotaExceeded
+
+    quota_box: dict = {}
+
+    class _LateQuota:
+        peak_growth_bytes = 7
+        exceeded = False
+        kernel_lease = None
+
+        def __init__(self, paths, *, limit_bytes, on_exceeded, require_kernel):
+            self.on_exceeded = on_exceeded
+            quota_box["quota"] = self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            if self.exceeded:
+                raise StorageQuotaExceeded("test quota exceeded")
+            return False
+
+    docker_calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _run(command, *args, **kwargs):
+        # Docker is never reached; every other command runs as before.
+        if list(command)[:1] == ["docker"]:
+            docker_calls.append(list(command))
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return real_run(command, *args, **kwargs)
+
+    box: dict = {}
+    ns, inst, fixture = _patch_kept_task(
+        tmp_path, monkeypatch,
+        play_outcome=_regressed_outcome(),
+        fake_run_implement=_no_call(box),
+    )
+    write_roots = wf._single_call_write_roots
+
+    def _roots_then_trip(*args, **kwargs):
+        # The write scope is read after the play's clean-up and its storage
+        # check; the limit is reached here, before the further call.
+        quota_box["quota"].exceeded = True
+        return write_roots(*args, **kwargs)
+
+    monkeypatch.setattr(wf, "DirectoryGrowthQuota", _LateQuota)
+    monkeypatch.setattr(wf.subprocess, "run", _run)
+    monkeypatch.setattr(wf, "_single_call_write_roots", _roots_then_trip)
+    from crucible.common.cost import CostAccumulator
+
+    run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
+    summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
+    _known_end(summary)
+
+    assert summary["kept_suite_verdict"] == "regressed"
+    assert summary["kept_suite_failing_ids_admitted"] == 1
+    assert summary["kept_suite_write_roots"] == ["README.md", "pkg"]
+    assert summary["kept_suite_end"] == "suite_storage_exceeded"
+    assert summary["status"] == "storage_quota_exceeded"
+    assert summary["failure_phase"] == "storage_quota"
+    assert summary["kept_suite_calls_new"] == 0
+    assert summary["kept_suite_retry_operation_id"] is None
+    assert box.get("called", 0) == 0
+    assert not _marker(tmp_path, inst.task_id).exists()
+    assert fixture.verifier_calls == 0
 
 
 class _TurnLimitedKeptBackend(_PricedSingleCallBackend):
@@ -1549,7 +1867,7 @@ def test_failed_retry_restores_to_seed(tmp_path: Path, monkeypatch, case):
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd").resolve()
 
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
     graded = run_dir / "workspaces" / inst.task_id / "candidate"
 
     assert backend.calls == 1
@@ -1569,7 +1887,12 @@ def test_failed_retry_restores_to_seed(tmp_path: Path, monkeypatch, case):
 
 
 def test_raising_retry_never_grades_another_checkout(tmp_path: Path, monkeypatch):
-    """A retry whose call raises is graded only at the seed, or not graded at all."""
+    """A retry whose call raises after a write is rolled back and graded at the seed.
+
+    The implement workflow restores the checkout when its call raises, so the
+    raised call leaves the seed: the end is the raised call's, the call is
+    counted, and the seed is graded once.
+    """
 
     from crucible.common.cost import CostAccumulator
 
@@ -1581,16 +1904,15 @@ def test_raising_retry_never_grades_another_checkout(tmp_path: Path, monkeypatch
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd").resolve()
 
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
     graded = run_dir / "workspaces" / inst.task_id / "candidate"
 
     assert backend.calls == 1
-    assert summary["kept_suite_end"] in ks.RETRY_MADE_ENDS
-    if fixture.verifier_calls == 1:
-        assert (graded / "pkg" / "mod.py").read_text(encoding="utf-8") == "seeded\n"
-    if summary["kept_suite_end"] in {"retry_failed_changed", "retry_attestation_unproven"}:
-        assert fixture.verifier_calls == 0
-    assert fixture.verifier_calls in (0, 1)
+    assert summary["kept_suite_end"] == "retry_error"
+    assert summary["kept_suite_calls_new"] == 1
+    assert summary["status"] == "resolved"
+    assert fixture.verifier_calls == 1
+    assert (graded / "pkg" / "mod.py").read_text(encoding="utf-8") == "seeded\n"
 
 
 def test_kept_suite_unproven_retry_attestation_is_not_graded(tmp_path: Path, monkeypatch):
@@ -1695,7 +2017,7 @@ def test_kept_suite_finally_tears_down_play_container(tmp_path: Path, monkeypatc
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert (_PLAY_CID, None) in fixture.calls["teardown"]
     assert summary["kept_suite_end"] == "suite_cleanup_failed"
@@ -1786,16 +2108,23 @@ def test_kept_suite_row_fingerprint_binds_the_loaded_bytes(tmp_path: Path, monke
         ).hexdigest(),
     }
     assert ks.record_digests(fixture.seen["kept_dir"], inst.task_id) == loaded
+    real_record_digests = ks.record_digests
     monkeypatch.setattr(ks, "record_digests", _no_second_read)
     from crucible.common.cost import CostAccumulator
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
 
     assert summary["kept_suite_end"] == "suite_no_regression"
     assert isinstance(summary["checkpoint_fingerprint"], str)
     assert summary["checkpoint_fingerprint"]
+    # The bound digests equal what a resume computes by reading the files.
+    monkeypatch.setattr(ks, "record_digests", real_record_digests)
+    assert summary["checkpoint_fingerprint"] == wf._deepswe_checkpoint_fingerprint(
+        dataclasses.replace(inst, docker_image=summary["image_digest"]),
+        args=ns, child_budget_usd=summary["budget_usd"],
+    )
 
 
 def test_kept_suite_operation_id_is_distinct():
@@ -1827,6 +2156,9 @@ def _kept_lifecycle_summary(task_id: str, ext_id: str, *, retry: bool = False, *
         "kept_suite_source_summary_sha256": "3" * 64,
         "kept_suite_retry_classification": "success" if retry else None,
         "kept_suite_retry_terminal_class": "success" if retry else None,
+        "kept_suite_kept_cost_incomplete": False,
+        "kept_suite_implementer_route_sha256": "sha256:" + "7" * 64,
+        "kept_suite_read_limit_write_turn_differs": False,
     })
     summary.update(extra)
     return summary
@@ -1871,6 +2203,16 @@ def test_kept_suite_lifecycle_record_round_trips():
         assert key not in record
     assert record["execution_mode"] == "kept_suite"
     assert ks.LIFECYCLE_KEYS[0] == "execution_mode"
+    assert ks.LIFECYCLE_KEYS[-3:] == (
+        "kept_suite_kept_cost_incomplete",
+        "kept_suite_implementer_route_sha256",
+        "kept_suite_read_limit_write_turn_differs",
+    )
+    # A row written before these keys existed still validates.
+    older = wf._lifecycle_record(summary)
+    for key in ks.LIFECYCLE_KEYS[-3:]:
+        older.pop(key)
+    wf._validate_lifecycle_record(older, line_number=1)
 
 
 def _mixed_identity_rows() -> dict[str, dict]:
@@ -1893,6 +2235,22 @@ def _mixed_identity_rows() -> dict[str, dict]:
             **kept_no_retry, "kept_suite_calls_new": None, "cost_incomplete": False,
         },
         "architect_id_on_kept_row": {**kept, "architect_operation_id": "architect-1"},
+        # An end that names a made call without its operation id, and a
+        # refusal end that carries one.
+        "made_call_end_without_id": {
+            **kept,
+            "kept_suite_end": "retry_failed_changed",
+            "kept_suite_retry_operation_id": None,
+            "kept_suite_calls_new": 0,
+        },
+        "refusal_end_with_id": {
+            **kept,
+            "kept_suite_end": "retry_refused_budget",
+            "kept_suite_calls_new": 1,
+        },
+        "kept_cost_incomplete_not_bool": {**kept, "kept_suite_kept_cost_incomplete": "no"},
+        "route_digest_not_str": {**kept, "kept_suite_implementer_route_sha256": 7},
+        "write_turn_differs_not_bool": {**kept, "kept_suite_read_limit_write_turn_differs": 0},
     }
 
 
@@ -1909,6 +2267,11 @@ def _mixed_identity_rows() -> dict[str, dict]:
         "id_with_wrong_prefix",
         "calls_none_with_settled_cost",
         "architect_id_on_kept_row",
+        "made_call_end_without_id",
+        "refusal_end_with_id",
+        "kept_cost_incomplete_not_bool",
+        "route_digest_not_str",
+        "write_turn_differs_not_bool",
     ),
 )
 def test_kept_suite_lifecycle_validator_refuses_mixed_identity(case: str):
@@ -1944,7 +2307,7 @@ def test_kept_suite_setup_stop_row_round_trips(tmp_path: Path, monkeypatch):
 
     run_dir = _prepare_parent_run(tmp_path / "s" / "runs" / "rd")
     summary = wf._run_task_cascade(inst, args=ns, run_dir=run_dir, cost=CostAccumulator())
-    _ENDS_REACHED.append(summary.get("kept_suite_end"))
+    _known_end(summary)
     # As the sweep does for a row stopped before its fingerprint was bound.
     if not isinstance(summary.get("checkpoint_fingerprint"), str):
         summary["checkpoint_fingerprint"] = wf._deepswe_checkpoint_fingerprint(
@@ -1964,7 +2327,11 @@ def test_kept_suite_setup_stop_row_round_trips(tmp_path: Path, monkeypatch):
     assert box.get("called", 0) == 0
 
 
-def _kept_resume_case(tmp_path: Path, prior: dict | None, *extra: str):
+def _kept_resume_case(
+    tmp_path: Path, prior: dict | None, *extra: str, kept_patch: bytes | None = None,
+):
+    """A one-task kept resume; ``kept_patch`` writes the task's kept files first."""
+
     manifest = _build_corpus(tmp_path)
     kept_dir = tmp_path / "kept"
     kept_dir.mkdir(exist_ok=True)
@@ -1975,6 +2342,8 @@ def _kept_resume_case(tmp_path: Path, prior: dict | None, *extra: str):
     ]
     ns = wf._parse_args([*argv, *extra])
     inst = wf._load_and_filter(ns)[0]
+    if kept_patch is not None:
+        _write_kept_record(kept_dir / inst.task_id, {"task_id": inst.task_id}, kept_patch)
     if prior is not None:
         prior = {**prior, "task_id": inst.task_id, "ext_id": inst.ext_id, "budget_usd": 12.0}
         if prior.get("kept_suite_retry_operation_id") is not None:
@@ -2138,6 +2507,80 @@ def test_kept_suite_settled_row_is_reused_without_a_call(tmp_path: Path, monkeyp
     assert lifecycle.read_bytes() == original
 
 
+def _assert_fingerprint_drifted(ns, inst, lifecycle: Path) -> None:
+    (row,) = [json.loads(line) for line in lifecycle.read_text().splitlines()]
+    now = wf._deepswe_checkpoint_fingerprint(
+        dataclasses.replace(inst, docker_image=row["image_digest"]),
+        args=ns, child_budget_usd=12.0,
+    )
+    assert row["checkpoint_fingerprint"] != now
+
+
+@pytest.mark.parametrize(
+    "authority", ((), ("--rerun-status", "candidate_failed")), ids=("plain", "rerun_status"),
+)
+def test_kept_suite_settled_call_row_with_drifted_fingerprint(
+    tmp_path: Path, monkeypatch, caplog, authority,
+):
+    """A settled row that made its call is not repeated once its fingerprint drifted.
+
+    Its cost is settled, so only its operation id shows the call was made; a
+    plain resume halts, and --rerun-status for its status runs it again.
+    """
+
+    prior = _kept_failed_summary("task", "ext", cost_incomplete=False)
+    assert prior["kept_suite_retry_operation_id"] is not None
+    assert wf._task_status_policy(prior) == "permanent"
+    ns, inst, lifecycle, _argv = _kept_resume_case(tmp_path, prior, *authority)
+    # The kept files appear after the row was written: the fingerprint drifts.
+    _write_kept_record(tmp_path / "kept" / inst.task_id, {"task_id": inst.task_id}, b"kept patch\n")
+    _assert_fingerprint_drifted(ns, inst, lifecycle)
+    executed: list[str] = []
+    if authority:
+        monkeypatch.setattr(wf, "_run_task_cascade", _rerun_task(executed, tmp_path))
+        assert wf._implement_serial((inst,), args=ns) == 0
+        assert executed == [inst.task_id]
+        return
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("no further call without --rerun"),
+    )
+    assert wf._implement_serial((inst,), args=ns) == 1
+    assert _run_summary(tmp_path)["halt_reason"] == "lifecycle_identity_conflict"
+    assert f"kept-suite task {inst.task_id!r} may already have made" in caplog.text
+
+
+@pytest.mark.parametrize("row", ("reusable", "settled_call"))
+def test_kept_suite_replaced_kept_patch_halts_a_plain_resume(
+    tmp_path: Path, monkeypatch, caplog, row,
+):
+    """A kept patch rewritten between runs halts a plain resume; the task body never runs."""
+
+    prior = (
+        _kept_lifecycle_summary("task", "ext", retry=True)
+        if row == "reusable"
+        else _kept_failed_summary("task", "ext", cost_incomplete=False)
+    )
+    ns, inst, lifecycle, _argv = _kept_resume_case(
+        tmp_path, prior, kept_patch=b"kept patch\n",
+    )
+    (tmp_path / "kept" / inst.task_id / ks.KEPT_PATCH_FILE).write_bytes(b"kept patch!\n")
+    _assert_fingerprint_drifted(ns, inst, lifecycle)
+    original = lifecycle.read_bytes()
+    monkeypatch.setattr(
+        wf, "_run_task_cascade",
+        lambda *args, **kwargs: pytest.fail("no task body without --rerun"),
+    )
+
+    assert wf._implement_serial((inst,), args=ns) == 1
+    assert _run_summary(tmp_path)["halt_reason"] == "lifecycle_identity_conflict"
+    assert lifecycle.read_bytes() == original
+    if row == "reusable":
+        assert "fingerprint does not match" in caplog.text
+    else:
+        assert f"kept-suite task {inst.task_id!r} may already have made" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("stored", "requested"),
     (("single_call", "kept_suite"), ("cascade", "kept_suite"), ("kept_suite", "single_call")),
@@ -2261,11 +2704,18 @@ def test_kept_suite_sweep_summary_policy(tmp_path: Path):
     ns = _kept_ns(tmp_path)
     task_summaries = [
         {"task_id": "t0", "ext_id": "e0", "status": "resolved",
-         "execution_mode": "kept_suite", "kept_suite_end": "suite_no_regression"},
+         "execution_mode": "kept_suite", "kept_suite_end": "suite_no_regression",
+         "kept_suite_kept_cost_usd": 0.5, "kept_suite_kept_cost_incomplete": False},
         {"task_id": "t1", "ext_id": "e1", "status": "unresolved",
-         "execution_mode": "kept_suite", "kept_suite_end": "retry_changed"},
+         "execution_mode": "kept_suite", "kept_suite_end": "retry_changed",
+         "kept_suite_kept_cost_usd": 1, "kept_suite_kept_cost_incomplete": True},
+        # A refused record sets no kept figure.
         {"task_id": "t2", "ext_id": "e2", "status": "setup_failed",
          "execution_mode": "kept_suite", "kept_suite_end": "kept_record_invalid"},
+        # A bool kept cost is not summed, and only True counts as incomplete.
+        {"task_id": "t3", "ext_id": "e3", "status": "candidate_failed",
+         "execution_mode": "kept_suite", "kept_suite_end": "suite_cleanup_failed",
+         "kept_suite_kept_cost_usd": True, "kept_suite_kept_cost_incomplete": 1},
     ]
     corpus = wf._open_or_create_corpus(ns.spec)
     with wf.open_run_with_capture(corpus, "deepswe") as handle:
@@ -2276,7 +2726,7 @@ def test_kept_suite_sweep_summary_policy(tmp_path: Path):
             cost=CostAccumulator(),
             status="tasks_failed",
             halt_reason=None,
-            tasks_selected=3,
+            tasks_selected=4,
             tasks_not_started=0,
         )
     payload = json.loads(out.read_text())
@@ -2298,17 +2748,8 @@ def test_kept_suite_sweep_summary_policy(tmp_path: Path):
         "retry_changed": 1,
     }
     assert sum(payload["graded_by_kept_suite_end"].values()) == payload["tasks_graded"]
-
-
-def test_kept_suite_ends_reached_are_in_the_closed_tuple(tmp_path: Path, monkeypatch):
-    """Every end a row of this file reached is a word of the closed tuple, or no end."""
-
-    if not _ENDS_REACHED:
-        _run_kept_task(
-            tmp_path, monkeypatch,
-            play_outcome=_clean_outcome(),
-            fake_run_implement=_no_call({}),
-        )
-    assert _ENDS_REACHED
-    for end in _ENDS_REACHED:
-        assert end is None or end in ks.ENDS, end
+    # The kept calls' figures: a float sum of the numeric kept costs and a
+    # count of the rows whose kept cost is a lower bound.
+    assert payload["kept_suite_kept_cost_total_usd"] == pytest.approx(1.5)
+    assert type(payload["kept_suite_kept_cost_total_usd"]) is float
+    assert payload["kept_suite_kept_cost_incomplete_tasks"] == 1
