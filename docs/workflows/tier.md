@@ -75,18 +75,21 @@ cumulative verification directives, as the final gates do, whenever the tier
 has such a reference (`phase_4_review_retry_gates`).
 
 Policy change: the implementer's first call, its incomplete-terminal recovery
-call and its build-feedback retries go on after a reply cut at the output
+call, its edit-now retry after an empty first call and its build-feedback
+retries go on after a reply cut at the output
 limit on the OpenAI-compatible backend, as the DeepSWE single call does,
 instead of ending at the first cut. Before a write the call keeps today's two
 one-use forced-write recoveries, and a forced turn cut again after both ends
 it; after a write, the third consecutive cut reply without a tool call ends it;
 over the whole call the turn limit and the budget checks apply. Every limit
 ends the call with the terminal it had before (the max-turns signal, or the
-budget terminal), so its writes are restored and the recovery call is offered
-as before; a file written in a forced turn counts only when the call then ends
-normally and passes the slice gates. Other implementer calls (scope, empty,
-declared-create, declared-test and review-feedback retries) and every review
-call still end at the first cut.
+budget terminal), so its writes are restored and what followed that ending
+before follows as before (after the first call, the recovery call; an edit-now
+retry that ends on a limit is discarded); a file written in a forced turn
+counts only when the call then ends
+normally and passes the slice gates. Other implementer calls (scope,
+declared-create, declared-test and review-feedback retries, and the review
+conflict reconciliation) and every review call still end at the first cut.
 
 Policy change: a caller may pass `run_tier(implementer_main_call_wall_seconds=...)`
 (Architect passes it on to every tier; no command-line flag sets it). Each

@@ -1058,8 +1058,9 @@ class _MutationTerminalObservingBackend:
     """Latch returned TMI before Assay enters provider/Git tail work.
 
     ``output_limit_continuation`` is true only for the implementer's first
-    call, its incomplete-terminal recovery call and its build-feedback
-    retries. Their one backend call then runs inside the adapter's
+    call, its incomplete-terminal recovery call, its edit-now retry after an
+    empty first call and its build-feedback retries. Their one backend call
+    then runs inside the adapter's
     output-limit continuation, entered here on the calling thread, so a
     reply cut at the output limit does not end the call by itself. The bound
     is the adapter's: before a write, the two one-use forced-write
@@ -11607,8 +11608,9 @@ def _run_tier_locked_body(
             """Run one paid mutation call with exact TMI settlement semantics.
 
             ``output_limit_continuation`` is passed as true only by the
-            implementer's first call, its incomplete-terminal recovery call
-            and its build-feedback retries (see the observing proxy).
+            implementer's first call, its incomplete-terminal recovery call,
+            its edit-now retry after an empty first call and its
+            build-feedback retries (see the observing proxy).
             ``role_wall_seconds`` and ``read_limit_write_turn_records`` are
             passed only by the slice's first call.
             """
@@ -14271,6 +14273,7 @@ def _run_tier_locked_body(
                         args.max_turns,
                         _EMPTY_IMPLEMENTATION_RETRY_MAX_TURNS,
                     ),
+                    output_limit_continuation=True,
                 )
                 impl = _fail_closed_incomplete_accounting(retry_impl)
 
