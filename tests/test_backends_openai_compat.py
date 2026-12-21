@@ -5752,3 +5752,744 @@ def test_a_cut_reply_inside_and_outside_the_read_limit_write_turn(
             _stub_response(None, finish_reason="length"), refusal="declined",
         )) == (("user", "u"),)
     assert len(readings) == 2
+
+
+# ----------------------------------------------------------------------
+# The echo of a tool call: the canonical object of the declared parameters
+# ----------------------------------------------------------------------
+
+
+def _probe_tool(name, parameters):
+    return {
+        "type": "function",
+        "function": {"name": name, "description": "", "parameters": parameters},
+    }
+
+
+# Made-up read tools, one for each schema shape the echo tells apart.
+_PROBE_TOOLS = (
+    _probe_tool("probe_closed", {
+        "type": "object",
+        "properties": {
+            "alpha_key": {"type": "string"},
+            "beta_key": {
+                "type": "object",
+                "properties": {"inner": {"type": "string"}},
+            },
+            "gamma_key": {"type": "number"},
+        },
+        "required": ["alpha_key"],
+    }),
+    _probe_tool("probe_sealed", {
+        "type": "object",
+        "properties": {"alpha_key": {"type": "string"}},
+        "additionalProperties": False,
+    }),
+    _probe_tool("probe_open", {
+        "type": "object",
+        "properties": {"alpha_key": {"type": "string"}},
+        "additionalProperties": True,
+    }),
+    _probe_tool("probe_bare", {"type": "object"}),
+    _probe_tool("probe_required", {
+        "type": "object",
+        "properties": {"alpha_key": {"type": "string"}},
+        "required": ["alpha_key", "beta_key"],
+    }),
+    _probe_tool("probe_combined", {
+        "type": "object",
+        "properties": {"alpha_key": {"type": "string"}},
+        "anyOf": [{"properties": {"beta_key": {"type": "number"}}}],
+    }),
+)
+
+
+class _ProbeToolSet:
+    """Read tools of every schema shape; records exactly what it is handed."""
+
+    domain = "test"
+    write_names: set[str] = set()
+
+    def __init__(self):
+        self.dispatched = []
+
+    @property
+    def read_only_names(self):
+        return {item["function"]["name"] for item in _PROBE_TOOLS}
+
+    def to_openai_tools(self):
+        return copy.deepcopy(list(_PROBE_TOOLS))
+
+    def to_anthropic_tools(self):
+        return [
+            {
+                "name": item["function"]["name"],
+                "description": "",
+                "input_schema": item["function"]["parameters"],
+            }
+            for item in _PROBE_TOOLS
+        ]
+
+    def dispatch(self, name, args):
+        # The repr pins the object handed over, a NaN or a non-object too.
+        self.dispatched.append((name, repr(args), type(args).__name__))
+        return f"probed-{name}"
+
+
+def _probe_play(*replies, log_dir=None, max_turns=4):
+    """Play replies (or exceptions to raise) through the real tool loop."""
+
+    toolset = _ProbeToolSet()
+    backend = OpenAIBackend(model="x", capability="read_only", log_dir=log_dir)
+    backend.attach_toolset(toolset)
+    steps = iter(replies)
+    sent = []
+
+    def _create(**kwargs):
+        sent.append(copy.deepcopy(kwargs))
+        step = next(steps)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    result = backend.invoke(Invocation(
+        system="s",
+        user="u",
+        tools=None,
+        max_turns=max_turns,
+        budget_usd=None,
+        policy=_policy(2, timeout_seconds=600.0),
+    ))
+    assert next(steps, None) is None
+    return result, sent, toolset
+
+
+def _calls_reply(*calls, **kwargs):
+    return _stub_response(
+        "",
+        tool_calls=[
+            _tool_call(f"call-{index}", name, text)
+            for index, (name, text) in enumerate(calls, 1)
+        ],
+        **kwargs,
+    )
+
+
+def _echoed(request, turn=2):
+    """The arguments texts of the assistant turn at ``turn`` of a request."""
+
+    return [
+        call["function"]["arguments"]
+        for call in request["messages"][turn]["tool_calls"]
+    ]
+
+
+# (id, tool, received text, echoed text, value the tool is handed)
+_RECEIVED_FORMS = [
+    ("valid", "probe_closed", '{"alpha_key": "v1", "gamma_key": 2}',
+     '{"alpha_key":"v1","gamma_key":2}', {"alpha_key": "v1", "gamma_key": 2}),
+    ("undeclared_key", "probe_closed", '{"alpha_key": "v1", "odd key!": ""}',
+     '{"alpha_key":"v1"}', {"alpha_key": "v1", "odd key!": ""}),
+    ("nested_value_kept_whole", "probe_closed",
+     '{"beta_key": {"inner": "v2", "extra": [1, 2]}, "alpha_key": "v1"}',
+     '{"beta_key":{"inner":"v2","extra":[1,2]},"alpha_key":"v1"}',
+     {"beta_key": {"inner": "v2", "extra": [1, 2]}, "alpha_key": "v1"}),
+    ("duplicate_keys", "probe_closed",
+     '{"alpha_key": "first", "gamma_key": 1, "alpha_key": "second"}',
+     '{"alpha_key":"second","gamma_key":1}',
+     {"alpha_key": "second", "gamma_key": 1}),
+    ("nan_in_declared_key", "probe_closed",
+     '{"alpha_key": "v1", "gamma_key": NaN}', "{}",
+     {"alpha_key": "v1", "gamma_key": float("nan")}),
+    ("infinity_in_undeclared_key", "probe_closed",
+     '{"alpha_key": "v1", "zeta": Infinity}', '{"alpha_key":"v1"}',
+     {"alpha_key": "v1", "zeta": float("inf")}),
+    ("negative_infinity_open_schema", "probe_open",
+     '{"alpha_key": "v1", "zeta": -Infinity}', "{}",
+     {"alpha_key": "v1", "zeta": float("-inf")}),
+    ("invalid_json", "probe_closed", '{"alpha_key": ', "{}", {}),
+    ("trailing_text", "probe_closed", '{"alpha_key": "v1"} and more', "{}", {}),
+    ("array", "probe_closed", '["v1", 2]', "{}", ["v1", 2]),
+    ("number", "probe_closed", "7", "{}", 7),
+    ("null", "probe_closed", "null", "{}", None),
+    ("doubly_encoded", "probe_closed", '"{\\"alpha_key\\": \\"v1\\"}"', "{}",
+     '{"alpha_key": "v1"}'),
+    ("empty", "probe_closed", "", "{}", {}),
+    ("absent_arguments", "probe_closed", None, "{}", {}),
+    ("required_name_declared", "probe_required",
+     '{"alpha_key": "v1", "beta_key": 2, "zeta": 3}',
+     '{"alpha_key":"v1","beta_key":2}',
+     {"alpha_key": "v1", "beta_key": 2, "zeta": 3}),
+    ("combined_schema", "probe_combined", '{"alpha_key": "v1", "beta_key": 2}',
+     '{"alpha_key":"v1","beta_key":2}', {"alpha_key": "v1", "beta_key": 2}),
+    ("open_schema", "probe_open", '{"alpha_key": "v1", "zeta": 3}',
+     '{"alpha_key":"v1","zeta":3}', {"alpha_key": "v1", "zeta": 3}),
+    ("absent_properties", "probe_bare", '{"zeta": [1, {"eta": null}]}',
+     '{"zeta":[1,{"eta":null}]}', {"zeta": [1, {"eta": None}]}),
+    ("sealed_schema", "probe_sealed", '{"alpha_key": "v1", "zeta": 3}',
+     '{"alpha_key":"v1"}', {"alpha_key": "v1", "zeta": 3}),
+    ("non_ascii_escape", "probe_closed", '{"alpha_key": "caf\\u00e9 \u00fc"}',
+     '{"alpha_key":"caf\u00e9 \u00fc"}', {"alpha_key": "caf\u00e9 \u00fc"}),
+    ("lone_surrogate", "probe_closed", '{"alpha_key": "a\\ud800b"}',
+     '{"alpha_key":"a\\ud800b"}', {"alpha_key": "a\ud800b"}),
+]
+_FORM_IDS = [form[0] for form in _RECEIVED_FORMS]
+
+
+@pytest.mark.parametrize(
+    ("tool", "received", "echo", "handed"),
+    [form[1:] for form in _RECEIVED_FORMS],
+    ids=_FORM_IDS,
+)
+def test_tool_is_handed_what_the_lenient_parse_gives_for_every_received_form(
+    tool, received, echo, handed,
+):
+    """Differential pin: the same on the base and with the canonical echo."""
+
+    del echo
+    result, sent, toolset = _probe_play(
+        _calls_reply((tool, received)), _stub_response("done"),
+    )
+
+    assert toolset.dispatched == [(tool, repr(handed), type(handed).__name__)]
+    assert len(sent) == 2
+    assert result.stop_reason == "end_turn"
+    assert result.final_message == "done"
+
+
+@pytest.mark.parametrize(
+    ("tool", "received", "echo", "handed"),
+    [form[1:] for form in _RECEIVED_FORMS],
+    ids=_FORM_IDS,
+)
+def test_second_request_echoes_the_canonical_object_of_the_declared_parameters(
+    tool, received, echo, handed,
+):
+    del handed
+    _result, sent, _toolset = _probe_play(
+        _calls_reply((tool, received)), _stub_response("done"),
+    )
+
+    assert _echoed(sent[1]) == [echo]
+    # What the SDK sends is UTF-8 JSON without ASCII escapes: every echo,
+    # a lone surrogate's included, can be encoded so.
+    json.dumps(sent[1]["messages"], ensure_ascii=False).encode("utf-8")
+
+
+def test_one_reply_with_every_form_echoes_each_call_in_its_place():
+    calls = [(tool, received) for _id, tool, received, _e, _h in _RECEIVED_FORMS]
+    calls.append(("probe_missing", '{"alpha_key": "v1", "zeta": 3}'))
+    _result, sent, toolset = _probe_play(
+        _calls_reply(*calls), _stub_response("done"),
+    )
+
+    turn = sent[1]["messages"][2]
+    assert [call["id"] for call in turn["tool_calls"]] == [
+        f"call-{index}" for index in range(1, len(calls) + 1)
+    ]
+    assert [call["function"]["name"] for call in turn["tool_calls"]] == [
+        tool for tool, _text in calls
+    ]
+    assert _echoed(sent[1]) == [
+        *(echo for _id, _t, _r, echo, _h in _RECEIVED_FORMS),
+        # A name outside the turn's tools: the whole object, canonical.
+        '{"alpha_key":"v1","zeta":3}',
+    ]
+    assert toolset.dispatched == [
+        (tool, repr(handed), type(handed).__name__)
+        for _id, tool, _r, _e, handed in _RECEIVED_FORMS
+    ]
+
+
+def test_unknown_tool_name_echoes_the_whole_object_and_is_not_dispatched():
+    _result, sent, toolset = _probe_play(
+        _calls_reply(("probe_missing", '{"alpha_key": "v1", "zeta": [3]}')),
+        _stub_response("done"),
+    )
+
+    assert _echoed(sent[1]) == ['{"alpha_key":"v1","zeta":[3]}']
+    assert toolset.dispatched == []
+    assert sent[1]["messages"][3]["content"].startswith(
+        "ERROR tool 'probe_missing' is unavailable"
+    )
+
+
+def test_a_later_call_with_non_text_arguments_raises_after_earlier_dispatch():
+    """Differential pin: the same on the base and with the canonical echo."""
+
+    toolset = _ProbeToolSet()
+    backend = OpenAIBackend(model="x", capability="read_only")
+    backend.attach_toolset(toolset)
+    sent = []
+
+    def _create(**kwargs):
+        sent.append(copy.deepcopy(kwargs))
+        return _calls_reply(
+            ("probe_closed", '{"alpha_key": "v1"}'), ("probe_closed", 7),
+        )
+
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    with pytest.raises(TypeError, match="must be str"):
+        backend.invoke(Invocation(
+            system="s",
+            user="u",
+            tools=None,
+            max_turns=4,
+            budget_usd=None,
+            policy=_policy(2, timeout_seconds=600.0),
+        ))
+
+    assert toolset.dispatched == [
+        ("probe_closed", repr({"alpha_key": "v1"}), "dict"),
+    ]
+    assert len(sent) == 1
+
+
+def test_echo_changes_only_the_arguments_text_of_the_assistant_turn():
+    reply = _stub_response(
+        "visible words",
+        tool_calls=[
+            _tool_call("call-a", "probe_closed", '{"alpha_key": "v1", "odd key!": 1}'),
+            _tool_call("call-b", "probe_bare", "[1]"),
+        ],
+        reasoning_content="opaque-state",
+    )
+    result, sent, _toolset = _probe_play(reply, _stub_response("done"))
+
+    assert sent[1]["messages"][2] == {
+        "role": "assistant",
+        "content": "visible words",
+        "tool_calls": [
+            {
+                "id": "call-a",
+                "type": "function",
+                "function": {
+                    "name": "probe_closed",
+                    "arguments": '{"alpha_key":"v1"}',
+                },
+            },
+            {
+                "id": "call-b",
+                "type": "function",
+                "function": {"name": "probe_bare", "arguments": "{}"},
+            },
+        ],
+        "reasoning_content": "opaque-state",
+    }
+    assert sent[1]["messages"][3:] == [
+        {"role": "tool", "tool_call_id": "call-a", "content": "probed-probe_closed"},
+        {"role": "tool", "tool_call_id": "call-b", "content": "probed-probe_bare"},
+    ]
+    # The transcript keeps what the tool was handed, as before.
+    assert [(m.role, m.content) for m in result.transcript] == [
+        ("user", "u"),
+        ("assistant", "visible words"),
+        ("assistant", "[tool_call] probe_closed({'alpha_key': 'v1', 'odd key!': 1})"),
+        ("tool", "probed-probe_closed"),
+        ("assistant", "[tool_call] probe_bare([1])"),
+        ("tool", "probed-probe_bare"),
+        ("assistant", "done"),
+    ]
+
+
+def test_echo_bytes_are_kept_once_and_repeated_in_every_later_request():
+    _result, sent, _toolset = _probe_play(
+        _calls_reply(("probe_closed", '{"alpha_key": "v1", "odd key!": 1}')),
+        _stub_response(
+            "", tool_calls=[_tool_call("call-9", "probe_open", '{"zeta" : 1.50}')],
+        ),
+        _stub_response("done"),
+    )
+
+    assert len(sent) == 3
+    assert _echoed(sent[1]) == ['{"alpha_key":"v1"}']
+    assert json.dumps(sent[2]["messages"][:4]) == json.dumps(sent[1]["messages"])
+    assert _echoed(sent[2], turn=4) == ['{"zeta":1.5}']
+
+
+def test_canonical_echo_moves_no_limit_event_or_accounting():
+    """Two plays that differ only in the form of the received arguments."""
+
+    plays = [
+        _probe_play(
+            _calls_reply(("probe_closed", text)), _stub_response("done"),
+        )
+        for text in ('{"alpha_key":"v1"}', '{ "alpha_key" : "v1", "odd key!" : 1 }')
+    ]
+    (canonical, _, _), (spaced, _, _) = plays
+    assert [(e.kind, e.name) for e in canonical.execution_trace.events] == [
+        (e.kind, e.name) for e in spaced.execution_trace.events
+    ]
+    assert canonical.stop_reason == spaced.stop_reason == "end_turn"
+    assert canonical.usage == spaced.usage
+    assert canonical.completeness == spaced.completeness
+    assert canonical.pricing_evidence == spaced.pricing_evidence
+    for left, right in zip(plays[0][1], plays[1][1], strict=True):
+        assert set(left) == set(right)
+        # The timeout is what is left of each play's own wall.
+        assert {
+            k: v for k, v in left.items() if k not in ("messages", "timeout")
+        } == {
+            k: v for k, v in right.items() if k not in ("messages", "timeout")
+        }
+        assert left["tools"] == _ProbeToolSet().to_openai_tools()
+    assert _echoed(plays[0][1][1]) == _echoed(plays[1][1][1]) == ['{"alpha_key":"v1"}']
+    from crucible.backends._classify import RETRIABLE_HTTP_STATUSES
+
+    assert RETRIABLE_HTTP_STATUSES == frozenset(
+        {408, 409, 429, 500, 502, 503, 504, 529}
+    )
+
+
+def _sdk_records(log_dir):
+    return [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(log_dir.glob("sdk_*_openai_compat.json"))
+    ]
+
+
+def _without_earlier_text(value):
+    """A record without the two text fields it kept before this record part.
+
+    The transcript (the dispatched arguments) and the error's message are
+    kept unchanged; everything else of the record is searched.
+    """
+
+    if isinstance(value, dict):
+        return {
+            key: (
+                {k: v for k, v in item.items() if k != "message"}
+                if key == "error" and isinstance(item, dict)
+                else _without_earlier_text(item)
+            )
+            for key, item in value.items()
+            if key != "transcript"
+        }
+    if isinstance(value, list):
+        return [_without_earlier_text(item) for item in value]
+    return value
+
+
+# (tool, received text, the facts kept of it; raw_length is the text's length)
+_KEPT_FACTS = [
+    ("probe_closed", '{"alpha_key": "needle-alpha", "odd key!": "needle-beta"}',
+     dict(strict_parse=True, top_type="object", undeclared_keys=1,
+          non_identifier_keys=1, duplicate_keys=0, lone_surrogate=False,
+          echo="restricted", echo_changed=True)),
+    ("probe_closed", '{"alpha_key": "needle-gamma", "alpha_key": "needle-delta"}',
+     dict(strict_parse=True, top_type="object", undeclared_keys=0,
+          non_identifier_keys=0, duplicate_keys=1, lone_surrogate=False,
+          echo="restricted", echo_changed=True)),
+    ("probe_open", '{"alpha_key": NaN}',
+     dict(strict_parse=False, top_type="object", undeclared_keys=None,
+          non_identifier_keys=0, duplicate_keys=0, lone_surrogate=False,
+          echo="empty_dumps_error", echo_changed=True)),
+    ("probe_closed", '["needle-epsilon"]',
+     dict(strict_parse=True, top_type="array", undeclared_keys=None,
+          non_identifier_keys=None, duplicate_keys=0, lone_surrogate=False,
+          echo="empty_not_object", echo_changed=True)),
+    ("probe_closed", '{"alpha_key": "needle-zeta"} tail',
+     dict(strict_parse=False, top_type="invalid", undeclared_keys=None,
+          non_identifier_keys=None, duplicate_keys=None, lone_surrogate=False,
+          echo="empty_decode_error", echo_changed=True)),
+    ("probe_closed", '{"alpha_key": "\\udc00"}',
+     dict(strict_parse=True, top_type="object", undeclared_keys=0,
+          non_identifier_keys=0, duplicate_keys=0, lone_surrogate=True,
+          echo="restricted", echo_changed=True)),
+    ("probe_bare", '{"zeta":1}',
+     dict(strict_parse=True, top_type="object", undeclared_keys=None,
+          non_identifier_keys=0, duplicate_keys=0, lone_surrogate=False,
+          echo="whole", echo_changed=False)),
+    ("probe_closed", "",
+     dict(strict_parse=True, top_type="object", undeclared_keys=0,
+          non_identifier_keys=0, duplicate_keys=0, lone_surrogate=False,
+          echo="restricted", echo_changed=False)),
+]
+
+
+def test_record_keeps_text_free_facts_of_each_received_tool_call(tmp_path):
+    log_dir = tmp_path / "records"
+    _probe_play(
+        _calls_reply(*((tool, text) for tool, text, _facts in _KEPT_FACTS)),
+        _stub_response("done"),
+        log_dir=log_dir,
+    )
+
+    (record,) = _sdk_records(log_dir)
+    assert record["result"]["tool_call_arguments"] == [
+        {"raw_length": len(text), **facts} for _tool, text, facts in _KEPT_FACTS
+    ]
+    for entry in record["result"]["tool_call_arguments"]:
+        assert set(entry) == {
+            "raw_length", "strict_parse", "top_type", "undeclared_keys",
+            "non_identifier_keys", "duplicate_keys", "lone_surrogate", "echo",
+            "echo_changed",
+        }
+
+
+def test_call_without_a_tool_call_writes_no_tool_call_facts(tmp_path):
+    log_dir = tmp_path / "records"
+    _probe_play(_stub_response("done"), log_dir=log_dir)
+
+    (record,) = _sdk_records(log_dir)
+    assert "tool_call_arguments" not in record["result"]
+    assert record["result"]["error"] is None
+
+
+_REFUSAL_TEXT = (
+    "needle-refusal-words: messages.7.content.4.toolUse.input.alpha_key "
+    "is not valid for needle-alpha"
+)
+
+
+def _provider_refusal(message, **attributes):
+    import httpx
+    import openai
+
+    error = openai.BadRequestError(
+        message,
+        response=httpx.Response(
+            400,
+            request=httpx.Request(
+                "POST", "https://example.invalid/v1/chat/completions",
+            ),
+        ),
+        body={"message": message},
+    )
+    for name, value in attributes.items():
+        setattr(error, name, value)
+    return error
+
+
+def test_refused_request_is_not_sent_again_and_keeps_bounded_error_fields(
+    tmp_path,
+):
+    log_dir = tmp_path / "records"
+    result, sent, toolset = _probe_play(
+        _calls_reply((
+            "probe_closed",
+            '{"alpha_key": "needle-alpha", "odd key!": "needle-beta"}',
+        )),
+        _provider_refusal(
+            _REFUSAL_TEXT,
+            type="invalid_request_error",
+            code="c" * 80,
+            param=None,
+        ),
+        log_dir=log_dir,
+    )
+
+    # Ended exactly as before: one refused request, never sent again.
+    assert len(sent) == 2
+    assert result.stop_reason == "error"
+    assert result.error.http_status == 400
+    assert result.error.retriable is False
+    assert result.completeness.token_usage_complete is False
+    assert result.pricing_evidence.complete is False
+    assert "retry" not in [event.kind for event in result.execution_trace.events]
+    assert toolset.dispatched == [(
+        "probe_closed",
+        repr({"alpha_key": "needle-alpha", "odd key!": "needle-beta"}),
+        "dict",
+    )]
+    (record,) = _sdk_records(log_dir)
+    error_block = record["result"]["error"]
+    assert {
+        key: error_block[key]
+        for key in (
+            "provider_error_type", "provider_error_code", "provider_error_field",
+        )
+    } == {
+        "provider_error_type": "invalid_request_error",
+        "provider_error_code": "unfit",
+        "provider_error_field": "messages.7.content.4.tooluse.input.other",
+    }
+    assert (error_block["http_status"], error_block["retriable"]) == (400, False)
+    # Nothing of the arguments or of the message beyond the fixed words is
+    # kept anywhere else in the record or its kept full result.
+    searched = json.dumps(_without_earlier_text([
+        record,
+        *(
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted((log_dir / "sdk_artifacts").glob("*.json"))
+        ),
+    ]))
+    for needle in (
+        "needle-alpha", "needle-beta", "needle-refusal-words", "odd key!",
+        "alpha_key", "not valid for",
+    ):
+        assert needle not in searched
+
+
+def test_record_part_of_a_run_holds_no_argument_text(tmp_path):
+    log_dir = tmp_path / "records"
+    _probe_play(
+        _calls_reply(*((tool, text) for tool, text, _facts in _KEPT_FACTS)),
+        _stub_response("done"),
+        log_dir=log_dir,
+    )
+
+    searched = json.dumps(_without_earlier_text([
+        *_sdk_records(log_dir),
+        *(
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted((log_dir / "sdk_artifacts").glob("*.json"))
+        ),
+    ]))
+    assert "tool_call_arguments" in searched
+    for needle in (
+        "needle-alpha", "needle-beta", "needle-gamma", "needle-delta",
+        "needle-epsilon", "needle-zeta", "odd key!", "alpha_key", "zeta",
+    ):
+        assert needle not in searched
+
+
+@pytest.mark.parametrize(
+    ("attributes", "message", "expected"),
+    [
+        (
+            {"type": "invalid_request_error", "code": "bad_value",
+             "param": "messages[3].content"},
+            "m",
+            ("invalid_request_error", "bad_value", "messages.3.content"),
+        ),
+        ({"type": None, "code": 400, "param": None}, "no path here",
+         (None, "400", None)),
+        ({"type": "t" * 65, "code": "has space", "param": "made up words"}, "",
+         ("unfit", "unfit", "unfit")),
+        ({"type": True, "code": ["list"], "param": 7}, "",
+         ("unfit", "unfit", "unfit")),
+        ({}, "refused at messages.12.content.0.tool_calls.1.function."
+             "arguments.made_up_key here",
+         (None, None, "messages.12.content.0.tool_calls.1.function.arguments.other")),
+        ({}, "see tools.2.function.parameters", (None, None, "tools.2.function.parameters")),
+        ({}, "at messages.1.made_up_word.input", (None, None, "messages.1.other")),
+        ({}, "too many messages in the request", (None, None, None)),
+    ],
+    ids=[
+        "typed", "integer-code", "over-long-or-odd", "wrong-types",
+        "inside-arguments", "tool-schema", "unknown-word", "prose-only",
+    ],
+)
+def test_provider_error_fields_are_bounded_tokens(attributes, message, expected):
+    fields = openai_compat._provider_error_fields(
+        _provider_refusal(message, **attributes)
+    )
+
+    assert fields == {
+        "http_status": 400,
+        "provider_error_type": expected[0],
+        "provider_error_code": expected[1],
+        "provider_error_field": expected[2],
+    }
+
+
+def test_error_without_a_status_keeps_no_provider_error_fields():
+    assert openai_compat._provider_error_fields(ConnectionError("lost")) is None
+
+
+def _bridge_echo_play(monkeypatch, tmp_path, reasoning_fields, *, direct=False):
+    """Two turns of the OpenAI-compatible bridge's tool loop, with a reply
+    that carries a reasoning field and arguments with an undeclared key."""
+
+    import copy
+    from types import SimpleNamespace
+
+    from assay import BackendPolicy, Invocation
+    from crucible.backends.openai_compat import OpenAIBackend
+
+    monkeypatch.delenv("INFER_BASE_URL", raising=False)
+    monkeypatch.delenv("INFER_AUTH_TOKEN", raising=False)
+    pricing = tmp_path / "bridge-pricing.yaml"
+    pricing.write_text(
+        "x:\n  input_per_mtok: 0\n  output_per_mtok: 0\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("CRUCIBLE_PRICING_CONFIG", str(pricing))
+
+    class _Tools:
+        domain = "test"
+        write_names: set[str] = set()
+        read_only_names = {"probe_find"}
+
+        def __init__(self):
+            self.dispatched = []
+
+        def to_openai_tools(self):
+            return [{"type": "function", "function": {
+                "name": "probe_find",
+                "description": "",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"needle_key": {"type": "string"}},
+                },
+            }}]
+
+        def to_anthropic_tools(self):
+            return [{"name": "probe_find", "description": "", "input_schema": (
+                self.to_openai_tools()[0]["function"]["parameters"]
+            )}]
+
+        def dispatch(self, name, args):
+            self.dispatched.append((name, args))
+            return "found"
+
+    def _reply(text, tool_calls=None):
+        message = SimpleNamespace(
+            content=text,
+            tool_calls=tool_calls,
+            reasoning_content=None,
+            provider_specific_fields=None,
+        )
+        return SimpleNamespace(
+            id="request-1",
+            model="x",
+            choices=[SimpleNamespace(message=message, finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=20),
+        )
+
+    first = _reply("", tool_calls=[SimpleNamespace(
+        id="call-1",
+        type="function",
+        function=SimpleNamespace(
+            name="probe_find",
+            arguments='{"needle_key": "v1", "made up key": "v2"}',
+        ),
+    )])
+    for name, value in reasoning_fields.items():
+        setattr(first.choices[0].message, name, value)
+    replies = iter([first, _reply("done")])
+    sent = []
+
+    def _create(**kwargs):
+        sent.append(copy.deepcopy(kwargs))
+        return next(replies)
+
+    toolset = _Tools()
+    backend = OpenAIBackend(model="x", capability="read_only")
+    backend._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    invocation = Invocation(
+        system="s",
+        user="u",
+        tools=None,
+        max_turns=3,
+        budget_usd=None,
+        policy=BackendPolicy(
+            retry_budget=1,
+            timeout_seconds=600.0,
+            on_cancellation="raise",
+            on_max_turns="raise",
+        ),
+    )
+    if direct:
+        result = backend.chat_with_tools(invocation, toolset, max_rounds=3)
+    else:
+        backend.attach_toolset(toolset)
+        result = backend.invoke(invocation)
+    return result, sent, toolset

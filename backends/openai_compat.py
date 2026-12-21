@@ -1167,6 +1167,13 @@ class _InvocationControl:
         # Written to the SDK debug record; nothing books, retries or decides
         # on it.
         self.retry_exceptions: list[dict[str, Any]] = []
+        # Record only: text-free facts of each tool call's received arguments
+        # and of how they were echoed (see ``_tool_call_echo``), and the fixed
+        # fields of the last provider error reply classified in the call (see
+        # ``_provider_error_fields``). Written to the SDK debug record;
+        # nothing sends, books, retries or decides on them.
+        self.tool_call_arguments: list[dict[str, Any]] = []
+        self.provider_error: dict[str, Any] | None = None
         # Set by the forced finalization when its 429 allowance is spent
         # with no other fault: the number of 429 replies its request got.
         self.finalization_unserved_refusals = 0
@@ -2039,12 +2046,14 @@ class OpenAIBackend:
                         ),
                         rate_limit_replies=control.rate_limit_replies,
                         retry_exceptions=control.retry_exceptions,
+                        **_echo_record_evidence(control, result),
                         read_limit_write_turn=(
                             _read_limit_write_turn_evidence(control)
                         ),
                     )
                     return result
                 err = self._classify(exc)
+                control.provider_error = _provider_error_fields(exc)
                 if err is None:
                     self._sdk_sink.dump(
                         invocation=invocation, result=None,
@@ -2108,6 +2117,7 @@ class OpenAIBackend:
                         reply_reasoning_tokens=control.reply_reasoning_tokens,
                         rate_limit_replies=control.rate_limit_replies,
                         retry_exceptions=control.retry_exceptions,
+                        **_echo_record_evidence(control, result),
                     )
                     if delay is None:
                         return result
@@ -2133,6 +2143,7 @@ class OpenAIBackend:
                         reply_reasoning_tokens=control.reply_reasoning_tokens,
                         rate_limit_replies=control.rate_limit_replies,
                         retry_exceptions=control.retry_exceptions,
+                        **_echo_record_evidence(control, result),
                         read_limit_write_turn=(
                             _read_limit_write_turn_evidence(control)
                         ),
@@ -2148,6 +2159,7 @@ class OpenAIBackend:
                     reply_reasoning_tokens=control.reply_reasoning_tokens,
                     rate_limit_replies=control.rate_limit_replies,
                     retry_exceptions=control.retry_exceptions,
+                    **_echo_record_evidence(control, result),
                     read_limit_write_turn=_read_limit_write_turn_evidence(control),
                 )
                 backoff = min(2 ** attempt, 16) + (time.monotonic() % 1.0)
@@ -2204,6 +2216,7 @@ class OpenAIBackend:
                 stop_exception=stop_exception,
                 rate_limit_replies=control.rate_limit_replies,
                 retry_exceptions=control.retry_exceptions,
+                **_echo_record_evidence(control, result),
                 read_limit_write_turn=_read_limit_write_turn_evidence(control),
             )
             # Single-shot calls can return a structured retriable error (the
@@ -3570,6 +3583,7 @@ class OpenAIBackend:
                             request_in_flight=True,
                         )
                     err = self._classify(exc)
+                    control.provider_error = _provider_error_fields(exc)
                     if err is None:
                         raise
                     pending = control.take_server_error_bound()
@@ -4203,15 +4217,33 @@ class OpenAIBackend:
                                         stop_reason = "end_turn"
                 break
 
-            # Echo the assistant's tool-call turn back verbatim so the
-            # follow-up tool messages reference valid tool_call_ids.
-            messages.append(_assistant_tool_call_message(msg, tool_calls))
+            # Parse each call's arguments once, before the echo: the echo
+            # and the dispatch below read this one parse, and each tool is
+            # handed exactly what the lenient parse gave before.
+            parsed_arguments = [
+                _parse_tool_arguments(tc.function.arguments)
+                for tc in tool_calls
+            ]
+            declared_parameters = _declared_parameters(turn_tools)
+            echoed_arguments: list[str] = []
+            for tc, parsed in zip(tool_calls, parsed_arguments, strict=True):
+                echo, facts = _tool_call_echo(
+                    tc.function.name, parsed, declared_parameters,
+                )
+                echoed_arguments.append(echo)
+                control.tool_call_arguments.append(facts)
+            # Echo the assistant's tool-call turn so the follow-up tool
+            # messages reference valid tool_call_ids; each call's arguments
+            # go back as their canonical echo, computed once.
+            messages.append(
+                _assistant_tool_call_message(msg, tool_calls, echoed_arguments)
+            )
             allowed_tool_names = {
                 descriptor.get("function", {}).get("name")
                 for descriptor in turn_tools
             }
 
-            for tc in tool_calls:
+            for tc, parsed in zip(tool_calls, parsed_arguments, strict=True):
                 stopped = control.stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
@@ -4222,11 +4254,10 @@ class OpenAIBackend:
                     parent_id=request_name,
                     child_id=tc.id,
                 )
-                raw_args = tc.function.arguments or "{}"
-                try:
-                    args = json.loads(raw_args)
-                except json.JSONDecodeError:
-                    args = {}
+                if parsed.raised is not None:
+                    # Where the lenient parse has always raised.
+                    raise parsed.raised
+                args = parsed.value
                 if name not in allowed_tool_names:
                     # Descriptor filtering is not an authorization boundary:
                     # compatible gateways can emit a stale or hallucinated
@@ -4792,6 +4823,7 @@ class OpenAIBackend:
                     error, _stop_reason = self._control_error(stopped, policy)
                     return None, error
                 err = self._classify(exc)
+                control.provider_error = _provider_error_fields(exc)
                 if err is None:
                     # A programming or unknown SDK-contract fault must not be
                     # made indistinguishable from the no-request budget skip.
@@ -5219,9 +5251,379 @@ def _visible_length_readable(message: Any) -> bool:
     )
 
 
-def _assistant_tool_call_message(msg: Any, tool_calls: Any) -> dict[str, Any]:
+_ECHO_EMPTY = "{}"
+_IDENTIFIER_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+@dataclass(frozen=True)
+class _ParsedToolArguments:
+    """One tool call's arguments, parsed once by the tool loop.
+
+    ``text`` is what the loop has always parsed (the received arguments, or
+    ``"{}"`` when they are absent or empty); ``value`` is what the tool is
+    handed. ``raised`` holds an exception of the parse other than a decode
+    error, raised where the loop reaches the call, as it always was.
+    """
+
+    received: Any
+    text: Any
+    value: Any
+    decoded: bool
+    raised: Exception | None = None
+
+
+def _parse_tool_arguments(received: Any) -> _ParsedToolArguments:
+    """Parse one call's arguments exactly as the tool loop always has.
+
+    Invalid JSON, trailing text included, gives ``{}``; any value
+    ``json.loads`` returns is kept as it is, a non-object or a NaN too.
+    """
+
+    text = received or "{}"
+    try:
+        return _ParsedToolArguments(received, text, json.loads(text), True)
+    except json.JSONDecodeError:
+        return _ParsedToolArguments(received, text, {}, False)
+    except Exception as exc:  # noqa: BLE001 - raised at the call, as before
+        return _ParsedToolArguments(received, text, None, False, exc)
+
+
+# Keywords that let a schema accept parameters its ``properties`` do not name.
+_SCHEMA_WIDENING_KEYWORDS = frozenset({
+    "allOf", "anyOf", "oneOf", "$ref", "$dynamicRef", "if", "then", "else",
+    "dependentSchemas", "dependencies", "unevaluatedProperties",
+    "patternProperties",
+})
+
+
+def _declared_parameters(
+    turn_tools: Any,
+) -> dict[str, frozenset[str] | None]:
+    """The declared top-level parameters of each tool of a turn's tool list.
+
+    ``None`` where a call's whole object is echoed: a tool whose
+    ``parameters`` hold no ``properties`` object, allow other properties
+    (an ``additionalProperties`` other than ``False``), declare parameters
+    through a combinator, a reference, a condition or ``patternProperties``,
+    or whose name the list holds more than once. Names under ``required``
+    count as declared. An absent ``additionalProperties`` reads as closed:
+    the tools drop arguments they do not declare.
+    """
+
+    declared: dict[str, frozenset[str] | None] = {}
+    for descriptor in turn_tools or ():
+        function = (
+            descriptor.get("function")
+            if isinstance(descriptor, Mapping)
+            else None
+        )
+        if not isinstance(function, Mapping):
+            continue
+        name = function.get("name")
+        if not isinstance(name, str):
+            continue
+        parameters = function.get("parameters")
+        properties = (
+            parameters.get("properties")
+            if isinstance(parameters, Mapping)
+            else None
+        )
+        closed = (
+            isinstance(parameters, Mapping)
+            and isinstance(properties, Mapping)
+            and parameters.get("additionalProperties", False) is False
+            and not _SCHEMA_WIDENING_KEYWORDS.intersection(parameters)
+        )
+        required = (
+            parameters.get("required")
+            if isinstance(parameters, Mapping)
+            else None
+        )
+        declared[name] = (
+            frozenset(key for key in properties if isinstance(key, str))
+            | frozenset(
+                key for key in (required if isinstance(required, list) else ())
+                if isinstance(key, str)
+            )
+            if closed and name not in declared
+            and isinstance(properties, Mapping)
+            else None
+        )
+    return declared
+
+
+def _canonical_arguments(value: Any) -> str:
+    """The canonical JSON text of a parsed arguments object.
+
+    Compact, keys in their order, no NaN or infinity (``ValueError``), and
+    every lone surrogate written as its escape, so the request that carries
+    it can always be encoded as UTF-8.
+    """
+
+    text = json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return _LONE_SURROGATE.sub(
+        lambda match: f"\\u{ord(match.group()):04x}", text,
+    )
+
+
+def _json_type(value: Any) -> str:
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "null" if value is None else "invalid"
+
+
+def _strict_reading(text: Any) -> tuple[bool, int | None]:
+    """Whether ``text`` is one JSON text without a NaN or infinity constant,
+    and how many keys repeat inside one object, at any depth (``None`` when
+    it does not parse)."""
+
+    duplicates = 0
+    non_finite = False
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicates
+        duplicates += len(items) - len({key for key, _ in items})
+        return dict(items)
+
+    def constant(_name: str) -> None:
+        nonlocal non_finite
+        non_finite = True
+
+    try:
+        json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    except Exception:  # noqa: BLE001 - a fact, never an error
+        return False, None
+    return not non_finite, duplicates
+
+
+def _holds_lone_surrogate(value: Any) -> bool:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if _LONE_SURROGATE.search(item):
+                return True
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
+def _tool_call_echo(
+    name: Any,
+    parsed: _ParsedToolArguments,
+    declared: Mapping[str, frozenset[str] | None],
+) -> tuple[str, dict[str, Any]]:
+    """The arguments text one tool call is echoed with, and its record entry.
+
+    An object is echoed as the canonical text of its top-level keys that the
+    tool declares (values whole at every depth), or of the whole object for
+    a name outside the turn's tools or a tool whose properties are open or
+    absent. A decode error, a value that is not an object and a value that
+    has no canonical text (a NaN or an infinity, nesting too deep) are echoed
+    as an empty object. The tool is handed ``parsed.value`` either way. The
+    entry holds counts, flags and closed words, never a key or a value.
+    """
+
+    keys = declared.get(name) if isinstance(name, str) else None
+    value = parsed.value
+    is_object = parsed.decoded and isinstance(value, dict)
+    if parsed.raised is not None:
+        echo, how = _ECHO_EMPTY, "parse_raised"
+    elif not parsed.decoded:
+        echo, how = _ECHO_EMPTY, "empty_decode_error"
+    elif not isinstance(value, dict):
+        echo, how = _ECHO_EMPTY, "empty_not_object"
+    else:
+        try:
+            echo = _canonical_arguments(
+                value if keys is None
+                else {key: item for key, item in value.items() if key in keys}
+            )
+            how = "whole" if keys is None else "restricted"
+        except Exception:  # noqa: BLE001 - ValueError, RecursionError
+            echo, how = _ECHO_EMPTY, "empty_dumps_error"
+    try:
+        strict, duplicates = _strict_reading(parsed.text)
+        received = parsed.received
+        facts: dict[str, Any] = {
+            "raw_length": (
+                len(received) if isinstance(received, str)
+                else 0 if received is None
+                else None
+            ),
+            "strict_parse": strict,
+            "top_type": _json_type(value) if parsed.decoded else "invalid",
+            "undeclared_keys": (
+                sum(key not in keys for key in value)
+                if is_object and keys is not None
+                else None
+            ),
+            "non_identifier_keys": (
+                sum(_IDENTIFIER_KEY.fullmatch(key) is None for key in value)
+                if is_object
+                else None
+            ),
+            "duplicate_keys": duplicates,
+            "lone_surrogate": bool(
+                parsed.decoded and _holds_lone_surrogate(value)
+            ),
+            "echo": how,
+            "echo_changed": echo != parsed.text,
+        }
+    except Exception:  # noqa: BLE001 - a fact, never an error
+        facts = dict.fromkeys(_TOOL_CALL_FACTS)
+        facts["echo"] = how
+    return echo, facts
+
+
+_TOOL_CALL_FACTS = (
+    "raw_length",
+    "strict_parse",
+    "top_type",
+    "undeclared_keys",
+    "non_identifier_keys",
+    "duplicate_keys",
+    "lone_surrogate",
+    "echo",
+    "echo_changed",
+)
+_ERROR_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+_FIELD_PATH = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:messages|tools)(?:\.[A-Za-z0-9_]+|\[[0-9]+\])+"
+)
+_FIELD_WORDS = frozenset({
+    "messages", "tools", "content", "tool_calls", "toolcalls", "function",
+    "arguments", "tooluse", "tool_use", "toolresult", "tool_result", "input",
+    "text", "name", "id", "type", "role", "reasoning_content",
+    "reasoningcontent", "parameters", "tool_call_id", "tooluseid",
+})
+# Past these words a path names keys of a call's own arguments.
+_FIELD_INSIDE_ARGUMENTS = frozenset({"input", "arguments", "parameters"})
+_FIELD_SEGMENTS = 12
+
+
+def _error_token(value: Any) -> str | None:
+    """A provider error's type or code as a short token, else ``"unfit"``."""
+
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if isinstance(value, str) and _ERROR_TOKEN.fullmatch(value):
+        return value
+    return "unfit"
+
+
+def _field_path(path: str) -> str:
+    """A request path rebuilt from numbers and words of a closed list."""
+
+    kept: list[str] = []
+    segments = re.findall(r"[A-Za-z0-9_]+", path)
+    for index, segment in enumerate(segments):
+        word = segment.lower()
+        if len(kept) >= _FIELD_SEGMENTS or not (
+            (word.isascii() and word.isdigit() and len(word) <= 6)
+            or word in _FIELD_WORDS
+        ):
+            return ".".join([*kept, "other"])
+        kept.append(word)
+        if word in _FIELD_INSIDE_ARGUMENTS:
+            more = index + 1 < len(segments)
+            return ".".join([*kept, "other"] if more else kept)
+    return ".".join(kept)
+
+
+def _provider_error_fields(exc: BaseException) -> dict[str, Any] | None:
+    """The fixed fields of a provider's error reply; record only.
+
+    The error's type and code as short tokens, and the request field it
+    names as a path of numbers and closed words: from the error's typed
+    ``param``, else from one fixed pattern of its message. Never the message,
+    a key or a value of a call's arguments. ``None`` without an HTTP status.
+    """
+
+    status = _exception_http_status(exc)
+    if status is None:
+        return None
+    fields: dict[str, Any] = {"http_status": status}
+    try:
+        param = getattr(exc, "param", None)
+        if param is None:
+            message = getattr(exc, "message", None)
+            found = (
+                _FIELD_PATH.search(message)
+                if isinstance(message, str)
+                else None
+            )
+            field = None if found is None else _field_path(found.group())
+        elif isinstance(param, str) and _FIELD_PATH.fullmatch(param):
+            field = _field_path(param)
+        else:
+            field = "unfit"
+        fields.update(
+            provider_error_type=_error_token(getattr(exc, "type", None)),
+            provider_error_code=_error_token(getattr(exc, "code", None)),
+            provider_error_field=field,
+        )
+    except Exception:  # noqa: BLE001 - a fact, never an error
+        fields.update(
+            provider_error_type="unfit",
+            provider_error_code="unfit",
+            provider_error_field="unfit",
+        )
+    return fields
+
+
+def _echo_record_evidence(
+    control: _InvocationControl, result: Any,
+) -> dict[str, Any]:
+    """The echo's record part for one SDK debug dump.
+
+    The provider error's fields go into the error block only when the call
+    ended on an error with the status of the last provider error classified.
+    """
+
+    fields = control.provider_error
+    error = getattr(result, "error", None)
+    matches = (
+        fields is not None
+        and error is not None
+        and getattr(error, "http_status", None) == fields["http_status"]
+    )
+    return {
+        "tool_call_arguments": control.tool_call_arguments,
+        "provider_error": (
+            {key: value for key, value in fields.items() if key != "http_status"}
+            if matches and fields is not None
+            else None
+        ),
+    }
+
+
+def _assistant_tool_call_message(
+    msg: Any, tool_calls: Any, arguments: list[str],
+) -> dict[str, Any]:
     """Render the assistant's tool-call turn as an OpenAI message dict.
 
+    ``arguments`` holds each call's echoed arguments text, in order (see
+    ``_tool_call_echo``); ids, names, content and reasoning are copied.
     The follow-up ``role=tool`` messages must reference the
     ``tool_call_id``s from this turn, so we echo the assistant message
     (content + tool_calls) back into the running list. Reasoning-capable
@@ -5241,10 +5643,10 @@ def _assistant_tool_call_message(msg: Any, tool_calls: Any) -> dict[str, Any]:
                 "type": "function",
                 "function": {
                     "name": tc.function.name,
-                    "arguments": tc.function.arguments or "{}",
+                    "arguments": echoed,
                 },
             }
-            for tc in tool_calls
+            for tc, echoed in zip(tool_calls, arguments, strict=True)
         ],
     }
     reasoning_content = _message_reasoning_content(msg)

@@ -315,6 +315,45 @@ every reply. It is record only: reading it never fails a call, and nothing
 books, bounds, retries or decides on it. A call with no served reply writes
 the same record as before.
 
+Every later request of an OpenAI-compatible tool loop carries the model's
+earlier tool-call turns back to the provider. Each call's arguments now go
+back in a canonical form instead of the text the model wrote: the object the
+arguments parse to, restricted to the top-level parameters the tool declares
+(values kept whole at every depth), written as compact JSON in the model's
+key order, with no NaN or infinity and with any lone surrogate written as an
+escape. The whole object goes back for a tool name outside the turn's tools,
+for a name the turn's tools list twice, and for a tool whose parameters have
+no `properties` object, allow other properties (an `additionalProperties`
+other than `false`), or declare parameters through `patternProperties`, a
+combinator, a reference or a condition. A schema that does not name
+`additionalProperties` is read as closed, because the tools ignore arguments
+they do not declare; names under `required` count as declared. Arguments that
+cannot be read as an object (invalid JSON, trailing text, a value that is not
+an object, an object encoded twice) and an object with no canonical form (a
+NaN or an infinity among the kept values) go back as an empty object. The
+echo is computed once per call and repeated unchanged in every later request
+of the conversation; ids, names, the turn's text and any reasoning field go
+back as before. The tool itself is handed exactly what it was handed before,
+for every form of arguments, so no tool call is decided differently; the
+model's history now shows the call as it was read, so its later replies may
+differ. Every request after a tool-call reply can differ from before in the
+bytes of those arguments (white space, escapes, undeclared keys), on every
+route. A request the provider refuses for its content is still not sent
+again, and this change does not promise that such a request is accepted.
+The call's `sdk_<seq>_openai_compat.json` record keeps
+`result.tool_call_arguments`: one entry for each tool call the loop received,
+in order, with the received text's length, whether it parses as strict JSON,
+its top-level type, the counts of undeclared, non-identifier and duplicate
+keys, whether it holds a lone surrogate, how it was echoed and whether the
+echo differs from the received text. When a call ends on a provider's HTTP
+error reply, `result.error` also keeps the error's type and code as short
+tokens (`unfit` for a value that is not one) and the request field the reply
+names, rebuilt from numbers and a closed list of words and never past a
+call's own arguments. Neither keeps a key, a value or the text of an error
+message beyond what the record already held; both are record only, and
+nothing sends, books, retries or decides on them. A call with no tool call
+and no error reply writes the same record as before.
+
 One kind of request lost with no HTTP status is now booked at the same worst
 case as a recovered server error instead of stopping the run: an attempt that
 ended on the SDK's own send failure (its connection error, or the time-out

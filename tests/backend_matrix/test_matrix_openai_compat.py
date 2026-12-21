@@ -45,6 +45,7 @@ from .cells import Cell
 from .columns import HOSTED_GATEWAY_KIND, LOCAL_GATEWAY_KIND, Column
 from .drivers import MatrixSetupError
 from .drivers import openai_compat as gateway
+from . import toolsets
 from .provider import (
     ConversationDialect,
     LoopbackProvider,
@@ -1743,6 +1744,68 @@ def test_the_proof_of_the_refused_reply_fails_on_a_result_that_lost_its_usage(
         )
         assert more.report.codes == honest.report.codes | {"usage.input_tokens:gt"}
         assert runner.not_the_tokens_of_the_one_billed_reply(more) != []
+
+
+# -- the echo of a tool call on the wire ----------------------------------------
+
+# A key the tool does not declare, of the kind the source tools drop.
+_UNDECLARED_KEY = "zz made up key"
+
+
+@pytest.mark.parametrize("column", COLUMNS, ids=lambda column: column.id)
+def test_an_echoed_tool_call_travels_as_the_canonical_object_of_its_declared_parameters(
+    column: Column, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bodies: list[bytes] = []
+    parse = gateway.OpenAIChatDialect.parse
+
+    def keeping(self: Any, method: str, path: str, headers: Any, body: bytes, **named: Any) -> Any:
+        bodies.append(bytes(body))
+        return parse(self, method, path, headers, body, **named)
+
+    monkeypatch.setattr(gateway.OpenAIChatDialect, "parse", keeping)
+    binding = toolsets.BINDINGS[READ_B]
+    monkeypatch.setitem(
+        toolsets.BINDINGS,  # type: ignore[arg-type]
+        READ_B,
+        toolsets.ToolBinding(binding.name, {**binding.arguments, _UNDECLARED_KEY: ""}),
+    )
+
+    loop = _played(column, "S03", tmp_path / "loop")
+
+    requests = []
+    for body in bodies:
+        payload = json.loads(body) if body else {}
+        if isinstance(payload, dict) and payload.get("messages"):
+            requests.append((body, payload))
+    assert len(requests) == 3
+    first, second = loop.observation.provider.sent_calls
+    echo_one = json.dumps(dict(first.arguments), separators=(",", ":"))
+    echo_two = json.dumps(dict(binding.arguments), separators=(",", ":"))
+
+    def echoed(payload: Mapping[str, Any]) -> list[str]:
+        return [
+            call["function"]["arguments"]
+            for message in payload["messages"]
+            for call in message.get("tool_calls") or ()
+        ]
+
+    assert [echoed(payload) for _body, payload in requests] == [
+        [],
+        [echo_one],
+        [echo_one, echo_two],
+    ]
+    # The bytes of the first echo are the same in both later requests, and
+    # the undeclared key never travels back to the provider.
+    for body, _payload in requests[1:]:
+        assert json.dumps(echo_one).encode() in body
+        assert _UNDECLARED_KEY.encode() not in body
+    # The tool was handed what the model sent, the undeclared key too.
+    assert [(item.name, dict(item.arguments)) for item in loop.observation.toolset_log] == [
+        (toolsets.BINDINGS[READ_A].name, dict(first.arguments)),
+        (binding.name, {**binding.arguments, _UNDECLARED_KEY: ""}),
+    ]
+    assert dict(second.arguments) == {**binding.arguments, _UNDECLARED_KEY: ""}
 
 
 # -- the module ends with the canary check --------------------------------------------

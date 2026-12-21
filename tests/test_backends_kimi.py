@@ -7563,3 +7563,35 @@ def test_kimi_close_keeps_mutation_host_until_dispatch_server_settles(
     assert host.calls == 1
     assert not backend._active_mcp_servers  # noqa: SLF001
     assert not backend._active_mutation_hosts  # noqa: SLF001
+
+
+def test_bridge_route_keeps_reasoning_attribute_and_echoes_declared_arguments(
+    monkeypatch, tmp_path,
+):
+    """A route of this family served through the OpenAI-compatible bridge.
+
+    This adapter has its own replay; the bridge's assistant turn keeps the
+    reasoning text it carries byte for byte, and echoes each call's arguments
+    as the canonical object of the tool's declared parameters.
+    """
+
+    from .test_backends_openai_compat import _bridge_echo_play
+
+    result, sent, toolset = _bridge_echo_play(
+        monkeypatch, tmp_path, {"reasoning_content": "opaque-family-state"},
+    )
+
+    assert sent[1]["messages"][2] == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "probe_find", "arguments": '{"needle_key":"v1"}'},
+        }],
+        "reasoning_content": "opaque-family-state",
+    }
+    assert toolset.dispatched == [
+        ("probe_find", {"needle_key": "v1", "made up key": "v2"}),
+    ]
+    assert result.final_message == "done"
