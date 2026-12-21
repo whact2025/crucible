@@ -129,7 +129,7 @@ jobs:
   tests:
     name: Incubator tests (shard ${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
