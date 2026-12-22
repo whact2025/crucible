@@ -346,6 +346,15 @@ terminal. The workflow owns attack authoring and execution through language-awar
 runners and observation contracts. Models receive source and scoped write
 tools; deterministic workflow code owns the verification commands.
 
+A tier whose post-attack final-gate replay is switched on passes Breach an
+in-process sink (no command-line flag sets it). After a green final shipping
+play the run notes there, and in its summary as `settlement_play_note`, that
+play's binding key, classification, return code and test count, and its
+writer-free facts: the final status, per round whether the Test Author or the
+Defender ran and what they changed, the stripped tests, the admitted but not
+observed attacks, and whether a generated test file exists. The note takes no
+capture and changes no verdict or restore; a fault leaves no note.
+
 A gate that could not run judged nothing. When a round's pre-fix or post-fix
 gate, or the final shipping gate, reports that it produced no evidence (the
 `dev_verify` runner's unavailable flag; round gates also: an
