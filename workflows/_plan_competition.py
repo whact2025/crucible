@@ -61,6 +61,7 @@ from crucible.backends.openai_compat import (
     PlannerDraftRefusal,
     output_limit_continuation,
     planner_draft_finalization,
+    source_limit_closing_reply,
 )
 from crucible.rules import available as available_rules
 from crucible.backends.cost_bounds import SERVER_ERROR_BOUND_POLICY
@@ -432,13 +433,22 @@ class _DraftBackend:
         finalization: PlannerDraftFinalization | None = None,
         *,
         continued_cuts: list[int] | None = None,
+        closing_reply: bool = False,
     ) -> None:
+        if closing_reply is True and continued_cuts is None:
+            raise ValueError(
+                "a draft's closing reply at its source limit requires the "
+                "planner output-limit continuation"
+            )
         self._backend, self._spec, self._toolset = backend, spec, toolset
         self._finalization = finalization
         # Given only with the planner output-limit continuation setting on:
         # the draft call then runs inside the adapter's continuation, and the
         # number of its continuation requests is appended here per call.
         self._continued_cuts = continued_cuts
+        # Given only with the planner source-limit closing reply setting on:
+        # the draft call then also runs inside the adapter's closing reply.
+        self._closing_reply = closing_reply is True
 
     def invoke(self, invocation: Invocation):
         if self._finalization is None:
@@ -450,7 +460,11 @@ class _DraftBackend:
         if self._continued_cuts is None:
             return self._invoke(invocation)
         with output_limit_continuation():
-            result = self._invoke(invocation)
+            if self._closing_reply:
+                with source_limit_closing_reply():
+                    result = self._invoke(invocation)
+            else:
+                result = self._invoke(invocation)
         self._continued_cuts.append(_continuation_requests(result))
         return result
 
@@ -530,6 +544,8 @@ def _draft_finalization(
     root: Path,
     record: dict[str, Any],
     as_written: dict[str, str] | None = None,
+    *,
+    source_limit_closing: bool = False,
 ) -> PlannerDraftFinalization:
     """One planner draft's opt-in, recording into ``record``.
 
@@ -563,6 +579,16 @@ def _draft_finalization(
     accepts it as written. The re-ask's outcome, finish reason, slice ids and
     lost slice ids are recorded on the same forced call. Any other exception
     is recorded as ``internal`` and never named to the model.
+
+    With ``source_limit_closing`` the opt-in also judges the closing reply
+    that follows a source call denied at the draft's source tool-call limit:
+    an offered reply is kept only when the same strict decoder accepts it as
+    written (no fence is unwrapped). Each closing reply appends one entry to
+    ``record["source_limit_closing_replies"]``: its ``outcome`` (``kept``,
+    ``refused``, or why it was not offered), its ``finish_reason``, whether it
+    was ``offered`` and ``kept``, and for a refusal the ``refusal_kind``. It
+    never sets the after-cut keys, never re-asks and never keeps a text as a
+    natural end.
     """
 
     from ._plan_selection import _decode_authored_dag
@@ -708,12 +734,37 @@ def _draft_finalization(
                 keep_offered=False,
             )
 
+    def closes_after_source_limit(
+        outcome: str, text: str | None, finish_reason: str | None,
+    ) -> bool:
+        # The strict decode every forced reply gets, as written.
+        offered = outcome == "offered"
+        refusal = decode_refusal(text) if offered and text else None
+        kept = offered and bool(text) and refusal is None
+        entry: dict[str, Any] = {
+            "outcome": (
+                ("kept" if kept else "refused") if offered else outcome
+            ),
+            "finish_reason": finish_reason,
+            "offered": offered,
+            "kept": kept,
+        }
+        if refusal is not None:
+            entry["refusal_kind"] = refusal.kind
+        record.setdefault("source_limit_closing_replies", []).append(entry)
+        return kept
+
     return PlannerDraftFinalization(
         accepts=accepts,
         record_forced=record_forced,
         keeps_after_cut=keeps_after_cut,
         keeps_after_reask=keeps_after_reask,
         records_after_cut=records_after_cut,
+        **(
+            {"closes_after_source_limit": closes_after_source_limit}
+            if source_limit_closing is True
+            else {}
+        ),
     )
 
 
@@ -1051,6 +1102,7 @@ def run_plan_competition(
     max_draft_corrections: int = 1,
     max_plan_revisions: int = 1,
     planner_output_limit_continuation: bool = False,
+    planner_source_limit_closing_reply: bool = False,
 ) -> PlanOutcome:
     """Stage one competition result; never advance Corpus manifest authority.
 
@@ -1143,6 +1195,17 @@ def run_plan_competition(
     then records ``planner_output_limit_continuation`` with each draft's
     count of continuation requests; with ``False`` nothing is recorded and
     every call is as before.
+
+    ``planner_source_limit_closing_reply`` (default ``False``; only with
+    ``planner_output_limit_continuation``) gives each independent draft call
+    one closing reply when one of its source calls is denied at the draft's
+    source tool-call limit, on an adapter that gives it: the denied call and
+    every later call of that reply are not dispatched, one request without
+    tools asks for the closing reply, and only a reply the draft's strict
+    decoder accepts as written is kept; any other ending is the denial's.
+    The report then records ``planner_source_limit_closing_reply`` with each
+    draft's closing replies; with ``False`` nothing is recorded and every
+    call is as before.
     """
     from . import plan as plan_workflow
     from ._plan_selection import (
@@ -1156,6 +1219,11 @@ def run_plan_competition(
     validate_competition_admission(planner_count, budget_usd)
     if planner_count < 2:
         raise ValueError("run_plan_competition requires at least two planners")
+    if planner_source_limit_closing_reply and not planner_output_limit_continuation:
+        raise ValueError(
+            "planner_source_limit_closing_reply requires "
+            "planner_output_limit_continuation"
+        )
     if type(max_draft_corrections) is not int or max_draft_corrections not in (0, 1):
         raise ValueError("max_draft_corrections must be 0 or 1")
     if type(max_plan_revisions) is not int or max_plan_revisions not in (0, 1):
@@ -2653,6 +2721,12 @@ def run_plan_competition(
                     root,
                     draft_records.setdefault(request.child_id, {}),
                     draft_as_written.setdefault(request.child_id, {}),
+                    # Passed only when on, so a draft is built as before.
+                    **(
+                        {"source_limit_closing": True}
+                        if planner_source_limit_closing_reply
+                        else {}
+                    ),
                 ),
                 # Passed only when on, so a draft is built exactly as before.
                 **(
@@ -2662,6 +2736,11 @@ def run_plan_competition(
                         )
                     }
                     if planner_output_limit_continuation
+                    else {}
+                ),
+                **(
+                    {"closing_reply": True}
+                    if planner_source_limit_closing_reply
                     else {}
                 ),
             )
@@ -2691,6 +2770,17 @@ def run_plan_competition(
                 "continued_cuts": {
                     child_id: sum(counts)
                     for child_id, counts in sorted(continued_cuts.items())
+                },
+            }
+        if planner_source_limit_closing_reply:
+            # Recorded only with the setting on; absent otherwise.
+            report["planner_source_limit_closing_reply"] = {
+                "enabled": True,
+                "closing_replies": {
+                    child_id: list(
+                        record.get("source_limit_closing_replies", ())
+                    )
+                    for child_id, record in sorted(draft_records.items())
                 },
             }
         # The record of each draft whose forced reply after a cut was not kept

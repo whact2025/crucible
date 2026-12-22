@@ -801,6 +801,16 @@ route; it is 0 on a route that never consults the opt-in. Like
 adapter retried a whole draft call after an unwrap, they stay set even when a
 later attempt was forced. The run summary (`summary.json`) carries no unwrap
 count.
+With DeepSWE's `--planner-source-limit-closing-reply on`, a draft whose source
+call was denied at its source tool-call limit records
+`source_limit_closing_replies`, one entry per closing reply: `outcome`
+(`kept`, `refused`, `cut`, `no_text`, `no_finish_reason`, `past_budget`,
+`not_sent_budget`, `request_failed`, `stopped`, `identity_rejected`),
+`finish_reason`, `offered`, `kept`, and `refusal_kind` for a refused reply;
+such a draft never sets the after-cut or re-ask keys. A kept draft's row
+holds it in its `finalization`; the competition record holds
+`planner_source_limit_closing_reply` with every draft's entries, kept or not.
+Both are absent with the setting off.
 Source: [workflows/plan.py](../../workflows/plan.py).
 
 ## Exit codes

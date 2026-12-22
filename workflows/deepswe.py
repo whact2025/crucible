@@ -398,6 +398,12 @@ def _planner_output_limit_continuation(args: argparse.Namespace) -> bool:
     return getattr(args, "planner_output_limit_continuation", "off") == "on"
 
 
+def _planner_source_limit_closing_reply(args: argparse.Namespace) -> bool:
+    """Whether ``--planner-source-limit-closing-reply on`` was given."""
+
+    return getattr(args, "planner_source_limit_closing_reply", "off") == "on"
+
+
 def _instance_root_name(args: argparse.Namespace) -> str:
     """Return the per-task Corpus parent directory of the execution mode."""
 
@@ -752,6 +758,8 @@ def _validate_single_call_args(
         p.error("--single-call does not accept --replan")
     if _planner_output_limit_continuation(args):
         p.error("--single-call does not accept --planner-output-limit-continuation")
+    if _planner_source_limit_closing_reply(args):
+        p.error("--single-call does not accept --planner-source-limit-closing-reply")
     if args.diagnostic_cost_policy is not None:
         p.error("--single-call does not accept --diagnostic-cost-policy")
     if args.lifecycle_out is None:
@@ -979,6 +987,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "(default: off).",
     )
     p.add_argument(
+        "--planner-source-limit-closing-reply", choices=("on", "off"),
+        default="off",
+        help="on: an independent planner draft whose source tool call is "
+             "denied at its source tool-call limit gets one closing reply "
+             "without tools on an adapter that gives it, kept only when the "
+             "strict plan decode accepts it; requires "
+             "--planner-output-limit-continuation on; no allowance moves; "
+             "bound in the task checkpoint (default: off).",
+    )
+    p.add_argument(
         "--replan", action="store_true",
         help="Regenerate each task's plan. Accepted plans are otherwise "
              "reused only when their saved execution and planning policy "
@@ -1029,6 +1047,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error(
             "--planner-output-limit-continuation on requires --planner-count "
             "2 or more"
+        )
+    if (
+        _planner_source_limit_closing_reply(args)
+        and not _planner_output_limit_continuation(args)
+    ):
+        p.error(
+            "--planner-source-limit-closing-reply on requires "
+            "--planner-output-limit-continuation on"
         )
     if args.implement and args.planner_count > 1:
         assigned = _resolve_child_budget(
@@ -1327,6 +1353,11 @@ def _build_run_architect_kwargs(
         **(
             {"planner_output_limit_continuation": True}
             if _planner_output_limit_continuation(args)
+            else {}
+        ),
+        **(
+            {"planner_source_limit_closing_reply": True}
+            if _planner_source_limit_closing_reply(args)
             else {}
         ),
     )
@@ -7143,6 +7174,8 @@ def _deepswe_checkpoint_fingerprint(
             # identity, and a row made with it is never taken for one without.
             **({"planner_output_limit_continuation": "on"}
                if _planner_output_limit_continuation(args) else {}),
+            **({"planner_source_limit_closing_reply": "on"}
+               if _planner_source_limit_closing_reply(args) else {}),
             "replan": args.replan,
             "planner_source_tool_budget": {
                 "call_limit": args.planner_tool_call_limit,

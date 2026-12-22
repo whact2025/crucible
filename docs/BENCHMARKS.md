@@ -487,6 +487,16 @@ does not make the planner role's refusal come first: a planner call already
 running goes on to its end, and the reviews and the rest of the run take
 time of their own. See [DeepSWE](workflows/deepswe.md).
 
+DeepSWE's `--planner-source-limit-closing-reply on` (off by default; only
+with `--planner-output-limit-continuation on`) gives a competing planner draft
+whose source call is denied at its source tool-call limit, when the call's
+budget and time allow it, one closing request without tools, on a route served
+by the tool-loop adapter, instead of ending the draft at the denial. The denied
+call and the rest of its reply are not dispatched; the reply is kept only when
+the strict plan decode accepts it as written, with no re-ask. No allowance,
+limit or figure changes, and with the setting off nothing changes. See
+[DeepSWE](workflows/deepswe.md).
+
 ## Inspect evidence and resume deliberately
 
 Read the top-level `summary.json`, `result.json`, and `outcome.json`, then the

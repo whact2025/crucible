@@ -478,6 +478,7 @@ class _PlanningUsageBackend:
         tool_budget: BoundedReadOnlyToolSet | None = None,
         synthesis_backend_factory: Callable[[], Any] | None = None,
         terminal_synthesis_limit: int = 1,
+        source_limit_closing_contract: bool = False,
     ) -> None:
         if (
             isinstance(terminal_synthesis_limit, bool)
@@ -497,6 +498,11 @@ class _PlanningUsageBackend:
         self._terminal_syntheses_used = 0
         self._source_invocation_preclaimed = False
         self._source_authority_closed = False
+        # The contract of a draft that gets one closing reply at its source
+        # limit; set only for such a draft.
+        self._source_limit_closing_contract = (
+            source_limit_closing_contract is True
+        )
         self.transport_failure = False
 
     def claim_initial_source_invocation(self) -> bool:
@@ -634,7 +640,13 @@ class _PlanningUsageBackend:
                     system=(
                         invocation.system
                         + "\n\n"
-                        + self._tool_budget.source_budget_contract_text()
+                        + (
+                            self._tool_budget.source_budget_contract_text(
+                                closing_reply=True,
+                            )
+                            if self._source_limit_closing_contract
+                            else self._tool_budget.source_budget_contract_text()
+                        )
                     ),
                 )
             grounded_excerpts = self._tool_budget.grounding_excerpt_text()
@@ -769,6 +781,36 @@ class _PlanningUsageBackend:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._backend, name)
+
+
+def _competition_planning_backend(
+    role: str,
+    backend: Any,
+    toolset: Any,
+    *,
+    usage: CostAccumulator,
+    source_limit_closing_reply: bool = False,
+) -> _PlanningUsageBackend:
+    """Track one planning competition lease.
+
+    Drafts carry their own ledger and its contract; reviewers lease without
+    tools. With ``source_limit_closing_reply`` a draft whose backend gives
+    the closing reply at its source limit is told so in its contract; every
+    other draft and lease is wrapped as without it.
+    """
+
+    tool_budget = (
+        toolset if isinstance(toolset, BoundedReadOnlyToolSet) else None
+    )
+    closing_contract = (
+        source_limit_closing_reply is True
+        and tool_budget is not None
+        and getattr(backend, "gives_source_limit_closing_reply", False) is True
+    )
+    return _PlanningUsageBackend(
+        backend, role=role, usage=usage, tool_budget=tool_budget,
+        **({"source_limit_closing_contract": True} if closing_contract else {}),
+    )
 
 
 class _PlanningAccountingIncomplete(RuntimeError):
@@ -3528,6 +3570,7 @@ def run_architect(
     planner_output_limit_continuation: bool = False,
     implementer_main_call_wall_seconds: float | None = None,
     implementer_first_call_read_limit_write_turn: bool = False,
+    planner_source_limit_closing_reply: bool = False,
 ) -> int:
     """Programmatic entry to crucible's architect workflow.
 
@@ -3565,6 +3608,12 @@ def run_architect(
     draft call inside the adapter's output-limit continuation (see
     ``run_plan_competition``); it requires ``planner_count`` above 1, and off
     every call is as before.
+
+    ``planner_source_limit_closing_reply`` (default off; only with
+    ``planner_output_limit_continuation``) gives each competition draft one
+    closing reply after a source call denied at its source tool-call limit
+    (see ``run_plan_competition``); a draft whose backend gives it is told so
+    in its source budget contract. Off, every call and prompt is as before.
 
     ``implementer_main_call_wall_seconds`` (default ``None``) is passed to
     every tier (see ``run_tier``): each slice's first implementer call runs
@@ -3610,6 +3659,14 @@ def run_architect(
         raise ValueError(
             "planner_output_limit_continuation must be a bool and requires "
             "planner_count above 1"
+        )
+    if type(planner_source_limit_closing_reply) is not bool or (
+        planner_source_limit_closing_reply
+        and not planner_output_limit_continuation
+    ):
+        raise ValueError(
+            "planner_source_limit_closing_reply must be a bool and requires "
+            "planner_output_limit_continuation"
         )
     if planning_policy is not None:
         if not isinstance(planning_policy, BenchmarkPlanningPolicy):
@@ -3831,6 +3888,12 @@ def run_architect(
         implementer_main_call_wall_seconds=implementer_main_call_wall_seconds,
         implementer_first_call_read_limit_write_turn=(
             implementer_first_call_read_limit_write_turn
+        ),
+        # Set only when on, so the internal arguments are as before.
+        **(
+            {"planner_source_limit_closing_reply": True}
+            if planner_source_limit_closing_reply
+            else {}
         ),
     )
     checkpoints = _ArchitectCheckpointDispatcher(checkpoint_hook)
@@ -4764,15 +4827,11 @@ def run_architect(
 
                     def _competition_observer(role, backend, toolset):
                         nonlocal planning_backends
-                        # Drafts carry their own ledger and its contract;
-                        # reviewers lease without tools.
-                        tracked = _PlanningUsageBackend(
-                            backend, role=role, usage=planning_usage,
-                            tool_budget=(
-                                toolset
-                                if isinstance(toolset, BoundedReadOnlyToolSet)
-                                else None
-                            ),
+                        tracked = _competition_planning_backend(
+                            role, backend, toolset, usage=planning_usage,
+                            source_limit_closing_reply=getattr(
+                                args, "planner_source_limit_closing_reply", False
+                            ) is True,
                         )
                         planning_backends = (*planning_backends, tracked)
                         return tracked
@@ -4800,6 +4859,13 @@ def run_architect(
                             {"planner_output_limit_continuation": True}
                             if getattr(
                                 args, "planner_output_limit_continuation", False
+                            ) is True
+                            else {}
+                        ),
+                        **(
+                            {"planner_source_limit_closing_reply": True}
+                            if getattr(
+                                args, "planner_source_limit_closing_reply", False
                             ) is True
                             else {}
                         ),
