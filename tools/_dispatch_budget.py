@@ -48,7 +48,13 @@ class TerminalToolDispatchError(RuntimeError):
 
 
 class ToolDispatchBudgetExceeded(TerminalToolDispatchError):
-    """A workflow-owned tool-call or result-byte limit is exhausted."""
+    """A workflow-owned tool-call or result-byte limit is exhausted.
+
+    ``at_source_call_limit`` is ``True`` only for a planner source call denied
+    because the ledger's total call limit is used up.
+    """
+
+    at_source_call_limit: bool = False
 
 
 class ToolMutationIndeterminate(TerminalToolDispatchError):
@@ -201,9 +207,24 @@ class _SharedDispatchBudget:
             tranche_size // 4,
         )
 
-    def source_budget_contract_text(self) -> str:
-        """Return the exact model-visible contract for the active tranche."""
+    def source_budget_contract_text(self, *, closing_reply: bool = False) -> str:
+        """Return the exact model-visible contract for the active tranche.
 
+        ``closing_reply`` states instead what a draft that gets one closing
+        reply at its source limit is told about a denied call.
+        """
+
+        denied = (
+            "A call denied at the source tool-call limit is not dispatched, "
+            "and no later call of the same reply is dispatched; source "
+            "reading then ends, and one closing request without tools "
+            "follows when the call's budget and time allow it, in which only "
+            "the required structured candidate can be returned. Any other "
+            "denied call terminally ends planning. Never test the boundary. "
+            if closing_reply is True
+            else "A denied call terminally ends planning; never test "
+            "the boundary. "
+        )
         with self.state_lock:
             remaining = max(0, self.active_call_limit - self.calls_used)
             reserved = max(0, self.max_calls - self.active_call_limit)
@@ -216,8 +237,8 @@ class _SharedDispatchBudget:
                 f"cumulative calls used; {reserved} call(s) reserved for "
                 "later correction rounds and unavailable now). Every source "
                 "call counts, including each call emitted in a parallel "
-                "batch. A denied call terminally ends planning; never test "
-                "the boundary. "
+                "batch. "
+                + denied
                 + (
                     f"The synthesis guard begins with {guard} call(s) "
                     "remaining. Guard slots exist only so source calls "
@@ -355,12 +376,14 @@ class _SharedDispatchBudget:
                         if total_exhausted
                         else "planner tool-call tranche exhausted"
                     )
-                    raise ToolDispatchBudgetExceeded(
+                    denial = ToolDispatchBudgetExceeded(
                         f"{boundary} "
                         f"({self.calls_used}/{self.active_call_limit} active, "
                         f"{self.max_calls} total); "
                         "underlying dispatch was not started"
                     )
+                    denial.at_source_call_limit = total_exhausted
+                    raise denial
                 if self.result_bytes_used >= self.max_result_bytes:
                     self.denied_calls += 1
                     self.exhausted_by = self.exhausted_by or "result_bytes"
@@ -584,9 +607,11 @@ class BoundedReadOnlyToolSet:
 
         return self._budget.grounding_excerpt_text()
 
-    def source_budget_contract_text(self) -> str:
+    def source_budget_contract_text(self, *, closing_reply: bool = False) -> str:
         """Return the exact active-tranche contract for a Planner prompt."""
 
+        if closing_reply is True:
+            return self._budget.source_budget_contract_text(closing_reply=True)
         return self._budget.source_budget_contract_text()
 
     def share(self, toolset: Any) -> BoundedReadOnlyToolSet:

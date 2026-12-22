@@ -431,6 +431,14 @@ class PlannerDraftFinalization:
     ``True`` to keep a reply that finished within the budget as the answer.
     ``records_after_cut`` (if set) receives the forced reply's finish reason
     and whether it was offered to ``keeps_after_cut``.
+
+    ``closes_after_source_limit`` (if set) is used only inside
+    :func:`source_limit_closing_reply`: after a source call denied at the
+    source tool-call limit, it receives the closing reply's outcome
+    (``offered`` when the reply has text, a finish reason other than the
+    output limit and the call is within its budget; otherwise why it is not
+    offered), the reply's text and its finish reason, and returns ``True`` to
+    keep an offered reply as the call's answer.
     """
 
     accepts: Callable[[str], str | None]
@@ -440,6 +448,9 @@ class PlannerDraftFinalization:
     ) = None
     keeps_after_reask: Callable[[str, str | None, str | None], bool] | None = None
     records_after_cut: Callable[[str | None, bool], None] | None = None
+    closes_after_source_limit: (
+        Callable[[str, str | None, str | None], bool] | None
+    ) = None
 
 
 _PLANNER_DRAFT_FINALIZATION: ContextVar[PlannerDraftFinalization | None] = (
@@ -654,6 +665,81 @@ def read_limit_write_turn(
         yield record
     finally:
         _READ_LIMIT_WRITE_TURN.reset(token)
+
+
+_SOURCE_LIMIT_CLOSING_REPLY: ContextVar[bool] = ContextVar(
+    "source_limit_closing_reply", default=False,
+)
+
+# The result of a source call denied at the source tool-call limit, and of
+# every later call of the same reply; none of them is dispatched.
+_SOURCE_LIMIT_DENIED_CALL = (
+    "ERROR: the source tool-call limit of this call is reached; this call "
+    "was not run, and no later call of this reply is run."
+)
+_SOURCE_LIMIT_CLOSING_LABEL = "source_limit_closing_reply"
+
+
+@contextmanager
+def source_limit_closing_reply() -> Iterator[None]:
+    """Opt the planner draft call made inside this block, on this thread, in.
+
+    Without the opt-in a source call denied at the source tool-call limit
+    ends the call with the max-turns signal. With it, and with a planner
+    draft opt-in whose ``closes_after_source_limit`` is set, a call without
+    write tools and with a response schema instead gives the denied call and
+    every later call of the reply one fixed denial result, none of them
+    dispatched, then sends exactly one request without tools for a closing
+    reply. Only a reply the draft keeps ends the call normally; any other
+    ending is the denial's. Every other denial is unchanged. It cannot be
+    entered inside :func:`read_limit_write_turn`, and has no effect inside it.
+    """
+
+    if _READ_LIMIT_WRITE_TURN.get():
+        raise ValueError(
+            "source_limit_closing_reply cannot be entered inside "
+            "read_limit_write_turn"
+        )
+    token = _SOURCE_LIMIT_CLOSING_REPLY.set(True)
+    try:
+        yield
+    finally:
+        _SOURCE_LIMIT_CLOSING_REPLY.reset(token)
+
+
+def _source_limit_closing_opt_in(
+    write_turn: Any, has_write_tools: bool, response_schema: Any,
+) -> PlannerDraftFinalization | None:
+    """The draft opt-in that closes after a source-limit denial, else None."""
+
+    opt_in = _PLANNER_DRAFT_FINALIZATION.get()
+    if (
+        not _SOURCE_LIMIT_CLOSING_REPLY.get()
+        or opt_in is None
+        or opt_in.closes_after_source_limit is None
+        or write_turn
+        or has_write_tools
+        or response_schema is None
+    ):
+        return None
+    return opt_in
+
+
+def _draft_closes_after_source_limit(
+    opt_in: PlannerDraftFinalization,
+    outcome: str,
+    text: str | None,
+    finish_reason: str | None,
+) -> bool:
+    """Hand a closing reply's outcome to the opt-in; only ``True`` keeps."""
+
+    closes = opt_in.closes_after_source_limit
+    if closes is None:
+        return False
+    try:
+        return closes(outcome, text, finish_reason) is True
+    except Exception:  # noqa: BLE001 - the opt-in never fails the call
+        return False
 
 
 def _response_finish_reason(response: Any) -> str | None:
@@ -1850,6 +1936,9 @@ class OpenAIBackend:
     """assay.Backend over an OpenAI-compatible HTTP server (local or hosted)."""
 
     name = "openai_compat"
+    # A planner draft on this adapter gets one closing reply after a source
+    # call denied at its source limit, inside ``source_limit_closing_reply``.
+    gives_source_limit_closing_reply = True
 
     @property
     def features(self) -> Any:
@@ -3236,6 +3325,14 @@ class OpenAIBackend:
             control.read_limit_write_turn = first_call_turn
         read_limit_denial: ToolDispatchBudgetExceeded | None = None
         read_limit_turn_pending = False
+        # Opt-in (a planner draft, inside ``source_limit_closing_reply``): a
+        # call denied at the source tool-call limit gets one closing reply.
+        closing_opt_in = _source_limit_closing_opt_in(
+            write_turn_at_read_limit,
+            bool(write_tools),
+            invocation.response_schema,
+        )
+        source_limit_denial: ToolDispatchBudgetExceeded | None = None
         turns_taken = 0
         implementation_phase_announced = False
         # Mutation-capable invocations promise the model a bounded
@@ -3360,11 +3457,15 @@ class OpenAIBackend:
         def read_limit_result(
             denial: ToolDispatchBudgetExceeded,
             turns_used: int,
+            *,
+            usage_complete: bool | None = None,
         ) -> InvocationResult:
             """The ending of a call stopped at the consecutive-read limit.
 
             The same result a denied read returns without the opt-in; the
-            caller has recorded the limit event once, at the denial.
+            caller has recorded the limit event once, at the denial. A
+            refused closing request after a source-limit denial gives its
+            ``usage_complete`` as a failed forced request does.
             """
 
             return self._result_with_evidence(
@@ -3385,7 +3486,11 @@ class OpenAIBackend:
                         f"boundary: {denial}"
                     ),
                 ),
-                usage_complete=usage_complete_now(),
+                usage_complete=(
+                    usage_complete_now()
+                    if usage_complete is None
+                    else usage_complete
+                ),
                 served_model=served_model,
                 provider_request_id=provider_request_id,
                 events=control.events,
@@ -4301,7 +4406,11 @@ class OpenAIBackend:
                     # Where the lenient parse has always raised.
                     raise parsed.raised
                 args = parsed.value
-                if name not in allowed_tool_names:
+                if source_limit_denial is not None:
+                    # Opted in, after the denial at the source tool-call
+                    # limit: no later call of the reply is dispatched.
+                    result_str = _SOURCE_LIMIT_DENIED_CALL
+                elif name not in allowed_tool_names:
                     # Descriptor filtering is not an authorization boundary:
                     # compatible gateways can emit a stale or hallucinated
                     # function name. Enforce the per-turn catalog before
@@ -4322,7 +4431,16 @@ class OpenAIBackend:
                             "limit",
                             name="tool_dispatch_budget",
                         )
-                        if not (
+                        if (
+                            closing_opt_in is not None
+                            and getattr(exc, "at_source_call_limit", False)
+                            is True
+                        ):
+                            # Opted in: the denied call is not dispatched and
+                            # the reply's closing request follows its results.
+                            source_limit_denial = exc
+                            result_str = _SOURCE_LIMIT_DENIED_CALL
+                        elif not (
                             write_turn_at_read_limit
                             and read_limit_denial is None
                             and (
@@ -4341,12 +4459,13 @@ class OpenAIBackend:
                             )
                         ):
                             return read_limit_result(exc, turn + 1)
-                        read_limit_denial = exc
-                        read_limit_denied_in_reply = True
-                        if first_call_turn is not None:
-                            first_call_turn.given = True
-                            first_call_turn.denied_at_turn = turn + 1
-                        result_str = _READ_LIMIT_DENIED_READ
+                        else:
+                            read_limit_denial = exc
+                            read_limit_denied_in_reply = True
+                            if first_call_turn is not None:
+                                first_call_turn.given = True
+                                first_call_turn.denied_at_turn = turn + 1
+                            result_str = _READ_LIMIT_DENIED_READ
                     except TerminalToolDispatchError as exc:
                         mutation_indeterminate = isinstance(
                             exc,
@@ -4480,6 +4599,111 @@ class OpenAIBackend:
                 stopped = control.stopped()
                 if stopped is not None:
                     return stopped_result(stopped)
+
+            if source_limit_denial is not None:
+                assert closing_opt_in is not None
+                # Opted in: one request without tools for the closing reply,
+                # after the reply's last result; never a re-ask, never a turn.
+                closing, closing_error = self._force_final_answer(
+                    client,
+                    messages,
+                    policy,
+                    total_cost_usd,
+                    budget_usd=invocation.budget_usd,
+                    response_schema=invocation.response_schema,
+                    max_response_tokens=response_token_limit,
+                    served_segments_before=len(pricing_segments),
+                    nudge=_FORCED_AFTER_LOOP_NUDGE,
+                    control=control,
+                    request_label=_SOURCE_LIMIT_CLOSING_LABEL,
+                )
+                unserved_refusals = spent_allowance_refusals(
+                    closing, closing_error,
+                )
+                retain_forced_evidence(closing, closing_error)
+                _record_forced_draft(
+                    closing_opt_in,
+                    text,
+                    closing.text if closing is not None else None,
+                )
+                if closing_error is not None:
+                    stopped = control.stopped()
+                    _draft_closes_after_source_limit(
+                        closing_opt_in,
+                        "request_failed" if stopped is None else "stopped",
+                        None,
+                        None,
+                    )
+                    if stopped is not None:
+                        return stopped_result(stopped)
+                    if unserved_refusals:
+                        control.book_unserved_refusal(unserved_refusals)
+                    return read_limit_result(
+                        source_limit_denial,
+                        turn + 1,
+                        usage_complete=bool(unserved_refusals),
+                    )
+                if closing is None:
+                    # The budget was spent: no request was sent.
+                    _draft_closes_after_source_limit(
+                        closing_opt_in, "not_sent_budget", None, None,
+                    )
+                    return read_limit_result(source_limit_denial, turn + 1)
+                if closing.model_identity_error is not None:
+                    _draft_closes_after_source_limit(
+                        closing_opt_in,
+                        "identity_rejected",
+                        None,
+                        closing.finish_reason,
+                    )
+                    control.record("limit", name="served_model_identity")
+                    return self._result_with_evidence(
+                        pricing_segments=tuple(pricing_segments),
+                        final_message="",
+                        transcript=tuple(transcript),
+                        usage=self._usage(
+                            total_in,
+                            total_out,
+                            cost_usd=total_cost_usd,
+                        ),
+                        stop_reason=(
+                            "missing_model_identity"
+                            if closing.served_model is None
+                            else "model_mismatch"
+                        ),
+                        error=closing.model_identity_error,
+                        usage_complete=False,
+                        served_model=closing.served_model,
+                        provider_request_id=provider_request_id,
+                        events=control.events,
+                        tool_authority_digest=tool_authority_digest,
+                    )
+                if closing.text:
+                    final_text = closing.text
+                    transcript.append(
+                        Message(role="assistant", content=closing.text)
+                    )
+                closing_outcome = (
+                    "no_text"
+                    if not closing.text
+                    else "no_finish_reason"
+                    if closing.finish_reason is None
+                    else "cut"
+                    if closing.finish_reason == "length"
+                    else "past_budget"
+                    if invocation.budget_usd is not None
+                    and total_cost_usd > invocation.budget_usd
+                    else "offered"
+                )
+                if _draft_closes_after_source_limit(
+                    closing_opt_in,
+                    closing_outcome,
+                    closing.text,
+                    closing.finish_reason,
+                ):
+                    stop_reason = "end_turn"
+                    break
+                return read_limit_result(source_limit_denial, turn + 1)
 
             if read_limit_turn:
                 assert read_limit_denial is not None

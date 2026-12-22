@@ -76,6 +76,36 @@ identity is as before. Only planner routes served by the tool-loop adapter
 continue; on other backends the setting is recorded and raises only the
 allowances.
 
+`--planner-source-limit-closing-reply on` (off by default; it requires
+`--planner-output-limit-continuation on`) changes how an independent planner
+draft ends when one of its source tool calls is denied at the draft's source
+tool-call limit. Without it the denial ends the draft at once. With it, on a
+planner route served by the tool-loop adapter, the denied call and every
+later call of the same reply get one fixed denial result after the real
+results of the earlier calls, and none of them is dispatched; then, when the
+call's budget and time allow it, exactly one request without tools asks for a
+closing reply, with the draft's response schema, the same per-reply limit and
+the same fixed nudge as the forced closing reply after cut replies.
+That reply is offered to the same strict
+decode as a draft's other forced replies only when it has text, a finish
+reason other than the output limit, and the call is within its budget; a
+reply the decode accepts as written is the draft's answer. No re-ask follows,
+and any other ending, a refused request included, ends the draft as the
+denial does. A refused request leaves the call's accounting incomplete, as a
+refused forced reply does, and that can end the planning phase. Every other
+denial (closed source authority, the result-byte limit, a tranche that is not
+the last) ends as before. The draft's source budget contract then says that a
+call denied at its source tool-call limit is not dispatched and that one
+closing request without tools follows when the call's budget and time allow
+it, and that any other denied call ends planning; on other backends the
+contract and the ending are as before. No allowance, limit or
+figure changes: the closing reply's output and seconds count toward the
+planner role's sums, and a later planner call can still be refused on them.
+The setting is refused with `--single-call` and bound in the task checkpoint;
+`plan_competition.json` names it under `planner_source_limit_closing_reply`
+with each draft's closing replies, and with the setting off every request and
+record is as before (the source digests of the changed files move).
+
 The serial task loop does not serialize the active task's draft requests: up
 to three can run concurrently. `--planner-count 1` explicitly selects the
 single-track path and is required for `--diagnostic-cost-policy`; the same task
@@ -893,6 +923,7 @@ exclusions, and the precise invocation scope.
 | `--no-include-breach` | Disable the breach loop for this run. Default ON via DEEPSWE_BREACH_POLICY.enabled=True. |
 | `--planner-count` | Independent complete proposals per task, 1–8; default 3 sharing one task's planning allowance. Explicit 1 selects the single-track path. |
 | `--planner-output-limit-continuation` | `off` (default) or `on`: whether each independent planner draft call goes on after a reply cut at its output limit without a tool call, up to the adapter's bound of consecutive cut replies, with the planner role's cumulative output and wall-second allowances derived from it. `on` requires `--planner-count` 2 or more, is refused with `--single-call`, and is bound in the task checkpoint. |
+| `--planner-source-limit-closing-reply` | `off` (default) or `on`: whether an independent planner draft whose source tool call is denied at its source tool-call limit gets, when the call's budget and time allow it, one closing request without tools, whose reply is kept only when the strict plan decode accepts it as written. `on` requires `--planner-output-limit-continuation on`, is refused with `--single-call`, moves no allowance, and is bound in the task checkpoint. |
 | `--planner-tool-call-limit` | Planner tool call limit. See parser help for accepted values and defaults. |
 | `--planner-tool-result-bytes` | Planner tool result bytes. See parser help for accepted values and defaults. |
 | `--replan` | Explicitly regenerate each task's DAG with the selected planner count and DeepSWE rubric. A changed benchmark planning identity already forces fresh planning during an authorized attempt. |
