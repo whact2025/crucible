@@ -11677,9 +11677,11 @@ def test_single_call_flag_absent_keeps_the_cascade_namespace(tmp_path: Path):
     assert ns.no_include_breach is False
     assert wf._execution_mode(ns) is None
     assert wf._instance_root_name(ns) == "instances"
+    assert ns.kept_suite_retry is None
     assert set(vars(ns)) == {
         "spec", "dataset", "task_id", "repo", "language", "category", "limit",
-        "list_only", "dry_run", "implement", "single_call", "backend_config",
+        "list_only", "dry_run", "implement", "single_call", "kept_suite_retry",
+        "backend_config",
         "budget_usd", "budget_usd_per_instance", "max_turns", "planner_count",
         "backend_limit_mode", "backend_limit_deadline_seconds",
         "diagnostic_cost_policy", "planner_tool_call_limit",

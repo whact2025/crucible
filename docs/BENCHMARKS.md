@@ -7,8 +7,8 @@ SPDX-License-Identifier: MIT
 
 SWE-bench Verified and DeepSWE use the same solution-building cascade, with
 separate dataset, submission, and verifier contracts, except the opt-in
-`--single-call` comparison described under "Inspect evidence and resume
-deliberately". Start with one explicitly
+`--single-call` comparison and its `--kept-suite-retry` follow-up, described
+under "Inspect evidence and resume deliberately". Start with one explicitly
 selected task and inspect its evidence before increasing the cohort.
 
 ## Prepare the execution host
@@ -496,7 +496,7 @@ pristine replay, actual cost/completeness, verifier result, and cleanup status.
 | Suite | Result to inspect |
 |---|---|
 | SWE-bench | Published `predictions.jsonl`, candidate eligibility, pristine visible verification, and each instance's official `eval_status`. A zero aggregate exit can include unresolved predictions. |
-| DeepSWE | Each task's status, exact candidate/verifier binding, binary reward, verification completeness, and cleanup. Aggregate success requires every selected task to resolve. `--lifecycle-out` is an optional durable task report (required with `--single-call`), not a predictions file. |
+| DeepSWE | Each task's status, exact candidate/verifier binding, binary reward, verification completeness, and cleanup. Aggregate success requires every selected task to resolve. `--lifecycle-out` is an optional durable task report (required with `--single-call` and with `--kept-suite-retry`), not a predictions file. |
 
 A DeepSWE task is resolved when the hidden verifier grades its candidate 1. A
 grade whose verifier exited with code 1 counts the same way and is listed in
@@ -728,7 +728,8 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   outside the slice's files in scope and files to create, a failing test's own
   file included, cannot be changed by that slice, so such a failure is fixed in in-scope source or left
   failing (see [tier.md](workflows/tier.md)). The single call has no such
-  retry and does not get it.
+  retry and does not get it. The `--kept-suite-retry` follow-up's one further
+  call does not get it either.
 - In a DeepSWE cascade tier with more than one slice, a later slice's gate
   also runs the declared test files of the tier's earlier slices that passed
   their own gate in this run, so a break of an earlier slice's file is fed
@@ -767,6 +768,92 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   status keys on the Architect terminal class. A halted sweep reports its halt
   status (for example `cost_incomplete`).
 
+### Kept-candidate suite retry (`--kept-suite-retry`)
+
+`--kept-suite-retry DIR` measures what one look at the repository's own
+development tests adds to a single call. Each task starts from the candidate an
+earlier `--single-call` run kept for it, read from `DIR/<task_id>/`
+(`kept_record.json` and `candidate.patch`, both regular files, never links;
+the record has a closed set of fields and is refused, before any container
+starts, when it has any other field, lacks one, or disagrees with the task, the
+budget, the turn limit or the single call's read bound and development budget,
+and before any model call when it disagrees with the image, the tests source
+or the base commit). `candidate.patch` must be the candidate the earlier run
+captured from its authoring checkout, never a diff of a verifier or grading
+checkout. DIR must not overlap the `--spec` root or the dataset folder. The
+set-up, path guard and preflight run as in the other modes. The graded
+checkout is seeded from the kept patch and must render byte for byte as that
+patch. The visible development suite is then played once on the same
+candidate in a separate checkout and container; the graded checkout is never
+touched by it.
+
+- When the play shows new or worsened failures against the unchanged
+  repository, and the gate-settings path guard left no `undecided` record, the
+  kept call's cost is complete, budget remains, at least one failing test id
+  was kept by the id check below, and the write scope is not empty (a scope
+  that cannot be read counts as empty), ONE further implementer invocation is
+  made. It is this run's single call in every respect (system prompt, tools,
+  turn limit, read bound, wall, container) except its intent, which adds one
+  fixed paragraph and at most 20 failing test ids as untrusted data; no test
+  output is given. When the kept call's read-limit write-turn rule differs
+  from this run's, the row says so in
+  `kept_suite_read_limit_write_turn_differs`. Its budget is the task budget
+  minus the kept call's upper-bound cost. When the runner lists no failing ids
+  of its own, the ids come from its complete failure set, so they may include
+  tests that already failed on the unchanged repository. Each failing test id
+  is judged on the graded checkout by the path guard's rule: an id that names
+  a path absent from the repository is dropped, and so is one whose path the
+  rule cannot read or judge (outside the checkout, escaping it, or holding a
+  quote, glob, bracket or space); an id that names no path (no `/` before its
+  first `::` and no code-file suffix, such as `mod::tests::name`) is kept. A
+  name that starts with `-` or `@` or holds `:` is not read, and is kept when
+  it has no `/` (dropped when it has one).
+- Otherwise no call is made and the kept candidate is graded as it is. A
+  candidate that does not build and a play whose development settings are
+  unavailable never lead to a further call; nor does a play whose failing ids
+  are all dropped (for example ids made of import paths that are not files of
+  the repository).
+- Every row that reached the play and did not end in a harness end is
+  captured, replayed and graded once by the cascade's code. A further call
+  that does not succeed must leave the checkout at the kept candidate (its
+  own restore puts it back); when it does not, the row is not graded.
+  `cost_usd` holds the further call's dollars only (0 when no call was made);
+  the kept call's figures are in `kept_suite_kept_cost_usd` and
+  `kept_suite_kept_cost_upper_bound_usd`. `kept_suite_calls_new` is 1 once the
+  further invocation is admitted, even if it stops before any provider
+  request.
+- Each row records one end of a closed list in `kept_suite_end`, or no end
+  when it stopped in the shared set-up or on an unexpected error. A record
+  refusal, an unproven seed, a misplaced or uncleaned play checkout, the
+  storage limit reached during the play or before the further call, a graded
+  checkout changed by the play, a failed further call that left changes, or
+  an unproven attestation after the further call is a harness end: no grade.
+- The play checkout is a second full copy of the repository inside the task's
+  storage allowance, which this mode does not raise; a large repository can end
+  at the storage limit where a plain single call would not.
+- The row records a digest of the implementer route this run used
+  (`kept_suite_implementer_route_sha256`); comparing it with the earlier run's
+  route is left to the reader of the rows.
+- A marker next to the task Corpus is written just before the further call.
+  A resume that finds it without a settled row, or finds an unsettled row
+  that may hold the call (one with the call's operation id, or with
+  incomplete accounting), stops with `lifecycle_identity_conflict` until
+  `--task-id <task> --rerun` (or `--rerun-status <status>` for every row of
+  that status). A rerun is a new attempt from the same kept candidate; it may
+  make a further call again, and an earlier further call, finished or
+  interrupted, is neither counted nor costed in the new row.
+- Use a `--spec` root and `--lifecycle-out` file of its own; `summary.json`
+  omits `planner_count` and `graded_by_architect_outcome` and adds
+  `execution_mode`, `single_call_policy` (the further call's authority),
+  `kept_suite_policy`, `graded_by_kept_suite_end`,
+  `kept_suite_kept_cost_total_usd` (the sum of the tasks'
+  `kept_suite_kept_cost_usd`) and `kept_suite_kept_cost_incomplete_tasks` (the
+  number of tasks whose kept cost is incomplete). The totals of this mode's
+  summary (`cost_total_usd`, `cost_upper_bound_usd`, `budget_remaining_usd`
+  and `cost_incomplete`) cover the further calls only, and each row's
+  `wall_seconds` is this run's time without the kept call's; the kept calls'
+  dollars are in `kept_suite_kept_cost_total_usd`.
+
 Repeat the same command against the same Corpus to resume. Preserve dataset,
 route-source bytes, policies, recipe, image identity, and budget inputs;
 checkpoint validation rejects changed authority. Planner count, planning budget
@@ -788,7 +875,7 @@ evaluation cost.
 After the one-task result is understood, broaden the explicit filters or limit.
 SWE-bench exposes `--max-concurrent-instances`; DeepSWE executes tasks serially.
 Keep separate output/Corpus roots for different route or convergence treatments,
-including `--single-call` and cascade runs.
+including `--single-call`, `--kept-suite-retry` and cascade runs.
 Current convergence plans bind three planners and the same per-task budget;
 historical single-track receipts and qualification remain evidence only for
 their original treatment.
