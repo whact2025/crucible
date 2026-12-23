@@ -1009,13 +1009,18 @@ def test_authority_cannot_dismiss_scope_finding_reached_by_named_retry(
     )
 
     assert len(_rollbacks(run)) == 1
-    assert run.backend.authority_calls == 1
+    # The refused reply is asked again until the authority's allowance of
+    # two repairs is spent; every reply makes the same dismissal.
+    assert run.backend.authority_calls == 3
     assert run.rc == 3
     assert run.summary["status"] == "review_failed"
     conflict = run.summary["phase_4_review_conflict_authority"]
     assert conflict["status"] == "inconclusive"
+    assert conflict["infrastructure_failure"] is False
+    assert conflict["errors"]
     assert any(
-        "cannot dismiss scope-safety" in item for item in conflict["errors"]
+        "cannot dismiss scope-safety" in item
+        for item in conflict["authority_contract_errors"]
     )
     assert (run.repo / "pkg/alpha.py").read_text() == "# unit-alpha v1\n"
     assert (run.repo / "pkg/beta.py").read_text() == "# unit-beta v1\n"
