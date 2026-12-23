@@ -43,8 +43,10 @@ for it:
 Everything else fails as the gate fails today.  The tier owns the runner calls,
 the workspace re-proof, the progress record (``progress_line``), the gate
 record (``replay_record``) and the stop note (``shipping_stop_note``).  The
-switch ``FLAKY_GATE_REPLAY_ENABLED`` ships on; the tier consults it only at its
-shipping gate.
+switch ``FLAKY_GATE_REPLAY_ENABLED`` ships on.  The post-attack final gate's
+own switch ``FLAKY_FINAL_GATE_REPLAY_ENABLED`` ships off and acts only with
+the first one on; there the earlier green play is the attack phase's
+settlement play, admitted only by ``final_gate_admission``.
 """
 
 from __future__ import annotations
@@ -88,6 +90,28 @@ from ._build_verify import BuildVerifyOutcome, RunnerResult
 # play.  Off (still supported): the shipping gate behaves exactly as it did
 # before this module existed (no record, no runner call, no git read).
 FLAKY_GATE_REPLAY_ENABLED = True
+# The final gate's switch, off: the post-attack final gate behaves exactly as
+# before (no capture, key, record or runner call of this step).  On, it may
+# replay an eligible red play, and only while the switch above is on too.
+FLAKY_FINAL_GATE_REPLAY_ENABLED = False
+
+# The final gate's records, written only with both switches on.
+CALL_ORIGIN_SCHEMA = "crucible.tier.call-origin.v1"
+CALL_ORIGIN_SUMMARY_KEY = "phase_1_call_origin"
+SETTLEMENT_PLAY_SCHEMA = "crucible.tier.settlement-play.v1"
+SETTLEMENT_PLAY_SUMMARY_KEY = "phase_3_settlement_play"
+SETTLEMENT_NOTE_SUMMARY_KEY = "settlement_play_note"
+FINAL_GATE_CANDIDATE_SCHEMA = "crucible.tier.final-gate-candidate.v1"
+FINAL_GATE_CANDIDATE_SUMMARY_KEY = "phase_5_final_gate_candidate"
+FINAL_GATE_STOP_NOTE_SCHEMA = "crucible.tier.final-gate-stop-note.v1"
+FINAL_GATE_STOP_NOTE_SUMMARY_KEY = "phase_5_final_gate_stop_note"
+
+
+def final_gate_replay_on() -> bool:
+    """Both switches: the landed one stops every replay, at either gate."""
+
+    return bool(FLAKY_FINAL_GATE_REPLAY_ENABLED and FLAKY_GATE_REPLAY_ENABLED)
+
 
 GATE_RECORD_SCHEMA = "crucible.tier.flaky-gate-replay.v3"
 GATE_RECORD_SUMMARY_KEY = "phase_5_flaky_gate_replay"
@@ -314,6 +338,80 @@ def play_key(
         })
     except Exception:  # noqa: BLE001 - an unknown envelope is ineligible
         return None
+
+
+def binding_play_key(
+    spec, extra_parameters: dict | None, *, slice_id: str | None,
+    slice_directive, gate: str, verification_directives: tuple,
+    accepted_reference: dict | None,
+) -> str | None:
+    """``play_key`` plus what ``_build_verify.dev_verify`` adds to the request
+    (the declared surface, the accepted reference, the plan's build
+    settings); None when it cannot be formed."""
+
+    try:
+        directives = tuple(verification_directives or ()) or (
+            (slice_directive,) if slice_directive is not None else ()
+        )
+        checkpoint = _build_verify.supports_declared_verification_checkpoints
+        return canonical_fingerprint({
+            "gate": gate,
+            "runner": (spec.project_context.runners or {}).get("dev_verify"),
+            "parameters": _build_verify.runner_parameters(
+                spec,
+                extra_parameters,
+                languages=_build_verify._resolve_languages(spec, slice_directive),
+                slice_id=slice_id,
+            ),
+            "declared_surface": (
+                _build_verify.surface_from_directives(directives)
+                if directives and checkpoint(spec) else None
+            ),
+            "accepted_reference": accepted_reference,
+            "plan_build_settings": list(
+                _build_verify._admitted_plan_build_settings(spec)
+            ),
+        })
+    except Exception:  # noqa: BLE001 - an unknown request is never equal
+        return None
+
+
+def candidate_digest(candidate: object) -> str | None:
+    """Digest of a tier candidate triple (bytes, paths, base), or None."""
+
+    try:
+        diff, paths, base = candidate  # type: ignore[misc]
+        if not isinstance(diff, bytes):
+            return None
+        return canonical_fingerprint({
+            "diff": diff, "paths": list(paths), "base": str(base),
+        })
+    except Exception:  # noqa: BLE001 - no digest fails closed
+        return None
+
+
+class SettlementPlaySink:
+    """Where a breach child hands its green settlement play to the tier: its
+    binding key (``binding_play_key`` of ``request``), outcome and record."""
+
+    key: str | None = None
+    outcome: BuildVerifyOutcome | None = None
+    record: dict[str, Any] | None = None
+
+    def note(self, outcome: BuildVerifyOutcome, facts: dict, **request) -> dict:
+        key = binding_play_key(**request)
+        result = outcome.dev_verify
+        record = {
+            "binding_key": key,
+            "classification": outcome.classification,
+            "returncode": result.returncode if result is not None else None,
+            "tests_run": _integral(
+                result.values.get("dev_verify_tests_run")
+            ) if result is not None else None,
+            "facts": json.loads(json.dumps(facts)),
+        }
+        self.key, self.outcome, self.record = key, outcome, record
+        return dict(record)
 
 
 def _payload(result: RunnerResult | None) -> dict[str, Any] | None:
@@ -1088,6 +1186,11 @@ ADMISSION_WORDS = frozenset({
     "content_reader_missing",
     "decision_raised",
     "not_asked",
+    # The final gate's own refusals, and two that guard both gates.
+    "obligations_required", "candidate_carried", "attack_phase_wrote",
+    "attack_phase_bytes_differ", "final_digest_missing",
+    "final_digest_differs", "writer_between", "empty_tier_scope",
+    "tolerated_already",
 }) | CONTENT_REFUSAL_REASONS
 
 
@@ -1097,6 +1200,123 @@ def admission_word(word: object) -> str:
     if word == "admitted" or word in ADMISSION_WORDS:
         return str(word)
     return "unlisted"
+
+
+def tolerated_before(summary: dict) -> bool:
+    """Whether a gate of this tier call has already tolerated a red play."""
+
+    return any(
+        not isinstance(record, dict) or record.get("status") == "tolerated"
+        for record in summary.get(GATE_RECORD_SUMMARY_KEY) or ()
+    )
+
+
+def candidate_carried(origin: object, gate_digest: str | None) -> bool:
+    """Whether an earlier tier call may have seen the candidate at a gate:
+    true unless the call started with no lineage-attached Implementation of
+    the tier's slices, no unreadable ref and a known start digest other than
+    the gate's (a missing gate digest is refused by its own check)."""
+
+    return not (
+        isinstance(origin, dict)
+        and origin.get("prior_implementations") == 0
+        and origin.get("unreadable_refs") == 0
+        and isinstance(origin.get("start_candidate_sha256"), str)
+        and origin["start_candidate_sha256"] != gate_digest
+    )
+
+
+def _attack_phase_wrote(facts: object, deferred: bool) -> bool:
+    if deferred or not isinstance(facts, dict):
+        return True
+    rounds = facts.get("rounds")
+    if facts.get("final_status") != "no_attacks" or not isinstance(rounds, list):
+        return True
+    for state in rounds:
+        if not isinstance(state, dict) or state != {
+            "test_author_impl": False,
+            "test_author_attempts": 0,
+            "defender_impl": False,
+            "defender_classification": "not_run",
+            "defender_files_modified": 0,
+            "defender_recovery_attempts": 0,
+            "admitted_findings": 0,
+        }:
+            return True
+    return not (
+        facts.get("stripped_count") == 0
+        and facts.get("admitted_not_observed") == 0
+        and facts.get("generated_test_paths_present") is False
+    )
+
+
+def final_gate_admission(
+    summary: dict,
+    *,
+    sink_key: str | None,
+    sink_outcome: BuildVerifyOutcome | None,
+    deferred: bool,
+) -> str | None:
+    """The first refusal of a red post-attack final play, or None, from
+    records the tier wrote before the decision; a missing one refuses."""
+
+    reproof = summary.get("phase_5_breach_obligation_reproof")
+    if not isinstance(reproof, dict) or reproof.get("required") is not False:
+        return "obligations_required"
+    final = summary.get(FINAL_GATE_CANDIDATE_SUMMARY_KEY)
+    final = final if isinstance(final, dict) else {}
+    final_digest = final.get("candidate_sha256")
+    if candidate_carried(summary.get(CALL_ORIGIN_SUMMARY_KEY), final_digest):
+        return "candidate_carried"
+    play = summary.get(SETTLEMENT_PLAY_SUMMARY_KEY)
+    play = play if isinstance(play, dict) else {}
+    note = play.get("note")
+    note = note if isinstance(note, dict) else {}
+    if (
+        note.get("binding_key") is None
+        or note.get("binding_key") != sink_key
+        or note.get("classification") != "success"
+        or note.get("returncode") != 0
+        or sink_outcome is None
+        or sink_outcome.classification != "success"
+        or play.get("child_returncode") != 0
+        or play.get("child_detail_status") != "no_attacks"
+    ):
+        return "no_earlier_play"
+    if _attack_phase_wrote(note.get("facts"), deferred):
+        return "attack_phase_wrote"
+    after_child = play.get("candidate_sha256_after_child")
+    if (
+        not isinstance(after_child, str)
+        or play.get("candidate_sha256_before_child") != after_child
+    ):
+        return "attack_phase_bytes_differ"
+    if not isinstance(final_digest, str):
+        return "final_digest_missing"
+    if final_digest != after_child:
+        return "final_digest_differs"
+    invocations = final.get("implementer_invocations")
+    if (
+        not isinstance(invocations, int)
+        or invocations != play.get("implementer_invocations_after_child")
+        or any(
+            not isinstance(row, dict) or row.get("review_attempt") != 0
+            for row in summary.get("phase_4_reviews") or []
+        )
+        or any(key in summary for key in (
+            "phase_4_review_retry_gates", "phase_4_review_conflict_authority",
+            "phase_4_pre_breach_fallback",
+        ))
+    ):
+        return "writer_between"
+    scope_paths = final.get("tier_scope_paths")
+    if not isinstance(scope_paths, int) or scope_paths <= 0:
+        return "empty_tier_scope"
+    if final.get("binding_key") is None or (
+        final.get("binding_key") != note.get("binding_key")
+    ):
+        return "command_differs"
+    return None
 
 
 def plan_pair(
@@ -1902,6 +2122,7 @@ def progress_line(
     window_s: float,
     used_s: float,
     longest_pair_s: float,
+    gate: str = "shipping",
 ) -> dict[str, Any]:
     """One line of the progress record, after the last pair of ``pairs``.
 
@@ -1918,7 +2139,7 @@ def progress_line(
     record_status = last.base.record_status
     return {
         "schema_version": PROGRESS_SCHEMA,
-        "gate": "shipping",
+        "gate": "final" if gate == "final" else "shipping",
         "pair": last.index,
         "pairs_min": FLAKY_REPLAY_MIN_PAIRS,
         "pairs_max": pairs_max,
@@ -2075,6 +2296,31 @@ def stop_note_after_fault(*, tolerated: bool) -> dict[str, Any]:
         "tolerated": bool(tolerated),
         "note_fault": "note_build_failed",
     }
+
+
+def final_gate_stop_note(
+    *,
+    admission: str,
+    failing: BuildVerifyOutcome,
+    gate_record: dict[str, Any] | None,
+    tolerated: bool,
+) -> dict[str, Any]:
+    """The final gate's stop note: the shipping note's counts and closed
+    words under its own schema and gate word; a fault gives a minimal note.
+    It decides nothing."""
+
+    try:
+        note = shipping_stop_note(
+            classification=failing.classification, before_decision="unchanged",
+            admission=admission, failing=failing, earlier_play_green=None,
+            candidate_equal_to_earlier=None, gate_record=gate_record,
+            tolerated=tolerated,
+        )
+        del note["before_decision"]
+    except Exception:  # noqa: BLE001 - a record only: the outcome stands
+        note = stop_note_after_fault(tolerated=tolerated)
+    note.update({"schema_version": FINAL_GATE_STOP_NOTE_SCHEMA, "gate": "final"})
+    return note
 
 
 __all__ = [

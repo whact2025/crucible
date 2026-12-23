@@ -1539,6 +1539,7 @@ def _invoke_tier_breach_child(
     handle: Any,
     rust_breach_targets: tuple[dict, ...] = (),
     attack_deferral: bool = False,
+    settlement_sink: Any = None,
 ) -> tuple[int | None, BaseException | None]:
     """Invoke Breach, but never reconcile source behind a live child owner."""
 
@@ -1558,6 +1559,10 @@ def _invoke_tier_breach_child(
                 # Passed only when set, so a standalone tier calls the child
                 # exactly as before.
                 **({"attack_deferral": True} if attack_deferral else {}),
+                **(
+                    {"settlement_play_sink": settlement_sink}
+                    if settlement_sink is not None else {}
+                ),
             )
         except BaseException as exc:  # noqa: BLE001 - preserve child owner
             breach_cleanup = _provider_cleanup_error_in_cause_chain(exc)
@@ -3716,6 +3721,44 @@ def _append_series_progress(run_dir: Path, line: dict) -> None:
         handle.flush()
 
 
+def _final_replay_prior_counts(corpus, refs, tier) -> dict[str, int | None]:
+    """Lineage-attached Implementations of the tier's slices among ``refs``
+    and the refs whose record cannot be read (None on any fault)."""
+
+    slice_ids = {slice_.id for slice_ in tier.slices}
+    try:
+        prior = unreadable = 0
+        for ref in refs or ():
+            try:
+                implementation = corpus.get_record(ref, as_type=Implementation)
+            except Exception:  # noqa: BLE001 - counted, never skipped
+                unreadable += 1
+                continue
+            prior += implementation.slice_id in slice_ids
+        return {"prior_implementations": prior, "unreadable_refs": unreadable}
+    except Exception:  # noqa: BLE001 - an unknown origin refuses
+        return {"prior_implementations": None, "unreadable_refs": None}
+
+
+def _tier_candidate(cwd: str, tier, spec) -> tuple[bytes, tuple[str, ...], str]:
+    """``_capture_current_tier_candidate`` against the Spec's base commit."""
+
+    return _capture_current_tier_candidate(
+        cwd, tier, empty_base_commit=str(spec.project_context.base_commit),
+    )
+
+
+def _final_replay_digest(cwd: str, tier, spec) -> str | None:
+    """The digest of a fresh tier capture, None when the capture fails."""
+
+    try:
+        return _flaky_gate_replay.candidate_digest(
+            _tier_candidate(cwd, tier, spec)
+        )
+    except Exception:  # noqa: BLE001 - no digest refuses
+        return None
+
+
 def _replay_flaky_gate_failure(
     *,
     gate: str,
@@ -3747,6 +3790,8 @@ def _replay_flaky_gate_failure(
     evidence: _flaky_gate_replay.FlakyEvidenceRecord | None,
     tier_id: str,
     summary: dict,
+    keys: tuple[str | None, str | None] | None = None,
+    carried: bool = False,
 ) -> _ShippingDecision:
     """Replay a red gate whose new failures may be a flaky repository test.
 
@@ -3757,19 +3802,26 @@ def _replay_flaky_gate_failure(
     when the red play is tolerated, else None (the gate then fails exactly
     as it does without this step), with the admission's word. A gate record
     is written only once a pair was planned; a progress line is appended to
-    the run directory after each finished pair.
+    the run directory after each finished pair.  ``keys`` gives the earlier
+    and the current play's keys when the caller recorded them (the final
+    gate's binding keys); ``carried`` refuses a candidate an earlier tier call
+    may have seen.  A tier call tolerates at most one red play.
     """
 
     del tier_id  # the evidence record keeps no evidence across decisions
     replay_module = _flaky_gate_replay
     if not replay_module.FLAKY_GATE_REPLAY_ENABLED or evidence is None:
         return _ShippingDecision(None, "not_asked")
+    if replay_module.tolerated_before(summary):
+        return _ShippingDecision(None, "tolerated_already")
+    if carried:
+        return _ShippingDecision(None, "candidate_carried")
     if earlier_candidate is None or earlier_outcome is None:
         return _ShippingDecision(None, "no_earlier_play")
     earlier = replay_module.GatePlay(
         earlier_label,
         earlier_candidate,
-        replay_module.play_key(
+        keys[0] if keys is not None else replay_module.play_key(
             cur_spec,
             earlier_parameters,
             slice_id=earlier_slice_id,
@@ -3784,7 +3836,7 @@ def _replay_flaky_gate_failure(
         and earlier_dev_verify is not None
         and earlier_dev_verify.returncode == 0
     )
-    current_key = replay_module.play_key(
+    current_key = keys[1] if keys is not None else replay_module.play_key(
         cur_spec,
         extra_parameters_for_gate,
         slice_id=slice_id,
@@ -4019,6 +4071,7 @@ def _replay_flaky_gate_failure(
                 window_s=window,
                 used_s=_used(),
                 longest_pair_s=state["longest"],
+                gate=gate,
             ))
         except Exception:  # noqa: BLE001 - a record only: counted, no decision
             state["progress_faults"] += 1
@@ -10802,9 +10855,17 @@ def _run_tier_locked_body(
             max_consecutive_read_calls=args.implementer_read_call_limit,
         )
 
+        # The final gate's replay (both switches), read once per tier call.
+        # On, every implementer invocation is counted: the final gate's
+        # writer-free record compares the count around the attack phase.
+        final_replay_on = _flaky_gate_replay.final_gate_replay_on()
+        implementer_invocations = [0]
+
         def _begin_implementer_invocation(toolset=None):
             """Return one progress-bounded ToolSet with a fresh call streak."""
 
+            if final_replay_on:
+                implementer_invocations[0] += 1
             active_toolset = implementer_profile if toolset is None else toolset
             if not isinstance(active_toolset, ProgressBoundedMutatingToolSet):
                 active_toolset = ProgressBoundedMutatingToolSet(
@@ -11424,6 +11485,9 @@ def _run_tier_locked_body(
         post_breach_scope: tuple[str, ...] = ()
         pre_breach_diff: bytes | None = None
         pre_breach_diff_sha256: str | None = None
+        # The final gate's replay inputs (both switches on only).
+        settlement_sink = None
+        post_breach_triple = None
         pre_breach_slice_impls: tuple[Implementation, ...] = ()
         breach_summary: dict | None = None
         admitted_breach_attack_ids: tuple[str, ...] = ()
@@ -13462,6 +13526,12 @@ def _run_tier_locked_body(
                     )
             return True, None
 
+        # The final gate's call origin (both switches on): what the lineage
+        # held of this tier's slices before this call wrote anything.
+        call_origin_counts = (
+            _final_replay_prior_counts(corpus, spec.implementation_refs, tier)
+            if final_replay_on else None
+        )
         # Resumability partition: skip slices whose latest persisted
         # Implementation is already skip-worthy (success / soft_fail_no_changes).
         # ``--restart`` bypasses entirely. Landed slices' Implementation
@@ -13767,6 +13837,16 @@ def _run_tier_locked_body(
                 paid_work_terminal,
                 costs=costs,
             )
+        if final_replay_on:
+            # The candidate before this call's first writer. A capture point
+            # of its own: a fault leaves no digest, which only refuses.
+            summary[_flaky_gate_replay.CALL_ORIGIN_SUMMARY_KEY] = {
+                "schema_version": _flaky_gate_replay.CALL_ORIGIN_SCHEMA,
+                **call_origin_counts,
+                "start_candidate_sha256": _final_replay_digest(
+                    cwd, tier, cur_spec,
+                ),
+            }
 
         # Phase 1a — implement and gate each slice in deterministic declaration
         # order. A shared checkout cannot attribute simultaneous writes safely,
@@ -16811,6 +16891,8 @@ def _run_tier_locked_body(
                 ])
 
             breach_spec_before = corpus.latest_spec() or cur_spec
+            if final_replay_on:
+                settlement_sink = _flaky_gate_replay.SettlementPlaySink()
             breach_rc, breach_error = _invoke_tier_breach_child(
                 argv=breach_argv,
                 tier_id=args.tier_id,
@@ -16830,6 +16912,7 @@ def _run_tier_locked_body(
                     _tier_attack_deferral_ledger(args) is not None
                     and not _tier_owed_attacks(args)
                 ),
+                settlement_sink=settlement_sink,
             )
 
             typed_breach = None
@@ -17715,7 +17798,26 @@ def _run_tier_locked_body(
             # Breach is mutating: Defender rounds may have changed the
             # implementation after the pre-breach union was captured. Review
             # must adjudicate the workspace that would actually ship.
-            union_diff = _capture_current_tier_diff(cwd, tier)
+            post_breach_triple = _tier_candidate(cwd, tier, cur_spec)
+            union_diff = post_breach_triple[0]
+            if final_replay_on:
+                # The bytes around the attack phase (the Phase 2 capture
+                # before it, this one after it), the child's typed end and
+                # its settlement play: records only, read by the final gate.
+                triple_digest = _flaky_gate_replay.candidate_digest
+                summary[_flaky_gate_replay.SETTLEMENT_PLAY_SUMMARY_KEY] = {
+                    "schema_version": _flaky_gate_replay.SETTLEMENT_PLAY_SCHEMA,
+                    "note": settlement_sink.record,
+                    "child_returncode": breach_rc,
+                    "child_detail_status": typed_breach_status,
+                    "candidate_sha256_before_child": triple_digest((
+                        pre_breach_diff, _union_files, union_base_treeish,
+                    )),
+                    "candidate_sha256_after_child": triple_digest(post_breach_triple),
+                    "implementer_invocations_after_child": (
+                        implementer_invocations[0]
+                    ),
+                }
             union_diff_path.write_bytes(union_diff)
             summary["phase_2_union_diff_bytes"] = len(union_diff)
             handle.write_event({
@@ -20879,7 +20981,19 @@ def _run_tier_locked_body(
                     else ()
                 ),
             )
-            before_final_gate = _capture_current_tier_diff(cwd, tier)
+            final_pre_triple = _tier_candidate(cwd, tier, cur_spec)
+            before_final_gate = final_pre_triple[0]
+            final_pre_delta = None
+            if final_replay_on:
+                # The final replay's workspace proof needs the delta before
+                # the play. A capture point of its own: a fault leaves no
+                # delta and no digest, which only refuses.
+                try:
+                    final_pre_delta = capture_workspace_delta(
+                        cwd=cwd, path_scope=post_breach_scope,
+                    )
+                except Exception:  # noqa: BLE001 - refuses below
+                    final_pre_delta = None
             journal_sequence += 1
             final_gate_journal = (
                 _mutation_journal.WorkspaceMutationJournal.begin(
@@ -20939,6 +21053,28 @@ def _run_tier_locked_body(
                         spec=cur_spec if args.breach_policy.enabled and not in_container else None,
                     )
                 )
+                if final_replay_on:
+                    # Kept before the play: its candidate, its binding key
+                    # and the implementer count (records only).
+                    final_records = _flaky_gate_replay
+                    summary[final_records.FINAL_GATE_CANDIDATE_SUMMARY_KEY] = {
+                        "schema_version": final_records.FINAL_GATE_CANDIDATE_SCHEMA,
+                        "candidate_sha256": (
+                            final_records.candidate_digest(final_pre_triple)
+                            if final_pre_delta is not None else None
+                        ),
+                        "tier_scope_paths": len(_tier_capture_scope(tier)),
+                        "binding_key": final_records.binding_play_key(
+                            cur_spec, final_runner_parameters,
+                            slice_id=final_gate_slice_id,
+                            slice_directive=final_gate_directive, gate=bv_gate,
+                            verification_directives=(
+                                cumulative_verification_directives
+                            ),
+                            accepted_reference=accepted_predecessor_reference,
+                        ),
+                        "implementer_invocations": implementer_invocations[0],
+                    }
                 final_outcome = _build_verify.build_and_verify(
                     cur_spec,
                     slice_id=final_gate_slice_id,
@@ -20999,6 +21135,96 @@ def _run_tier_locked_body(
                     "passed": True,
                     "status": "not_required",
                 }
+            if (
+                final_replay_on
+                and final_gate_replay_inputs is not None
+                and final_outcome.classification == "dev_verify_failed"
+            ):
+                # A red final play may be replayed like the shipping gate's,
+                # with the attack phase's green settlement play as the
+                # earlier play, only when the records written before this
+                # point admit it. Every refusal, fault or series that does
+                # not tolerate leaves the red play and today's failure.
+                final_decision = None
+                final_word = "decision_raised"
+                try:
+                    final_word = _flaky_gate_replay.final_gate_admission(
+                        summary,
+                        sink_key=settlement_sink.key,
+                        sink_outcome=settlement_sink.outcome,
+                        deferred=bool(deferred_to_breach or (
+                            deferred_journal is not None
+                            and deferred_journal.active
+                        )),
+                    )
+                    if final_word is None:
+                        final_word = "decision_raised"
+                        final_decision = _replay_flaky_gate_failure(
+                            gate="final", bv_gate=bv_gate,
+                            failing_outcome=final_outcome,
+                            earlier_candidate=post_breach_triple,
+                            earlier_outcome=settlement_sink.outcome,
+                            earlier_label="settlement",
+                            earlier_parameters=None, earlier_slice_id=None,
+                            earlier_directive=None, cur_spec=cur_spec,
+                            extra_parameters_for_gate=final_runner_parameters,
+                            slice_id=final_gate_slice_id,
+                            slice_directive=final_gate_directive,
+                            cwd=cwd, tier=tier, run_dir=run_dir,
+                            journal=final_gate_journal,
+                            parent_journals=(post_breach_journal, *(
+                                (breach_test_journal,)
+                                if breach_test_journal is not None
+                                and breach_test_journal.active else ()
+                            )),
+                            writer_epoch_members=lambda: _writer_epoch_family(
+                                final_gate_journal
+                            ),
+                            capture_delta=lambda: capture_workspace_delta(
+                                cwd=cwd, path_scope=post_breach_scope,
+                            ),
+                            delta_before=final_pre_delta,
+                            expected_candidate=final_pre_triple,
+                            breach_paths_present=any(
+                                os.path.lexists(Path(cwd) / relative)
+                                for relative in unowned_breach_tests
+                            ),
+                            bv_kwargs=bv_kwargs_final,
+                            verification_directives=(
+                                cumulative_verification_directives
+                            ),
+                            accepted_reference=accepted_predecessor_reference,
+                            evidence=getattr(args, "flaky_evidence", None),
+                            tier_id=tier.tier_id,
+                            summary=summary,
+                            keys=(settlement_sink.key, summary[
+                                _flaky_gate_replay
+                                .FINAL_GATE_CANDIDATE_SUMMARY_KEY
+                            ]["binding_key"]),
+                        )
+                        final_word = final_decision.admission
+                except Exception:  # noqa: BLE001 - fail as today
+                    final_decision = None
+                final_tolerated = bool(
+                    final_decision is not None
+                    and final_decision.outcome is not None
+                )
+                # A record only; it decides nothing.
+                summary[
+                    _flaky_gate_replay.FINAL_GATE_STOP_NOTE_SUMMARY_KEY
+                ] = _flaky_gate_replay.final_gate_stop_note(
+                    admission=final_word,
+                    failing=final_outcome,
+                    gate_record=(
+                        final_decision.gate_record
+                        if final_decision is not None else None
+                    ),
+                    tolerated=final_tolerated,
+                )
+                if final_tolerated:
+                    final_outcome = final_decision.outcome
+                    # One tolerance per tier call: never an earlier green.
+                    final_gate_replay_inputs = None
             final_gate_failed = not final_outcome.classification.startswith(
                 "success"
             )
@@ -21478,6 +21704,16 @@ def _run_tier_locked_body(
                             evidence=getattr(args, "flaky_evidence", None),
                             tier_id=tier.tier_id,
                             summary=summary,
+                            # With the final gate's replay on, a candidate an
+                            # earlier tier call may have seen is refused.
+                            **({"carried": _flaky_gate_replay.candidate_carried(
+                                summary.get(
+                                    _flaky_gate_replay.CALL_ORIGIN_SUMMARY_KEY
+                                ),
+                                _flaky_gate_replay.candidate_digest(
+                                    accepted_final_candidate
+                                ),
+                            )} if final_replay_on else {}),
                         )
                         shipping_replay = shipping_decision.outcome
                     except Exception:  # noqa: BLE001 - fail as today

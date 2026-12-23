@@ -887,6 +887,55 @@ Architect passes none, so each tier call of a run keeps its own evidence
 record. The switch and the series' modules are bound into the DeepSWE run
 checkpoint, so a run started before they changed is not resumed after it.
 
+The post-attack final gate can run the same replay under a second switch,
+`FLAKY_FINAL_GATE_REPLAY_ENABLED`, which ships off. It acts only while both
+switches are on, so turning the first one off stops every replay. Off, the
+tier takes no capture, computes no key, counts nothing, passes the attack
+phase nothing new and writes no record of this step, and every verdict is as
+before. On, a red final play that is a comparable regression may be replayed
+only when records the tier wrote before the decision show all of these, else
+it fails exactly as before (`final_build_verify_failed`, same message and
+restores) with one refusal word in `phase_5_final_gate_stop_note`: no
+obligation re-proof was required (`obligations_required`); the call produced
+its own candidate, that is the lineage held no Implementation of the tier's
+slices and no unreadable record when the call started, and the candidate
+differs from the one captured before the call's first writer
+(`candidate_carried`, record `phase_1_call_origin`); the attack phase ended
+with return code 0 and the typed status `no_attacks`, and its settlement play
+was green and noted its binding key (`no_earlier_play`, record
+`phase_3_settlement_play`); the phase wrote nothing by its round records, no
+seed was deferred to it, and no generated test file exists (`attack_phase_wrote`);
+the tier candidate before and after the phase is the same
+(`attack_phase_bytes_differ`); the candidate digest kept before the final play
+equals it (`final_digest_missing`, `final_digest_differs`, record
+`phase_5_final_gate_candidate`); no implementer ran and no review retried,
+reconciled or fell back between the two plays (`writer_between`); the tier's
+write surface is not empty (`empty_tier_scope`); both plays have the same
+binding key, that is the same gate, runner, parameters, declared surface,
+accepted reference and plan build settings (`command_differs`). Then the
+shipping gate's rules apply from the selection of the red play's own ids on,
+with the same constants, window, pairs and evidence record; the earlier play
+is the settlement play. A tolerated final play is never the earlier play of a
+later replay: the tier call keeps at most one tolerance (`tolerated_already`),
+and with the switch on the shipping gate also refuses a candidate an earlier
+tier call may have seen (`candidate_carried`). Its gate record and progress
+lines carry `gate: final`.
+
+What stays open, in plain words. The bytes the settlement play ran are
+bracketed by tier captures before and after the attack phase, not captured at
+that play's own moment; a write made and undone between them by a writer the
+phase's records do not show is not excluded. Bytes that an unrelated lineage
+produced byte for byte, and tolerated there, can be tolerated once more here;
+the shipping replay carries the same residual today. One test id can be
+tolerated once per tier in one walk, each time on a new candidate (the
+tier-scope candidate), as the shipping replay can today; that is within one
+tolerance per candidate. Two capture points are new, both only with the switch
+on: the candidate before the call's first writer and the delta over the
+post-attack scope before the final play; a fault in either leaves no digest and
+only refuses. Before the switch is ever turned on, a trace of the dev_verify
+runner's baseline identity across its lanes is required, without any model
+call.
+
 A DeepSWE Go development gate also requires that every top-level
 `func TestXxx` a declared `_test.go` file adds over the clean base ran: a
 `pass` or `fail` record of it in its package, from a build the gate ran that

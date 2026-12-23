@@ -13206,6 +13206,7 @@ def _main(
     fresh_lineage: bool = False,
     development_budget_ledger: DevelopmentBudgetLedger | None = None,
     attack_deferral: bool = False,
+    settlement_play_sink=None,
 ) -> int:
     args = _parse_args(argv)
 
@@ -19407,6 +19408,53 @@ def _main(
                     raise RuntimeError(
                         "breach final shipping rollback failed; journal retained"
                     )
+        settlement_note = None
+        if accepted and settlement_play_sink is not None:
+            # A record only, after a green settlement play: no capture, no
+            # gate, and nothing here changes the verdict or any restore.
+            try:
+                settlement_note = settlement_play_sink.note(
+                    settlement_outcome,
+                    {
+                        "final_status": final_status,
+                        "rounds": [{
+                            "test_author_impl": s.test_author_impl is not None,
+                            "test_author_attempts": s.test_author_attempts,
+                            "defender_impl": s.defender_impl is not None,
+                            "defender_classification": s.defender_classification,
+                            "defender_files_modified": len(s.defender_files_modified),
+                            "defender_recovery_attempts": s.defender_recovery_attempts,
+                            "admitted_findings": len(s.admitted_findings),
+                        } for s in rounds],
+                        "stripped_count": stripped_count + exempt_stripped_count,
+                        "admitted_not_observed": len(admitted_not_observed),
+                        "generated_test_paths_present": any(
+                            _os.path.lexists(str(path)) for path in test_files
+                        ),
+                    },
+                    # The play's own request, as passed to the gate above.
+                    spec=spec,
+                    extra_parameters=_build_verify.trusted_runner_overrides(
+                        settlement_extra or None
+                    ),
+                    slice_id=(
+                        authority_execution_binding[0]
+                        if authority_execution_binding is not None
+                        else "breach_final_shipping"
+                    ),
+                    slice_directive=(
+                        authority_execution_binding[1]
+                        if authority_execution_binding is not None else None
+                    ),
+                    gate=breach_bv_gate,
+                    verification_directives=authority_verification_directives,
+                    accepted_reference=(
+                        authority_accepted_verification_reference
+                        if authority_verification_directives else None
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - no note; the tier refuses
+                settlement_note = None
         if accepted:
             settled_diff, settled_files, _ = capture_workspace_delta(
                 cwd=cwd,
@@ -19593,6 +19641,8 @@ def _main(
             "rounds": [_round_state_summary(s) for s in rounds],
             "version": spec.version,
         }
+        if settlement_note is not None:
+            summary["settlement_play_note"] = settlement_note
         fallback_counts = [
             int(s.routed_recheck_fallback["fallback_count"])
             for s in rounds
@@ -19773,6 +19823,7 @@ def main(
     fresh_lineage: bool = False,
     development_budget_ledger: DevelopmentBudgetLedger | None = None,
     attack_deferral: bool = False,
+    settlement_play_sink=None,
 ) -> int:
     """Run Breach while preserving exact mutation-terminal precedence.
 
@@ -19782,6 +19833,10 @@ def main(
     failed admitted attack may propose deferring that attack to the later
     tier that owns the files it needs; the breach itself still ends
     ``incomplete`` and restores everything.
+
+    ``settlement_play_sink`` is likewise set only in process, by a tier whose
+    final-gate replay is switched on: after a green settlement play the run
+    notes that play's binding key, outcome and writer-free facts there.
     """
 
     try:
@@ -19790,6 +19845,10 @@ def main(
             fresh_lineage=fresh_lineage,
             development_budget_ledger=development_budget_ledger,
             attack_deferral=attack_deferral,
+            **(
+                {"settlement_play_sink": settlement_play_sink}
+                if settlement_play_sink is not None else {}
+            ),
         )
     except ToolMutationIndeterminate as terminal_error:
         if isinstance(
