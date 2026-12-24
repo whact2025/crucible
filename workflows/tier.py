@@ -260,6 +260,9 @@ from ._run import (
     record_handled_terminal,
 )
 from ._review import (
+    _RESPONSE_CONTRACT_VALIDATOR_MAX_ERROR_CHARS,
+    _RESPONSE_CONTRACT_VALIDATOR_MAX_ERRORS,
+    _RESPONSE_CONTRACT_VALIDATOR_MAX_TOTAL_BYTES,
     AUTONOMOUS_REVIEW_CHUNK_CHARS,
     is_output_length_exhausted_verdict,
     is_review_infrastructure_failure,
@@ -287,6 +290,10 @@ from assay.primitives.review import MAX_CHUNK_RESPONSE_RETRY_BUDGET
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIER_RESPONSE_RETRY_BUDGET = MAX_CHUNK_RESPONSE_RETRY_BUDGET
+# The most repair asks one review-conflict authority call may make, including
+# a chunked review's map repairs; the call takes the smaller of this and the
+# allowance the tier receives.
+_REVIEW_CONFLICT_AUTHORITY_RESPONSE_RETRY_LIMIT = 2
 # The gating rubrics whose inconclusive verdict with no finding, on an
 # artifact the program measured as delivered whole, gets one re-ask per tier
 # run (see ``_coverage_reask_measures``).
@@ -7663,6 +7670,75 @@ def _validate_review_conflict_authority_verdict(
             if has_inconclusive else []
         ),
     }
+
+
+def _review_conflict_authority_contract_errors(
+    *,
+    packet: dict[str, object],
+    candidate: Verdict,
+) -> tuple[str, ...]:
+    """Return the validation's own errors for one decoded authority reply.
+
+    The review call uses this as its contract hook, so a reply the
+    validation above refuses is asked again within the allowance the call
+    already has. The validation runs unchanged; an admitted reply, an
+    inconclusive reply it does not refuse, and a reply it cannot read
+    return no error. The validation after the call still decides
+    admission. Errors keep their order and are cut to the hook's bounds.
+    """
+
+    try:
+        outcome = _validate_review_conflict_authority_verdict(
+            packet=packet,
+            verdict=candidate,
+            transport_failure=False,
+        )
+        errors = outcome.get("errors")
+        records = outcome.get("records")
+        if (
+            outcome.get("status") == "admitted"
+            or not isinstance(errors, list)
+            or not isinstance(records, list)
+            or (
+                errors == ["one or more review conflicts were inconclusive"]
+                and any(
+                    isinstance(record, dict)
+                    and record.get("classification") == "inconclusive"
+                    for record in records
+                )
+            )
+        ):
+            return ()
+        bounded = [
+            str(error)[:_RESPONSE_CONTRACT_VALIDATOR_MAX_ERROR_CHARS]
+            for error in errors
+            if str(error)
+        ][:_RESPONSE_CONTRACT_VALIDATOR_MAX_ERRORS]
+        while bounded and len(json.dumps(
+            bounded,
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")) > _RESPONSE_CONTRACT_VALIDATOR_MAX_TOTAL_BYTES:
+            bounded.pop()
+        return tuple(bounded)
+    except Exception:  # noqa: BLE001 - the validation after the call decides
+        return ()
+
+
+def _review_call_terminal_reason(verdict, *, corpus) -> str | None:
+    """The terminal reason a review call recorded, or None if unreadable."""
+
+    try:
+        ref = verdict.artifacts.get("review_call_telemetry")
+        if ref is None:
+            return None
+        telemetry = json.loads(corpus.get_artifact(ref))
+        if not isinstance(telemetry, dict):
+            return None
+        reason = telemetry.get("terminal_reason")
+        return reason if isinstance(reason, str) else None
+    except Exception:  # noqa: BLE001 - a record only; it decides nothing
+        return None
 
 
 def _review_conflict_runtime_block(
@@ -19494,6 +19570,9 @@ def _run_tier_locked_body(
                 conflict_verdict = None
                 conflict_verdict_ref = None
                 conflict_infrastructure_failure = False
+                # Every result of the in-call validation, in call order: a
+                # non-empty one is a refused reply.
+                conflict_hook_returns: list[tuple[str, ...]] = []
                 if packet_input_errors:
                     # Input-integrity failures are deterministic. Do not burn
                     # a model call asking an adjudicator to rediscover them.
@@ -19522,6 +19601,20 @@ def _run_tier_locked_body(
                     conflict_backend = _active_provider_pool().get(
                         "review_conflict_authority"
                     )
+
+                    def conflict_contract_errors(
+                        candidate: Verdict,
+                        *,
+                        packet: dict[str, object] = conflict_packet,
+                        returns: list[tuple[str, ...]] = conflict_hook_returns,
+                    ) -> tuple[str, ...]:
+                        errors = _review_conflict_authority_contract_errors(
+                            packet=packet,
+                            candidate=candidate,
+                        )
+                        returns.append(errors)
+                        return errors
+
                     conflict_verdict = review(
                         conflict_artifact,
                         conflict_rubric,
@@ -19532,7 +19625,11 @@ def _run_tier_locked_body(
                         max_turns=args.max_turns,
                         budget_usd=costs.remaining(),
                         chunk_chars=AUTONOMOUS_REVIEW_CHUNK_CHARS,
-                        response_retry_budget=args.response_retry_budget,
+                        response_retry_budget=min(
+                            args.response_retry_budget,
+                            _REVIEW_CONFLICT_AUTHORITY_RESPONSE_RETRY_LIMIT,
+                        ),
+                        response_contract_validator=conflict_contract_errors,
                         # Conflict authority uses its own exact logical
                         # locations. A generic display anchor may cross from
                         # an authoritative clause into generated context.
@@ -19547,8 +19644,12 @@ def _run_tier_locked_body(
                         backend_name=conflict_backend.name,
                         model=conflict_backend.model,
                     )
+                    # Once a reply was refused during the call, its end is a
+                    # refusal, not an infrastructure failure.
                     conflict_infrastructure_failure = (
-                        is_review_infrastructure_failure(conflict_verdict)
+                        review_failure_domain(conflict_verdict)
+                        == "infrastructure"
+                        and not any(conflict_hook_returns)
                     )
                     cur_spec, conflict_verdict_ref = persist_and_attach(
                         corpus,
@@ -19594,6 +19695,41 @@ def _run_tier_locked_body(
                     ),
                     "records": conflict_records,
                     "errors": conflict_errors,
+                    # The facts of a call in which a reply was refused: the
+                    # last refusal's errors, how many replies were refused,
+                    # whether the last check refused, how the call ended,
+                    # its deterministic finding ids and the outcome here.
+                    **(
+                        {
+                            "authority_contract_errors": list([
+                                errors
+                                for errors in conflict_hook_returns
+                                if errors
+                            ][-1]),
+                            "authority_refusal_count": sum(
+                                1 for errors in conflict_hook_returns if errors
+                            ),
+                            "authority_last_check_refused": bool(
+                                conflict_hook_returns[-1]
+                            ),
+                            "authority_terminal_reason": (
+                                _review_call_terminal_reason(
+                                    conflict_verdict, corpus=corpus,
+                                )
+                            ),
+                            "authority_terminal_finding_ids": [
+                                finding.id
+                                for finding in conflict_verdict.findings
+                                if finding.source == "deterministic"
+                            ],
+                            "authority_outcome_status": (
+                                conflict_outcome["status"]
+                            ),
+                        }
+                        if any(conflict_hook_returns)
+                        and conflict_verdict is not None
+                        else {}
+                    ),
                     "cost_usd": (
                         conflict_verdict.cost_usd
                         if conflict_verdict is not None else 0.0
