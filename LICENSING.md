@@ -5,7 +5,12 @@ SPDX-License-Identifier: MIT
 
 # Licensing
 
-Crucible's first-party source, documentation, configuration, and calibration
+Files marked with a Syntonie copyright and `LicenseRef-Proprietary` use
+the [Syntonie proprietary terms](LICENSES/LicenseRef-Proprietary.txt).
+The native handoff test carries this notice and is excluded from the wheel.
+Existing MIT material retains its original permissions.
+
+Whact's first-party source, documentation, configuration, and calibration
 data are copyright 2026 Whact Inc. and distributed under the [MIT License](LICENSE).
 Commentable files carry SPDX copyright and license headers. Generated locks,
 Python version files, and JSONL calibration data have adjacent `.license`
