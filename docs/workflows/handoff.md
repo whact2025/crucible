@@ -40,6 +40,30 @@ row names the capture error. A scoped capture that lists a directory (an
 untracked nested repository) fails the target, because the diff cannot carry
 its content.
 
+## Check one slice in a trusted checkout
+
+By default, Handoff reports unrelated edits and omits them from the captured
+patch. Use `--strict-scope` to reject them before running project checks.
+
+```bash
+uv run crucible handoff --spec /path/to/corpus --slice slice-id \
+  --cwd /path/to/repository --strict-scope
+```
+
+The nonempty patch must cover every Git-visible change, including staged,
+unstaged and nonignored untracked paths and both ends of a rename. Changed
+symlinks, hard links and submodules are unsupported. Handoff runs fresh
+build and verification checks even for a previously recorded patch, then
+checks the full change again before attaching the Implementation. A scope
+refusal or missing runner exits 1. The summary includes `strict_scope` and
+lists any paths outside the directive in `out_of_scope_changes`.
+
+Use `--dry-run` to preview scope without running the checks. Strict capture
+requires a single ordinary slice with a write scope. It excludes empty
+captures, conditional absence, authoring finalization, skipped verification,
+child gates and landing. Project commands run in the checkout. Use trusted
+projects only. Ignored untracked files remain outside this check.
+
 ## Options
 
 `uv run crucible handoff --help` reports accepted values, defaults, mutual
@@ -66,6 +90,7 @@ exclusions, and the precise invocation scope.
 | `--skip-verify` | skip the build/verify gate (record capture only) |
 | `--slice` | hand-complete one slice id |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
+| `--strict-scope` | require one slice to cover the full Git-visible change and run fresh checks |
 | `--tier` | hand-complete every slice in one tier id |
 | `--with-breach` | after recording, run the breach gate (Breaker→Defender→Judge) on each recorded diff — LLM-backed; uses --budget-usd/--backend-config |
 | `--with-review` | after recording, run the review gate on each recorded diff — LLM-backed; rubric via --review-rubric |
