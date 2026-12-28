@@ -35,6 +35,7 @@ from crucible.backends._claude_session_transport import (
     REVIEWED_CLAUDE_LEGACY_CODE_VERSION,
     REVIEWED_CLAUDE_MYTHOS_CODE_VERSION,
     REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION,
+    REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION,
     SanitizedClaudeSessionTransport,
 )
 from crucible.backends.claude import (
@@ -285,11 +286,13 @@ def test_session_transport_exact_sdk_runtime_guard():
     assert REVIEWED_CLAUDE_FABLE_CODE_VERSION == "2.1.263"
     assert REVIEWED_CLAUDE_MYTHOS_CODE_VERSION == "2.1.263"
     assert REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION == "2.1.330"
+    assert REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION == "2.1.354"
     assert dict(CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL) == {
         "claude-opus-5": frozenset({"2.1.220", "2.1.261"}),
         "claude-fable-5-1": frozenset({"2.1.261", "2.1.263"}),
         "claude-mythos-5-1": frozenset({"2.1.263"}),
         "claude-opus-5-5": frozenset({REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION}),
+        "claude-opus-5-6": frozenset({REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION}),
     }
 
 
@@ -374,7 +377,12 @@ def test_session_transport_does_not_publish_version_when_spawn_fails(
 
 @pytest.mark.parametrize(
     "model",
-    ["claude-fable-5-1", "claude-mythos-5-1", "claude-opus-5-5"],
+    [
+        "claude-fable-5-1",
+        "claude-mythos-5-1",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+    ],
 )
 def test_session_model_admission_precedes_first_user_frame(tmp_path, model):
     from crucible.backends import claude as claude_mod
@@ -419,7 +427,12 @@ def test_session_model_admission_precedes_first_user_frame(tmp_path, model):
 
 @pytest.mark.parametrize(
     "model",
-    ["claude-fable-5-1", "claude-mythos-5-1", "claude-opus-5-5"],
+    [
+        "claude-fable-5-1",
+        "claude-mythos-5-1",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+    ],
 )
 def test_session_model_rejection_sends_no_user_and_reaps_child(
     monkeypatch,
@@ -523,6 +536,36 @@ def test_session_model_admission_transport_failure_remains_retriable(
             REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION,
             {"2.1.263"},
         ),
+        (
+            "claude-opus-5-6",
+            REVIEWED_CLAUDE_MYTHOS_CODE_VERSION,
+            {REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION},
+        ),
+        (
+            "claude-opus-5-6",
+            REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION,
+            {REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION},
+        ),
+        (
+            "claude-opus-5-5",
+            REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION,
+            {REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION},
+        ),
+        (
+            "claude-opus-5",
+            REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION,
+            {"2.1.220", "2.1.261"},
+        ),
+        (
+            "claude-fable-5-1",
+            REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION,
+            {"2.1.261", "2.1.263"},
+        ),
+        (
+            "claude-mythos-5-1",
+            REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION,
+            {"2.1.263"},
+        ),
     ],
 )
 def test_session_transport_rejects_cross_model_cli_version_swap(
@@ -601,12 +644,66 @@ def test_opus_5_5_session_refuses_every_other_cli_version(
     assert transport.validated_cli_version is None
 
 
+def test_session_transport_binds_opus_5_6_cli_version(tmp_path):
+    cli, capture = _recording_cli(
+        tmp_path,
+        cli_version=REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION,
+    )
+    transport = _transport(tmp_path, cli, model="claude-opus-5-6")
+
+    async def exercise() -> None:
+        await transport.connect()
+        assert (
+            transport.validated_cli_version
+            == REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION
+        )
+        await transport.close()
+
+    asyncio.run(exercise())
+    argv = [record["argv"] for record in _records(capture)]
+    assert argv[:2] == [["auth", "status", "--json"], ["-v"]]
+    model_argv = argv[2]
+    assert model_argv[model_argv.index("--model") + 1] == "claude-opus-5-6"
+
+
+# Every version here except the admitted one stays refused, so a change of
+# the admitted constant needs no edit to this list.
+@pytest.mark.parametrize(
+    "cli_version",
+    sorted(
+        {"2.1.263", "2.1.330", "2.1.353", "2.1.354", "2.1.355", "2.1.358"}
+        - {REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION}
+    ),
+)
+def test_opus_5_6_session_refuses_every_other_cli_version(
+    tmp_path,
+    cli_version,
+):
+    cli, capture = _recording_cli(tmp_path, cli_version=cli_version)
+    transport = _transport(tmp_path, cli, model="claude-opus-5-6")
+
+    with pytest.raises(ClaudeSessionIdentityError) as caught:
+        asyncio.run(transport.connect())
+
+    assert str(caught.value) == (
+        "Claude organization-session transport requires an exact reviewed "
+        f"Claude Code version in {[REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION]!r} "
+        "for model 'claude-opus-5-6'"
+    )
+    assert [record["argv"] for record in _records(capture)] == [
+        ["auth", "status", "--json"],
+        ["-v"],
+    ]
+    assert transport.validated_cli_version is None
+
+
 def test_session_transport_model_cli_matrix_is_closed_and_immutable():
     assert dict(CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL) == {
         "claude-opus-5": frozenset({"2.1.220", "2.1.261"}),
         "claude-fable-5-1": frozenset({"2.1.261", "2.1.263"}),
         "claude-mythos-5-1": frozenset({"2.1.263"}),
         "claude-opus-5-5": frozenset({REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION}),
+        "claude-opus-5-6": frozenset({REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION}),
     }
     with pytest.raises(TypeError):
         CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL[

@@ -243,6 +243,16 @@ REVIEWED_CLAUDE_MYTHOS_CODE_VERSION = "2.1.263"
 # semantic review of this pairing; the renewed-review rule below still
 # applies.
 REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION = "2.1.330"
+# One Claude Code version is admitted for claude-opus-5-6, and for that model
+# only. As read on 2026-12-28, the release notes of 2.1.354 are the first
+# that name the model. No request through this transport has been observed
+# with this model or with this version, so the pairing has no semantic
+# review, complete or partial. The constant keeps the naming of the others:
+# it records the one admitted version, not a completed review. The review
+# that the rule below asks for on a CLI change has not been done for it, and
+# whether 2.1.354 honours CLAUDE_CODE_NO_MODEL_FALLBACK and
+# FORCE_PROMPT_CACHING_5M has not been shown.
+REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION = "2.1.354"
 CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL = MappingProxyType({
     "claude-opus-5": frozenset({
         REVIEWED_CLAUDE_LEGACY_CODE_VERSION,
@@ -257,6 +267,9 @@ CLAUDE_SESSION_REVIEWED_CLI_VERSIONS_BY_MODEL = MappingProxyType({
     }),
     "claude-opus-5-5": frozenset({
         REVIEWED_CLAUDE_OPUS_5_5_CODE_VERSION,
+    }),
+    "claude-opus-5-6": frozenset({
+        REVIEWED_CLAUDE_OPUS_5_6_CODE_VERSION,
     }),
 })
 CLAUDE_SESSION_FRONTIER_MODELS = frozenset(
