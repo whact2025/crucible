@@ -16,7 +16,7 @@ import venv
 
 
 _PAIR = ("assay", "crucible")
-_ENTRY = re.compile(r"([0-9a-f]{64})  (([A-Za-z0-9_.]+)-[A-Za-z0-9_.+-]+\.whl)")
+_ENTRY = re.compile(r"([0-9a-f]{64})  (([A-Za-z0-9_.]+)-[A-Za-z0-9_.!+-]+\.whl)")
 
 
 def _stage(bundle: Path, pin: str, stage: Path) -> dict[str, str]:
@@ -74,6 +74,8 @@ def install(bundle: Path, pin: str, target: Path) -> dict[str, object]:
         uv = shutil.which("uv")
         if not uv:
             raise ValueError("uv is required")
+        # The subprocess runs from the private staging directory.
+        uv = os.path.abspath(uv)
         target = target.parent.resolve() / target.name
         target.mkdir(mode=0o700)
         venv.create(target, with_pip=False)
@@ -103,7 +105,8 @@ def install(bundle: Path, pin: str, target: Path) -> dict[str, object]:
             "--no-index",
             "--no-build",
             "--no-deps",
-            *wheels.values(),
+            # Explicit paths avoid interpreting a version epoch as a requirement.
+            *(str(stage / filename) for filename in wheels.values()),
         )
         run(*pip, "check", "--python", str(python))
         paths = run(str(python), "-I", "-c", _PROBE, *_PAIR, stdout=subprocess.PIPE)

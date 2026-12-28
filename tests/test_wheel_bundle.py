@@ -18,11 +18,13 @@ from scripts.install_wheel_bundle import install
 _ROOT = Path(__file__).resolve().parents[1]
 
 
-def _wheel(bundle: Path, name: str, files: dict[str, str], requires: str = "") -> Path:
-    dist = f"{name}-1.0.dist-info"
-    path = bundle / f"{name}-1.0-py3-none-any.whl"
+def _wheel(
+    bundle: Path, name: str, files: dict[str, str], requires: str = "", *, version: str = "1.0",
+) -> Path:
+    dist = f"{name}-{version}.dist-info"
+    path = bundle / f"{name}-{version}-py3-none-any.whl"
     files[f"{dist}/METADATA"] = (
-        f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n{requires}"
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requires}"
     )
     files[f"{dist}/WHEEL"] = (
         "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -99,6 +101,24 @@ def test_standalone_install_ignores_checkout_and_unlisted_wheels(
         path = Path(report["modules"][name])
         assert path.is_relative_to(target) and path.is_file()
     assert not (tmp_path / "wrong").exists()
+
+
+def test_relative_uv_search_path_survives_staging(tmp_path, pair, monkeypatch):
+    uv = Path(shutil.which("uv")).resolve()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "uv").symlink_to(uv)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "tools")
+    pin = _pin(tmp_path, *pair)
+    report = install(tmp_path, pin, tmp_path / "clean")
+    assert report["wheel_count"] == 2
+
+
+def test_epoch_version_is_a_valid_wheel_basename(tmp_path, pair):
+    other = _wheel(tmp_path, "other", {"other/__init__.py": ""}, version="1!2.0")
+    report = install(tmp_path, _pin(tmp_path, *pair, other), tmp_path / "clean")
+    assert report["wheel_count"] == 3
 
 
 @pytest.mark.parametrize("rewrite_manifest", [False, True])
