@@ -1,0 +1,13 @@
+Syntonie Proprietary License
+SPDX-License-Identifier: LicenseRef-Proprietary
+
+Copyright (c) 2026 Syntonie. All rights reserved.
+
+Syntonie's original source code, documentation and associated materials are
+proprietary. No permission to use, copy, modify, publish, distribute, sublicense
+or sell these materials is granted except under a separate written agreement
+with Syntonie or as required by applicable law.
+
+Third-party components are excluded from this notice and remain governed by
+their respective copyright notices and licenses. Their inclusion does not
+relicense them under LicenseRef-Proprietary.
