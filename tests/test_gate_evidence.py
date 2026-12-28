@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 
 import pytest
@@ -229,6 +230,55 @@ def test_historical_build_only_evidence_cannot_satisfy_an_explicit_test(tmp_path
     assert not verification_matches_implementation(
         corpus, implementation, **identity, verify_mode="tests",
     )
+
+
+@pytest.mark.parametrize(
+    ("counts", "mode", "accepted"),
+    (
+        ({"tests_run": 0}, "tests", False),
+        ({"tests_passed": 0}, "tests", False),
+        ({"tests_run": 1, "tests_passed": 2}, "tests", False),
+        ({"tests_run": 2, "tests_passed": 1}, "tests", True),
+        ({"tests_failed": -1}, "tests", False),
+        ({"tests_failed": -0.25, "tests_run": 4}, "tests", False),
+        ({"tests_skipped": 2, "tests_failed": 0}, "tests", False),
+        ({"tests_skipped": 2, "tests_passed": 1}, "tests", True),
+        ({"tests_run": 2**53}, "tests", False),
+        ({"returncode": 0}, "tests", True),
+        ({"tests_passed": 0}, "bench", True),
+    ),
+)
+def test_resume_checks_historical_counts_only_for_ordinary_tests(
+    tmp_path, counts, mode, accepted,
+):
+    corpus = Corpus(tmp_path / "corpus")
+    diff_ref = corpus.put_artifact(b"candidate", kind="diffs")
+    runner = replace(
+        _runner(), values=counts,
+        raw_output=json.dumps({"values": counts, "runner_mode": mode}).encode(),
+    )
+    identity = dict(tier_id="t0", slice_id="s0", spec_execution_authority_hash=_AUTHORITY)
+    ref = persist_verification_evidence(
+        corpus, **identity, candidate_diff_ref=diff_ref, base_commit="base",
+        files_modified=("src/a.py",), outcome=replace(_outcome(), verify=runner),
+        skipped_by_policy=False, build_timeout_s=None, verify_timeout_s=None,
+    )
+    implementation = _implementation(corpus, diff_ref=diff_ref, evidence_ref=ref)
+    assert verification_matches_implementation(
+        corpus, implementation, **identity, require_gate=True, verify_mode=mode,
+    ) is accepted
+
+
+@pytest.mark.parametrize("value", [False, "0", float("nan"), float("inf"), 10**400])
+def test_malformed_stored_failure_count_is_a_validation_error(value):
+    from crucible.workflows._gate_evidence import RunnerEvidence
+
+    with pytest.raises(ValueError, match="tests_failed"):
+        RunnerEvidence(
+            role="verify", runner="tests.fake_verify", returncode=0,
+            duration_s=0.1, values={"tests_failed": value},
+            raw_output_ref=_AUTHORITY, stderr_ref=_AUTHORITY,
+        )
 
 
 def test_verification_evidence_round_trips_and_binds_exact_candidate(

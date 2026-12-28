@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any
 from assay.canonical import hash_record, parse, serialize
 from assay.types.identity import ContentHash
 
-from ._build_verify import BuildVerifyOutcome, RunnerResult
+from ._build_verify import BuildVerifyOutcome, RunnerResult, _test_counts_support_pass
 from ._outcome import TerminalClass, WorkflowOutcome
 
 if TYPE_CHECKING:
@@ -131,7 +131,10 @@ def _finite_nonnegative(value: object, *, label: str) -> float:
 def _finite_number(value: object, *, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label} must be numeric")
-    normalized = float(value)
+    try:
+        normalized = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} must be finite") from exc
     if not math.isfinite(normalized):
         raise ValueError(f"{label} must be finite")
     return normalized
@@ -528,8 +531,12 @@ class VerificationEvidence:
 
     def satisfies_verify_mode(self, mode: str | None) -> bool:
         """Match stored evidence to the current slice's execution requirement."""
-        return self.satisfies_required_gate and (
-            self.gate != "verify" or mode not in {"tests", "bench"} or self.verify is not None
+        if not self.satisfies_required_gate:
+            return False
+        if self.gate != "verify" or mode not in {"tests", "bench"}:
+            return True
+        return self.verify is not None and (
+            mode == "bench" or _test_counts_support_pass(self.verify.values)
         )
 
     def to_payload(self) -> dict[str, object]:
