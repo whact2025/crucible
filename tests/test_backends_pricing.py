@@ -54,6 +54,7 @@ def test_default_pricing_covers_known_models():
         "claude-opus-5", "anthropic.claude-opus-5",
         "aws/anthropic/bedrock-claude-opus-5",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "aws/anthropic/bedrock-claude-opus-4-8", "aws/anthropic/bedrock-claude-sonnet-4-6",
         # Bare first-party ids the `claude login` OAuth path requires —
         # what the workspace backends.yaml override actually routes to.
@@ -426,6 +427,34 @@ def test_opus_5_5_pricing_is_the_flat_public_list_rate():
         model
         for model in DEFAULT_PRICING
         if model.endswith("claude-opus-5-5") and model != "claude-opus-5-5"
+    ]
+    assert pricing.compute_cost(
+        input_tokens=1_000_000, output_tokens=1_000_000,
+    ) == pytest.approx(24.00)
+    assert pricing.compute_cost(
+        input_tokens=3_000_000,
+        output_tokens=0,
+        cache_creation_tokens=1_000_000,
+        cache_read_tokens=1_000_000,
+    ) == pytest.approx(9.20)
+
+
+def test_opus_5_6_pricing_is_the_flat_public_list_rate():
+    pricing = DEFAULT_PRICING["claude-opus-5-6"]
+    assert pricing.input_per_mtok == 4.00
+    assert pricing.output_per_mtok == 20.00
+    assert pricing.cache_write_per_mtok == 5.00
+    assert pricing.cache_read_per_mtok == 0.20
+    assert pricing.long_context_threshold_tokens is None
+    assert pricing.long_context_input_per_mtok is None
+    assert pricing.long_context_output_per_mtok is None
+    assert pricing.long_context_cache_write_per_mtok is None
+    assert pricing.long_context_cache_read_per_mtok is None
+    # Session-only route: no provider or gateway alias is priced.
+    assert not [
+        model
+        for model in DEFAULT_PRICING
+        if model.endswith("claude-opus-5-6") and model != "claude-opus-5-6"
     ]
     assert pricing.compute_cost(
         input_tokens=1_000_000, output_tokens=1_000_000,

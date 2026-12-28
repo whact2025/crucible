@@ -335,6 +335,19 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         input_per_mtok=4.00, output_per_mtok=20.00,
         cache_write_per_mtok=5.00, cache_read_per_mtok=0.20,
     ),
+    # Opus 5.6 organization-session route. Anthropic's pricing page (read
+    # 2026-12-28) lists the rates of the Opus 5.5 row for it: $4/M input,
+    # $20/M output, $5/M five-minute cache write, $8/M one-hour cache write
+    # and $0.20/M cache read, with no long-context tier; the row carries the
+    # five-minute write rate, which the session transport requests; no
+    # request through 2.1.354 has shown that it is honoured. Only this row
+    # and the Opus 5.5 row were compared with the page on that date, so
+    # LATEST_VERIFIED_AT is unchanged. A regional or account multiplier is an
+    # operator override with absolute rates, not a built-in rate.
+    "claude-opus-5-6": ModelPricing(
+        input_per_mtok=4.00, output_per_mtok=20.00,
+        cache_write_per_mtok=5.00, cache_read_per_mtok=0.20,
+    ),
     # Opus 4.5/4.6/4.8 — flagship; high-quality long-context reasoning.
     # All share pricing on Anthropic's published table.
     "aws/anthropic/bedrock-claude-opus-4-8": ModelPricing(
