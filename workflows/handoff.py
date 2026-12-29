@@ -26,7 +26,8 @@ What it does, per target slice (in tier topo order):
    agent, not a crucible backend), plus a transcript artifact carrying
    the operator note.
 4. **Stamp** ``LifecycleEvent(kind="landed")`` with ``--land`` once
-   every targeted slice records as complete.
+   every targeted slice satisfies required verification and requested gates.
+   ``--skip-verify`` allows capture only, including on a repeated handoff.
 
 By default, out-of-scope edits are reported and omitted. With
 ``--strict-scope``, a direct single-slice handoff requires the entire
@@ -92,6 +93,12 @@ from ._gate_evidence import (
     persist_handoff_gate_ledger,
     persist_verification_evidence,
     validate_conditional_selector,
+)
+from ._handoff_receipt import (
+    HandoffReceipt as HandoffReceipt,
+    HandoffReceiptError as HandoffReceiptError,
+    inspect_main,
+    read_handoff as read_handoff,
 )
 from ._mutation_journal import (
     MutationTransaction,
@@ -1013,7 +1020,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="crucible handoff",
         description=(
             "Record operator-completed work (manual or agent-assisted) "
-            "as proper Implementation records on the spec."
+            "as proper Implementation records on the spec. "
+            "Use 'handoff inspect --help' to retrieve stored evidence."
         ),
     )
     add_spec_arg(p)
@@ -1067,7 +1075,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument(
         "--land", action="store_true",
-        help="stamp LifecycleEvent(kind='landed') when all targets complete",
+        help="stamp LifecycleEvent(kind='landed') when all targets pass "
+             "verification and requested gates",
     )
     p.add_argument(
         "--with-breach", action="store_true",
@@ -1408,7 +1417,10 @@ def _candidate_integrity_error(
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["inspect"]:
+        return inspect_main(arguments[1:])
+    args = _parse_args(arguments)
     logging.basicConfig(level=logging.INFO)
     corpus = Corpus(args.spec)
     spec = corpus.latest_spec()
@@ -1673,7 +1685,6 @@ def main(argv: list[str] | None = None) -> int:
     initial_recorded_impls: dict[str, tuple[Implementation, str]] = {}
     skipped_impls_for_land: dict[str, Implementation] = {}
     slices_by_id = {sl.id: sl for _, sl in pairs}
-    tier_id_by_slice = {sl.id: tier_id for tier_id, sl in pairs}
     failed = False
     paid_gate_authority_revoked = False
     paid_gate_cost_usd = 0.0
@@ -1934,9 +1945,6 @@ def main(argv: list[str] | None = None) -> int:
             tier.tier_id: tier for tier in spec.tier_dag.tiers
         }
         slices_by_id = {slice_.id: slice_ for _, slice_ in pairs}
-        tier_id_by_slice = {
-            slice_.id: tier_id for tier_id, slice_ in pairs
-        }
 
         def workspace_capture_failed(
             exc: GitCaptureError,
@@ -3453,9 +3461,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         verification_landing_blockers: list[str] = []
-        if args.land and not args.skip_verify and not failed and not args.dry_run:
-            for slice_id, (implementation, _) in recorded_impls.items():
-                directive = slices_by_id[slice_id].directive
+        if args.land and not failed and not args.dry_run:
+            for tier_id, sl in pairs:
+                slice_id = sl.id
+                if args.skip_verify:
+                    verification_landing_blockers.append(slice_id)
+                    continue
+                if slice_id in skipped_impls_for_land:
+                    # Reuse without a waiver already required verified evidence.
+                    continue
+                implementation, _ = recorded_impls[slice_id]
+                directive = sl.directive
                 if not directive.files_in_scope and not directive.creates_paths:
                     verification_landing_blockers.append(slice_id)
                     continue
@@ -3464,7 +3480,7 @@ def main(argv: list[str] | None = None) -> int:
                     if latest_for_land is None or slice_id not in (
                         _partition.partition_for_required_verification(
                             corpus,
-                            tiers_by_id[tier_id_by_slice[slice_id]],
+                            tiers_by_id[tier_id],
                             spec=latest_for_land,
                             gate="verify",
                         ).verified_retained
@@ -3475,21 +3491,25 @@ def main(argv: list[str] | None = None) -> int:
                     corpus,
                     implementation,
                     spec=spec,
-                    tier_id=tier_id_by_slice[slice_id],
+                    tier_id=tier_id,
                     slice_id=slice_id,
                     spec_execution_authority_hash=expected_structure_hash,
                     require_gate=True,
                 ):
                     verification_landing_blockers.append(slice_id)
-            if verification_landing_blockers:
+
+            if args.skip_verify or verification_landing_blockers:
                 failed = True
+                reason = (
+                    "--skip-verify allows capture only. Rerun without --skip-verify to land."
+                    if args.skip_verify
+                    else "required build/verify evidence is unavailable or "
+                    "does not bind the terminal candidate"
+                )
                 for row in rows:
                     if row.get("slice") in verification_landing_blockers:
                         row["action"] = "verification-pending"
-                        row["reason"] = (
-                            "required build/verify evidence is unavailable or "
-                            "does not bind the terminal candidate"
-                        )
+                        row["reason"] = reason
                 handle.write_event(
                     {
                         "phase": "land",

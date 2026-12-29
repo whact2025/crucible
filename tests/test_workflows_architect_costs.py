@@ -1741,6 +1741,8 @@ def test_architect_attaches_one_shared_planner_dispatch_budget(
         "control_allowance_bytes": PLANNER_TOOL_CONTROL_ALLOWANCE_BYTES,
         "calls_used": 0,
         "result_bytes_used": 0,
+        "consecutive_repeated_reads": 0,
+        "denied_repeated_reads": 0,
         "exhausted_by": None,
         "dispatch_in_flight": False,
         "enforcement": "workflow_dispatch_boundary",
@@ -1761,6 +1763,8 @@ def test_architect_attaches_one_shared_planner_dispatch_budget(
         "active_tranche_index": 0,
         "invocations_started": 0,
         "denied_calls": 1,
+        "consecutive_repeated_reads": 0,
+        "denied_repeated_reads": 0,
         "max_result_bytes": 11,
         "adapter_context_budget_bytes": (
             11 + PLANNER_TOOL_CONTROL_ALLOWANCE_BYTES
@@ -1977,6 +1981,7 @@ def test_competition_gives_each_planner_its_own_source_ledger(
         "calls_used": 0,
         "result_bytes_used": 0,
         "denied_calls": 0,
+        "denied_repeated_reads": 0,
     }
     terminal = budget_events["terminal"]
     assert terminal["terminal_reason"] == "planning_exception"
@@ -2005,6 +2010,7 @@ def test_competition_gives_each_planner_its_own_source_ledger(
         "calls_used": call_limit + 3,
         "result_bytes_used": call_limit * 7 + byte_limit + 14,
         "denied_calls": 2,
+        "denied_repeated_reads": 0,
     }
     development_metrics = _architect_summary(corpus)["partial_summary"][
         "development_budget"
@@ -2055,9 +2061,10 @@ class _CompetitionSourceTools:
 class _LedgerPool(_CompetitionPool):
     """Competition fixture whose draft leases dispatch through their toolset."""
 
-    def __init__(self, reads, *, first=None):
+    def __init__(self, reads, *, first=None, paginated=()):
         super().__init__(synthesis=True, exhaust=True)
         self.reads, self.first = reads, first
+        self.paginated = paginated
         self.records: dict[str, dict] = {}
         self.lease_kwargs: dict[str, dict] = {}
         self.first_done = threading.Event()
@@ -2078,9 +2085,10 @@ class _LedgerBackend(_CompetitionBackend):
             if first is not None and self.label != first:
                 assert self.pool.first_done.wait(10)
             results, refused = [], 0
-            for _ in range(self.pool.reads[self.label]):
+            for page in range(self.pool.reads[self.label]):
+                args = {"page": page} if self.label in self.pool.paginated else {}
                 try:
-                    results.append(self.toolset.dispatch("read", {}))
+                    results.append(self.toolset.dispatch("read", args))
                 except ToolDispatchBudgetExceeded:
                     refused += 1
                     break
@@ -2179,12 +2187,37 @@ def test_real_competition_gives_each_draft_lease_its_own_source_ledger(
     assert terminal["planner_ledger_sum"]["denied_calls"] == 1
 
 
+def test_competition_records_stalled_draft_and_preserves_sibling_pagination(
+    tmp_path, monkeypatch,
+):
+    pool = _LedgerPool(
+        {"plan_1": 10, "plan_2": 10, "plan_3": 1},
+        first="plan_1", paginated=("plan_2",),
+    )
+    events = _run_competition_with_ledgers(
+        tmp_path, monkeypatch, pool, "src", calls=16, nbytes=100_000,
+    )
+    assert "PLANNER REPEATED READS" in pool.records["plan_1"]["results"][-1]
+    assert pool.records["plan_1"]["refused"] == 1
+    assert len(pool.records["plan_2"]["results"]) == 10
+    terminal = events["terminal"]
+    assert sorted(
+        (e["calls_used"], e["consecutive_repeated_reads"], e["denied_repeated_reads"])
+        for e in terminal["planner_ledgers"]
+    ) == [(1, 0, 0), (5, 4, 1), (10, 0, 0)]
+    total = terminal["planner_ledger_sum"]
+    assert total["calls_used"] == 16
+    assert total["result_bytes_used"] == 48
+    assert total["denied_calls"] == total["denied_repeated_reads"] == 1
+
+
 def test_competition_draft_source_results_fit_the_draft_context_budget(
     tmp_path, monkeypatch,
 ):
     """Results a draft's ledger admits, with their annotations, fit its lease."""
 
-    pool = _LedgerPool({"plan_1": 40, "plan_2": 40, "plan_3": 40})
+    reads = {"plan_1": 40, "plan_2": 40, "plan_3": 40}
+    pool = _LedgerPool(reads, paginated=reads)
     lease_context = OrchestrationPolicy().max_child_context_bytes
     events = _run_competition_with_ledgers(
         tmp_path, monkeypatch, pool, "x" * 8_000,
@@ -2198,8 +2231,8 @@ def test_competition_draft_source_results_fit_the_draft_context_budget(
             for result in pool.records[label]["results"]
         )
         assert visible <= lease_context
-        assert pool.lease_kwargs[label]["toolset"].snapshot() \
-            .max_result_bytes == clamped
+        snapshot = pool.lease_kwargs[label]["toolset"].snapshot()
+        assert snapshot.max_result_bytes == snapshot.result_bytes_used == clamped
     configured = events["configured"]
     assert configured["max_result_bytes"] == clamped
     assert configured["requested_max_result_bytes"] == lease_context

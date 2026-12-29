@@ -736,13 +736,14 @@ class PlannerBoundaryBackend:
         return True
 
     def invoke(self, invocation: Invocation) -> InvocationResult:
-        invocation = self._apply_control(invocation)
+        original = invocation
+        invocation = self._apply_control(original)
         if self._conversation is None:
             return self._backend.invoke(invocation)
 
         controller = self._controller(invocation)
         try:
-            return self._invoke_with_conversation(controller, invocation)
+            return self._invoke_with_conversation(controller, invocation, original=original)
         finally:
             controller.close_store()
 
@@ -750,6 +751,8 @@ class PlannerBoundaryBackend:
         self,
         controller: ConversationController,
         invocation: Invocation,
+        *,
+        original: Invocation,
     ) -> InvocationResult:
         """Invoke with one deterministically scoped conversation store."""
 
@@ -790,6 +793,11 @@ class PlannerBoundaryBackend:
                 or not safe_fresh_fallback
             ):
                 return result
+            # A fresh session has no prior steering. Observe any pause or
+            # cancellation received during reuse and render the current
+            # instruction once, before deriving the new operation identity.
+            self._observed_steering_revision = 0
+            invocation = self._apply_control(original)
             controller.resume(
                 scope="workflow_correction",
                 provider_reports_stale=True,

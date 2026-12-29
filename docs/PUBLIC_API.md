@@ -9,6 +9,29 @@ Crucible exposes bounded workflows and explicit composition helpers for
 solution building and its SWE-bench/DeepSWE adapters. Assay owns the shared
 types and primitives. Private workflow helpers are implementation details.
 
+## Inspect a direct handoff
+
+Use the same trusted local Corpus as the [handoff command](workflows/handoff.md).
+The caller must already have read access to the complete store and control
+its directory layout. Keep that layout stable during inspection.
+
+```python
+from pathlib import Path
+from crucible.workflows.handoff import read_handoff
+
+receipt = read_handoff(
+    spec_dir=Path("project-corpus"),
+    slice_id="parser",
+    implementation_ref=recorded_target["implementation_ref"],
+)
+print(receipt.to_mapping())
+```
+
+`HandoffReceipt.to_mapping()` returns the same `crucible.handoff-receipt.v1`
+object as `crucible handoff inspect`. Omit `implementation_ref` to inspect the
+latest capture. A stale reference or incomplete record raises
+`HandoffReceiptError`. The receipt describes stored verification only.
+
 ## Commands and reusable composition
 
 `crucible <workflow> [args]` and `python -m crucible.workflows <workflow> [args]`

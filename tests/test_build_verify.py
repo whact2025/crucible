@@ -975,6 +975,84 @@ def _directive(verify_mode: str) -> ImplementationDirective:
     )
 
 
+@pytest.mark.parametrize(
+    ("summary", "classification"),
+    (
+        ("0 passed", "partial"),
+        ("2 skipped in 0.01s", "partial"),
+        ("2 passed, 1 skipped in 0.01s", "success"),
+        ("checks complete", "success"),
+    ),
+)
+def test_python_adapter_preserves_opaque_commands_but_checks_reported_passes(
+    runner_pkg, tmp_path, summary, classification,
+):
+    outcome = build_and_verify(
+        _spec(
+            {"build": f"{runner_pkg}.ok", "verify": "crucible.common.runners.lang.python"},
+            parameters={"test_command": [sys.executable, "-c", f"print({summary!r})"]},
+        ),
+        cwd=str(tmp_path), slice_directive=_directive("tests"),
+    )
+    assert outcome.verify is not None and outcome.verify.ok
+    assert outcome.classification == classification
+
+
+@pytest.mark.parametrize(
+    ("counts", "mode", "classification"),
+    (
+        ({"tests_run": 0}, "tests", "partial"),
+        ({"tests_run": 1, "tests_passed": 0}, "tests", "partial"),
+        ({"tests_run": 1, "tests_passed": 2}, "tests", "partial"),
+        ({"tests_run": 3, "tests_passed": 2}, "tests", "success"),
+        ({"tests_run": -1}, "tests", "partial"),
+        ({"tests_passed": 0.5}, "tests", "partial"),
+        ({"tests_failed": -1}, "tests", "partial"),
+        ({"tests_failed": -0.5, "tests_run": 1}, "tests", "partial"),
+        ({"tests_failed": 0}, "tests", "success"),
+        ({"tests_failed": "0"}, "tests", "verify_failed"),
+        ({"tests_failed": False}, "tests", "verify_failed"),
+        ({"tests_failed": float("nan")}, "tests", "verify_failed"),
+        ({"tests_passed": float("inf")}, "tests", "verify_failed"),
+        ({"tests_run": 10**400}, "tests", "verify_failed"),
+        ({"tests_passed": 2**53 + 1}, "tests", "verify_failed"),
+        ({"tests_passed": True}, "tests", "verify_failed"),
+        ({"tests_run": "0"}, "tests", "verify_failed"),
+        ({"tests_passed": 0}, "bench", "success"),
+    ),
+)
+def test_reported_counts_in_last_line_runner_results(
+    runner_pkg, tmp_path, counts, mode, classification,
+):
+    report = json.dumps({"values": counts, "runner_mode": mode})
+    (tmp_path / runner_pkg / "counts.py").write_text(
+        f"print('runner output')\nprint({report!r})\n", encoding="utf-8",
+    )
+    outcome = build_and_verify(
+        _spec({"build": f"{runner_pkg}.ok", "test": f"{runner_pkg}.counts"}),
+        cwd=str(tmp_path), slice_directive=_directive(mode),
+    )
+    assert outcome.classification == classification
+    assert outcome.verify is not None and report.encode() in outcome.verify.raw_output
+    if classification == "verify_failed":
+        assert b"runner protocol error" in outcome.verify.stderr
+    else:
+        assert outcome.verify.ok and outcome.verify.values == counts
+
+
+def test_development_gate_keeps_its_own_comparison_contract(runner_pkg, tmp_path):
+    (tmp_path / runner_pkg / "comparison.py").write_text(
+        'print(\'{"values":{"tests_passed":0,"tests_failed":0}}\')\n',
+        encoding="utf-8",
+    )
+    outcome = build_and_verify(
+        _spec({"dev_verify": f"{runner_pkg}.comparison"}),
+        cwd=str(tmp_path), slice_directive=_directive("tests"), gate="dev_verify",
+    )
+    assert outcome.classification == "success"
+    assert outcome.dev_verify is not None and outcome.dev_verify.ok
+
+
 def test_bench_mode_is_workflow_owned_and_acknowledged(
     runner_pkg: str,
     tmp_path: Path,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 
@@ -19,6 +20,7 @@ from crucible.tools._dispatch_budget import (
 from crucible.tools._mcp_bridge import ContextBudgetTracker
 from crucible.tools import ToolContext
 from crucible.tools.profiles import build_autonomous_implementer_profile
+from crucible.tools.source import build_source_tools
 
 
 class _RecordingToolSet:
@@ -31,20 +33,20 @@ class _RecordingToolSet:
 
     def to_anthropic_tools(self):
         return [{
-            "name": "read",
+            "name": name,
             "description": "read",
             "input_schema": {"type": "object"},
-        }]
+        } for name in sorted(self.read_only_names)]
 
     def to_openai_tools(self):
         return [{
             "type": "function",
             "function": {
-                "name": "read",
+                "name": name,
                 "description": "read",
                 "parameters": {"type": "object"},
             },
-        }]
+        } for name in sorted(self.read_only_names)]
 
     def dispatch(self, name, arguments):
         self.calls.append((name, arguments))
@@ -237,6 +239,55 @@ def test_call_limit_rejects_before_additional_underlying_dispatch():
     assert bounded.snapshot().exhausted_by == "call_count"
 
 
+@pytest.mark.parametrize(
+    "calls, result_bytes, reason",
+    [(1, 10, "tool-call limit"), (2, 2, "tool-result byte limit")],
+)
+def test_exhausted_budget_denies_surrogate_arguments_before_rendering(
+    calls, result_bytes, reason,
+):
+    inner = _RecordingToolSet()
+    tools = BoundedReadOnlyToolSet(
+        inner, max_calls=calls, max_result_bytes=result_bytes,
+    )
+    tools.dispatch("read", {})
+    with pytest.raises(ToolDispatchBudgetExceeded, match=reason) as denial:
+        tools.dispatch("read", {"path": "\ud800"})
+    assert denial.value.at_source_call_limit == (calls == 1)
+    assert tools.snapshot().denied_calls == 1
+    assert inner.calls == [("read", {})]
+
+
+@pytest.mark.parametrize("field", ["tool", "argument"])
+def test_surrogate_and_literal_escape_are_distinct_in_repeat_guard_and_cache(field):
+    bad, literal = "\ud800", r"\ud800"
+    inner = _RecordingToolSet(["ok"] * 6)
+    inner.read_only_names = {bad, literal} if field == "tool" else {"read"}
+    tools = BoundedReadOnlyToolSet(inner, max_calls=10, max_result_bytes=100)
+
+    def read(value):
+        if field == "tool":
+            return tools.dispatch(value, {})
+        return tools.dispatch("read", {"path": value})
+
+    for _ in range(5):
+        read(bad)
+    with pytest.raises(ToolDispatchBudgetExceeded, match="repeated"):
+        read(bad)
+    assert read(literal).startswith("ok")
+    snapshot = tools.snapshot()
+    assert snapshot.calls_used == 6
+    assert snapshot.result_bytes_used == 12
+    assert snapshot.consecutive_repeated_reads == 0
+    replay = tools.grounding_excerpt_text()
+    replay.encode("utf-8")
+    entries = [json.loads(line) for line in replay.splitlines()[1:-1]]
+    assert [
+        row["tool"] if field == "tool" else json.loads(row["arguments"])["path"]
+        for row in entries
+    ] == [bad, literal]
+
+
 def test_shared_wrappers_enforce_one_task_wide_budget():
     parent_inner = _RecordingToolSet(["parent"])
     child_inner = _RecordingToolSet(["child", "must-not-run"])
@@ -261,6 +312,68 @@ def test_shared_wrappers_enforce_one_task_wide_budget():
     assert child_inner.calls == [("read", {"path": "child"})]
     assert parent.snapshot() == child.snapshot()
     assert parent.snapshot().calls_used == 2
+
+
+def test_alternating_reads_share_a_repeat_limit_and_keep_the_charges():
+    inner = _RecordingToolSet(["é"] * 8)
+    inner.read_only_names = {"read", "lookup"}
+    parent = BoundedReadOnlyToolSet(
+        inner, max_calls=16, max_result_bytes=100, call_tranches=(10, 6),
+    )
+    child = parent.share(inner)
+    assert parent.begin_invocation()
+    for index in range(6):
+        args = {"path": "src", "cursor": 1}
+        if index == 2:
+            args = dict(reversed(args.items()))
+        tools, name = (parent, "read") if index % 2 == 0 else (child, "lookup")
+        result = tools.dispatch(name, args)
+    assert "PLANNER REPEATED READS" in result
+    assert parent.begin_invocation()
+    with pytest.raises(ToolDispatchBudgetExceeded, match="repeated") as denial:
+        child.dispatch("read", {"path": "src", "cursor": 1})
+    assert not denial.value.at_source_call_limit
+    assert [name for name, _ in inner.calls] == ["read", "lookup"] * 3
+    snapshot = parent.snapshot()
+    assert snapshot == child.snapshot()
+    assert snapshot.consecutive_repeated_reads == 4
+    assert snapshot.calls_used == 6
+    assert snapshot.result_bytes_used == 12
+    assert snapshot.denied_calls == snapshot.denied_repeated_reads == 1
+    assert snapshot.exhausted_by is None
+
+
+def test_read_source_allows_pagination_but_bounds_an_unchanged_page(tmp_path):
+    (tmp_path / "rows.txt").write_text("same\n" * 32)
+    tools = BoundedReadOnlyToolSet(
+        build_source_tools(ToolContext(workspace_root=tmp_path, repo_root=tmp_path)),
+        max_calls=64, max_result_bytes=100_000,
+    )
+    for line in range(1, 33):
+        page = {"file_path": "rows.txt", "start_line": line, "end_line": line}
+        result = tools.dispatch("read_source", page)
+        assert f"{line:5d} | same" in result
+        assert tools.snapshot().consecutive_repeated_reads == 0
+    for _ in range(4):
+        tools.dispatch("read_source", page)
+    with pytest.raises(ToolDispatchBudgetExceeded, match="repeated"):
+        tools.dispatch("read_source", page)
+    assert tools.snapshot().calls_used == 36
+
+
+def test_new_cursor_or_changed_evidence_beyond_excerpt_breaks_repeat_streak():
+    first = "x" * 600 + "A"
+    changed = "x" * 600 + "B"
+    inner = _RecordingToolSet([first] * 6 + [changed])
+    tools = BoundedReadOnlyToolSet(inner, max_calls=16, max_result_bytes=10_000)
+    for _ in range(5):
+        tools.dispatch("read", {"cursor": 1})
+    assert tools.snapshot().consecutive_repeated_reads == 4
+    tools.dispatch("read", {"cursor": 2})
+    assert tools.snapshot().consecutive_repeated_reads == 0
+    tools.dispatch("read", {"cursor": 2})
+    assert tools.snapshot().consecutive_repeated_reads == 0
+    assert tools.snapshot().result_bytes_used == 7 * 601
 
 
 def test_call_tranches_preserve_repair_capacity_and_roll_unused_forward():
@@ -363,10 +476,9 @@ def test_grounding_cache_is_shared_closed_and_bounded():
 
 
 def test_grounding_cache_refreshes_duplicates_without_crowding_unique_reads():
-    inner = _RecordingToolSet(
-        ["unique-" + ("x" * 1_000)] * 20
-        + ["repeat-" + ("y" * 1_000)] * 40
-    )
+    unique = "unique-" + ("x" * 1_000)
+    repeat = "repeat-" + ("y" * 1_000)
+    inner = _RecordingToolSet([unique, repeat, repeat] * 20)
     bounded = BoundedReadOnlyToolSet(
         inner,
         max_calls=60,
@@ -375,8 +487,8 @@ def test_grounding_cache_refreshes_duplicates_without_crowding_unique_reads():
 
     for index in range(20):
         bounded.dispatch("read", {"path": f"src/unique-{index}.py"})
-    for _ in range(40):
-        bounded.dispatch("read", {"path": "src/repeated.py"})
+        for _ in range(2):
+            bounded.dispatch("read", {"path": "src/repeated.py"})
 
     replay = bounded.grounding_excerpt_text()
     assert "src/unique-0.py" in replay

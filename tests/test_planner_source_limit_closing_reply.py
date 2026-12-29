@@ -941,6 +941,37 @@ def test_every_other_denial_ends_as_before(tmp_path, kind, options, requests):
     _assert_base_digest(kind, _evidence(runs[False]))
 
 
+def test_surrogate_argument_cannot_reopen_a_closed_draft(tmp_path):
+    call = _tool_call("call_1", "lookup", r'{"q":"\ud800"}')
+    run = _draft_call(
+        tmp_path,
+        [_reply(None, calls=[call], finish="tool_calls"), _reply(_plan_text())],
+        setting=True, closed=True,
+    )
+    assert run.inner.dispatched == []
+    assert run.ledger.snapshot().denied_calls == 1
+    assert run.result.stop_reason == "tool_budget_exhausted"
+    assert len(run.bodies) == len(run.left) == 1
+
+
+def test_repeating_reads_stop_the_batch_without_a_closing_request(tmp_path):
+    calls = [
+        _tool_call(f"call_{i}", "lookup", '{"q":"same"}')
+        for i in range(6)
+    ]
+    calls.append(_call(7))
+    run = _draft_call(
+        tmp_path,
+        [_reply(None, calls=calls, finish="tool_calls"), _reply(_plan_text())],
+        setting=True, max_calls=16,
+    )
+    assert run.inner.dispatched == [("lookup", {"q": "same"})] * 5
+    assert run.ledger.snapshot().denied_repeated_reads == 1
+    assert run.result.stop_reason == "tool_budget_exhausted"
+    assert len(run.bodies) == len(run.left) == 1
+    assert _closing_entries(run.record) == []
+
+
 def test_only_the_denial_at_the_total_call_limit_says_so():
     from crucible.tools._dispatch_budget import _SharedDispatchBudget
 

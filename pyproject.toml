@@ -22,6 +22,8 @@ dependencies = [
     # upgrade must be deliberate and accompanied by a transport audit.
     # Installing from sdist (configured below) avoids bundling another CLI.
     "claude-agent-sdk==0.2.121",
+    # Imported by workflows/_build_verify.py on the handoff command path.
+    "psutil>=5.9",
     "pyyaml>=6.0",
     # assay (sibling submodule) — typed-primitives toolkit consumed
     # by crucible/rules/ and crucible/workflows/.
@@ -68,7 +70,6 @@ dev = [
     "mypy>=2.3.1",
     "pip-audit>=2.10.1",
     "cyclonedx-bom>=7.3.1",
-    "psutil>=5.9",
 ]
 
 [project.scripts]
@@ -85,7 +86,6 @@ dev = [
     "mypy>=2.3.1",
     "pip-audit>=2.10.1",
     "cyclonedx-bom>=7.3.1",
-    "psutil>=5.9",
     "httpx>=0.28.1",
 ]
 
