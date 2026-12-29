@@ -684,7 +684,7 @@ exclusions, and the precise invocation scope.
 | `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
 | `--critic-rubric` | Name of a bundled rubric (under crucible/rubrics/). |
 | `--cwd` | Workspace root containing the Spec's optional project_context.submodule_path. Planner backends and source tools run from the resolved project root. Default: process cwd. |
-| `--enable-planner-control` | Enable the run-scoped heartbeat and cooperative pause/steer/cancel checkpoint before each planner provider call. Off by default. |
+| `--enable-planner-control` | Check for pause, steering and cancellation before each planner provider call. After a stale session rejection the planner checks again and applies the latest steering to any fresh attempt. Off by default. |
 | `--enable-source-tools` | Attach build_source_tools(ctx) — read_source / grep_symbol / find_callers — as an in-memory MCP server so the planner can ground its tier_dag against verified repo paths through a confined read-only MCP surface. Off by default to preserve the minimal no-tools planning shape. |
 | `--judge-rubric` | Required independent judge rubric name (default: plan_judge). |
 | `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
