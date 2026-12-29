@@ -3284,8 +3284,66 @@ def test_runner_missing_cannot_satisfy_required_handoff_landing(env, capsys):
     assert not evidence.satisfies_required_gate
 
 
-def test_land_recaptures_prior_handoff_when_live_candidate_changed(env, capsys):
+def test_skip_verify_cannot_land_new_or_reused_capture(env, capsys):
+    from crucible.workflows._gate_evidence import (
+        HANDOFF_VERIFICATION_ARTIFACT,
+        load_verification_evidence,
+    )
+
     repo, corpus, spec_dir = env
+    (repo / "seed.txt").write_text("awaiting verification\n")
+    args = [
+        "--spec", str(spec_dir), "--slice", "s0",
+        "--cwd", str(repo), "--skip-verify", "--land",
+    ]
+
+    # The second invocation reuses the waived record without a new capture.
+    for _ in range(2):
+        assert handoff_main(args) == 1
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["status"] == "failed"
+        assert summary["landed"] is False
+        assert summary["verification_landing_blockers"] == ["s0"]
+        (row,) = summary["targets"]
+        assert row["action"] == "verification-pending"
+        assert "--skip-verify" in row["reason"]
+        assert corpus.latest_spec().lifecycle_event_refs == ()
+        assert len(corpus.latest_spec().implementation_refs) == 1
+
+    implementation = corpus.get_record(
+        corpus.latest_spec().implementation_refs[0], as_type=Implementation,
+    )
+    evidence = load_verification_evidence(
+        corpus, str(implementation.artifacts[HANDOFF_VERIFICATION_ARTIFACT]),
+    )
+    assert evidence.disposition == "waived"
+    assert not evidence.satisfies_required_gate
+
+
+@pytest.fixture()
+def landing_env(env):
+    repo, corpus, spec_dir = env
+    corpus.commit(
+        transform=lambda spec: replace(
+            spec,
+            project_context=replace(
+                spec.project_context,
+                runners={"build": "crucible.common.runners.lang.python"},
+                runner_parameters={
+                    "build_command": [
+                        sys.executable, "-c",
+                        "from pathlib import Path\n"
+                        "assert Path('seed.txt').read_text() != 'seed\\n'",
+                    ],
+                },
+            ),
+        ),
+    )
+    return repo, corpus, spec_dir
+
+
+def test_land_recaptures_prior_handoff_when_live_candidate_changed(landing_env, capsys):
+    repo, corpus, spec_dir = landing_env
     (repo / "seed.txt").write_text("candidate v1\n")
     assert (
         handoff_main(
@@ -3313,7 +3371,6 @@ def test_land_recaptures_prior_handoff_when_live_candidate_changed(env, capsys):
                 "s0",
                 "--cwd",
                 str(repo),
-                "--skip-verify",
                 "--land",
             ]
         )
@@ -3322,6 +3379,7 @@ def test_land_recaptures_prior_handoff_when_live_candidate_changed(env, capsys):
     summary = json.loads(capsys.readouterr().out)
 
     assert summary["targets"][0]["action"] == "recorded"
+    assert summary["targets"][0]["verify"] == "success"
     assert summary["landed"] is True
     implementation = corpus.get_record(
         corpus.latest_spec().implementation_refs[-1],
@@ -3368,16 +3426,19 @@ def test_no_surface_required_verification_needs_tier_closure_before_land(
     assert corpus.latest_spec().lifecycle_event_refs == ()
 
 
-def test_land_stamps_lifecycle_event(env, capsys):
-    repo, corpus, spec_dir = env
+def test_land_stamps_lifecycle_event(landing_env, capsys):
+    repo, corpus, spec_dir = landing_env
     (repo / "seed.txt").write_text("v2\n")
+    args = ["--spec", str(spec_dir), "--cwd", str(repo)]
+    assert handoff_main([*args, "--slice", "s0"]) == 0
+    assert json.loads(capsys.readouterr().out)["targets"][0]["verify"] == "success"
     rc = handoff_main([
-        "--spec", str(spec_dir), "--tier", "t0",
-        "--cwd", str(repo), "--skip-verify", "--allow-empty", "--land",
+        *args, "--tier", "t0", "--allow-empty", "--land",
         "--operator", "rfuoco",
     ])
     assert rc == 0
     summary = json.loads(capsys.readouterr().out)
+    assert [row["action"] for row in summary["targets"]] == ["skipped", "recorded"]
     assert summary["landed"] is True
     final = corpus.latest_spec()
     assert len(final.lifecycle_event_refs) == 1
@@ -3402,11 +3463,11 @@ def test_unknown_slice_exits_2(env, capsys):
     assert "not found" in capsys.readouterr().err
 
 
-def test_land_event_cites_the_persisted_version(env, capsys):
+def test_land_event_cites_the_persisted_version(landing_env, capsys):
     """Review finding: with_lifecycle_event bumps the version and only
     the FINAL version is written — the event must cite that on-disk
     version, not the pre-bump one (which never persists)."""
-    repo, corpus, spec_dir = env
+    repo, corpus, spec_dir = landing_env
     (repo / "seed.txt").write_text("v3\n")
     assert (
         handoff_main(
@@ -3417,7 +3478,6 @@ def test_land_event_cites_the_persisted_version(env, capsys):
                 "t0",
                 "--cwd",
                 str(repo),
-                "--skip-verify",
                 "--allow-empty",
                 "--land",
             ]

@@ -21,11 +21,17 @@ uv run crucible handoff --spec /path/to/corpus --slice slice-id \
 ```
 
 The captured diff is directive-scoped. Verification is enabled by default.
-`--operator` and `--note` attribute the work; `--land` records landing only when
-requested targets and gates succeed. Empty captures fail unless `--allow-empty`
-explicitly permits a no-change record. A skipped verification weakens evidence
-and remains visible. Chained gate budgets apply independently to each child,
-so account for their total before execution.
+`--operator` and `--note` attribute the work. `--land` records landing only when
+all targets satisfy required verification and any requested gates. Empty captures
+fail unless `--allow-empty` explicitly permits a no-change record. Chained gate
+budgets apply independently to each child, so account for their total before
+execution.
+
+`--skip-verify` allows diagnostic capture. Combining it with `--land` keeps the
+records and blocks landing, even for previously recorded targets. After a
+successful capture, this combination exits 1 and lists the affected slices in
+`verification_landing_blockers`. Rerun with `--land` and omit `--skip-verify`
+to verify the candidate and request landing.
 
 The summary reports each Implementation and its `diff_ref`; subsequent Breach
 or Review can consume that exact artifact. Failed targets remain pending.
@@ -58,7 +64,7 @@ exclusions, and the precise invocation scope.
 | `--conditional-absence-selector` | repository-relative JSON decision artifact proving this slice is unselected |
 | `--cwd` | repo root the work was done in (default: process cwd) |
 | `--dry-run` | preview the capture per slice; write nothing to the corpus |
-| `--land` | stamp LifecycleEvent(kind='landed') when all targets complete |
+| `--land` | stamp LifecycleEvent(kind='landed') when all targets pass verification and requested gates |
 | `--note` | free-text completion note |
 | `--operator` | who/what produced the work (recorded in the transcript note) |
 | `--redo` | re-record slices that already have a completed Implementation |
@@ -108,6 +114,6 @@ files; events, traces, and domain artifacts are conditional. Source:
 
 | rc | Meaning |
 |----|---------|
-| 0  | all targets recorded (or previewed under `--dry-run`) |
-| 1  | a target failed — empty diff without `--allow-empty`, a directory entry in the scoped capture, verification failure, or optional-gate/accounting failure |
+| 0  | all targets recorded or reused and any requested landing succeeded, or a `--dry-run` preview succeeded |
+| 1  | a target failed (empty diff without `--allow-empty`, a directory entry in the scoped capture, verification failure, or optional-gate/accounting failure) or landing was blocked by `--skip-verify`, missing evidence, or a changed candidate |
 | 2  | missing Spec, unknown/missing target, Spec without a `tier_dag`, mutation-recovery setup failure, or a working-tree delta Git could not capture before recording |

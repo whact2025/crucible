@@ -81,6 +81,16 @@ applies to the run's own (parent) ledger. The `planner_tool_budget` events
 then list each draft's ledger in `planner_ledgers` and their sum in
 `planner_ledger_sum`; their top-level counters describe the parent ledger,
 which drafts do not use.
+
+With planner source limits enabled, each ledger compares the tool name,
+sorted JSON arguments and full result bytes against its last four completed
+reads. Four consecutive matches trigger a warning. Repeating any request
+from those four reads then ends the invocation before dispatch. A new page
+can still proceed. A new request or a newly observed result clears the
+streak while all prior calls and bytes stay charged. Shared read-only
+children and correction rounds use the same ledger. The terminal event
+records `consecutive_repeated_reads` and `denied_repeated_reads` per ledger.
+
 Programmatic `run_architect(..., cwd=...)` requires an explicit repository root.
 Its separate opt-in read-only analysis fan-out joins reports into one planner
 and therefore requires `planner_count=1`; it does not produce competing complete plans.

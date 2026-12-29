@@ -11,8 +11,10 @@ provider cannot bypass it by choosing a different tool-loop shape.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,6 +43,8 @@ Planner tranche.  The authoritative fail-closed boundary remains
 
 _GROUNDING_ARGUMENT_BYTES = 256
 _GROUNDING_RESULT_BYTES = 512
+_RECENT_READS = 4
+_REPEATED_READ_LIMIT = 4
 
 
 class TerminalToolDispatchError(RuntimeError):
@@ -76,6 +80,8 @@ class ToolDispatchBudgetSnapshot:
     active_tranche_index: int
     invocations_started: int
     denied_calls: int
+    consecutive_repeated_reads: int
+    denied_repeated_reads: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +112,12 @@ class _SharedDispatchBudget:
         self.active_call_limit = call_tranches[0]
         self.invocations_started = 0
         self.denied_calls = 0
+        self.consecutive_repeated_reads = 0
+        self.denied_repeated_reads = 0
+        # Full request and result digests only. Repair excerpts may truncate
+        # different pages to the same text, and control annotations change
+        # on every call even when the underlying evidence is identical.
+        self.recent_reads: deque[tuple[bytes, bytes]] = deque(maxlen=_RECENT_READS)
         self.calls_used = 0
         self.result_bytes_used = 0
         self.exhausted_by: str | None = None
@@ -130,39 +142,40 @@ class _SharedDispatchBudget:
         admitted = payload[: max(0, limit - len(suffix.encode("utf-8")))]
         return admitted.decode("utf-8", errors="ignore") + suffix
 
-    def _cache_grounding_locked(
-        self,
-        *,
-        name: str,
-        arguments: dict[str, Any],
-        result: str,
-    ) -> None:
-        """Retain a compact, closed rendering of one admitted source result."""
-
+    @staticmethod
+    def _render_json(value: dict[str, Any]) -> str:
         try:
-            arguments_text = json.dumps(
-                arguments,
+            text = json.dumps(
+                value,
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
             )
         except (TypeError, ValueError):
-            arguments_text = repr(arguments)
+            text = repr(value)
+        # JSON decoding can admit lone surrogates. Escape them only after
+        # JSON has doubled literal backslashes so the two remain distinct.
+        return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+    def _cache_grounding_locked(
+        self,
+        *,
+        name: str,
+        arguments_text: str,
+        result: str,
+    ) -> None:
+        """Retain a compact, closed rendering of one admitted source result."""
+
         arguments_text = self._truncate_utf8(
             arguments_text,
             _GROUNDING_ARGUMENT_BYTES,
         )
         result_text = self._truncate_utf8(result, _GROUNDING_RESULT_BYTES)
-        entry = json.dumps(
-            {
-                "tool": name,
-                "arguments": arguments_text,
-                "result_excerpt": result_text,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        entry = self._render_json({
+            "tool": name,
+            "arguments": arguments_text,
+            "result_excerpt": result_text,
+        })
         entry_bytes = len(entry.encode("utf-8"))
         if entry_bytes > PLANNER_GROUNDING_CACHE_BYTES:
             return
@@ -393,8 +406,28 @@ class _SharedDispatchBudget:
                         f"{self.max_result_bytes}); "
                         "underlying dispatch was not started"
                     )
+
+            # The dispatch lock still excludes other reads and revocation.
+            # Render only after hard denials, without blocking snapshots.
+            arguments_text = self._render_json(arguments)
+            request = hashlib.sha256(
+                f"{json.dumps(name)}\0{arguments_text}".encode("utf-8")
+            ).digest()
+            with self.state_lock:
+                if (
+                    self.consecutive_repeated_reads >= _REPEATED_READ_LIMIT
+                    and any(key == request for key, _ in self.recent_reads)
+                ):
+                    self.denied_calls += 1
+                    self.denied_repeated_reads += 1
+                    raise ToolDispatchBudgetExceeded(
+                        "planner repeated read limit reached after "
+                        f"{self.consecutive_repeated_reads} unchanged reads; "
+                        "underlying dispatch was not started"
+                    )
                 self.calls_used += 1
                 self.dispatch_in_flight = True
+                available = self.max_result_bytes - self.result_bytes_used
 
             try:
                 result = toolset.dispatch(name, arguments)
@@ -402,13 +435,22 @@ class _SharedDispatchBudget:
                     raise TypeError("ToolSet.dispatch must return str")
 
                 payload = result.encode("utf-8")
+                observation = (
+                    (request, hashlib.sha256(payload).digest())
+                    if len(payload) <= available
+                    else None
+                )
                 with self.state_lock:
-                    available = self.max_result_bytes - self.result_bytes_used
-                    if len(payload) <= available:
+                    if observation is not None:
                         self.result_bytes_used += len(payload)
+                        if observation in self.recent_reads:
+                            self.consecutive_repeated_reads += 1
+                        else:
+                            self.consecutive_repeated_reads = 0
+                        self.recent_reads.append(observation)
                         self._cache_grounding_locked(
                             name=name,
-                            arguments=arguments,
+                            arguments_text=arguments_text,
                             result=result,
                         )
                         annotations: list[str] = []
@@ -417,6 +459,12 @@ class _SharedDispatchBudget:
                             annotations.append(
                                 "[PLANNER TOOL RESULT LIMIT EXHAUSTED] "
                                 "No further tool dispatch will be started."
+                            )
+                        elif self.consecutive_repeated_reads >= _REPEATED_READ_LIMIT:
+                            annotations.append(
+                                "[PLANNER REPEATED READS] Repeating any of "
+                                f"the last {_RECENT_READS} requests now ends "
+                                "this invocation. Use the evidence gathered."
                             )
                         annotations.append(
                             self._call_budget_annotation_locked()
@@ -439,7 +487,7 @@ class _SharedDispatchBudget:
                     self.exhausted_by = "result_bytes"
                     self._cache_grounding_locked(
                         name=name,
-                        arguments=arguments,
+                        arguments_text=arguments_text,
                         result=admitted,
                     )
                     annotation = (
@@ -471,6 +519,8 @@ class _SharedDispatchBudget:
                 active_tranche_index=self.active_tranche_index,
                 invocations_started=self.invocations_started,
                 denied_calls=self.denied_calls,
+                consecutive_repeated_reads=self.consecutive_repeated_reads,
+                denied_repeated_reads=self.denied_repeated_reads,
             )
 
 

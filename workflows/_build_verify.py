@@ -41,10 +41,8 @@ Classification matrix (returned by ``build_and_verify``):
                        or the directive allows a build alone.
 - ``build_failed``   — build returned non-zero. No verify attempted.
 - ``verify_failed``  — build passed, verify returned non-zero.
-- ``partial``        — verify returned 0 but the values map shows at
-                       least one ``tests_failed > 0``. Pytest-style
-                       runners can emit partial passes; the workflow
-                       decides whether that's blocking.
+- ``partial``        — verify returned 0 but reports failed tests or
+                       insufficient explicit test counts.
 - ``runner_missing`` — the Spec lacks a required build or verify adapter.
 
 The classifications above replace the coarser ``assay.implement``
@@ -2945,6 +2943,41 @@ def run_supervised_process(
     return rendered
 
 
+_TEST_COUNT_KEYS = ("tests_run", "tests_passed", "tests_failed", "tests_skipped")
+# Runner metrics are stored as floats. Adjacent counts must stay distinguishable.
+_MAX_EXACT_TEST_COUNT = (1 << sys.float_info.mant_dig) - 1
+
+
+def _representable_test_count(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and abs(value) <= _MAX_EXACT_TEST_COUNT
+    )
+
+
+def _test_counts_support_pass(values: Mapping[str, float]) -> bool:
+    """Allow opaque commands while rejecting empty or inconsistent test reports."""
+
+    for key in _TEST_COUNT_KEYS:
+        if key not in values:
+            continue
+        value = values[key]
+        if (
+            not _representable_test_count(value)
+            or not float(value).is_integer()
+            or value < 0
+        ):
+            return False
+    run = values.get("tests_run")
+    passed = values.get("tests_passed")
+    if values.get("tests_failed", 0) or run == 0 or passed == 0:
+        return False
+    if run is None and passed is None:
+        return not values.get("tests_skipped", 0)
+    return run is None or passed is None or passed <= run
+
+
 def _run_runner(
     role: str,
     runner: str,
@@ -3084,33 +3117,39 @@ def _run_runner(
         try:
             payload_out = json.loads(completed.stdout.decode("utf-8"))
             stdout_protocol_parsed = True
-            raw_values = payload_out.get("values") if isinstance(payload_out, dict) else None
-            if isinstance(raw_values, dict):
-                values = {str(k): float(v) for k, v in raw_values.items()
-                          if isinstance(v, (int, float))}
-            if isinstance(payload_out, dict) and isinstance(
-                payload_out.get("runner_mode"), str
-            ):
-                reported_mode = payload_out["runner_mode"]
         except (RecursionError, json.JSONDecodeError, ValueError, TypeError):
             # Strategy 2: last-line JSON object (matches assay.bench).
             try:
                 last_line = completed.stdout.decode("utf-8").strip().splitlines()[-1]
                 payload_out = json.loads(last_line)
                 stdout_protocol_parsed = True
-                raw_values = payload_out.get("values") if isinstance(payload_out, dict) else None
-                if isinstance(raw_values, dict):
-                    values = {str(k): float(v) for k, v in raw_values.items()
-                              if isinstance(v, (int, float))}
-                if isinstance(payload_out, dict) and isinstance(
-                    payload_out.get("runner_mode"), str
-                ):
-                    reported_mode = payload_out["runner_mode"]
             except Exception:  # noqa: BLE001
                 logger.debug("%s runner stdout was not JSON-parseable", role)
 
     returncode = completed.returncode
     stderr = completed.stderr
+    if isinstance(payload_out, dict):
+        reported_mode = payload_out.get("runner_mode")
+        raw_values = payload_out.get("values")
+        if isinstance(raw_values, dict):
+            for key, value in raw_values.items():
+                # Validate before numeric projection drops strings or turns
+                # booleans into counts. Preserve the raw report for diagnosis.
+                if (
+                    runner_mode == "tests"
+                    and key in _TEST_COUNT_KEYS
+                    and not _representable_test_count(value)
+                ):
+                    if returncode == 0:
+                        returncode = 2
+                        stderr = _append_runner_diagnostic(
+                            stderr,
+                            f"\n[runner protocol error: invalid {key}]".encode(),
+                            capture_limit=_RUNNER_STDERR_CAPTURE_BYTES,
+                        )
+                    continue
+                if isinstance(value, (int, float)):
+                    values[key] = float(value)
     if returncode == 0 and completed.stdout and not stdout_protocol_parsed:
         returncode = 2
         stderr = _append_runner_diagnostic(
@@ -3802,8 +3841,8 @@ def build_and_verify(
                                 example its clean baseline/dependency was
                                 unavailable or containment was unusable).
                                 This is not model-retriable.
-      - ``partial``           — gate returned 0 but values map shows
-                                ``tests_failed > 0``.
+      - ``partial``           — gate returned 0 but reported failed tests or
+                                insufficient explicit test counts.
       - ``runner_missing``    — the Spec lacks a required build or verify adapter.
 
     ``build_timeout`` / ``verify_timeout`` are passed through to the
@@ -3935,10 +3974,11 @@ def build_and_verify(
             verify=legacy_v,
             dev_verify=dev_v,
         )
-    # Partial: pytest-style runner emits ``tests_failed > 0`` even when
-    # the runner-level returncode is 0 (e.g. when configured with
-    # ``--maxfail=N`` and N wasn't reached).
-    if v.values.get("tests_failed", 0.0) > 0.0:
+    if v.values.get("tests_failed", 0.0) > 0.0 or (
+        gate == "verify"
+        and _requested_verify_mode(slice_directive) == "tests"
+        and not _test_counts_support_pass(v.values)
+    ):
         return BuildVerifyOutcome(
             classification="partial",
             build=b,
