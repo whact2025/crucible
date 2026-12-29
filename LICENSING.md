@@ -34,5 +34,6 @@ the extra; the official SDK Codex transport does not. The library's package
 metadata states the license classifier `License :: OSI Approved :: GNU Affero
 General Public License v3`.
 
-The root distribution and each isolated worker distribution include the MIT
-license text. Assay is maintained at [Whact's repository](https://github.com/whact2025/assay).
+The root wheel ships the Syntonie offline installer. Its metadata declares
+`MIT AND LicenseRef-Proprietary` and includes both license texts. Each isolated
+worker distribution retains its MIT license text. Assay is maintained at [Whact's repository](https://github.com/whact2025/assay).
