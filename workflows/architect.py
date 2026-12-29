@@ -239,6 +239,8 @@ def _planner_ledger_event_fields(
             "active_tranche_index": item.active_tranche_index,
             "invocations_started": item.invocations_started,
             "denied_calls": item.denied_calls,
+            "consecutive_repeated_reads": item.consecutive_repeated_reads,
+            "denied_repeated_reads": item.denied_repeated_reads,
             "max_result_bytes": item.max_result_bytes,
             "calls_used": item.calls_used,
             "result_bytes_used": item.result_bytes_used,
@@ -262,6 +264,9 @@ def _planner_ledger_event_fields(
                 entry["result_bytes_used"] for entry in entries
             ),
             "denied_calls": sum(entry["denied_calls"] for entry in entries),
+            "denied_repeated_reads": sum(
+                entry["denied_repeated_reads"] for entry in entries
+            ),
         },
     }
 
@@ -4133,6 +4138,8 @@ def run_architect(
                 ),
                 "calls_used": 0,
                 "result_bytes_used": 0,
+                "consecutive_repeated_reads": 0,
+                "denied_repeated_reads": 0,
                 "exhausted_by": None,
                 "dispatch_in_flight": False,
                 "enforcement": "workflow_dispatch_boundary",
@@ -4230,6 +4237,8 @@ def run_architect(
                 "active_tranche_index": snapshot.active_tranche_index,
                 "invocations_started": snapshot.invocations_started,
                 "denied_calls": snapshot.denied_calls,
+                "consecutive_repeated_reads": snapshot.consecutive_repeated_reads,
+                "denied_repeated_reads": snapshot.denied_repeated_reads,
                 "max_result_bytes": snapshot.max_result_bytes,
                 "adapter_context_budget_bytes": (
                     planner_adapter_context_bytes
