@@ -29,9 +29,10 @@ What it does, per target slice (in tier topo order):
    every targeted slice satisfies required verification and requested gates.
    ``--skip-verify`` allows capture only, including on a repeated handoff.
 
-Out-of-scope edits in the tree are REPORTED (summary + warning) and never
-captured — the operator consciously owns the tree. Their content is never
-fatal. The report itself captures the whole tree, so an entry Git cannot
+By default, out-of-scope edits are reported and omitted. With
+``--strict-scope``, a direct single-slice handoff requires the entire
+Git-visible change to match the slice and runs fresh verification.
+The report itself captures the whole tree, so an entry Git cannot
 capture (for example an untracked nested repository without a commit) ends
 the run as a setup error even when it lies outside every targeted scope.
 
@@ -108,6 +109,7 @@ from ._mutation_journal import (
     recovery_workspace_mutation_lock,
 )
 from ._provider_settlement import ProviderSettlementCleanupError
+from ._handoff_scope import StrictScopeError, require_strict_scope
 from . import _outcome, _partition
 from ._run import FailureTerminal, open_run_with_capture, record_handled_terminal
 from .breach import (
@@ -1102,7 +1104,20 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--dry-run", action="store_true",
         help="preview the capture per slice; write nothing to the corpus",
     )
-    return p.parse_args(argv)
+    p.add_argument(
+        "--strict-scope", action="store_true",
+        help="require all Git-visible changes to fit one direct --slice and verify afresh",
+    )
+    args = p.parse_args(argv)
+    if args.strict_scope and (
+        not args.slice or args.allow_empty or args.skip_verify or args.land
+        or args.with_breach or args.with_review
+    ):
+        p.error(
+            "--strict-scope requires one --slice without --allow-empty, "
+            "--skip-verify, --land, --with-breach or --with-review"
+        )
+    return args
 
 
 def _usage_exit(msg: str) -> SystemExit:
@@ -1130,6 +1145,10 @@ def _resolve_targets(spec, args) -> list:
             raise _usage_exit(f"tier {args.tier!r} not found in tier_dag")
     elif not args.all:
         raise _usage_exit("pick a target: --slice <id>, --tier <id>, or --all")
+    if args.strict_scope:
+        directive = pairs[0][1].directive
+        if len(pairs) != 1 or not (directive.files_in_scope or directive.creates_paths):
+            raise _usage_exit("--strict-scope requires a single slice with a write scope")
     return pairs
 
 
@@ -1834,9 +1853,10 @@ def main(argv: list[str] | None = None) -> int:
             for _tier_id, slice_ in pairs
             if slice_.id in configured_finalizations
         }
-        if authoring_finalizations and args.skip_verify:
+        if authoring_finalizations and (args.skip_verify or args.strict_scope):
+            option = "--strict-scope" if args.strict_scope else "--skip-verify"
             message = (
-                "--skip-verify is incompatible with Spec-bound authoring "
+                f"{option} is incompatible with Spec-bound authoring "
                 "finalization for slices "
                 f"{sorted(authoring_finalizations)!r}"
             )
@@ -1963,13 +1983,25 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("handoff: %s", message)
             return 2
 
-        try:
-            _, all_modified, _ = capture_workspace_delta(
-                cwd=cwd, path_scope=None,
-            )
-        except GitCaptureError as exc:
-            return workspace_capture_failed(exc)
-        out_of_scope = sorted(set(all_modified) - union_scope)
+        def reject_strict_scope(exc: StrictScopeError) -> None:
+            nonlocal out_of_scope, failed
+            tier_id, target = pairs[0]
+            out_of_scope = list(exc.outside)
+            rows.append({
+                "tier": tier_id, "slice": target.id, "action": "failed",
+                "reason": str(exc), "out_of_scope_changes": out_of_scope,
+            })
+            failed = True
+
+        out_of_scope: list[str] = []
+        if not args.strict_scope:
+            try:
+                _, all_modified, _ = capture_workspace_delta(
+                    cwd=cwd, path_scope=None,
+                )
+            except GitCaptureError as exc:
+                return workspace_capture_failed(exc)
+            out_of_scope = sorted(set(all_modified) - union_scope)
         if out_of_scope:
             logger.warning(
                 "handoff: %d modified file(s) lie outside every targeted "
@@ -1979,7 +2011,7 @@ def main(argv: list[str] | None = None) -> int:
         for tier_id, sl in pairs:
             d = sl.directive
             scope = tuple(d.files_in_scope) + tuple(d.creates_paths)
-            already = prior.get(sl.id)
+            already = None if args.strict_scope else prior.get(sl.id)
             try:
                 prior_candidate_matches = bool(
                     already is not None
@@ -2077,6 +2109,21 @@ def main(argv: list[str] | None = None) -> int:
                 files_modified = ()
                 base_commit = spec.project_context.base_commit
 
+            strict_guard = None
+            if args.strict_scope:
+                strict_guard = partial(
+                    require_strict_scope,
+                    workspace_authority.root,
+                    workspace_authority.root_descriptor,
+                    scope,
+                    (diff_bytes, files_modified, base_commit),
+                )
+                try:
+                    strict_guard()
+                except StrictScopeError as exc:
+                    reject_strict_scope(exc)
+                    continue
+
             directory_entries = [
                 path for path in files_modified if path.endswith("/")
             ]
@@ -2111,6 +2158,7 @@ def main(argv: list[str] | None = None) -> int:
             finalization_output_sha256: tuple[tuple[str, str], ...] = ()
             note_blob = json.dumps({
                 "mode": "handoff",
+                **({"strict_scope": True} if args.strict_scope else {}),
                 "operator": args.operator,
                 "note": args.note,
                 "tier": tier_id,
@@ -2234,6 +2282,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_summary = verify_outcome.classification
                 if (
                     verify_outcome.classification == "runner_missing"
+                    and not args.strict_scope
                     and d.verify_mode not in {"tests", "bench"}
                     and authoring_finalization is None
                 ):
@@ -2472,7 +2521,8 @@ def main(argv: list[str] | None = None) -> int:
                     impl,
                     expected_structure_hash=expected_structure_hash,
                     expected_implementation_refs=(
-                        conditional_parent_implementation_refs
+                        tuple(spec.implementation_refs) if args.strict_scope
+                        else conditional_parent_implementation_refs
                     ),
                     publication_guard=(
                         partial(
@@ -2480,9 +2530,12 @@ def main(argv: list[str] | None = None) -> int:
                             tuple(d.creates_paths),
                         )
                         if conditional_mode
-                        else None
+                        else strict_guard
                     ),
                 )
+            except StrictScopeError as exc:
+                reject_strict_scope(exc)
+                continue
             except _ConcurrentSpecChange as exc:
                 concurrent_structure_error = str(exc)
                 if (
@@ -3509,6 +3562,7 @@ def main(argv: list[str] | None = None) -> int:
         final_spec = corpus.latest_spec()
         summary = {
             "status": status,
+            **({"strict_scope": True} if args.strict_scope else {}),
             "cost_usd": paid_gate_cost_usd,
             **_paid_gate_accounting_fields(paid_gate_accounting_debt_by_gate),
             "spec_version": final_spec.version if final_spec is not None else None,
