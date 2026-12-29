@@ -25,6 +25,8 @@ flowchart LR
 
 ## Install
 
+### Development checkout
+
 Use Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). Keep Crucible
 and Assay as siblings because the development dependency is an editable path:
 
@@ -53,6 +55,33 @@ checkout available. Start a new agent session if the skills do not appear.
 On Windows, run the setup in WSL; the examples below use Bash.
 Exact SDK versions and runtime dependencies live in
 [pyproject.toml](pyproject.toml) and [uv.lock](uv.lock).
+
+### Offline installation from reviewed wheels
+
+On Linux, use Python 3.12, uv and a trusted standalone copy of
+[install_wheel_bundle.py](scripts/install_wheel_bundle.py). No source checkout
+is needed. Obtain the SHA-256 digest of `SHA256SUMS` independently from the
+release reviewer. Computing it from the received bundle would also trust a
+replacement Assay wheel and its matching manifest.
+
+```bash
+python3 -I -S install_wheel_bundle.py --bundle /path/to/wheels \
+  --manifest-sha256 "$REVIEWED_MANIFEST_SHA256" --venv ./runtime
+./runtime/bin/python -I -m crucible handoff --help
+```
+
+The reviewer prepares a flat directory with one compatible wheel per
+distribution, including the reviewed Crucible and Assay builds and every
+locked runtime dependency. Use the Claude SDK built from the locked source
+distribution. Run `sha256sum -- *.whl > SHA256SUMS` there and record the
+manifest digest separately. The Crucible wheel metadata includes both the
+[MIT](LICENSE) and [Syntonie](LICENSES/LicenseRef-Proprietary.txt) licenses.
+
+The installer checks a private copy of every listed wheel before creating
+the environment. It disables indexes, caches and source builds, checks
+dependencies, verifies both module paths and runs the handoff help command.
+Save the JSON report and uv log for installation evidence. Use a new target
+on each attempt and discard any failed environment.
 
 ## Describe a solution
 

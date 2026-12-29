@@ -56,6 +56,15 @@ test returns.
 | Mutation and recovery | Mutation-journal, writer-epoch, settlement, rollback, reconcile, and journal-recovery tests |
 | Routes and reviews | Backend conformance, config/features/limits, pricing, rubric, and calibration tests |
 | Distribution | `test_root_wheel.py`, `test_editable_install_identity.py` |
+| Native handoff | `test_native_handoff.py` |
+
+The native handoff check starts separate interpreters for command dispatch
+and direct API calls. It uses a temporary home and rejects optional agent
+frameworks, network operations and unexpected process launches through Python
+audit hooks. A real Git edit must produce the expected scoped artifact.
+The probe also checks rejection of an empty change and unsupported routing.
+It exercises diagnostic capture only. The host still needs to run the
+required verification before accepting a patch.
 
 The root pytest bootstrap verifies that `import crucible` resolves to the
 checkout being tested. Use worktrees shaped `<unique-parent>/crucible` with

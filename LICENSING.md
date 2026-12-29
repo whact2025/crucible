@@ -5,7 +5,12 @@ SPDX-License-Identifier: MIT
 
 # Licensing
 
-Crucible's first-party source, documentation, configuration, and calibration
+Files marked with a Syntonie copyright and `LicenseRef-Proprietary` use
+the [Syntonie proprietary terms](LICENSES/LicenseRef-Proprietary.txt).
+The native handoff test carries this notice and is excluded from the wheel.
+Existing MIT material retains its original permissions.
+
+Whact's first-party source, documentation, configuration, and calibration
 data are copyright 2026 Whact Inc. and distributed under the [MIT License](LICENSE).
 Commentable files carry SPDX copyright and license headers. Generated locks,
 Python version files, and JSONL calibration data have adjacent `.license`
@@ -29,5 +34,6 @@ the extra; the official SDK Codex transport does not. The library's package
 metadata states the license classifier `License :: OSI Approved :: GNU Affero
 General Public License v3`.
 
-The root distribution and each isolated worker distribution include the MIT
-license text. Assay is maintained at [Whact's repository](https://github.com/whact2025/assay).
+The root wheel ships the Syntonie offline installer. Its metadata declares
+`MIT AND LicenseRef-Proprietary` and includes both license texts. Each isolated
+worker distribution retains its MIT license text. Assay is maintained at [Whact's repository](https://github.com/whact2025/assay).
