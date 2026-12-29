@@ -266,6 +266,91 @@ def test_stale_reuse_gets_one_fresh_attempt_without_resetting_ledger(
     assert resolution.actor == "provider:codex:typed-stale"
 
 
+@pytest.mark.parametrize("change", ["pause", "cancel", "replace", "retain"])
+def test_stale_fallback_observes_control_before_fresh_dispatch(
+    tmp_path: Path, change: str,
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    with _control.bind_workflow_control(
+        run_dir,
+        identity=_control.ControlIdentity(
+            run_fingerprint=_digest("1"),
+            route_fingerprint=_digest("2"),
+            authority_fingerprint=_digest("3"),
+        ),
+        owner="plan:planner",
+        heartbeat_at="2026-07-28T11:59:00Z",
+    ) as binding:
+        control = binding.controller
+
+        def steer(revision: int, instruction: str) -> None:
+            control.steer(
+                instruction=instruction, actor="operator",
+                created_at="2026-07-28T12:00:00Z",
+                expected_steering_revision=revision,
+            )
+
+        class ChangingBackend(_Backend):
+            def invoke(self, invocation: Invocation) -> InvocationResult:
+                result = super().invoke(invocation)
+                if result.stop_reason == "stale_conversation":
+                    state = control.load()
+                    assert state is not None
+                    if change == "cancel":
+                        control.request_cancel(expected_control_revision=state.control_revision)
+                    elif change == "pause":
+                        control.pause(expected_control_revision=state.control_revision)
+                    elif change == "replace":
+                        steer(1, "Inspect the parser first.")
+                return result
+
+        backend = ChangingBackend("active", "stale", "active")
+        wrapper = planner_session.PlannerBoundaryBackend(
+            backend, conversation=_config(tmp_path), control=binding,
+        )
+        wrapper.invoke(_invocation("initial"))
+        steer(0, "Inspect the UI first.")
+        retry = _invocation("correction")
+        if change in {"pause", "cancel"}:
+            error = (
+                planner_session.PlannerWorkflowPaused
+                if change == "pause"
+                else planner_session.PlannerWorkflowCancelled
+            )
+            with pytest.raises(error):
+                wrapper.invoke(retry)
+            assert len(backend.invocations) == 2
+        else:
+            wrapper.invoke(retry)
+            assert len(backend.invocations) == 3
+            sent = backend.invocations[-1]
+            assert sent.conversation.action == "fresh"
+            assert sent.user.count("OPERATOR WORKFLOW STEERING") == 1
+            assert ("Inspect the UI first." in sent.user) is (change == "retain")
+            assert ("Inspect the parser first." in sent.user) is (change == "replace")
+        controller = wrapper._controller(retry)
+        try:
+            handle = controller.load()
+            assert handle is not None
+            assert len(handle.recovery_resolutions) == 1
+            assert handle.recovery_resolutions[0].disposition == "not_started"
+            expected = len(backend.invocations) - 1
+            assert handle.turns_used == expected
+            assert handle.usage.cost_usd == pytest.approx(expected * 0.2)
+        finally:
+            controller.close_store()
+
+        if change == "pause":
+            paused = control.load()
+            assert paused is not None
+            control.resume(expected_control_revision=paused.control_revision)
+            wrapper.invoke(retry)
+            assert len(backend.invocations) == 3
+            assert backend.invocations[-1].conversation.action == "fresh"
+            assert backend.invocations[-1].user.count("Inspect the UI first.") == 1
+
+
 def test_incomplete_stale_reuse_returns_debt_without_fresh_retry(
     tmp_path: Path,
 ) -> None:
