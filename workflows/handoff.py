@@ -93,6 +93,12 @@ from ._gate_evidence import (
     persist_verification_evidence,
     validate_conditional_selector,
 )
+from ._handoff_receipt import (
+    HandoffReceipt as HandoffReceipt,
+    HandoffReceiptError as HandoffReceiptError,
+    inspect_main,
+    read_handoff as read_handoff,
+)
 from ._mutation_journal import (
     MutationTransaction,
     RetainedRecoveryWorkspaceMutationLock,
@@ -1012,7 +1018,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="crucible handoff",
         description=(
             "Record operator-completed work (manual or agent-assisted) "
-            "as proper Implementation records on the spec."
+            "as proper Implementation records on the spec. "
+            "Use 'handoff inspect --help' to retrieve stored evidence."
         ),
     )
     add_spec_arg(p)
@@ -1391,7 +1398,10 @@ def _candidate_integrity_error(
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["inspect"]:
+        return inspect_main(arguments[1:])
+    args = _parse_args(arguments)
     logging.basicConfig(level=logging.INFO)
     corpus = Corpus(args.spec)
     spec = corpus.latest_spec()
