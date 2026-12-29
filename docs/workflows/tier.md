@@ -518,10 +518,14 @@ satisfy that gate. Cargo’s artifact stream identifies the selected executable.
 When an explicit message format omits this evidence, a compile-only check
 confirms the selection without running the harness a second time.
 
-Read the language-specific counters when a product requires a given test
-population. In particular, Cargo can exit successfully for a crate with
-zero tests. A cross-language service contract needs a test that exercises
-the boundary.
+For ordinary `tests` verification, reported counts must be nonnegative
+whole numbers. Each supplied `tests_run` or `tests_passed` must be positive,
+passes cannot exceed runs, and `tests_failed` must be zero when present.
+A report showing only skips (`tests_skipped` above zero without run or
+pass counts) blocks the gate, including on resume. Custom commands can
+omit counts. Read the language-specific counters when a product requires
+a given test population. A cross-language service contract needs a test
+that exercises the boundary.
 
 The bundled .NET runner does not attest benchmark performance or generate
 exact per-finding C# assurance evidence. A tier or handoff requiring that
