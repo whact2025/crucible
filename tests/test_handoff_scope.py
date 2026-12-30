@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Syntonie
 # SPDX-License-Identifier: LicenseRef-Proprietary
 
-"""H05 external patch identity through the ordinary handoff CLI."""
+"""Strict handoff patch identity and executed test evidence."""
 
 import json
 import subprocess
@@ -18,6 +18,8 @@ from crucible.workflows import handoff
 
 from .test_workflows_handoff import (
     MINIMAL_YAML,
+    _contract_aware_gate_stub,
+    _gate_outcome,
     _init_repo,
     _latest_impls,
     _spec_with_dag,
@@ -28,7 +30,7 @@ def _git(repo: Path, *args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=repo)
 
 
-def _case(tmp_path: Path, *, build: bool = True):
+def _case(tmp_path: Path, *, build: bool = True, test_command: list[str] | None = None):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "other.txt").write_text("other\n")
@@ -52,9 +54,20 @@ def _case(tmp_path: Path, *, build: bool = True):
                 ]
             },
         )
+    dag = _spec_with_dag().tier_dag
+    if test_command is not None:
+        context = replace(
+            context,
+            runners={**context.runners, "verify": "crucible.common.runners.lang.python"},
+            runner_parameters={**context.runner_parameters, "test_command": test_command},
+        )
+        (tier,) = dag.tiers
+        target = tier.slices[0]
+        target = replace(target, directive=replace(target.directive, verify_mode="tests"))
+        dag = replace(dag, tiers=(replace(tier, slices=(target,)),))
     base = replace(base, project_context=context)
     corpus.put_spec(base)
-    corpus.put_spec(base.with_tier_dag(_spec_with_dag().tier_dag))
+    corpus.put_spec(base.with_tier_dag(dag))
     (repo / "seed.txt").write_text("edit\n")
     return repo, corpus, ["--spec", str(corpus.spec_dir), "--cwd", str(repo)]
 
@@ -152,6 +165,96 @@ def test_strict_reverifies_the_current_scoped_patch(tmp_path, capsys, monkeypatc
     impl = _latest_impls(corpus)["s0"]
     assert b"+valid = True" in corpus.get_artifact(impl.diff_ref)
     assert json.loads(corpus.get_artifact(impl.transcript_ref))["strict_scope"] is True
+
+
+def test_strict_tests_require_counts_even_after_an_ordinary_capture(tmp_path, capsys):
+    repo, corpus, args = _case(tmp_path, test_command=[sys.executable, "-c", "pass"])
+    assert handoff.main([*args, "--slice", "s0"]) == 0
+    capsys.readouterr()
+    original, checkout = corpus.latest_spec(), _checkout(repo)
+    assert handoff.main([*args, "--slice", "s0", "--strict-scope"]) == 1
+    (row,) = json.loads(capsys.readouterr().out)["targets"]
+    assert row["action"] == "failed" and "executed test" in row["reason"]
+    assert corpus.latest_spec() == original and _checkout(repo) == checkout
+
+
+def test_strict_rejects_wrong_change_then_accepts_fix_against_same_check(tmp_path, capsys):
+    check = tmp_path / "test_expected_result.py"
+    source = (
+        "from pathlib import Path\n"
+        "def test_expected_result():\n"
+        "    assert Path('seed.txt').read_text() == 'edit\\n'\n"
+    )
+    check.write_text(source)
+    repo, corpus, args = _case(
+        tmp_path,
+        test_command=[sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", str(check)],
+    )
+    command = [*args, "--slice", "s0", "--strict-scope"]
+    before = corpus.latest_spec()
+    (repo / "seed.txt").write_text("wrong\n")
+    assert handoff.main(command) == 1
+    assert corpus.latest_spec() == before
+    capsys.readouterr()
+    (repo / "seed.txt").write_text("edit\n")
+    assert handoff.main(command) == 0
+    (row,) = json.loads(capsys.readouterr().out)["targets"]
+    assert row["action"] == "recorded"
+    assert check.read_text() == source
+
+
+def test_strict_tests_accept_real_pytest_passes_with_skips(tmp_path, capsys):
+    repo, corpus, args = _case(
+        tmp_path,
+        test_command=[sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "gen.py"],
+    )
+    (repo / "gen.py").write_text(
+        "import pytest\nfrom pathlib import Path\n"
+        "def test_edit(): assert Path('seed.txt').read_text().strip() == 'edit'\n"
+        "def test_optional(): pytest.skip()\n"
+    )
+    assert handoff.main([*args, "--slice", "s0", "--strict-scope"]) == 0
+    (row,) = json.loads(capsys.readouterr().out)["targets"]
+    evidence = json.loads(corpus.get_artifact(row["verification_evidence_ref"]))
+    assert evidence["verify"]["values"]["tests_passed"] == 1
+    assert evidence["verify"]["values"]["tests_skipped"] == 1
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        (None, 1),
+        ({}, 1),
+        ({"tests_failed": 0}, 1),
+        ({"tests_run": 2, "tests_skipped": 2}, 1),
+        ({"tests_run": 2, "tests_skipped": 1, "tests_ignored": 1}, 1),
+        ({"tests_run": 2, "tests_skipped": 1}, 0),
+        ({"tests_passed": True}, 1),
+        ({"tests_passed": 1, "tests_failed": 1}, 1),
+        ({"tests_passed": 1, "tests_ignored": 2}, 0),
+        ({"tests_passed": 1, "tests_ignored": -1}, 1),
+        ({"tests_run": 3, "tests_ignored": 0.5}, 1),
+    ],
+)
+def test_strict_tests_check_the_verify_report_despite_success(
+    tmp_path, capsys, monkeypatch, counts, expected,
+):
+    _, corpus, args = _case(tmp_path, test_command=[sys.executable, "-c", "pass"])
+    outcome = _gate_outcome("success")
+    build = replace(outcome.build, values={"tests_passed": 7})
+    verify = None if counts is None else replace(
+        build, role="verify", values=counts, raw_output=json.dumps({"values": counts}).encode()
+    )
+    gate = Mock(return_value=replace(outcome, build=build, verify=verify))
+    monkeypatch.setattr(handoff, "build_and_verify", _contract_aware_gate_stub(gate))
+    assert handoff.main([*args, "--slice", "s0", "--strict-scope"]) == expected
+    gate.assert_called_once()
+    (row,) = json.loads(capsys.readouterr().out)["targets"]
+    if expected:
+        assert row["action"] == "failed" and "executed test" in row["reason"]
+        assert not _latest_impls(corpus)
+    else:
+        assert row["action"] == "recorded" and row["verification_evidence_ref"]
 
 
 def test_strict_previews_in_scope_rename(tmp_path, capsys):
