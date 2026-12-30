@@ -75,7 +75,10 @@ from ._build_verify import (
     DEFAULT_BUILD_TIMEOUT_S,
     DEFAULT_VERIFY_TIMEOUT_S,
     BuildVerifyOutcome,
+    RunnerResult,
+    _representable_test_count,
     _settle_no_process_writer_epoch,
+    _test_counts_support_pass,
     build_and_verify,
 )
 from ._gate_evidence import (
@@ -1165,6 +1168,23 @@ def _handoff_execution(cwd: str) -> ExecutionContext:
         gpu_model=None,
         run_id=None,
     )
+
+
+def _reports_executed_tests(report: RunnerResult | None) -> bool:
+    """Require positive evidence from the requested verify runner itself."""
+    if report is None or report.role != "verify" or not report.ok:
+        return False
+    counts = report.values
+    if not _test_counts_support_pass(counts):
+        return False
+    ignored = counts.get("tests_ignored", 0)
+    if not _representable_test_count(ignored) or ignored < 0 or not float(ignored).is_integer():
+        return False
+    # Bundled language adapters report passes separately from skips and ignores.
+    if "tests_passed" in counts:
+        return counts["tests_passed"] > 0
+    # A custom adapter may include unexecuted cases in its total.
+    return counts.get("tests_run", 0) > counts.get("tests_skipped", 0) + ignored
 
 
 def _run_readonly_gate(
@@ -2305,6 +2325,16 @@ def main(argv: list[str] | None = None) -> int:
                         }
                     )
                     failed = True
+                    continue
+                if (
+                    args.strict_scope
+                    and d.verify_mode == "tests"
+                    and not _reports_executed_tests(verify_outcome.verify)
+                ):
+                    reject_strict_scope(StrictScopeError(
+                        "strict capture requires evidence of at least one executed test "
+                        "in the verification report"
+                    ))
                     continue
                 if authoring_finalization is not None:
                     diff_bytes, files_modified, base_commit = (

@@ -94,6 +94,13 @@ rechecks the full change before attachment. A scope mismatch or missing
 runner exits 1. The final summary includes `strict_scope`. Check the target
 reason as well as `out_of_scope_changes` for the cause.
 
+For explicit `verify_mode: tests`, strict capture requires the verification
+runner to report a positive `tests_passed` count or, if omitted, a
+`tests_run` total exceeding skipped and ignored cases combined. Missing,
+empty or skipped-only reports fail even on exit 0. These counts rely on
+the trusted adapter. Ordinary captures still support custom checks that
+return no counts.
+
 Use `--dry-run` to preview scope without running the checks. Strict capture
 requires a single ordinary slice with a write scope. It excludes empty
 captures, conditional absence, authoring finalization, skipped verification,
