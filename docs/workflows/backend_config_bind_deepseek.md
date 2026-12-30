@@ -10,19 +10,25 @@ from a checked-in DeepSeek construction template. It does not read credentials,
 construct a paid adapter, create a benchmark Corpus, or qualify the route.
 
 ```bash
+set -e
 uv sync --project backends/deepseek_worker --frozen --reinstall --link-mode copy
+run_inputs="$(mktemp -d)"
+run_inputs="$(cd "$run_inputs" && pwd -P)"
 uv run crucible backend_config_bind_deepseek \
   --template products/swebench/backends_deepseek_diagnostic.yaml \
-  --output /absolute/path/to/new-run-inputs/backends_deepseek_bound.yaml
+  --output "$run_inputs/backends_deepseek_bound.yaml" > "$run_inputs/receipt.json"
 ```
 
-The command authenticates the installed worker once, pins that same runtime
-fingerprint into every route, publishes exact bytes exclusively, and writes a
-secret-free receipt. The output must be a new absolute path. Supply that file
-to the suite with `--backend-config` and credentials only at authorized dispatch.
-The resulting route remains diagnostic and non-promotable. Its runs record
-DeepSeek cost at the published peak rate, an upper bound: it equals the charge
-at peak and is twice the charge off-peak.
+Use an existing directory whose absolute path contains no symlinks and
+choose a new filename. The command checks the installed worker once, pins its
+runtime fingerprint into every route and creates the YAML exclusively. It
+prints a JSON receipt to standard output. The shell redirection above saves
+that receipt. Check for exit code zero before using the file.
+
+Supply the YAML to the suite with `--backend-config` and provide credentials
+only at authorized dispatch. The resulting route remains diagnostic and
+non-promotable. The [DeepSeek adapter](../../backends/deepseek.py) estimates
+cost using configured peak rates. Check actual charges with the provider.
 
 ## Options
 
@@ -43,6 +49,7 @@ rather than creating the normal Corpus run envelope. Source:
 
 ## Exit codes
 
-`0` means the exact routing input and receipt were published. Invalid inputs,
-existing output, or failed worker authentication terminate nonzero without
-publishing a usable route. Argument parsing errors use argparse’s status.
+`0` means the command created the routing file and printed its receipt.
+Handled binding failures return `2` with a JSON error on standard error.
+Argument parsing errors use argparse’s status. A redirected receipt file can
+exist even when binding fails.

@@ -12,14 +12,16 @@ the promoted Spec intent, constraints, and done criteria.
 uv run crucible goal --spec /path/to/corpus --max-rounds 3 --budget-usd 5
 ```
 
-Revisions remain staged until a typed approval publishes the goal and evidence
-in one Corpus transition. `final_goal.yaml` is retained as an output artifact;
-review and validation records attach to the accepted lineage. Generated
-revisions do not become source evidence. Goal refinement is optional before
-planning; planning requires a valid promoted Spec, not a previous Goal run.
-The budget covers every role across rounds. A Red review that ends
-`inconclusive` stops the run before Blue, because an unchallenged goal is not
-adjudicated.
+Blue can revise only the intent, constraints and done criteria. A revision
+must pass deterministic validation and receive a Judge pass before it can
+replace the goal. An inconclusive Red review stops the round before Blue.
+When the Judge requests revision, a valid draft can inform the next round.
+
+The terminal commit attaches review and validation records even if the
+goal is unchanged. `final_goal.yaml` contains the approved goal or, if none
+was approved, the original goal. Check the terminal decision before using
+that file as evidence of approval. Generated revisions do not become source
+evidence. Planning requires a promoted Spec and can run without Goal.
 
 ## Options
 
@@ -29,9 +31,9 @@ exclusions, and the precise invocation scope.
 | Option | Purpose |
 |---|---|
 | `--backend-config` | Explicit closed routing YAML override; roles and discovery are defined by the workflow. |
-| `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
-| `--max-rounds` | Max rounds. See parser help for accepted values and defaults. |
-| `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
+| `--budget-usd` | Optional cumulative budget across all roles and rounds. |
+| `--max-rounds` | Maximum rounds of refinement. Defaults to 3. |
+| `--max-turns` | Maximum turns per review invocation. Defaults to 10. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 
 ## Evidence
@@ -45,7 +47,7 @@ files; events, traces, and domain artifacts are conditional. Source:
 
 | Code | Meaning |
 |---|---|
-| `0` | Judge issued `pass`. |
+| `0` | Validation passed and the final Judge verdict approved the revision. |
 | `1` | Judge issued `revise`, including when the round limit was exhausted before `pass`. |
 | `2` | Judge issued `reject`, or the Spec was missing before the debate. |
-| `3` | Red or Judge issued `inconclusive`, the budget was exhausted, or no complete round ran. |
+| `3` | Inconclusive result, including a Red or Judge abstention, failed validation despite a Judge pass, incomplete accounting or budget exhaustion. |

@@ -3403,19 +3403,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "provenance binding remain mandatory.",
     )
     p.add_argument("--skip-validate", action="store_true",
-                   help="Skip generic validation rules, never read-only source "
-                        "identity checks for fresh or reused plans. By default, "
-                        "architect runs assay.validate against the tier_dag "
-                        "before per-slice implement and halts on any "
-                        "Critical/High finding. Pass --skip-validate to "
-                        "override (NOT recommended; the gate catches "
-                        "plan-quality issues the implementer would otherwise "
-                        "have to clean up).")
+                   help="Skip generic rules where permitted. Read-only source "
+                        "identity checks still apply. New multi-planner "
+                        "competitions and exact reacceptance reject this flag.")
     p.add_argument("--replan-on-validate-fail", action="store_true",
-                   help="If the existing tier_dag fails the validation gate, "
-                        "re-run plan() to produce a fresh tier_dag and "
-                        "validate that. Without this flag, a failing "
-                        "validation aborts.")
+                   help="Allow bounded repair after validation fails on a "
+                        "reused plan. Fresh plans and exact reacceptance "
+                        "cannot enter this repair path.")
     p.add_argument("--skip-build-verify", action="store_true",
                    help="Skip the build+verify subprocess wrapping per slice. "
                         "By default, every assay.implement result is fed to "
@@ -3449,9 +3443,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--worktree", action="store_true",
                    help="Open one fresh git worktree off cwd's HEAD for "
                         "the Architect invocation. Every dispatched tier "
-                        "uses that worktree, which is cleaned up when "
-                        "Architect exits. Provides checkout isolation "
-                        "between concurrent Crucible runs.")
+                        "shares that checkout. Cleanup can retain its "
+                        "lease on failure. Project commands retain host access.")
     p.add_argument("--include-breach", action="store_true", default=None,
                    help="Run the multi-round Breaker / Defender / Judge "
                         "loop against each tier's union diff after "

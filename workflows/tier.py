@@ -2419,28 +2419,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "settlement. Forward --no-reap only when an operator "
                         "must preserve the crashed intermediate state.")
     p.add_argument("--worktree", action="store_true",
-                   help="Run the tier in a fresh git worktree off "
-                        "the cwd's HEAD instead of the live checkout. "
-                        "Provides full isolation between concurrent "
-                        "crucible runs against the same submodule "
-                        "and free per-tier rollback (the entire "
-                        "worktree is removed on exit). Default: off "
-                        "(matches today's behavior — implementer "
-                        "writes land in the operator's checkout). "
-                        "Opt in for hostile-concurrent scenarios or "
-                        "when the operator wants a clean substrate "
-                        "they can throw away. "
-                        "Constraints: (1) targets spec-root work — "
-                        "specs that need a nested submodule's files "
-                        "require the "
-                        "submodules to be initialized in the source "
-                        "checkout BEFORE this runs; the worktree "
-                        "inherits the source's submodule pointers "
-                        "but does NOT re-init them. (2) Implies "
-                        "--restart on resume — the prior worktree's "
-                        "writes can't be recovered, so resume of a "
-                        "crashed worktree run starts every pending "
-                        "slice fresh against a new worktree.")
+                   help="Use a detached checkout at HEAD. Resume still uses "
+                        "prior evidence unless --restart is requested. "
+                        "This separates checkout edits only. Project "
+                        "commands retain host access and unsuccessful "
+                        "cleanup can leave a retained worktree.")
     parsed = p.parse_args(argv)
     validate_backend_limit_args(p, parsed)
     return parsed

@@ -14,10 +14,11 @@ flowchart LR
     Goal --> Approval[User goal approval]
     Approval --> Plan[Accepted and validated plan]
     Plan --> Build[Implement and verify]
-    Build --> Breach[Adversarial breach and review]
+    Build -. when enabled .-> Breach[Adversarial breach and review]
+    Build --> Evidence
     Breach --> Evidence[Recorded implementation and terminal evidence]
-    Suites[SWE-bench or DeepSWE task] --> Goal
-    Evidence --> Verify[Suite verifier and result publication]
+    Suites[SWE-bench or DeepSWE task] -. cascade .-> Plan
+    Suites -. evaluated candidate .-> Verify[Suite verifier and result publication]
     Build -. interrupted mutation .-> Recovery[Reconcile or exact journal recovery]
 ```
 
@@ -39,7 +40,7 @@ diagnostic route before a benchmark Corpus exists.
   model approval cannot substitute for that decision.
 - Promote authored changes before dispatch. A YAML edit alone does not update
   the latest manifest.
-- Solution and benchmark planning derive three independent candidates with a
+- New plans in the default cascade use three independent candidates with a
   shared budget, evaluate them adversarially, and compare them before publishing one plan.
   Any synthesis receives fresh review and validation. Retain losing and failed
   branches as evidence without granting them execution authority.
@@ -59,8 +60,12 @@ diagnostic route before a benchmark Corpus exists.
   direct Tier or Implement execution. A rejected candidate is not authority.
 - `implement` records one attempt; Tier and Architect own their enabled
   build, verify, breach, and review gates.
-- `handoff` captures externally completed work. Preview its scope with
-  `--dry-run`; record it and any requested gates before claiming completion.
+- `handoff --dry-run` keeps run evidence without attaching an implementation.
+  For a trusted single-slice checkout use `--strict-scope` to require a fresh
+  check of the entire Git-visible change. `handoff inspect` retrieves a
+  recorded direct result without checking current files.
+- `reconcile --dry-run` can recover retained journals and affect the checkout
+  before previewing publication.
 - Only a typed review `decision == "pass"` approves an artifact.
 - Hidden verification belongs to deterministic suite code and stays outside
   model-visible source, tools, and prompts.
@@ -79,7 +84,7 @@ Normal runs retain `run_manifest.json`, `saga.json`, `summary.json`,
 `result.json`, and terminal `outcome.json`. Events, model traces, and build
 artifacts depend on the workflow. Child completion is saga-bound. Report the
 typed terminal class, executed/skipped gates, attached refs, final Spec
-version, run directory, and actual cost. Do not infer success from the
+version, run directory and cost, including any bounds or missing usage. Do not infer success from the
 existence of a summary or from coarse run counts.
 
 Run within the user's authorized scope. A missing prerequisite needs a

@@ -84,7 +84,7 @@ invocation.
 uv run --project "$CRUCIBLE_DIR" crucible goal \
   --spec "$SPEC_DIR" \
   --max-rounds 3 \
-  --budget-usd <cumulative-usd>
+  --budget-usd "${CUMULATIVE_USD:?}"
 ```
 
 The run writes `final_goal.yaml`, stores it as a content-addressed output, and
@@ -117,7 +117,7 @@ uv run --project "$CRUCIBLE_DIR" crucible plan \
   --enable-source-tools \
   --critic-rubric plan_critic \
   --judge-rubric plan_judge \
-  --budget-usd <cumulative-usd>
+  --budget-usd "${CUMULATIVE_USD:?}"
 ```
 
 Implemented defaults:
@@ -166,25 +166,23 @@ uv run --project "$CRUCIBLE_DIR" python -c \
   'from crucible.rubrics import available; print(*available(include_dormant=False), sep="\n")'
 ```
 
-Review a file:
+Review a patch file against one slice. Set the slice ID and per-call budget
+before running these examples.
 
 ```bash
 uv run --project "$CRUCIBLE_DIR" crucible review \
-  --spec "$SPEC_DIR" \
-  --rubric <rubric-name> \
-  --artifact "$ARTIFACT" \
-  [--slice-id <slice-id>] \
-  [--budget-usd <per-call-usd>]
+  --spec "$SPEC_DIR" --rubric diff_scope \
+  --artifact "$ARTIFACT" --slice-id "${SLICE_ID:?}" \
+  --budget-usd "${PER_CALL_USD:?}"
 ```
 
-Or review an existing Corpus artifact:
+Or review a retained patch using its full content hash.
 
 ```bash
 uv run --project "$CRUCIBLE_DIR" crucible review \
-  --spec "$SPEC_DIR" \
-  --rubric <rubric-name> \
-  --artifact-hash sha256:<hex> \
-  [--slice-id <slice-id>]
+  --spec "$SPEC_DIR" --rubric diff_scope \
+  --artifact-hash "${ARTIFACT_HASH:?}" --slice-id "${SLICE_ID:?}" \
+  --budget-usd "${PER_CALL_USD:?}"
 ```
 
 Exactly one artifact selector is required. A path-based `diff_scope` review

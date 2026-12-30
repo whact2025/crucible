@@ -27,7 +27,7 @@ What it does, per target slice (in tier topo order):
    the operator note.
 4. **Stamp** ``LifecycleEvent(kind="landed")`` with ``--land`` once
    every targeted slice satisfies required verification and requested gates.
-   ``--skip-verify`` allows capture only, including on a repeated handoff.
+   ``--skip-verify`` prevents landing but can still run requested child gates.
 
 By default, out-of-scope edits are reported and omitted. With
 ``--strict-scope``, a direct single-slice handoff requires the entire
@@ -41,12 +41,10 @@ skill / Claude Code): edit → ``handoff --dry-run`` to preview exactly
 what would be captured → ``handoff`` to record. ``breach`` / ``review``
 remain available as follow-on gates on the recorded diff.
 
-Exit codes: 0 = all targets recorded; 1 = some target failed
-(empty diff without ``--allow-empty``, a directory entry in the scoped
-capture, verification or optional-gate failure) or landing was blocked
-(for example a recorded candidate Git could not re-capture); 2 = usage or
-setup error (unknown slice/tier, no tier_dag, a working-tree delta Git could
-not capture before recording).
+Capture exits with 0 for success, including previews and reuse. Exit 1
+indicates a failed target or blocked landing. Exit 2 indicates a usage or
+setup error, including a delta Git could not capture before recording.
+For stored verification, see ``handoff inspect --help``.
 """
 
 from __future__ import annotations
@@ -1043,7 +1041,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--note", default="", help="free-text completion note")
     p.add_argument(
         "--skip-verify", action="store_true",
-        help="skip the build/verify gate (record capture only)",
+        help="skip build/verify and block landing. Requested child gates can still run.",
     )
     p.add_argument(
         "--allow-empty", action="store_true",
@@ -1102,7 +1100,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument(
         "--dry-run", action="store_true",
-        help="preview the capture per slice; write nothing to the corpus",
+        help="preview capture without attaching implementations or landing. Keep run records.",
     )
     p.add_argument(
         "--strict-scope", action="store_true",
@@ -3501,7 +3499,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.skip_verify or verification_landing_blockers:
                 failed = True
                 reason = (
-                    "--skip-verify allows capture only. Rerun without --skip-verify to land."
+                    "--skip-verify blocks landing. Rerun without --skip-verify to land."
                     if args.skip_verify
                     else "required build/verify evidence is unavailable or "
                     "does not bind the terminal candidate"

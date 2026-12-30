@@ -15,22 +15,40 @@ Use the same trusted local Corpus as the [handoff command](workflows/handoff.md)
 The caller must already have read access to the complete store and control
 its directory layout. Keep that layout stable during inspection.
 
+For a successful new capture of one slice, save the JSON summary outside
+the checkout as `handoff.json`. Set the store path to the same directory
+used for `--spec`. The reference comes from that capture’s target row.
+
 ```python
+import json
 from pathlib import Path
 from crucible.workflows.handoff import read_handoff
 
+summary = json.loads(Path("handoff.json").read_text(encoding="utf-8"))
+recorded_target, = summary["targets"]
 receipt = read_handoff(
-    spec_dir=Path("project-corpus"),
-    slice_id="parser",
+    spec_dir=Path("corpus"),
+    slice_id=recorded_target["slice"],
     implementation_ref=recorded_target["implementation_ref"],
 )
-print(receipt.to_mapping())
+print(json.dumps(receipt.to_mapping(), sort_keys=True))
 ```
 
 `HandoffReceipt.to_mapping()` returns the same `crucible.handoff-receipt.v1`
-object as `crucible handoff inspect`. Omit `implementation_ref` to inspect the
-latest capture. A stale reference or incomplete record raises
-`HandoffReceiptError`. The receipt describes stored verification only.
+object as `crucible handoff inspect`. Omit the pin to inspect the latest
+attached implementation for that slice. The reader refuses a different
+pin, a newer ineligible record or inconsistent evidence with
+`HandoffReceiptError`. It never searches backwards for a passing record.
+A failed attempt that stopped before attachment leaves the old record
+current. Inspection does not examine the checkout.
+
+Version 1 covers direct, nonempty handoffs with resume identity and
+verification evidence. It excludes child gates, conditional absence and
+authoring finalization. A `passed` receipt means the recorded requirement
+passed, which may be a build alone. A `waived` or `unavailable` result
+carries no successful verification. The CLI exits 0 for a pass, 1 for
+either diagnostic outcome and 2 for a refused request. A receipt grants
+no authority to land a patch.
 
 ## Commands and reusable composition
 
@@ -38,12 +56,18 @@ latest capture. A stale reference or incomplete record raises
 share the filesystem dispatcher. `crucible --list` lists commands. Each public
 workflow exports `main(argv: list[str] | None) -> int`.
 
-`run_plan`, `run_tier`, and `run_architect` are the keyword-based composition
-entrypoints in their respective workflow modules. Programmatic callers supply
-an explicit `cwd`; there is no process-current-directory fallback for fan-out
-callers. Pass the same frozen routing, budgets, policy, parent operation, and
-source identities throughout a composite run. `worktree=True` gives the
-invocation an isolated Git checkout.
+The public composition functions have different workspace contracts.
+
+| Function | Workspace | Execution |
+| --- | --- | --- |
+| [`run_plan`](../workflows/plan.py) | `cwd` is optional. Supply the root used to construct the backend and source tools for source capture, path normalization and revalidation. | One generated or supplied candidate |
+| [`run_tier`](../workflows/tier.py) | Requires `cwd`. Can use a detached worktree. | One tier with its configured gates |
+| [`run_architect`](../workflows/architect.py) | Requires `cwd`. In worktree mode all dispatched tiers share one checkout. | Plan reuse or planning, validation and tier execution |
+
+Use explicit roots for concurrent callers. Pass the same frozen routing,
+budget, policy, parent operation and source identity through a composite
+run. A worktree separates checkout changes. It does not isolate a process
+from the host or force a restart.
 
 `plan` CLI generation and `run_architect(planner_count=3, ...)` use
 three concurrent independent complete proposals by default. Supply an explicit
@@ -52,7 +76,7 @@ all draft calls, adversarial evaluations, comparison, draft corrections, any
 synthesis review and any plan revision with its review.
 `max_draft_corrections` (0 or 1, default 1) is the one guarded correction a
 competing draft that fails only deterministic checks may get.
-`run_plan_competition` also takes `max_plan_revisions` (0 or 1, default 1): one
+The internal competition helper also takes `max_plan_revisions` (0 or 1, default 1): one
 revision of a plan the reviewers sent back, with a whole fresh review, when the
 competition would otherwise end with no plan; `run_architect` passes the
 default.
@@ -140,7 +164,7 @@ diagnostic admission retains its limitations and cannot support promotion.
 
 Adapters expose `attach_toolset` and typed invocation results. Codex supports
 its configured app-server or isolated official-SDK transport. Claude uses its
-Agent SDK transport. Dedicated DeepSeek and Kimi adapters use independently
+Agent SDK or direct Messages transport according to the route. Dedicated DeepSeek and Kimi adapters use independently
 locked workers. OpenAI-compatible routes cover explicit hosted or local
 endpoints. Switching transports or SDKs changes provenance; it is never an
 automatic fallback.
@@ -178,8 +202,9 @@ and the empty and relative `PYTHONPATH` entries of its environment are
 removed, because Python resolves them against the working directory. Neither
 the launch nor such an entry adds the gated workspace (the working directory)
 to the import path, so the module must be importable from the environment
-(installed, or under an absolute `PYTHONPATH` entry). Apart from the Git hook
-override, the rest of the environment reaches the runner unchanged.
+(installed, or under an absolute `PYTHONPATH` entry). These import rules do not remove credentials or block network access.
+Treat project commands and runner modules as trusted unless an external
+execution boundary restricts them.
 Deterministic workflow code owns gate execution, timeout, and settlement.
 An optional Tier smoke benchmark requires an explicit runner and explicit
 `metric_directions`; unknown metric direction is a configuration error.

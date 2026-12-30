@@ -12,13 +12,14 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 from urllib.parse import unquote
 
-from crucible.backends.config import DEFAULT_ROUTING
+from crucible.backends.config import DEFAULT_ROUTING, lint_routing_config
 from crucible.rubrics import available as available_rubrics
 from crucible.workflows.__main__ import _discover_workflows
 
@@ -161,6 +162,19 @@ def test_python_fences_are_syntactically_valid() -> None:
     assert not failures, "invalid Python examples:\n" + "\n".join(failures)
 
 
+def test_bash_fences_parse_without_executing_commands() -> None:
+    for page in _active_markdown():
+        for fence in _FENCE_RE.finditer(page.read_text(encoding="utf-8")):
+            if fence["language"].strip() != "bash":
+                continue
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-n"],
+                env={"PATH": os.defpath}, text=True, input=fence["body"],
+                capture_output=True, timeout=10, check=False,
+            )
+            assert result.returncode == 0, f"{page.relative_to(ROOT)}: {result.stderr}"
+
+
 def test_mermaid_fences_have_supported_declarations() -> None:
     failures: list[str] = []
     for source in _active_markdown():
@@ -298,22 +312,55 @@ def test_workflow_references_cover_every_public_long_option() -> None:
         reference = (
             ROOT / "docs" / "workflows" / f"{workflow}.md"
         ).read_text(encoding="utf-8")
-        documented_options = set(_LONG_OPTION_RE.findall(reference))
+        rows = set(re.findall(r"(?m)^\| `(--[a-z][a-z0-9-]*)`", reference))
+        # A passing mention in prose cannot cover a missing option table row.
+        # Some shorter references document all options inline.
+        documented_options = rows or set(_LONG_OPTION_RE.findall(reference))
+        stale = sorted(rows - public_options)
+        if stale:
+            failures.append(f"{workflow} unknown options: {', '.join(stale)}")
         missing = sorted(public_options - documented_options)
         if missing:
             failures.append(f"{workflow}: {', '.join(missing)}")
     assert not failures, (
-        "workflow reference pages omit public CLI options:\n"
+        "workflow reference options disagree with CLI help:\n"
         + "\n".join(failures)
     )
 
 
 def test_readme_names_the_implemented_backend_default() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    default = DEFAULT_ROUTING.default
-    assert default.backend and default.backend in readme
-    assert default.model and default.model in readme
-    assert default.effort and default.effort in readme
+    configurations = [
+        fence["body"] for fence in _FENCE_RE.finditer(readme)
+        if fence["language"].strip() == "yaml"
+        and "crucible.backend-routing.v1" in fence["body"]
+    ]
+    assert configurations
+    example, *others = [lint_routing_config(item.encode("utf-8")) for item in configurations]
+    assert any(route.default.backend == "openai_compat" for route in others)
+    assert example.default == DEFAULT_ROUTING.default
+    assert example.roles == DEFAULT_ROUTING.roles
+
+
+def test_review_file_example_resolves_a_real_slice(tmp_path: Path) -> None:
+    from assay.corpus.store import Corpus
+    from crucible.workflows import review
+    from tests.test_workflows_handoff import _spec_with_dag
+
+    page = (ROOT / "docs" / "workflows" / "review.md").read_text(encoding="utf-8")
+    command = next(
+        fence["body"] for fence in _FENCE_RE.finditer(page)
+        if fence["language"].strip() == "bash" and "crucible review" in fence["body"]
+    )
+    argv = shlex.split(command.replace("\\\n", " "))
+    assert argv[:4] == ["uv", "run", "crucible", "review"]
+    args = review._parse_args(["s0" if arg == "slice-id" else arg for arg in argv[4:]])
+    assert args.rubric == "diff_scope" and args.artifact and not args.artifact_hash
+    selected, _ = review._scope_context(
+        Corpus(tmp_path / "corpus"), slice_id=args.slice_id,
+        artifact_ref=None, spec=_spec_with_dag(),
+    )
+    assert selected == "s0"
 
 
 def test_rubric_readme_inventory_count_matches_manifest() -> None:

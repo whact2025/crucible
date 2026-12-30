@@ -1370,7 +1370,7 @@ def _verification_only_env(tmp_path: Path) -> tuple[Path, Corpus, Path]:
     return repo, corpus, tmp_path / "corpus"
 
 
-def test_dry_run_previews_without_writing(env, capsys):
+def test_dry_run_retains_run_evidence_without_attaching(env, capsys):
     repo, corpus, spec_dir = env
     (repo / "seed.txt").write_text("seed\nedited by hand\n")
     rc = handoff_main([
@@ -1383,7 +1383,10 @@ def test_dry_run_previews_without_writing(env, capsys):
     (row,) = [r for r in summary["targets"] if r["slice"] == "s0"]
     assert row["action"] == "would-record"
     assert "seed.txt" in row["files_modified"]
-    # Nothing persisted.
+    (run,) = (spec_dir / "runs").glob("*_handoff_*")
+    assert json.loads((run / "summary.json").read_text()) == summary
+    assert json.loads((run / "result.json").read_text())["status"] == "dry-run"
+    assert (run / "outcome.json").is_file()
     assert _latest_impls(corpus) == {}
     assert corpus.latest_spec().implementation_refs == ()
 

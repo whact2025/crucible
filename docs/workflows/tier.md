@@ -5,18 +5,25 @@ SPDX-License-Identifier: MIT
 
 # `tier` — Execute and gate one tier
 
-Tier executes one accepted tier using directive-scoped mutation transactions,
-then smoke/build/verify and its selected adversarial gates.
+Tier executes one tier from the Spec's plan under the selected scope,
+verification and review policies. The example authorizes model calls against
+a trusted checkout with a cumulative budget of USD 10.
 
 ```bash
 uv run crucible tier --spec /path/to/corpus --tier tier-id \
   --cwd /path/to/repository --budget-usd 10
 ```
 
-Startup restores eligible settled journals and partitions resume state from
-attached records. Each slice receives a confined implementer, source scope,
-and read-progress ceiling. Deterministic code executes language smoke checks
-and configured build/verification, with bounded implementer retries for failures.
+Startup recovers eligible journals and checks attached records against
+the current plan. Without `--restart`, an eligible slice with sufficient
+evidence can be reused. A matching capture that lacks required verification
+can need another check. A success classification alone cannot establish
+reuse. An ordinary slice that needs new work receives a scoped implementer.
+A verification-only slice with no write scope can run checks without an
+implementer edit.
+
+Smoke checks, build and verification depend on the selected options and
+directive. Eligible failures can trigger bounded implementer retries.
 A retry's diagnostic lists first the failing test ids the gate runner parsed
 (the DeepSWE runner's new and worsened failures against the clean base or,
 when the runner gives none, the ids of a valid repair failure set; at most
@@ -26,13 +33,17 @@ characters (the record's keys and JSON quoting come on top). When a play was
 stopped at the gate's time limit (return code 124), one fixed note ahead of
 the records says that the test suite did not finish within the time limit and
 that the tail shows how far it got.
-Only verified, in-scope changes can enter the tier union diff.
+The union diff combines the selected slices' changes. An empty union fails
+when a slice declares a write scope. An entirely verification-only tier may
+have an empty diff. Check the verification evidence before interpreting a
+nonempty diff as a tested candidate.
 
-Breach and rubric review follow typed policy and explicit options. An optional
-generic smoke benchmark needs an authored runner and `metric_directions` for
-every metric it compares. There is no product registry or inferred metric
-direction. Missing direction is a setup failure, not permission to ignore a
-regression. Source and metric gates retain separate evidence.
+Breach and rubric review follow policy and explicit options. The optional
+tier smoke benchmark runs outside container mode when the tier supplies
+`smoke_bench_config` and the operator has not skipped it. Without a baseline,
+the current measurement is informational. Comparison uses the declared
+`metric_directions` for shared metrics. Missing or invalid direction metadata
+for a compared metric ends the tier with `smoke_direction_config_error`.
 
 A review policy with `predecessor_relative_review` (off by default; the
 DeepSWE policy turns it on) shows the gating `diff_scope` and
@@ -451,9 +462,16 @@ restart, wrapper worktree, and skipped verification before writing. A concurrenc
 count never authorizes simultaneous writes to a shared checkout. See the
 [orchestration facade](../../orchestration.py).
 
-`--worktree` isolates an invocation. Repeating without `--restart` resumes only
-records accepted by the current plan and lineage contract. Nested source
-repositories must be initialized before creating the worktree.
+A standalone `--worktree` invocation uses a detached checkout of the selected
+repository's `HEAD`. The worktree shares Git metadata and the host environment.
+Project commands still require a trusted environment. Check nested source
+dependencies separately. Worktree creation does not initialize submodules.
+A retained journal or cleanup failure may prevent worktree removal.
+
+Workspace selection and resume are independent. `--restart` requests fresh
+slice execution. Otherwise, the workflow checks prior records and reconstructs
+eligible changes where needed. The old checkout's unsaved edits do not
+automatically carry over.
 
 ## Building Python, Rust and C# products together
 
@@ -508,9 +526,12 @@ and nested result formats require a separately qualified adapter. A
 missing report, no tests, all tests skipped, a failing test, or a compiler
 error leaves verification unsuccessful.
 
-A slice requesting `tests` or `bench` needs a configured `verify` or `test`
-runner for the ordinary gate. A successful build alone satisfies an explicit
-`build_only` directive. For C++, verification uses CTest 3.21 or later and a
+The ordinary build/verify gate requires a build runner. A slice requesting
+`tests` or `bench` also needs a `verify` or `test` runner. With `build_only`
+or `skip` on the directive, the ordinary gate runs the build and omits the
+verify subprocess. The separate `dev_verify` gate uses its own runner.
+
+For C++, verification uses CTest 3.21 or later and a
 fresh JUnit report. Skipped and disabled cases count separately from passes;
 at least one test must execute. A requested Cargo benchmark must execute its
 harness. Compile-only, help, list-only and empty target selections cannot
@@ -518,14 +539,18 @@ satisfy that gate. Cargo’s artifact stream identifies the selected executable.
 When an explicit message format omits this evidence, a compile-only check
 confirms the selection without running the harness a second time.
 
-For ordinary `tests` verification, reported counts must be nonnegative
-whole numbers. Each supplied `tests_run` or `tests_passed` must be positive,
-passes cannot exceed runs, and `tests_failed` must be zero when present.
-A report showing only skips (`tests_skipped` above zero without run or
-pass counts) blocks the gate, including on resume. Custom commands can
-omit counts. Read the language-specific counters when a product requires
-a given test population. A cross-language service contract needs a test
-that exercises the boundary.
+For ordinary `tests` verification, the shared check considers four optional
+numeric counts. Each must be a nonnegative whole number within the exact
+integer limit of 9,007,199,254,740,991. Reported `tests_run` and `tests_passed`
+must be positive. Passes cannot exceed runs. Reported `tests_failed` must
+be zero. Positive `tests_skipped` with neither runs nor passes blocks the
+gate. Required verification on resume applies the same rules to stored
+counts.
+
+A successful custom command can omit these counts. The shared check does
+not establish which tests ran, or require passes and skips to account for
+every run. Require adapter-specific reports for a particular test population.
+Benchmarks and development gates have their own evidence requirements.
 
 The bundled .NET runner does not attest benchmark performance or generate
 exact per-finding C# assurance evidence. A tier or handoff requiring that
@@ -544,7 +569,7 @@ exclusions, and the precise invocation scope.
 | `--backend-limit-deadline-seconds` | Finite positive monotonic deadline for each provider invocation; pair with limit mode. |
 | `--backend-limit-mode` | Explicit strict or diagnostic provider-limit admission; pair with the invocation deadline. |
 | `--breach-tests` | Override the breach test file path (forwarded to workflows.breach). |
-| `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
+| `--budget-usd` | Cumulative USD budget for the tier invocation. |
 | `--build-retries` | On a build_failed / verify_failed slice, re-invoke the implementer with the compiler/test error + its prior diff as feedback, up to this many times, before halting. Lets non-trivial edits self-correct strict (-Werror) build slips. 0 disables. Default: 2. |
 | `--build-timeout-s` | Per-slice build subprocess timeout in seconds (default: 3600). Set 0 or a negative value to disable the cap. |
 | `--cwd` | Repo root for build/verify and breach subprocesses (default: process cwd). |
@@ -552,24 +577,24 @@ exclusions, and the precise invocation scope.
 | `--implementer-read-call-limit` | Maximum consecutive source-tool reads per implementer call without a successful write (default: 96). The workflow warns near the boundary and denies only further reads; a successful write resets the counter. |
 | `--max-breach-rounds` | Override max Breaker/Defender/Judge cycles in Phase 3. |
 | `--max-concurrent-slices` | Requested model concurrency. Mutations sharing one checkout are always staged serially under exclusive transactions; parallelism is only safe across distinct checkout roots. |
-| `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
+| `--max-turns` | Turn limit for each slice's implementer phase. The default is 50. |
 | `--no-reap` | Skill-internal postmortem opt-out: skip exact mutation-journal recovery and lifecycle-ordered retained-state reconciliation at Tier startup. Default behavior restores dead journals first, then cleans only current-plan attached failure/scope evidence that cannot overlap newer or accepted bytes. Retained-state cleanup is atomic and publishes a CAS-bound settlement. Forward --no-reap only when an operator must preserve the crashed intermediate state. |
 | `--persistence-veto-threshold` | Override the breach persistence veto threshold. |
 | `--response-retry-budget` | Response retry budget. See parser help for accepted values and defaults. |
-| `--restart` | Skill-internal opt-out: ignore prior Implementation records for this tier and re-run every slice. Default behavior auto-resumes — slices whose latest persisted Implementation classification is `success` or `soft_fail_no_changes` are skipped; everything else (hard_fail_*, transport, build_failed, verify_failed) retries. The skill layer forwards --restart when an operator explicitly wants the full tier redone. |
+| `--restart` | Bypass slice reuse for the selected tier. Independent of worktree selection. |
 | `--skip-breach` | Skip Phase 3 breach pass. |
-| `--skip-build-verify` | Skip per-slice build/verify. Implementer classification stays the verdict. |
+| `--skip-build-verify` | Skip per-slice build and verification. Other enabled gates still apply. |
 | `--skip-mutation-scope` | Skip the per-slice mutation_scope check that enforces source-level marker regions declared on directive.mutation_regions. Slices without mutation_regions are unaffected; this flag exists for debugging the enforcement layer itself on a tier whose markers may have drifted. |
 | `--skip-review` | Skip Phase 4 rubric reviews. |
 | `--skip-smoke-bench` | Skip the Phase 2.5 tier-level smoke bench. The smoke bench runs only when the tier carries a smoke_bench_config; this flag lets operators bypass even that when investigating a tier regression manually. |
 | `--skip-smoke-check` | Skip the Phase 1.5 language-aware smoke check (cargo check / compileall + ruff F) that runs before per-slice build/verify. The smoke check is cheap (~seconds) and catches syntax-only diffs before they burn the full build (~minutes). Use only if the smoke check is itself problematic for a specific tier. |
 | `--smoke-baseline-commit` | Pin the Phase 2.5 baseline lookup to a specific commit's measurement. Default None = use the latest stored measurement for the tier's smoke_bench_config.bench_id regardless of commit. |
-| `--smoke-regression-threshold` | Relative-regression threshold for the Phase 2.5 smoke bench. A shared metric whose delta (current-baseline)/baseline exceeds this halts the tier (default: 0.20 = 20%%). Single-sample variance is high; keep this generous unless the bench has noise-level guarantees that justify tightening. |
+| `--smoke-regression-threshold` | Halt when a shared metric worsens by more than this fraction of the absolute baseline. The default is 20%. Any worsening from zero exceeds a finite threshold. |
 | `--smoke-timeout` | Per-slice smoke-check subprocess timeout in seconds (default: 120). Hard cap so a runaway cargo check on a misconfigured tree can't stall the tier. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 | `--tier` | Tier id (e.g. 't0', 't1') from spec.tier_dag. |
 | `--verify-timeout-s` | Per-slice verification subprocess timeout in seconds (default: 3600). Set 0 or a negative value to disable the cap. |
-| `--worktree` | Run the tier in a fresh git worktree off the cwd's HEAD instead of the live checkout. Provides full isolation between concurrent crucible runs against the same submodule and free per-tier rollback (the entire worktree is removed on exit). Default: off (uses the selected checkout — implementer writes land in the operator's checkout). Opt in for hostile-concurrent scenarios or when the operator wants a clean substrate they can throw away. Constraints: (1) targets spec-root work — specs that need a nested submodule's files (nested source repositories) require the submodules to be initialized in the source checkout BEFORE this runs; the worktree inherits the source's submodule pointers but does NOT re-init them. (2) Implies --restart on resume — the prior worktree's writes can't be recovered, so resume of a crashed worktree run starts every pending slice fresh against a new worktree. |
+| `--worktree` | Run in a temporary detached Git checkout. By default, the workflow uses the selected checkout directly. |
 
 ## Evidence
 
@@ -582,19 +607,24 @@ files; events, traces, and domain artifacts are conditional. Source:
 
 | Code | Meaning |
 |---|---|
-| `0` | Tier complete — all slices, breach, and review passed. |
-| `1` | A slice's implementer / smoke / mutation_scope / build / verify failed, or the slice ended without a verdict; or Phase 2.5 surfaced a regression beyond threshold; or Phase 3 breach exited non-zero for a non-reject reason, including a breach loop that reached no ruling. |
+| `0` | Tier completed under the selected policy. Check which gates actually ran. |
+| `1` | A required check failed or remained unresolved, the run stopped early, or a diagnostic-only run completed. |
 | `2` | Setup/preflight failed, the tier id was absent, or Breach Judge issued `reject`. |
 | `3` | A non-advisory review remained failing after its configured retry budget, or a gating reviewer returned no verdict. |
 
-The `summary.json` `status` field disambiguates exit-1 sub-cases:
-`slice_failed` (covers implementer / smoke / mutation_scope / build /
-verify failures), `slice_inconclusive`, `cancelled`,
-`all_slices_transport_failed`,
-`incomplete_transport_failed`, `hard_fail_tool_mutation_indeterminate`,
-`budget_exhausted`, `empty_union_diff`,
-`smoke_regression`, `smoke_bench_error`, `smoke_direction_config_error`,
-`breach_exception`, `breach_failed`, and `breach_inconclusive`.
+Read `status` and the phase records in `summary.json` with the typed outcome.
+A completed tier can omit Breach or Review, skip per-slice verification,
+or carry a `not_attacked` record under the policies described below.
+When build/verify is skipped and Breach is disabled, a final gate can
+record `success_skipped_by_policy` without running checks. A diagnostic
+completion records `diagnostic_completed` and remains ineligible for
+promotion or landing.
+
+Exit 1 includes `slice_failed`, `slice_inconclusive`, `cancelled`,
+`hard_fail_tool_mutation_indeterminate`, `incomplete_accounting`,
+`budget_exhausted`, `empty_union_diff`, `smoke_regression`,
+`smoke_bench_error`, `smoke_direction_config_error`, `breach_exception`,
+`breach_failed`, `breach_inconclusive` and `final_binding_failed`.
 `all_slices_transport_failed` and `incomplete_transport_failed` remain
 non-successful and cannot authorize a partial tier, but `outcome.json`
 classifies them as `retryable_failure`. This preserves the Slice transport

@@ -7,13 +7,13 @@ SPDX-License-Identifier: MIT
 
 ## Status
 
-This page is a proposal: nothing in it is implemented and no result in it has
-been measured. Present-tense sentences describe the current code; the plan is
-written as phases. It is an exception to the present-tense rule in the
-[documentation index](README.md), to be deleted or rewritten when the work
-lands or stops. Every phase states its entry, an exit test fixed before it
-runs, and a stop rule. Decisions asked of the maintainer; each phase's entry
-names the ones it needs:
+This is a research proposal. The eight historical runs below motivated the
+experiment. They do not measure any benefit from post-training. The phases
+describe work to undertake, including a proposed exporter and LoRA adapter.
+The current harness can invoke a served model through an OpenAI-compatible
+endpoint. This plan provides no training command or trained checkpoint.
+
+The experiment requires six decisions from the maintainer.
 
 1. The adapter's base model, and the model that generates stage-two data. This
    plan defaults to the same model for both; any other generator makes stage
@@ -44,10 +44,10 @@ gave these aggregate facts:
 - At low reasoning effort, tool-less tier reviewers answered in about six
   seconds with 130 to 212 output tokens for about 20,000 input tokens. Whether
   they still review carefully is not known.
-- Model-specific recoveries, raised reply limits and effort settings were
-  added after failed runs; the recoveries in
-  [`workflows/_review.py`](../workflows/_review.py) are keyed to exact model
-  ids.
+- The team changed recovery behavior, reply limits and effort settings after
+  failures. In the [review adapter](../workflows/_review.py), some repairs
+  depend on exact model IDs. The retry for a reply cut at its output limit
+  can apply to any model on `openai_compat` when retries and budget permit.
 
 An eighth run, with low reasoning effort also set on the two writing roles,
 completed the whole cascade without the edit loop. The hidden verifier graded
@@ -56,9 +56,10 @@ One run does not show that the loop is gone. It does show that a settings
 change can move what this plan would train, which is why Phase 1 comes before
 any training.
 
-The harness may cause part of the edit loop. After the first third of an
-invocation's turns the loop offers only write tools, and while an edit is
-unresolved it requires a tool call; the not-found message still says to
+The harness may contribute to the edit loop. In the OpenAI-compatible loop,
+when write tools are present, the implementation phase offers only those
+tools after the first third of the turn allowance. While an edit remains
+unresolved this phase requires a tool call. A not-found message can still say to
 re-read the file, which the model can no longer do. A model forced to write
 with nothing new to write may repeat or guess. Phase 1 tests this first.
 
@@ -105,14 +106,15 @@ back after D / s task-runs; if that exceeds decision 4's count, it stops.
 
 ### Phase 0: held-out set, counters and reviews
 
-Built: the held-out set, after the repository ban and split in "Data rules",
-with a count table per source (tasks, repositories, tasks with an independent
-verifier; training side and held-out side). A refusal counter for all three
-edit tools, read from the tool results. The price formula above. The margins
-that later stop rules name. The minimum stage-two count: a placeholder of 300;
-SWE-Gym reports gains from 491 trajectories, but with full-parameter
-fine-tuning in another harness, so the figure has no direct basis. Rule 6
-outcomes for every base model whose weights are downloaded.
+Apply the repository exclusions and split in “Data rules”. For each source,
+count tasks, repositories and independently verifiable tasks on both sides
+of the split. Count refusals from results for all three edit tools. Record
+the price formula above, the margins for later stop rules and the Rule 6
+outcome for every downloaded base model.
+
+The proposed stage-two minimum of 300 examples is provisional. SWE-Gym
+reports gains from 491 trajectories with full-parameter fine-tuning in
+another harness. That result does not establish a threshold for this trial.
 
 Entry: decisions 1 to 4. Exit test: the count table shows at least 100
 held-out tasks with an independent verifier, or states the detectable effect
@@ -121,17 +123,22 @@ maintainer names another source or the plan stops.
 
 ### Phase 1: harness probes without training
 
-Built, each probe on a small fixed sample of about 20 slices or tasks with the
-current model: (a) edit tools: check presence before identity, return the
-nearest lines on not-found, keep `read_source` available or return the current
-region after a not-found refusal, stop requiring a tool call after a set
-number of consecutive refusals, and make every message name only tools offered
-on that turn; (b) a check whether the serving host enforces the strict JSON
-schema the backend already sends as `response_format`; (c) per-role effort and
-`max_tokens` settings. Refusal texts live in
-[`tools/write/handlers.py`](../tools/write/handlers.py) and are duplicated in
-[`tools/_isolated_mutation_host.py`](../tools/_isolated_mutation_host.py);
-the loop treats any result starting with "error" as an unresolved edit.
+Run each probe on a fixed sample of about 20 slices or tasks with the
+current model.
+
+1. Test changes to the edit tools. Check presence before identity. If the
+   target is missing, return nearby lines and keep `read_source` available
+   or return the current region. Stop forcing tool calls after a fixed
+   number of consecutive refusals. Name only tools available on that turn.
+2. Check whether the serving host enforces the strict JSON schema sent
+   through `response_format`.
+3. Vary reasoning effort and `max_tokens` by role.
+
+The current refusal messages appear in
+[`tools/write/handlers.py`](../tools/write/handlers.py) and
+[`tools/_isolated_mutation_host.py`](../tools/_isolated_mutation_host.py).
+The loop marks a source edit unresolved when its allowed edit tool returns
+a result beginning with “error”, ignoring case and leading whitespace.
 
 Entry: Phase 0 exit. Exit test: refusals per edit-tool call fall on the probe
 sample without a rise in output tokens. Stop rule: if the probes bring the
@@ -156,17 +163,19 @@ the yield, times C (the mean cost of one task-run), exceeds the cap, stop.
 
 ### Phase 3: full-fidelity recording
 
-Built: an opt-in export, because current records are lossy. Transcripts in the
-pinned assay dependency are lists of `{role, content}`; the OpenAI-compatible
+Develop an opt-in export because current records are lossy. Transcripts in the
+pinned Assay dependency are lists of `{role, content}`. The OpenAI-compatible
 loop leaves out the system prompt, flattens tool calls to
 `[tool_call] name(args)`, drops `tool_call_id`, reasoning and nudge messages,
 and keeps no request parameters or per-turn tool list. The debug dumps from
 [`backends/_sdk_debug.py`](../backends/_sdk_debug.py) are truncated and
-diagnostic-only. The export records each request body unredacted, with run,
-slice and spec identities, to an access-restricted store outside run folders
-and outside any published Corpus, with a stated retention; it is never
-published. An independent recorder at the HTTP layer keeps a digest of each
-canonical request body (transport-only fields such as `timeout` left out).
+diagnostic-only.
+
+The proposed export would store each unredacted request body with its run,
+slice and Spec identities. Restrict access, set a retention period and keep
+this material outside run folders and published Corpora. Never publish it.
+An independent HTTP recorder would keep a digest of each canonical request
+body, excluding transport fields such as `timeout`.
 
 Example unit: one example per tool-list segment of an invocation (the
 investigation turns with all tools, then the write-only turns), each rendered
@@ -227,13 +236,13 @@ cannot reach it within the cap, stop.
 
 ### Phase 6: train and serve
 
-Built: a LoRA adapter (small added weight matrices trained while the base
+Train a LoRA adapter (small added weight matrices trained while the base
 weights stay frozen) with a documented tool-calling trainer, for example TRL's
 `SFTTrainer` with assistant-only loss, served by an OpenAI-compatible server
-that loads adapters, for example vLLM or SGLang. Only the `implementer` role
-routes to it ([`backends/config.py`](../backends/config.py)), with
-`expected_served_model` set; pricing
-([`backends/pricing.py`](../backends/pricing.py)) uses the Phase 0 formula.
+that loads adapters, for example vLLM or SGLang. Route only the `implementer`
+role to that endpoint with `expected_served_model` set in the
+[route configuration](../backends/config.py). Use the Phase 0 formula to
+prepare a [pricing entry](../backends/pricing.py).
 
 Entry: Phase 5 exit. Exit test: valid tool calls in the served format on a
 held-out sample; if not, fix export or template first.

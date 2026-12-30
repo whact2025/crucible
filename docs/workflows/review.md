@@ -5,17 +5,25 @@ SPDX-License-Identifier: MIT
 
 # `review` — Review an explicit artifact
 
-Review evaluates one file or Corpus artifact through one executable rubric
-contract. The artifact, Spec intent, and explicitly allowed source evidence
-remain separate from generated findings and proposals.
+Review evaluates a file or a retained artifact against the latest Spec.
+The [rubric manifest](../../rubrics/_manifest.yaml) must list
+`workflows/review.py` as a consumer and require no tools. The current choices
+are `diff_scope`, `spec_clarity` and `tier_completeness`. The rubric name
+also selects the backend role.
+
+For `diff_scope`, use a Spec with a tier DAG. Replace `slice-id` with the
+ID of the slice whose directive governs the patch.
 
 ```bash
 uv run crucible review --spec /path/to/corpus --rubric diff_scope \
-  --artifact /path/to/candidate.patch --budget-usd 3
+  --artifact /path/to/candidate.patch --slice-id slice-id --budget-usd 3
 ```
 
-`--artifact-hash` selects an exact retained artifact instead of a file. The
-rubric manifest governs context, evidence sources, completeness, criteria,
+A file always needs `--slice-id` for `diff_scope`. With `--artifact-hash`,
+review can infer the slice from a unique attached implementation. If the same
+patch belongs to several slices, name a matching one explicitly.
+
+The rubric manifest governs context, evidence sources, completeness, criteria,
 finding severity, decisions, and target closure. Invalid contracts or truncated
 required evidence cannot produce approval. Bounded response repair fixes only
 the closed response protocol; it does not invent an extra semantic review round.
@@ -30,7 +38,8 @@ planning family its terminal reason in the call telemetry is
 Extending the re-ask to every model of the planning family moved the
 plan-review runtime identity, so a plan kept from before that change is planned
 again once.
-A caller may lower that one re-ask per call with `output_length_retry_budget`
+A Python caller of the internal review adapter may lower that one re-ask
+per call with `output_length_retry_budget`
 (an integer from 0 to the shared slot; the default is the slot); with 0 a cut
 ends at once (`output_length_exhausted`, or `backend_error` for a
 planning-family review) and the form repairs are unchanged.
@@ -61,10 +70,10 @@ exclusions, and the precise invocation scope.
 | `--backend-config` | Explicit closed routing YAML override; roles and discovery are defined by the workflow. |
 | `--backend-limit-deadline-seconds` | Finite positive monotonic deadline for each provider invocation; pair with limit mode. |
 | `--backend-limit-mode` | Explicit strict or diagnostic provider-limit admission; pair with the invocation deadline. |
-| `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
+| `--budget-usd` | Optional positive USD allowance. The adapter receives the limit and the workflow checks the returned cost. An overrun makes the verdict inconclusive. |
 | `--diagnostic-cost-policy` | Explicit diagnostic-only conservative cost interval policy; results remain non-promotable. |
-| `--response-retry-budget` | Response retry budget. See parser help for accepted values and defaults. |
-| `--rubric` | Name of a bundled rubric (under crucible/rubrics/). |
+| `--response-retry-budget` | Allow zero to eight response repairs after the first attempt. Defaults to zero. |
+| `--rubric` | Select a tool-free rubric admitted for this command. |
 | `--slice-id` | Slice whose directive scopes a diff_scope review. Required for path artifacts; hash artifacts may resolve it from an attached Implementation. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 
