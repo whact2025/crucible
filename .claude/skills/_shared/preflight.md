@@ -173,9 +173,8 @@ has no such option.
 Use the selected Crucible project while preserving explicit workflow paths:
 
 ```bash
-uv run --project "$CRUCIBLE_DIR" crucible <workflow> \
-  --spec "$SPEC_DIR" \
-  [workflow-specific arguments]
+uv run --project "$CRUCIBLE_DIR" crucible "${WORKFLOW:?}" \
+  --spec "$SPEC_DIR" "${WORKFLOW_ARGS[@]}"
 ```
 
 Pass `$TARGET_DIR` to `architect --cwd`, `tier --cwd`, `handoff --cwd`,
@@ -186,9 +185,9 @@ Pass `$TARGET_DIR` to `architect --cwd`, `tier --cwd`, `handoff --cwd`,
 
 ```bash
 (
-  cd "$TARGET_DIR"
+  cd "$TARGET_DIR" || exit 1
   uv run --project "$CRUCIBLE_DIR" crucible implement \
-    --spec "$SPEC_DIR" --slice <slice-id>
+    --spec "$SPEC_DIR" --slice "${SLICE_ID:?}"
 )
 ```
 

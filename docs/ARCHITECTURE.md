@@ -5,20 +5,24 @@ SPDX-License-Identifier: MIT
 
 # Crucible architecture
 
-Crucible turns an explicit problem into a verified candidate solution. The
-reusable pipeline supports ordinary repository work and two benchmark adapters:
-SWE-bench Verified and DeepSWE.
+Crucible coordinates development work in a repository. A caller can
+request an individual check, run a plan, or capture an existing patch.
+Each command reports the work it performed. Benchmark verifiers are
+specific to SWE-bench Verified and DeepSWE.
 
 ```mermaid
 flowchart TB
-    Input[Goal or selected suite task] --> Workflow[Goal, Plan, Architect, Tier]
-    Workflow --> Assay[Assay records, Corpus, primitives]
-    Workflow --> Roles[Typed backend roles and frozen routes]
-    Workflow --> Gates[Build, verify, breach, review]
-    Roles --> Tools[Directive-scoped source and mutation tools]
-    Gates --> Corpus[(Versioned Corpus and terminal evidence)]
-    Suites[SWE-bench and DeepSWE] --> Workflow
-    Suites --> Verifier[Independent hidden verifier]
+    Spec[Promoted specification] --> Plan[Plan or reuse an accepted plan]
+    Plan --> Tier[Architect dispatches tiers]
+    Tier --> Author[Scoped implementation]
+    Author --> Gates[Configured checks]
+    External[Existing edit] --> Capture[Handoff]
+    Capture --> Gates
+    Gates --> Evidence[(Assay records and run outcomes)]
+    Capture --> Evidence
+    Evidence --> Inspect[Inspect eligible direct handoff]
+    Benchmark[Benchmark adapter] --> Plan
+    Benchmark --> Verify[Suite evaluation when requested]
 ```
 
 ## Components
@@ -36,11 +40,14 @@ flowchart TB
 ## Durable solution authority
 
 `spec.yaml` is authoring input. Promotion creates a canonical Spec version;
-`Corpus.latest_spec()` reads the highest valid manifest. Planning publishes an
+[Assay](https://github.com/whact2025/assay) reads the latest manifest.
+An invalid latest version can stop loading without falling back to an old one. Planning publishes an
 accepted TierDAG together with review, validation, and source provenance.
 Rejected candidates never become executable plan authority.
 
-Record-producing commands open private run envelopes. `run_manifest.json`
+Normal workflow runs create a private run directory. Exact journal
+recovery and diagnostic route binding have separate output contracts.
+Inspecting a handoff reads existing records. `run_manifest.json`
 binds the process and input identity; `saga.json` binds child operations;
 `summary.json` reports progress; immutable `result.json` and typed
 `outcome.json` describe terminal completion. Content-addressed record refs and
@@ -51,8 +58,11 @@ Spec transitions publish transactionally. Diagnostics do not replace authority.
 Architect establishes or reuses current plan authority and walks tiers in
 topological order. Tier executes scoped directives and its enabled smoke,
 build/verify, breach, and review gates. Implement records one model attempt.
-Handoff captures externally completed work using the same scope and evidence
-contracts. Breach separates attack specification, isolated test authoring,
+Ordinary Handoff reports unrelated changes and leaves them out of the
+captured patch. Its [strict mode](workflows/handoff.md) checks all Git-visible
+changes for one direct slice and requires fresh verification to record the
+edit. A capture may have an unverified diagnostic result outside strict
+mode. Landing is a separate lifecycle decision. Breach separates attack specification, isolated test authoring,
 pre-fix execution, production repair, post-fix execution, and adjudication.
 
 Models author proposals and code. Workflow code executes deterministic gates.
@@ -63,8 +73,10 @@ cannot silently become approval.
 
 ## Parallel work
 
-Plan, Architect, SWE-bench, and DeepSWE default to three independently generated
-complete proposals. Each draft has a fresh backend/session and reads the same
+For new plans, Plan and Architect default to three independent proposals.
+The ordinary benchmark cascades use the same default. Retaining an eligible
+plan avoids new planning calls. DeepSWE's single-call comparison and retained
+candidate retry take separate paths. Each draft has a fresh backend/session and reads the same
 source snapshot, excluding Corpus and control outputs. Planners cannot inspect
 sibling drafts. Deterministic checks and independent Critic/Judge reviews run
 against the actual target. Comparison, over the proposals whose Critic and
@@ -88,9 +100,11 @@ flowchart LR
 One explicit finite budget covers drafts, candidate reviews, comparison,
 synthesis review, and plan revisions. Disjoint allowances limit new calls;
 provider enforcement is reported honestly as a soft ceiling where applicable.
-Missing accounting, unsettled children, budget overruns, or source changes
-block acceptance. Retain
-all branch evidence and costs, including rejected drafts. Goal approval is the
+Unresolved accounting, unsettled children, budget overruns and source
+changes block acceptance. An explicitly admitted recovered server error
+can qualify under the competition’s bounded accounting policy. The
+`server_error_publication` record must match replayed traces, prices, counts
+and worst-case cost. Retain the costs of rejected drafts as well. Goal approval is the
 interactive design skill's prerequisite, separate from model review decisions.
 The publication owner rechecks the frozen source identity under the Corpus
 lock before making a plan executable, including candidates with no citations.
@@ -130,7 +144,9 @@ Supported entrypoints live in [orchestration.py](../orchestration.py).
 ## Routes, tools, and limits
 
 The closed `crucible.backend-routing.v1` schema rejects unknown roles, fields,
-adapters, and unsupported features. Each role has a maximum capability: text,
+and adapters. Enforcing routes reject unsupported features before transport.
+Explicit diagnostic admission may retain a rejected feature profile with a
+warning and block promotion of its results. Each role has a maximum capability of text,
 read-only, or workspace write. The resolved route and pricing identity remain
 frozen throughout nested benchmark execution. Requested/served model and
 runtime identities, prompt/schema/tool/policy identities, and session behavior
@@ -142,12 +158,28 @@ settings, and tools. Writable paths come from the typed directive; model text
 cannot broaden them. Adapter-native executors remain disabled for confined
 writers.
 
+With source tools and both planner limits enabled, Architect compares
+each completed read with its four most recent request and result pairs.
+Four consecutive matches trigger a warning. A further recent request
+can be refused while a new cursor can advance. The comparison uses
+exact requests and full results. It cannot recognize every semantic
+paraphrase. Standalone Plan’s plain source tools do not have this guard.
+
 Limits declare their enforcement strength. Aggregate workflow cost and
 per-instance budgets are distinct from hard provider-side invocation limits.
 Explicit diagnostic cost intervals support only their admitted uncertainty;
 they never become exact actual charges or promotable benchmark evidence.
 
 ## Mutation and recovery
+
+A detached Git worktree separates edits to tracked files. It does not
+confine project commands, remove inherited credentials or disable network
+access. A cleanup failure can retain the worktree and its lease. Use a
+trusted checkout for local commands.
+
+Treat previews individually. `handoff --dry-run` records a run without
+attaching an implementation. [`reconcile --dry-run`](workflows/reconcile.md)
+can first reconcile stale runs and recover journals, changing the checkout.
 
 A durable journal captures pre-mutation bytes, modes, symlinks, index state,
 and lineage. Locks serialize writers sharing Git or root identity. Rollback,
@@ -212,8 +244,9 @@ capture enforces suite patch rules and retains exact bytes. Pristine visible
 verification replays the candidate independently. Hidden material is exposed
 only to deterministic verifier code, never authoring models.
 
-SWE-bench publishes leaderboard-shaped predictions and official harness
-outcomes. DeepSWE publishes verifier evidence and binary rewards. Cascade
+SWE-bench can emit predictions without running the official harness.
+Report official outcomes only for an actual evaluation. DeepSWE produces
+verifier evidence and binary rewards when the corresponding checks run. Cascade
 return codes, diagnostic route success, and plausible patches remain distinct
 from solved-task truth. Resume validates recipe, route, dataset, policy,
 container, and candidate identities before reuse.

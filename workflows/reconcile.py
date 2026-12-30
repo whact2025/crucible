@@ -68,7 +68,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="report the reconciliation decision without publishing records",
+        help="preview publication. Stale-run and journal recovery can still change state.",
     )
     return parser.parse_args(argv)
 

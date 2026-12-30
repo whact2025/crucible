@@ -5,10 +5,16 @@ SPDX-License-Identifier: MIT
 
 # `deepswe` — Run DeepSWE
 
-DeepSWE selects tasks from a manifest and runs an isolated solution cascade.
-Public repository source and development checks support authoring. A separate,
-one-shot verifier alone receives private tests; its binary reward is the
-benchmark result. Architect progress remains diagnostic.
+DeepSWE selects tasks from a manifest. Its default implementation path runs
+the isolated solution cascade. The `--single-call` comparison uses one
+implementer invocation. The separate `--kept-suite-retry` path starts with
+a retained candidate and may call the implementer once more. Both comparison
+paths bypass planning and Breach.
+
+The authoring environment uses public repository source and development
+checks. Eligible candidates go to a separate verifier for private testing.
+Its binary reward determines the benchmark result. Architect progress
+remains diagnostic.
 
 ```bash
 uv run crucible deepswe --spec /path/to/deepswe-corpus \
@@ -24,7 +30,7 @@ Implementation runs selected tasks serially with individual Corpora, isolated
 workspaces, container identities, storage budgets, and child operations.
 Repository, language, category, and task filters define the explicit cohort.
 
-Each task defaults to three independent concurrent complete plans. Each proposal
+The cascade requests three independent concurrent plans by default. Each proposal
 receives deterministic checks and adversarial review. Comparison may select a
 plan or synthesize one that receives fresh acceptance gates. One unchanged task
 budget covers every branch and subsequent implementation. Planning shares at
@@ -106,8 +112,8 @@ The setting is refused with `--single-call` and bound in the task checkpoint;
 with each draft's closing replies, and with the setting off every request and
 record is as before (the source digests of the changed files move).
 
-The serial task loop does not serialize the active task's draft requests: up
-to three can run concurrently. `--planner-count 1` explicitly selects the
+The serial task loop allows concurrent drafts within the active task.
+The default is three. `--planner-count 1` explicitly selects the
 single-track path and is required for `--diagnostic-cost-policy`; the same task
 reserves still apply. Backend limit diagnostic mode alone does not select a
 single planner.
@@ -905,27 +911,27 @@ exclusions, and the precise invocation scope.
 | `--backend-config` | Explicit closed routing YAML override; roles and discovery are defined by the workflow. |
 | `--backend-limit-deadline-seconds` | Finite positive monotonic deadline for each provider invocation; pair with limit mode. |
 | `--backend-limit-mode` | Explicit strict or diagnostic provider-limit admission; pair with the invocation deadline. |
-| `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
-| `--budget-usd-per-instance` | Whole-task USD cap applied independently to each cascade. Planning retains its 40% allowance, implementation/verifier at least 50%, and contingency 10%, across all planners. |
+| `--budget-usd` | Aggregate spending limit for all selected tasks. Each new task receives at most the remaining allowance. |
+| `--budget-usd-per-instance` | Per-task cap, reduced if the aggregate allowance is lower. The cascade reserves up to 40% for planning, at least 50% for implementation and verification, and 10% for contingency. Both comparison paths require a positive per-task cap. |
 | `--category` | Whitelist by category (feature_request / bugfix / enhancement); repeatable. |
 | `--dataset` | Path to the deep-swe clone's tasks/manifest.json. Fetch out-of-band: `git clone https://github.com/datacurve-ai/deep-swe.git`. |
 | `--diagnostic-cost-policy` | Explicit diagnostic-only conservative cost interval policy; requires `--planner-count 1` and results remain non-promotable. |
 | `--dry-run` | Print the selected task plan without running the cascade. |
 | `--go-test-file-deps` | `on` (default) or `off`: whether each Go development gate checks that every added test file its surface declares builds without the other test files the cascade added. `off` is bound in the task checkpoint. |
-| `--implement` | Run the cascade per task (plan → tier → breach → review → verify) in a serial task loop. |
+| `--implement` | Process tasks serially using the cascade by default or one of the two comparison paths. |
 | `--kept-suite-retry` | With `--implement`: start each task from a kept single-call candidate in `DIR/<task_id>/`, play the visible development suite once on it in a separate checkout, and make at most one further implementer invocation when new or worsened failures show; graded by the cascade's capture, replay and hidden verifier. Requires `--budget-usd-per-instance` and `--lifecycle-out`; refuses `--single-call`, planner, replan and diagnostic options; forces breach off. |
 | `--language` | Whitelist by language (typescript / python / go / rust / javascript); case-insensitive; repeatable. |
 | `--lifecycle-out` | If set, checkpoint one durable lifecycle record per task (`{task_id, ext_id, status, rc, wall_seconds, ...}`) in JSONL format. Repeated runs repair a torn tail, skip already-recorded task identities, and never add duplicate rows. This is a LIFECYCLE report, not a leaderboard predictions JSONL — model.patch capture from /logs/artifacts/model.patch is a separate concern not exposed by this flag. |
 | `--limit` | Cap the post-filter task count (default: no cap). |
 | `--list` | Print the filtered task list (task_id\trepo\tlanguage\tcategory) and exit. No cascade work. |
 | `--max-patch-bytes` | Absolute candidate/model.patch byte cap (default: 64 MiB; bounded above by 512 MiB). |
-| `--max-turns` | Turn limit of every planner and implementer invocation, including the one `--single-call` invocation and the one `--kept-suite-retry` invocation (default 90). |
+| `--max-turns` | Turn limit per planner or implementer invocation, including any comparison or retry invocation. Defaults to 90. |
 | `--no-include-breach` | Disable the breach loop for this run. Default ON via DEEPSWE_BREACH_POLICY.enabled=True. |
 | `--planner-count` | Independent complete proposals per task, 1–8; default 3 sharing one task's planning allowance. Explicit 1 selects the single-track path. |
 | `--planner-output-limit-continuation` | `off` (default) or `on`: whether each independent planner draft call goes on after a reply cut at its output limit without a tool call, up to the adapter's bound of consecutive cut replies, with the planner role's cumulative output and wall-second allowances derived from it. `on` requires `--planner-count` 2 or more, is refused with `--single-call`, and is bound in the task checkpoint. |
 | `--planner-source-limit-closing-reply` | `off` (default) or `on`: whether an independent planner draft whose source tool call is denied at its source tool-call limit gets, when the call's budget and time allow it, one closing request without tools, whose reply is kept only when the strict plan decode accepts it as written. `on` requires `--planner-output-limit-continuation on`, is refused with `--single-call`, moves no allowance, and is bound in the task checkpoint. |
-| `--planner-tool-call-limit` | Planner tool call limit. See parser help for accepted values and defaults. |
-| `--planner-tool-result-bytes` | Planner tool result bytes. See parser help for accepted values and defaults. |
+| `--planner-tool-call-limit` | Maximum source-tool dispatches per planner. Defaults to 32. |
+| `--planner-tool-result-bytes` | Cumulative successful source-tool payload per planner in UTF-8 bytes, excluding control and error annotations. Defaults to 262,144. With multiple planners the effective cap is at most 245,760 per draft. |
 | `--replan` | Explicitly regenerate each task's DAG with the selected planner count and DeepSWE rubric. A changed benchmark planning identity already forces fresh planning during an authorized attempt. |
 | `--repo` | Whitelist by repo (owner/name short form, e.g. ``abs-lang/abs``); repeatable. |
 | `--rerun` | Re-execute every selected task even when its canonical checkpoint is reusable. |

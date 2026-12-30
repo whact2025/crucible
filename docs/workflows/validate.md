@@ -20,10 +20,13 @@ the Spec declares `project_context.submodule_path`, pass its outer workspace
 so the path is composed once. The effective project directory must exist and
 be accessible. An explicitly supplied rule list must contain at least one
 rule identifier. A setup failure leaves the Spec without a new verdict.
-Exceptions in rule execution become blocking rule-error findings.
+An exception raised while a rule runs produces a Critical `rule_error`
+finding. An unknown rule identifier or an invalid rule signature can instead
+raise during setup, before any verdict is recorded.
 
 The summary and attached validation verdict retain findings and severity.
-Critical or High findings block the gate. Validation makes no model calls and
+Only Medium and Low findings are nonblocking. Unknown severities also block
+the gate. Validation makes no model calls and
 cannot establish semantic plan approval by itself.
 
 ## Options
@@ -49,6 +52,6 @@ files; events, traces, and domain artifacts are conditional. Source:
 
 | Code | Meaning |
 |---|---|
-| `0` | All findings below Critical/High severity floor. |
-| `1` | At least one Critical/High finding. |
-| `2` | Setup failure, including unavailable context for a selected context-aware rule. |
+| `0` | No findings or only Medium and Low findings. |
+| `1` | A blocking finding, or an unhandled error. Check for a recorded verdict. |
+| `2` | Missing Spec, empty rule selection, unavailable required context or argument parsing error. |

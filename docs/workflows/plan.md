@@ -20,11 +20,14 @@ every model-authored plan (a single-track Planner reply, each independent
 draft, a proposed synthesis) are canonicalized against that resolved project
 root, never the process working directory; the scope paths of a
 `--review-candidate` file are not rewritten. Source access
-is explicit and read-only. Planner source-call and payload-byte ceilings are
-workflow-owned; under Architect each competing planner has its own ledger.
+is explicit and read-only. Standalone Plan attaches the source tools
+directly when enabled. [Architect](architect.md) can additionally enforce
+source-call, payload-byte and repeated-read limits for each planner.
 
-The default is three concurrent planners. Each receives the same goal and a
-separate backend, tools, conversation, and debug directory. Source tools read
+Plan defaults to three concurrent planners. Using two to eight planners
+requires a positive, finite `--budget-usd` shared across the run. Each
+planner gets the same goal and its own backend, conversation, debug directory
+and optional tools. When enabled, source tools read
 one frozen copy of the project's tracked and nonignored untracked files;
 symbolic links and submodule entries are left out without being followed, a
 file over two MiB is left out unread, and
@@ -482,6 +485,30 @@ without acquiring a Planner backend. A changed fixed candidate needs a new
 explicit input. Required source references and exact citation identities remain
 mandatory even when generic validation is deliberately skipped.
 
+## Planner control and session recovery
+
+With `--planner-count 1`, `--enable-planner-control` checks the current
+run's pause, steering and cancellation state at the start of each Planner
+invocation. It does not interrupt an in-flight request or poll between
+internal transport retries. Critic and Judge calls are outside this
+checkpoint. A pause or cancellation ends this command with exit 3.
+
+Use `--planner-session-id` for a named conversation on a route that
+supports workflow-bound continuity. If the provider rejects reuse as stale,
+the Planner can try a fresh session once when the matching trace and
+accounting establish that the rejected attempt consumed nothing. With
+control enabled, it checks again before retrying and applies the current
+steering instruction.
+
+The session store tracks operations and usage. It cannot restore a debate
+from a committed provider result. Plan blocks replay of a committed
+operation. For an unresolved operation, inspect `pending_operation` in the
+run summary. Supply the three recovery options together only when external
+evidence proves the named request was never accepted. [Recover Plan](recover_plan.md)
+handles a separate case involving a completed, budget-stopped review.
+
+## Publication and source references
+
 An accepted result commits the DAG, review/validation refs, and plan-contract
 provenance together. Rejection, inconclusive coverage, validation veto, stale
 source identity, or failed final TOCTOU checks cannot leave an executable
@@ -681,13 +708,13 @@ exclusions, and the precise invocation scope.
 | Option | Purpose |
 |---|---|
 | `--backend-config` | Explicit closed routing YAML override; roles and discovery are defined by the workflow. |
-| `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
+| `--budget-usd` | Cumulative budget across the run. Required for parallel planning. Also limits cumulative spend in a named Planner session. |
 | `--critic-rubric` | Name of a bundled rubric (under crucible/rubrics/). |
 | `--cwd` | Workspace root containing the Spec's optional project_context.submodule_path. Planner backends and source tools run from the resolved project root. Default: process cwd. |
-| `--enable-planner-control` | Check for pause, steering and cancellation before each planner provider call. After a stale session rejection the planner checks again and applies the latest steering to any fresh attempt. Off by default. |
+| `--enable-planner-control` | Opt into cooperative checkpoints for a single Planner, including before an eligible fresh retry after stale reuse. |
 | `--enable-source-tools` | Attach build_source_tools(ctx) — read_source / grep_symbol / find_callers — as an in-memory MCP server so the planner can ground its tier_dag against verified repo paths through a confined read-only MCP surface. Off by default to preserve the minimal no-tools planning shape. |
 | `--judge-rubric` | Required independent judge rubric name (default: plan_judge). |
-| `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
+| `--max-turns` | Turn limit per Planner, Critic or Judge invocation. Defaults to 5. Also limits cumulative turns in a named Planner session. |
 | `--max-validate-replan-attempts` | Allow 0 or 1 Planner-only deterministic correction (default: 1; fixed candidates use 0). With more than one planner it is the one guarded correction each failing draft may get. In single-track mode the correction does not repeat the full Critic/Judge cycle; a corrected competition draft is reviewed again in full. |
 | `--no-validate-gate` | Skip generic deterministic candidate validation and TOCTOU rules, never read-only source identity checks; the Planner is still told every blocking rule, although of those only the read-only reference rule then runs. Default: validate each candidate before paid Critic/Judge review, then recheck once before publication. |
 | `--planner-count` | Independent complete proposals, 1–8; default 3. Parallel generation requires a finite shared total budget. Fixed-candidate review defaults to 1 and rejects larger values. |
@@ -818,6 +845,6 @@ Source: [workflows/plan.py](../../workflows/plan.py).
 | Code | Meaning |
 |---|---|
 | `0` | `PlanOutcome.decision="accepted"`; the enabled validation gate passed and an executable DAG was persisted. |
-| `1` | The accepted candidate failed the final deterministic TOCTOU recheck. |
+| `1` | Validation blocked the plan, including a failed final recheck or a changed competition source before publication. |
 | `2` | `PlanOutcome.decision="rejected"` or a handled setup failure. |
-| `3` | `PlanOutcome.decision="inconclusive"`, including budget/round exhaustion, missing DAG, incomplete review coverage, or a Planner backend that returned no reply (`planner_infrastructure_failure`): by the end of the round budget with one planner, or when no independent draft came back with several. |
+| `3` | Inconclusive planning, including exhausted budget or rounds, a missing DAG, incomplete coverage or `planner_infrastructure_failure`. Also covers `paused`, `cancelled`, `planner_session_blocked` and `concurrent_spec_change`. Inspect the summary before retrying. |

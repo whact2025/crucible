@@ -7,7 +7,8 @@ SPDX-License-Identifier: MIT
 
 Files marked with a Syntonie copyright and `LicenseRef-Proprietary` use
 the [Syntonie proprietary terms](LICENSES/LicenseRef-Proprietary.txt).
-The native handoff test carries this notice and is excluded from the wheel.
+The handoff scope and receipt modules and offline installer carry this
+notice in the root wheel. Test files remain outside the wheel.
 Existing MIT material retains its original permissions.
 
 Whact's first-party source, documentation, configuration, and calibration

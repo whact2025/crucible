@@ -126,7 +126,7 @@ exact already reviewed DAG, retain it only by digest:
 ```bash
 uv run --project "$CRUCIBLE_DIR" python \
   "$CRUCIBLE_DIR/.claude/skills/_shared/bin/promote_spec_yaml.py" "$SPEC_DIR" \
-  --retain-plan-digest sha256:<64-hex-digits>
+  --retain-plan-digest "${PLAN_DIGEST:?Set the full retained sha256 digest}"
 ```
 
 This promotion is not plan acceptance. Run Architect separately with the same

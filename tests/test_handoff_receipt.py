@@ -5,6 +5,7 @@
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -43,6 +44,22 @@ def _capture(tmp_path: Path, verification: str = "passed"):
     ]) == 0
     ref, = corpus.latest_spec().implementation_refs
     return corpus, ref, corpus.get_record(ref, as_type=Implementation)
+
+
+def test_documented_receipt_example_runs_from_capture(tmp_path, capsys):
+    corpus, ref, _ = _capture(tmp_path)
+    (tmp_path / "handoff.json").write_text(capsys.readouterr().out, encoding="utf-8")
+    page = Path(__file__).resolve().parents[1] / "docs" / "PUBLIC_API.md"
+    section = page.read_text(encoding="utf-8").split("## Inspect a direct handoff", 1)[1]
+    snippet = section.split("```python\n", 1)[1].split("\n```", 1)[0]
+    example = subprocess.run(
+        [sys.executable, "-I", "-c", snippet],
+        cwd=tmp_path, env={"HOME": str(tmp_path), "PATH": os.defpath},
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    assert json.loads(example.stdout) == read_handoff(
+        spec_dir=corpus.spec_dir, slice_id="s0", implementation_ref=ref,
+    ).to_mapping()
 
 
 def _inspect(spec_dir, *args):

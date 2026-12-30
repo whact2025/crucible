@@ -41,10 +41,10 @@ finite and positive. An explicit `--planner-count 1` selects the single-track
 diagnostic path without the competition's 40% partition.
 
 Task-worker concurrency is separate from planner concurrency. Each active
-instance can issue three simultaneous draft requests; two workers can issue
-six. Any configured source-discovery limit applies per competing planner: each
-draft has its own ledger. The planner count does not expand mutation or
-verifier authority.
+instance can issue three simultaneous draft requests at the default planner
+count, so two workers can issue six. Any configured source-discovery limit
+applies per competing planner. Each draft has its own ledger. The planner
+count does not expand mutation or verifier authority.
 
 Patch capture admits production source and rejects test-only, out-of-scope,
 metadata, or ambiguous candidates according to suite policy. Exact captured
@@ -112,7 +112,7 @@ exclusions, and the precise invocation scope.
 | Option | Purpose |
 |---|---|
 | `--backend-config` | Explicit closed routing YAML override; roles and discovery are defined by the workflow. |
-| `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
+| `--budget-usd` | Aggregate spending limit across instances. The scheduler divides the available allowance among free worker slots, subject to each instance's cap. |
 | `--budget-usd-per-instance` | Whole-instance cost ceiling across planning, implementation, and gates. Competition shares at most 40% for planning. Aggregate worker allocation may impose a smaller effective cap. An aborted cascade retains captured diagnostic candidates under suite policy. |
 | `--dataset` | Path to a SWE-bench Verified instances file (JSON list or JSONL). Fetch the dataset out-of-band, e.g. via ``huggingface-cli download princeton-nlp/SWE-bench_Verified``. |
 | `--dry-run` | Walk the filtered subset and emit a zero-patch predictions file (every Prediction.model_patch = empty string). Used to validate dataset + filter + predictions shape before spending LLM budget. |
@@ -121,8 +121,8 @@ exclusions, and the precise invocation scope.
 | `--instance-id` | Whitelist by instance_id; repeatable. Empty (default) = no instance-id filter. |
 | `--limit` | Cap the post-filter instance count (default: no cap). |
 | `--list` | List instance ids + repo + base_commit for the filtered subset; no backend invocation, no predictions emitted. |
-| `--max-concurrent-instances` | Bound independent per-instance workers; default 1. Each active worker can also issue three concurrent draft requests. Use separate task workspaces and an acquisition cache with concurrent runs. |
-| `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
+| `--max-concurrent-instances` | Bound independent per-instance workers. Defaults to one worker, which can issue three concurrent draft requests at the default planner count. Use separate task workspaces and an acquisition cache with concurrent runs. |
+| `--max-turns` | Turn limit per planner or implementer invocation. Defaults to 90. |
 | `--no-build-verify` | Opt out of the per-slice visible-test gate. The isolated authoring container remains mandatory because benchmark code and agent shell commands are never executed on the host. The final patch-only pristine visible gate remains mandatory. Hidden evaluation tests are never used by either gate. |
 | `--no-evaluate-inline` | Disable official hidden evaluation during this run. Candidate and visible-verification evidence remain distinct from a solved-task result. |
 | `--no-include-breach` | Skip the per-instance breach (adversarial test) phase. Default: on. Off is for smoke and ablation runs only. |

@@ -17,16 +17,18 @@ uv run crucible <workflow> --help
 
 ```mermaid
 flowchart LR
-    goal --> plan
-    plan --> architect
+    goal -. promoted spec .-> plan
+    plan -. accepted plan .-> architect
     architect --> tier
     tier --> implement
-    tier --> breach
-    tier --> review
-    handoff --> breach
-    swebench --> architect
-    deepswe --> architect
-    plan --> validate
+    tier -. enabled .-> breach
+    tier -. enabled .-> review
+    handoff -. requested .-> breach
+    handoff -. requested .-> review
+    handoff -. recorded direct edit .-> Inspect[handoff inspect]
+    swebench -. cascade .-> architect
+    deepswe -. cascade .-> architect
+    plan -. deterministic checks .-> validate
     plan -. retained budget-stopped review .-> recover_plan
     tier -. recovery .-> reconcile
     tier -. exact recovery .-> journal_recover
@@ -41,7 +43,7 @@ flowchart LR
 | [breach](breach.md) | Adversarially challenge a candidate. |
 | [deepswe](deepswe.md) | Run DeepSWE. |
 | [goal](goal.md) | Refine a solution goal. |
-| [handoff](handoff.md) | Record interactive implementation. |
+| [handoff](handoff.md) | Capture an existing edit or inspect a recorded direct handoff. |
 | [implement](implement.md) | Record one implementation attempt. |
 | [journal_recover](journal_recover.md) | Recover one exact retained mutation. |
 | [plan](plan.md) | Derive and adjudicate an executable plan. |
@@ -52,9 +54,16 @@ flowchart LR
 | [tier](tier.md) | Execute and gate one tier. |
 | [validate](validate.md) | Validate an accepted or candidate Spec. |
 
+The arrows show available paths. Selecting one command does not run
+every downstream command. `handoff inspect` is a subcommand with its
+own help and exit codes. A worktree isolates checkout edits only.
+Check the recovery notes before previewing reconciliation.
+
 The built-in model route is Codex `gpt-6-astra` with `max` reasoning. An explicit
 closed routing file replaces or overrides it. Routes freeze across nested
-cascades; unsupported capabilities fail before transport.
+cascades. Enforcing routes reject unsupported features before transport.
+An explicit diagnostic route can retain a rejected feature profile with a
+warning. Its results cannot be promoted.
 
 Implement, Tier, Breach, and Architect end as `setup_error` (exit `2`) before
 any model call when a role that writes routes to Codex, Claude, DeepSeek, or

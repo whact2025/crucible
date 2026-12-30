@@ -7,15 +7,17 @@ SPDX-License-Identifier: MIT
 
 Architect establishes or reuses an accepted plan, validates its authority,
 and executes tiers in topological order through the shared Tier workflow.
-Every composite operation retains child saga bindings and a cumulative budget.
+Architect tracks its child workflows and cumulative spending. A budget
+limits further dispatch. An adapter may report an overrun after a call.
 
 ```bash
 uv run crucible architect --spec /path/to/corpus --cwd /path/to/repository \
   --planner-count 3 --include-breach --include-review --budget-usd 20
 ```
 
-The default path builds and verifies every slice. Breach and review follow the
-selected product/policy and explicit options. Directly reused plans must retain
+By default, Tier runs the build and verification required by each directive.
+A build-only directive does not require a test run. Breach and review follow
+the selected policy and options. Directly reused plans must retain
 current source and plan-contract provenance. `--replan` authorizes replacement.
 For ordinary solutions, `--reaccept-plan-digest` instead binds an exact retained
 DAG and reruns current deterministic checks. These options are mutually exclusive.
@@ -72,24 +74,31 @@ is counted apart, under `quote_class_reference_repairs` beside
 `reference_repairs`, with the requirement-reference findings no rule mapped
 on forced draft replies, corrections and revisions under
 `unmapped_reference_findings` (see [Plan](plan.md)).
-With more than one planner, the planner source-call and result-byte limits
-apply to each draft in its own ledger, in any run, not only a benchmark: the
-run can dispatch up to the planner count times each limit, and each draft's
-result bytes are capped at 245,760 (the draft's 262,144-byte context minus the
-16 KiB tool-control allowance); a smaller request is kept, and the same cap
-applies to the run's own (parent) ledger. The `planner_tool_budget` events
-then list each draft's ledger in `planner_ledgers` and their sum in
-`planner_ledger_sum`; their top-level counters describe the parent ledger,
-which drafts do not use.
 
-With planner source limits enabled, each ledger compares the tool name,
-sorted JSON arguments and full result bytes against its last four completed
-reads. Four consecutive matches trigger a warning. Repeating any request
-from those four reads then ends the invocation before dispatch. A new page
-can still proceed. A new request or a newly observed result clears the
-streak while all prior calls and bytes stay charged. Shared read-only
-children and correction rounds use the same ledger. The terminal event
-records `consecutive_repeated_reads` and `denied_repeated_reads` per ledger.
+## Planner source limits
+
+Enable `--enable-source-tools` and supply both `--planner-tool-call-limit`
+and `--planner-tool-result-bytes` to enforce these limits and detect repeated
+reads. Source tools alone do not enable the ledger.
+
+With multiple planners, each draft gets a separate ledger. Three planners
+can spend three times the per-draft allowance. Each draft and the parent
+ledger use the smaller of the requested byte limit and 245,760 bytes,
+leaving 16 KiB of the 262,144-byte context for tool control. The terminal
+`planner_tool_budget` event reports the parent counters at the top level
+and the draft counters in `planner_ledgers` and `planner_ledger_sum`.
+
+A read counts as a repeat when its tool name, sorted JSON arguments and
+full result match one of the previous four admitted reads. After four
+consecutive repeats, any request in that window is denied before dispatch.
+For one unchanged request, the fifth successful read reaches that threshold
+and the sixth is denied. An exhausted byte allowance takes precedence over
+the repeat warning. A new page can proceed within the remaining limits.
+New evidence resets the streak and preserves all charges. Shared children
+and corrections use the same ledger. Each ledger reports
+`consecutive_repeated_reads` and `denied_repeated_reads`.
+
+## Execution and resume
 
 Programmatic `run_architect(..., cwd=...)` requires an explicit repository root.
 Its separate opt-in read-only analysis fan-out joins reports into one planner
@@ -99,10 +108,14 @@ The fan-out's discovery budgets cover all its children. Shared-checkout writes
 remain serialized; separate
 `worktree=True` invocations isolate concurrent solutions.
 
-`--stop-after-tier` produces a partial checkpoint, not a complete solution.
-Resume uses attached implementation and terminal evidence. A failed child
-stops the current topological execution; a retryable terminal permits a fresh
-attempt after settlement rather than silent continuation.
+Stopping before the last tier with `--stop-after-tier` produces a partial
+checkpoint. Reaching the last tier still allows completion. A failed child
+stops the walk. A retryable terminal permits a fresh attempt after settlement.
+
+Resume checks the attached implementation, matching scope and required
+evidence. A no-change result can qualify only for a directive with no write
+scope or a Handoff that explicitly allowed an empty result. An autonomous
+attempt that made no changes to a writable slice remains incomplete.
 
 ## Options
 
@@ -137,14 +150,14 @@ exclusions, and the precise invocation scope.
 | `--planner-tool-result-bytes` | Hard cumulative UTF-8 ceiling on successful planner tool payload bytes per planner (workflow control/error annotations excluded). With more than one planner, each draft's ceiling is clamped so it plus the 16 KiB tool-control allowance fits the draft's 262,144-byte context (245,760). Must be paired with --planner-tool-call-limit. |
 | `--reaccept-plan-digest` | For ordinary solutions, explicitly reaccept the retained DAG only when its canonical digest exactly matches this value. No planning models are called; current deterministic validation and v3 provenance binding remain mandatory. Rejected with typed benchmark planning policy. |
 | `--replan` | Force re-planning even when the spec already carries an accepted tier_dag. Reuse is allowed only when its root/planner/reviewer provenance fingerprint still matches; stale plans fail closed until --replan explicitly authorizes replacement. |
-| `--replan-on-validate-fail` | If the existing tier_dag fails the validation gate, re-run plan() to produce a fresh tier_dag and validate that. Without this flag, a failing validation aborts. |
-| `--restart` | Skill-internal opt-out: ignore prior Implementation records and re-run every slice in every tier. Default behavior auto-resumes skip-worthy slices (success / soft_fail_no_changes) from the Corpus. Forwarded to run_tier. |
+| `--replan-on-validate-fail` | Allow bounded repair of a reused plan after validation fails. Fresh plans and exact reacceptance cannot enter this repair path. |
+| `--restart` | Disable automatic reuse of landed tiers and prior slice implementations. Plan replacement is a separate decision. |
 | `--skip-build-verify` | Skip the build+verify subprocess wrapping per slice. By default, every assay.implement result is fed to _build_verify.build_and_verify(...) and the Implementation.classification is overwritten with the richer outcome (success / build_failed / verify_failed / partial / runner_missing). |
-| `--skip-validate` | Skip generic validation rules, never read-only source identity checks for fresh or reused plans. By default, architect runs assay.validate against the tier_dag before per-slice implement and halts on any Critical/High finding. Pass --skip-validate to override (NOT recommended; the gate catches plan-quality issues the implementer would otherwise have to clean up). |
+| `--skip-validate` | Skip generic rules where permitted. Read-only source identity checks still apply. New multi-planner competitions and exact reacceptance reject this flag. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 | `--stop-after-tier` | Stop after the given tier index (0-based, topo order). |
 | `--verify-timeout-s` | Per-slice verify-phase subprocess timeout in seconds (forwarded to run_tier → _build_verify). Default matches DEFAULT_VERIFY_TIMEOUT_S (60 min). Raise for large test suites — e.g. --verify-timeout-s 14400. |
-| `--worktree` | Open one fresh git worktree off cwd's HEAD for the Architect invocation. Every dispatched tier uses that worktree, which is cleaned up when Architect exits. Provides checkout isolation between concurrent Crucible runs. |
+| `--worktree` | Start a fresh Git worktree from HEAD for tier execution. All tiers share it. Cleanup can fail or retain a worktree with an active mutation journal. |
 
 ## Evidence
 
@@ -158,8 +171,8 @@ files; events, traces, and domain artifacts are conditional. Source:
 | Code | Meaning |
 |---|---|
 | `0` | All tiers completed, or a requested `--stop-after-tier` checkpoint produced explicit `partial_stopped` status. |
-| `1` | A tier failed, the single cumulative budget was exhausted during planning, validation repair, or tier execution, corpus-backed cost accounting became incomplete, a deferred attack was not observed passing (`pending_attack_unobserved`), or a tier completed without an attack phase (`tiers_not_attacked`). |
-| `2` | Planning returned a non-budget rejected/inconclusive outcome, or the pre-implementation validation gate failed for a non-budget reason. |
+| `1` | A tier, orchestration or checkpoint failed, the budget ran out, accounting blocked completion, a required attack remained unobserved (`pending_attack_unobserved`) or a required attack phase was missing (`tiers_not_attacked`). |
+| `2` | Setup failed, a retained plan was stale, planning was rejected or inconclusive without budget exhaustion, or pre-implementation validation failed for a non-budget reason. |
 
 An exit-1 summary may report `retryable_tier_failure` when every failed child
 Tier supplied an immutable `retryable_failure` terminal. This is retry

@@ -5,11 +5,11 @@ SPDX-License-Identifier: MIT
 
 # Running the benchmark suites
 
-SWE-bench Verified and DeepSWE use the same solution-building cascade, with
-separate dataset, submission, and verifier contracts, except the opt-in
-`--single-call` comparison and its `--kept-suite-retry` follow-up, described
-under "Inspect evidence and resume deliberately". Start with one explicitly
-selected task and inspect its evidence before increasing the cohort.
+SWE-bench Verified and DeepSWE use the same default solution-building cascade.
+Each suite defines its own dataset, submission and verifier contracts. Only
+DeepSWE offers the `--single-call` comparison and its `--kept-suite-retry`
+follow-up. Both bypass planning. Start with one explicitly selected task and
+inspect its evidence before increasing the cohort.
 
 ## Prepare the execution host
 
@@ -50,11 +50,16 @@ and leaves out of the image's `PATH` the entries in or through `/root`, which
 that uid cannot search; the staged Rust and Go tool folders stay. A container
 that runs as root is started unchanged.
 
-Use the exact suite [SWE-bench profile catalog](../products/swebench/backend_profile_catalog.yaml)
+Choose a route from the [SWE-bench profile catalog](../products/swebench/backend_profile_catalog.yaml)
 or [DeepSWE profile catalog](../products/deepswe/backend_profile_catalog.yaml).
-Worker installation and diagnostic status are part of the route, not automatic
-fallback choices. A diagnostic profile remains non-promotable even if it returns
-a patch. DeepSeek construction templates require
+Pass the selected route's YAML file to `--backend-config`. The catalog itself
+is an index. The two implementation examples below select Codex with
+`gpt-6-astra` and `chatgpt_session`. Leave `CODEX_HOME` unset for this profile.
+Use the native Codex executable or its canonical launcher and an authorized
+ChatGPT login in `~/.codex/auth.json`.
+
+Install any worker required by your chosen route. A diagnostic profile remains
+non-promotable even if it returns a patch. DeepSeek construction templates require
 [provider-free binding](workflows/backend_config_bind_deepseek.md).
 
 ## Select and inspect one task
@@ -92,9 +97,10 @@ readiness, and neither is benchmark success.
 
 ## Run the authorized task with an explicit budget
 
-These implementation commands start model-backed work and the suite evaluator.
-Run only the suite and route authorized for the task. The example USD ceilings
-are explicit limits, not predicted prices or promises of completion.
+These commands can incur model charges. Preflight, checkpoint reuse and
+candidate eligibility determine whether the run calls a model or reaches
+evaluation. Run only the suite and route authorized for the task. The example
+USD limits give no assurance of completion.
 
 ```bash
 uv run crucible swebench --spec /data/crucible-benchmarks/swebench-one \
@@ -387,7 +393,7 @@ or a redirect that sends a request again is outside what the code can see.
 An attack phase that would otherwise be marked not attacked still halts when
 its attack role lost such an attempt: the bound does not widen that mark.
 
-Both suites default to three independent complete plans per task. Drafts run
+Both cascades default to three independent complete plans per task. Drafts run
 concurrently, then each proposal receives deterministic checks and adversarial
 review. Comparison selects a plan or proposes a synthesis that must pass fresh
 review and validation. All branches, including failed proposals, consume the
@@ -461,9 +467,10 @@ task cap without the competition's 40% partition. Listing and dry-run stay
 provider-free. Competing plans require a positive finite effective task cap;
 the suites do not reduce the planner count silently when funds are insufficient.
 
-Allow for nested requests when sizing provider concurrency. One active task
-can issue three draft requests, so two SWE-bench instance workers can issue six.
-DeepSWE's serial task loop still permits three drafts inside its active task.
+Size provider concurrency for the configured planner count. With the default
+count, one active task can issue three draft requests, so two SWE-bench workers
+can issue six. DeepSWE runs tasks serially but allows concurrent drafts within
+the active task.
 Convergence limits on active cells do not limit those nested requests. Planner
 source-call and result-byte ceilings apply per planner: each competing draft has
 its own ledger, so a task can dispatch up to the planner count times each limit.
@@ -560,6 +567,7 @@ preflight runs unchanged in both modes.
 ```bash
 uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   --dataset /datasets/deep-swe/tasks/manifest.json --task-id "$DEEPSWE_TASK_ID" \
+  --backend-config products/deepswe/backends_codex_astra.yaml \
   --budget-usd 20 --budget-usd-per-instance 20 --implement --single-call \
   --lifecycle-out /data/crucible-benchmarks/deepswe-single-call.lifecycle.jsonl
 ```

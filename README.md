@@ -5,23 +5,21 @@ SPDX-License-Identifier: MIT
 
 # Crucible
 
-Crucible is a solution-building incubator. It turns a stated problem into an
-accepted plan, implements scoped changes, challenges them with adversarial
-review, and retains the evidence needed to evaluate the result. Its two
-benchmark suites are **SWE-bench Verified** and **DeepSWE**.
+Crucible is a development harness for repository changes. It can plan work
+from a specification, implement the plan, or check a patch you already
+have. It records the candidate and the outcome of each configured check in
+an [Assay](https://github.com/whact2025/assay) store called a Corpus.
 
-Crucible composes the typed records, Corpus, and primitives in
-[Assay](https://github.com/whact2025/assay). Each benchmark task uses the same
-reusable solution-building workflow as an ordinary repository change.
+| What you have | Where to start | What to look for |
+| --- | --- | --- |
+| An idea | [Design a solution](#describe-a-solution) | A promoted specification and a plan that passed the required checks |
+| An accepted plan | [Architect](docs/workflows/architect.md) | The completed tiers, gates run or skipped, and any unfinished work |
+| A manual or agent edit | [Handoff](docs/workflows/handoff.md) | The exact patch and its recorded verification result |
+| A benchmark task | [SWE-bench Verified or DeepSWE](docs/BENCHMARKS.md) | The suite verifier’s result for that candidate |
 
-```mermaid
-flowchart LR
-    Problem[Goal or benchmark task] --> Plan[Plan and deterministic validation]
-    Plan --> Build[Scoped implementation and visible verification]
-    Build --> Challenge[Adversarial breach and review]
-    Challenge --> Result[Recorded candidate and terminal outcome]
-    Result --> Hidden[Independent benchmark verification]
-```
+A successful command can mean a preview or a partial checkpoint. Check the
+workflow’s terminal result before claiming completion. Recording a change
+does not publish a Git commit or deploy anything.
 
 ## Install
 
@@ -41,15 +39,16 @@ bash .claude/skills/_shared/bin/install.sh
 The built-in route uses the `codex` backend, model `gpt-6-astra`, and `max`
 reasoning, over the legacy app-server transport. That transport's library,
 `codex-app-server-sdk`, is in the optional extra `codex-app-server`, which a
-plain `uv sync` does not install; the command above installs it. `uv sync` is
-exact: a later `uv sync` without the extra removes the library again, and
-`uv run` does not add it. Without the library, binding that route fails with a
-configuration error that names the extra.
+plain `uv sync` omits. Include the extra on subsequent syncs to keep it
+installed. Binding the route without the library raises a configuration
+error that names the extra.
 The library's package metadata states the GNU Affero General Public License
-v3 (see [LICENSING.md](LICENSING.md)). Install the system Codex CLI and
-authenticate its session before running a model-backed workflow. Claude
-routes use a system `claude` CLI.
-The installer makes the same four operator skills available in Codex and
+v3 (see [LICENSING.md](LICENSING.md)). The built-in route also requires the
+system Codex CLI and an authenticated session. Other routes have their own
+requirements. For example, Claude session authentication requires its CLI
+and the approved organization, while direct Messages calls use API credentials.
+
+The optional skill installer makes four operator skills available in Codex and
 Claude Code across your projects. It links to this checkout, so keep the
 checkout available. Start a new agent session if the skills do not appear.
 On Windows, run the setup in WSL; the examples below use Bash.
@@ -78,10 +77,44 @@ manifest digest separately. The Crucible wheel metadata includes both the
 [MIT](LICENSE) and [Syntonie](LICENSES/LicenseRef-Proprietary.txt) licenses.
 
 The installer checks a private copy of every listed wheel before creating
-the environment. It disables indexes, caches and source builds, checks
+the environment. It ignores unlisted wheels. The reviewer must check the
+versions against the lock. The installer disables indexes and source builds, checks
 dependencies, verifies both module paths and runs the handoff help command.
 Save the JSON report and uv log for installation evidence. Use a new target
 on each attempt and discard any failed environment.
+
+## Check an existing edit
+
+Run `source .venv/bin/activate` for development or `source runtime/bin/activate`
+for the offline installation. Use a trusted checkout and a Corpus containing
+the matching slice.
+A slice is one unit of work in a plan. Set `CORPUS`, `CHECKOUT` and
+`SLICE` to the store directory, repository root and slice ID.
+Keep captured output outside the checkout.
+
+```bash
+crucible handoff --spec "$CORPUS" --cwd "$CHECKOUT" --slice "$SLICE" \
+  --strict-scope --dry-run
+```
+
+A preview keeps run records. Remove `--dry-run` to run the configured
+checks and record a nonempty patch. Strict scope compares Git-visible
+changes against one slice before checking and again before recording.
+Ignored untracked files remain outside that comparison. Project commands
+run with local access. A worktree alone does not sandbox them.
+
+After a successful direct capture, use the target’s `implementation_ref`
+to retrieve the [stored result](docs/PUBLIC_API.md#inspect-a-direct-handoff)
+without rerunning any checks.
+
+```bash
+crucible handoff inspect --spec "$CORPUS" --slice "$SLICE" \
+  --implementation-ref "$IMPLEMENTATION_REF"
+```
+
+A receipt describes the attached patch. It cannot establish that the current
+checkout still matches, that tests ran for a build-only directive, or that
+the change is approved for landing.
 
 ## Describe a solution
 
@@ -112,11 +145,12 @@ It asks about consequential missing choices; you can leave routine decisions
 to the agent. It presents the goal and waits for your explicit approval before
 planning. Planning does not implement the application.
 
-After approval, three planners independently develop complete plans from the
-same goal and source context, sharing the total planning budget. Each proposal
-receives adversarial review and deterministic checks. An evaluator compares
-the proposals and may select one or synthesize a stronger plan. A synthesis
-must pass fresh review and validation before it becomes executable.
+The approval step belongs to the interactive design skill. Direct commands
+do not prompt for that approval. By default, new planning starts three
+independent proposals within one shared budget. Deterministic validation,
+review and comparison determine whether any proposal can be accepted.
+A synthesized plan needs fresh validation and review. The competition can
+end without an accepted plan.
 
 When you want the plan executed:
 
@@ -124,10 +158,14 @@ When you want the plan executed:
 > complete adversarial review. Use the configured route with a $20 cumulative
 > budget.
 
-The [build skill](.claude/skills/crucible-build/SKILL.md) executes the plan
-through implementation, build/test checks, breach, and review. It reports the
-saved results, remaining work, and actual cost. You can also ask
-`crucible-status` for the current state or use `crucible-handoff` to record work
+The [build skill](.claude/skills/crucible-build/SKILL.md) can request
+breach and review alongside implementation and build checks. Bare
+`architect` leaves review off and follows the authored breach policy,
+with breach off when no policy is set. Direct `tier` defaults to review
+and breach unless disabled by the relevant flags or policy. Report which
+checks actually ran and whether cost is exact, estimated or incomplete.
+You can ask `crucible-status` for the current state or use
+`crucible-handoff` to record work
 you completed interactively.
 
 The skills manage a solution's saved records under
@@ -161,9 +199,9 @@ To execute the selected task, ask your agent:
 
 > Run this SWE-bench instance through Crucible using the selected dataset and
 > configured route. Keep the total task budget at $20, use the default three
-> independent planners, and report the candidate, verification, and actual cost.
+> independent planners, and report the candidate, verification and cost limits.
 
-Both suites use three independent planners by default within the same total
+In the usual cascade, new planning defaults to three planners within one total
 task budget. Planning, adversarial evaluation, comparison, and synthesis share
 an allowance of at most 40% of that budget; each planner does not receive its
 own task budget. Each active task can issue three concurrent draft requests.
@@ -180,6 +218,10 @@ build containers, and run the suite's evaluator; consult the suite reference:
   predictions, pristine visible verification, official evaluation, and resume.
 - [DeepSWE](docs/workflows/deepswe.md): task selection, public development
   checks, isolated hidden verification, and binary reward reporting.
+
+DeepSWE also supports a single-call comparison and retry of a retained
+candidate. These paths bypass normal planning. For SWE-bench, distinguish
+a prediction from an official evaluation result.
 
 Backend profiles and convergence inventories live under
 [products/swebench](products/swebench/) and
@@ -235,7 +277,7 @@ predicates unless their declared JSON types are disjoint. It follows
 document-local JSON Pointers. For other reference forms, unresolved targets
 or nested resource IDs with references, it sends the original schema.
 Property names and literal values stay intact. The caller keeps its original
-schema and enforces omitted keywords through its existing reply checks. They are hand-written parsers, not a general JSON Schema validator:
+schema. Its hand-written reply checks enforce only some constraints.
 `uniqueItems` is checked for the review string lists and for a plan slice's
 `blast_radius.languages`, while other keywords such as `minLength` or
 `pattern` may go unchecked. Each request sent with a reduced schema, retries
@@ -243,6 +285,11 @@ included, records a `limit` trace event named
 `provider_response_schema_omitted_keywords:` followed by the keywords removed,
 so one call can carry the event more than once. The setting is part of the
 routing fingerprint. A route without it sends the schema exactly as before.
+
+This example shows the configuration format. The exact model ID below
+requires a reviewed pricing entry in `.crucible/pricing.yaml` before the
+adapter can be constructed. The built-in `deepseek-flash` entry covers
+only that exact ID. Routing validation alone does not check the price.
 
 ```yaml
 schema_version: crucible.backend-routing.v1
@@ -259,8 +306,10 @@ roles: {}
 Keep secrets in the runtime environment. Routing files can reference
 `${VARIABLE}` values; credentials do not belong in committed configuration or
 run provenance. Adapter, model, endpoint, runtime, prompt, policy, ToolSet, and
-session identities remain explicit. Unsupported routes fail before transport;
-Crucible never substitutes another provider or model.
+session identities remain explicit. Enforcing routes reject unsupported features
+before transport. Explicit diagnostic admission can retain a rejected feature
+profile with a warning. Such results cannot be promoted. Crucible never
+substitutes another provider or model.
 
 Backend-private MCP transports expose scoped tools to individual model
 invocations. Tool authority comes from the current directive and role; ambient

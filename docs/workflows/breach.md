@@ -5,21 +5,28 @@ SPDX-License-Identifier: MIT
 
 # `breach` — Adversarially challenge a candidate
 
-Breach runs bounded Breaker, test-author, Defender, and Judge stages over an
-explicit candidate diff. It separates generated attack specifications from
-source-grounded evidence and executable observations.
+Apply the candidate to the checkout before running Breach. The supplied
+patch identifies the paths to examine. Each round evaluates the current
+changes on those paths, which can differ from the supplied bytes. If no
+candidate changes are present, the result is `inconclusive_workspace_mismatch`.
 
 ```bash
 uv run crucible breach --spec /path/to/corpus --diff /path/to/candidate.patch \
   --cwd /path/to/repository --budget-usd 10
 ```
 
-The Breaker proposes declarative attacks. An isolated author creates test code;
-deterministic code executes the pre-fix attack. The Defender changes only
-production scope, then deterministic code reruns named observations. The Judge
-adjudicates evidence and target closure. Success additionally requires final
-shipping build/verification. Missing observations, schema failures, persistent
-blocking attacks, or non-pass adjudication cannot count as success.
+The Breaker proposes declarative attacks. The test author uses the Defender
+backend with write access restricted to designated test files. Deterministic
+code runs the attacks before and after any repair. If a repair is needed,
+the Defender can edit only the allowed production scope. The Judge assesses
+the evidence and target closure. Success also requires the final shipping
+build and verification.
+
+Missing observations normally block acceptance. The
+[documented exception](#admitted-not-observed) permits certain safety skips
+and records the result as `partially_observed`. A `proceed` result alone
+does not prove that every admitted attack ran.
+
 The Defender's pre-fix results, and its no-progress and still-failing repair
 feedback, list the failing test ids the gate runner parsed (bounded as for
 Tier's build-feedback retries) under `failing_tests`, ahead of the runner
@@ -395,9 +402,9 @@ exclusions, and the precise invocation scope.
 | `--backend-config` | Explicit closed routing YAML override; roles and discovery are defined by the workflow. |
 | `--backend-limit-deadline-seconds` | Finite positive monotonic deadline for each provider invocation; pair with limit mode. |
 | `--backend-limit-mode` | Explicit strict or diagnostic provider-limit admission; pair with the invocation deadline. |
-| `--breach-tests` | Path (absolute, or relative to --cwd) for the breach test file the Defender writes attack tests to. Default: tests/test_breach.py relative to cwd. For Rust the default is `<package>/tests/breach_round.rs`; a DeepSWE Rust diff over two to four packages gets one such file per touched package. An override names one file and requires a one-package diff. |
+| `--breach-tests` | Path (absolute, or relative to --cwd) for the test author's generated attacks. Default: tests/test_breach.py relative to cwd. For Rust the default is `<package>/tests/breach_round.rs`; a DeepSWE Rust diff over two to four packages gets one such file per touched package. An override names one file and requires a one-package diff. |
 | `--breaker-rubric` | Rubric name (under crucible/rubrics/) for the Breaker phase. Default: ``impl_breaker``. SWE-bench dispatch passes ``swebench_impl_breaker`` to get the alternative-interpretation attack-generator specialized for GitHub-issue ambiguity. |
-| `--budget-usd` | USD ceiling; consult this workflow’s per-call or cumulative budget semantics. |
+| `--budget-usd` | Cumulative spending limit across all rounds, including attack, repair and review calls. |
 | `--build-timeout-s` | Per-round build-phase subprocess timeout in seconds. Default matches _build_verify.DEFAULT_BUILD_TIMEOUT_S (60 min). Forwarded from tier when invoked as a sub-workflow. |
 | `--cwd` | Working directory for build/verify subprocesses (default: process cwd). Must be the target repo root for the implementation under test. |
 | `--deepswe-metadata-file` | Path to a JSON file holding the per-instance DeepSWE metadata (container_id, logs_dir, task_id, ext_id). When set, breach runs in CONTAINER MODE: the Defender receives only path-confined source/write tools and adapter-native shells are disabled, so it cannot reach the host-side tasks/<id>/tests clone. Each round's _build_verify.build_and_verify runs with gate='dev_verify' + extra_parameters={deepswe_metadata: ...} so the project-native test runner gates the round inside the authoring container — picking up the Defender's freshly-written adversarial tests via the project's own test discovery. |
@@ -410,9 +417,9 @@ exclusions, and the precise invocation scope.
 | `--issue-text` | Original issue / intent text threaded into the Breaker rubric via the ``{spec_intent}`` placeholder. SWE-bench dispatch fills this from the per-instance ``problem_statement`` so the Breaker can attack alternative interpretations of the issue rather than only the diff. |
 | `--judge-rubric` | Rubric name for the Judge phase. Default: ``breach_judge``. |
 | `--max-rounds` | Maximum Breaker/Defender/Judge cycles (default: 5). |
-| `--max-turns` | Maximum conversational turns in the scope reported by this command’s --help. |
+| `--max-turns` | Turn limit per model invocation, default 20. Some repair calls have a smaller cap. |
 | `--persistence-veto-threshold` | An attack that survives N rounds halts with a reject verdict (default: 3). |
-| `--response-retry-budget` | Response retry budget. See parser help for accepted values and defaults. |
+| `--response-retry-budget` | Allow zero to eight response repairs per Breaker, admission, entailment or Judge review. Defaults to eight. All chunks and the reducer share the review's allowance. |
 | `--spec` | Required Corpus directory; canonical version manifests live under versions/. |
 | `--swebench-metadata-file` | Path to public SWE-bench authoring metadata (instance_id, repo, version, container_id). Hidden test_patch/FAIL_TO_PASS/PASS_TO_PASS fields are rejected. The Defender receives path-confined edit tools and each round executes project-visible tests in the container. |
 | `--verify-timeout-s` | Per-round verification subprocess timeout in seconds (default: 3600). Forwarded from Tier when composed. |

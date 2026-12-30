@@ -62,11 +62,11 @@ ToolContext, capture, and backend. Run it from the target repository:
 
 ```bash
 (
-  cd "$TARGET_DIR"
+  cd "$TARGET_DIR" || exit 1
   uv run --project "$CRUCIBLE_DIR" crucible implement \
     --spec "$SPEC_DIR" \
-    --slice <slice-id> \
-    --budget-usd <per-call-usd>
+    --slice "${SLICE_ID:?}" \
+    --budget-usd "${PER_CALL_USD:?}"
 )
 ```
 
@@ -81,9 +81,9 @@ gates. Report it as an attempt, not accepted tier completion.
 ```bash
 uv run --project "$CRUCIBLE_DIR" crucible tier \
   --spec "$SPEC_DIR" \
-  --tier <tier-id> \
+  --tier "${TIER_ID:?}" \
   --cwd "$TARGET_DIR" \
-  --budget-usd <cumulative-usd>
+  --budget-usd "${CUMULATIVE_USD:?}"
 ```
 
 The normal CLI path performs:
@@ -118,9 +118,9 @@ explicit diagnostic and list every skipped gate in the result.
 
 Resume skips only prior implementations whose classification, directive,
 Spec/DAG identity, base commit, and dependency state match. `--restart` ignores
-skip-worthy records. `--worktree` creates a fresh worktree for the tier and
-implies fresh pending work after a crashed worktree run; initialize required
-nested submodules in the source checkout first.
+skip-worthy records. `--worktree` selects a fresh checkout. Resume still
+uses the recorded evidence unless a separate restart was requested.
+Check nested submodule availability before dispatch.
 
 ## Full DAG
 
@@ -131,7 +131,7 @@ uv run --project "$CRUCIBLE_DIR" crucible architect \
   --enable-source-tools \
   --include-breach \
   --include-review \
-  --budget-usd <cumulative-usd>
+  --budget-usd "${CUMULATIVE_USD:?}"
 ```
 
 Architect reuses an accepted plan only when its provenance remains current.
@@ -145,15 +145,17 @@ For ordinary solutions, use `--replan` to authorize replacement, or
 current validation/provenance without calling planning models. These options
 are mutually exclusive.
 
-Architect validates before implementation by default and halts on blocking
-findings. `--replan-on-validate-fail` authorizes a repair plan;
-`--skip-validate` bypasses the gate and must be reported. Build/verify is on by
-default. Unlike direct `tier`, breach and review are architect CLI opt-ins;
-include both for the fully gated path.
+Architect normally validates before implementation and halts on blocking
+findings. Only an eligible reused plan can enter repair through
+`--replan-on-validate-fail`. Exact reacceptance and new multi-planner
+competitions reject `--skip-validate`. Where permitted, report the override.
+Read-only source identity checks still apply. Build/verify is on by
+default. Architect leaves review off and follows the authored breach policy,
+with breach off absent a policy. Include both flags for the fully gated path.
 
-`--stop-after-tier` is an intentional partial checkpoint. A zero process exit
-in that mode is not full-DAG completion; report the partial status and
-remaining tiers.
+Stopping before the last tier with `--stop-after-tier` gives a partial
+checkpoint. Stopping at the last tier can complete the DAG. Read the
+terminal status and report any remaining tiers.
 
 ## Concurrency, recovery, and budget
 
