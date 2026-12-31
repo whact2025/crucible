@@ -599,7 +599,10 @@ counts, and totals equal to the whitelist sizes. When the snapshot declares no
 whitelist, the grade is the `reward.txt` token `0` or `1`, which carries no
 counts. A missing artifact, a malformed one (`reward_invalid`), or one that
 contradicts itself or the snapshot (`reward_mismatch`) leaves the task
-`verification_failed` with no reward; it is never reported as reward 0.
+`verification_failed` with no reward; it is never reported as reward 0. A
+verifier command that ended at its time limit (exit code 124) is typed
+`timeout` whatever the state of its reward artifact, and the reward fields
+still record that state.
 
 The [profile catalog](../../products/deepswe/backend_profile_catalog.yaml)
 records exact selectable adapters, models, transports, and diagnostic status.
