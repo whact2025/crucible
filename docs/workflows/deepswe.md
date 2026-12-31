@@ -817,7 +817,14 @@ change: the cascade's first implementer call of each slice now gets the same
 turn on the same backend, once, only when it has made no accepted write in
 the call, and every other cascade call keeps the stop
 (`cascade_policy.read_limit_write_turn` in a cascade sweep's `summary.json`
-names that rule and its backend). A settled failure after the
+names that rule and its backend). Policy change: each review-feedback retry
+call of the cascade now gets the same turn on the same backend, once, only
+when it has made no accepted write in that call
+(`implementer_retry_read_limit_write_turn`; its record is kept in the tier
+summary's `retry_read_limit_write_turns`, and
+`cascade_policy.retry_read_limit_write_turn` names that rule and its
+backend); the build-feedback retry and every other cascade call keep the
+stop. A settled failure after the
 call is recorded with
 `status_policy: "permanent"`, so a resume against the required
 `--lifecycle-out` file keeps it instead of calling again. A row that cannot

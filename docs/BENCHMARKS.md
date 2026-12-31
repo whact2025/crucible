@@ -712,9 +712,10 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   before the call, as for any first call that wrote and then ended on a limit,
   so those bytes reach no gate. Every other cascade call keeps the stop at the
   limit: the slice's incomplete-terminal recovery, its edit-now,
-  test-evidence, scope, declared-create and build-feedback retries, review
-  retries, the review-conflict reconciliation, reviews, attack-phase roles,
-  planners and plan reviews; so does every other backend. When the turn was
+  test-evidence, scope, declared-create and build-feedback retries, the
+  review-conflict reconciliation, reviews, attack-phase roles, planners and
+  plan reviews (for review-feedback retries see the next item); so does every
+  other backend. When the turn was
   given, the call's `sdk_<seq>_openai_compat.json` record keeps
   `result.read_limit_write_turn` (the turn of the denial, whether the
   write-only request went out, whether a tool-less reply of the turn was cut
@@ -726,6 +727,27 @@ uv run crucible deepswe --spec /data/crucible-benchmarks/deepswe-single-call \
   reason and class and what the tier did next. The two paths' main calls now
   get the same turn at the same limit, except that the single call also gets
   it after an earlier accepted write in the call.
+- Policy change: the cascade's review-feedback retry calls now get the same
+  write-only turn at the same limit, on the OpenAI-compatible backend only,
+  with the first call's condition: only when that retry call has made no
+  accepted write in the call before the denial. The benchmark workflow turns
+  it on for the tier explicitly (`implementer_retry_read_limit_write_turn`),
+  and `summary.json` names the rule and its backend in
+  `cascade_policy.retry_read_limit_write_turn`. Each such call gets its own
+  turn at most once, offering only its scoped write tools, inside its own turn
+  limit, its per-call wall and its budget; the limit stays 96 and no figure
+  moves. If the turn's reply writes nothing, the call ends as the denial did
+  before, with the same class, and the tier restores the retry and goes on
+  with its review loop exactly as before; a reply of the turn that reports
+  the terminal BLOCKED is not the call's report and is kept only as
+  `reply_disposition` in the turn's record. If it writes, the call goes on,
+  and its bytes meet the write scope, mutation validation, the retry build
+  gate and every gating review as any retry's bytes do; a rejected write is
+  restored as before. When the turn was given, the tier summary keeps
+  `retry_read_limit_write_turns` (the turn's record, the call's stop reason,
+  the slice, the retry kind `review_feedback` and the attempt). The
+  build-feedback retry, every other retry and recovery call, and every other
+  backend keep the stop at the limit.
 - `--lifecycle-out` is required in this mode. Resuming does not repeat a call:
   a task whose one invocation was made and settled is kept as recorded,
   failures included. A row that cannot prove the call was never made, a call

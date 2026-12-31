@@ -1490,7 +1490,11 @@ def test_review_budgets_and_site_arguments_are_unchanged():
             "slice_", "directive", "active_backend", "journal",
             "max_turns", "budget_usd", "prompt_toolset", "path_scope",
             "phase", "authoring_finalization",
-        }
+        } | (
+            {"read_limit_write_turn_records"}
+            if phase == "review_retry_implementer"
+            else set()
+        )
         appendix = [
             ast.unparse(keyword.value)
             for keyword in call.keywords

@@ -344,10 +344,20 @@ SINGLE_CALL_READ_LIMIT_WRITE_TURN = {
 }
 # The cascade's rule at the same limit and the one bridge that applies it:
 # each slice's first implementer call gets the same write-only turn, once,
-# only when it has made no accepted write. Every other cascade call, and every
-# other backend, keeps the stop at that limit.
+# only when it has made no accepted write. Every other cascade call except
+# the review-feedback retry (below), and every other backend, keeps the stop
+# at that limit.
 CASCADE_FIRST_CALL_READ_LIMIT_WRITE_TURN = {
     "rule": "one_write_only_turn_at_read_limit_first_call_no_write.v1",
+    "bridge": "openai_compat",
+}
+# The cascade's rule at the same limit for its review-feedback retry calls
+# and the one bridge that applies it: each such call gets the same
+# write-only turn, once, only when it has made no accepted write in that
+# call. The build-feedback retry and every other retry or recovery call keep
+# the stop at that limit.
+CASCADE_REVIEW_RETRY_READ_LIMIT_WRITE_TURN = {
+    "rule": "one_write_only_turn_at_read_limit_review_retry_no_write.v1",
     "bridge": "openai_compat",
 }
 SINGLE_CALL_SETTLEMENT_SCHEMA = "crucible.deepswe.single-call-settlement.v1"
@@ -1349,6 +1359,10 @@ def _build_run_architect_kwargs(
         # the read limit when it has made no accepted write
         # (CASCADE_FIRST_CALL_READ_LIMIT_WRITE_TURN).
         implementer_first_call_read_limit_write_turn=True,
+        # Each review-feedback retry call gets the same turn when it has made
+        # no accepted write in that call
+        # (CASCADE_REVIEW_RETRY_READ_LIMIT_WRITE_TURN).
+        implementer_retry_read_limit_write_turn=True,
         # Passed only when on, so Architect is called exactly as before.
         **(
             {"planner_output_limit_continuation": True}
@@ -6720,6 +6734,9 @@ def _emit_summary(
         payload["cascade_policy"] = {
             "read_limit_write_turn": dict(
                 CASCADE_FIRST_CALL_READ_LIMIT_WRITE_TURN
+            ),
+            "retry_read_limit_write_turn": dict(
+                CASCADE_REVIEW_RETRY_READ_LIMIT_WRITE_TURN
             ),
         }
     handle.write_summary(payload)

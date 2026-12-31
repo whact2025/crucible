@@ -165,6 +165,7 @@ from .tier import (
     run_tier,
     validate_first_call_read_limit_write_turn,
     validate_main_call_wall_seconds,
+    validate_retry_read_limit_write_turn,
 )
 
 from crucible.tools._context import ToolContext
@@ -3568,6 +3569,7 @@ def run_architect(
     planner_output_limit_continuation: bool = False,
     implementer_main_call_wall_seconds: float | None = None,
     implementer_first_call_read_limit_write_turn: bool = False,
+    implementer_retry_read_limit_write_turn: bool = False,
     planner_source_limit_closing_reply: bool = False,
 ) -> int:
     """Programmatic entry to crucible's architect workflow.
@@ -3624,6 +3626,12 @@ def run_architect(
     accepted write. Planning is not affected. ``False`` calls every tier
     exactly as before.
 
+    ``implementer_retry_read_limit_write_turn`` (default ``False``) is
+    passed to every tier (see ``run_tier``): each review-feedback retry
+    call gets the one write-only turn at the read limit when it has made
+    no accepted write in that call. Planning is not affected. ``False``
+    calls every tier exactly as before.
+
     ``orchestration_policy`` plus ``read_only_tasks`` enables the bounded
     ORC-01 planning pilot. It is programmatic and off by default. Every child
     receives a fresh backend/ToolSet/context/debug lease, and its complete
@@ -3649,6 +3657,11 @@ def run_architect(
     implementer_first_call_read_limit_write_turn = (
         validate_first_call_read_limit_write_turn(
             implementer_first_call_read_limit_write_turn,
+        )
+    )
+    implementer_retry_read_limit_write_turn = (
+        validate_retry_read_limit_write_turn(
+            implementer_retry_read_limit_write_turn,
         )
     )
     if type(planner_output_limit_continuation) is not bool or (
@@ -3886,6 +3899,9 @@ def run_architect(
         implementer_main_call_wall_seconds=implementer_main_call_wall_seconds,
         implementer_first_call_read_limit_write_turn=(
             implementer_first_call_read_limit_write_turn
+        ),
+        implementer_retry_read_limit_write_turn=(
+            implementer_retry_read_limit_write_turn
         ),
         # Set only when on, so the internal arguments are as before.
         **(
@@ -5691,6 +5707,19 @@ def run_architect(
                                 if getattr(
                                     args,
                                     "implementer_first_call_read_limit_write_turn",
+                                    False,
+                                ) is True
+                                else {}
+                            ),
+                            **(
+                                {
+                                    "implementer_retry_read_limit_write_turn": (
+                                        True
+                                    ),
+                                }
+                                if getattr(
+                                    args,
+                                    "implementer_retry_read_limit_write_turn",
                                     False,
                                 ) is True
                                 else {}
