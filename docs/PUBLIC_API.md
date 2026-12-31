@@ -50,6 +50,37 @@ carries no successful verification. The CLI exits 0 for a pass, 1 for
 either diagnostic outcome and 2 for a refused request. A receipt grants
 no authority to land a patch.
 
+## Submit a pinned handoff
+
+Use `submit_handoff` from a dedicated, authorized local process. Save the
+[strict preview](workflows/handoff.md#submit-a-pinned-handoff) JSON outside
+the checkout as `preview.json`. Keep the same paths, slice, request ID and
+preview for any retry, including a retry from the CLI.
+
+```python
+import json
+import os
+from pathlib import Path
+from crucible.workflows.handoff import submit_handoff
+
+target, = json.loads(Path("preview.json").read_text(encoding="utf-8"))["targets"]
+receipt = submit_handoff(
+    spec_dir=Path("/path/to/corpus"),
+    cwd=Path("/path/to/repository"),
+    slice_id=target["slice"],
+    request_id=os.environ["REQUEST_ID"],
+    expected_spec_ref=target["spec_ref"],
+    candidate_ref=target["candidate_ref"],
+)
+print(json.dumps(receipt.to_mapping(), sort_keys=True))
+```
+
+Success returns a `HandoffReceipt` for the verified patch. The configured
+requirement may be a build alone. The same module exports `RequestConflict`
+for invalid or conflicting inputs and `RequestUncertain` when completion
+cannot be established. Either requires inspection before another attempt.
+An unresolved reservation blocks redispatch even after a process restart.
+
 ## Commands and reusable composition
 
 `crucible <workflow> [args]` and `python -m crucible.workflows <workflow> [args]`
