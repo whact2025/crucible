@@ -5,55 +5,106 @@ SPDX-License-Identifier: MIT
 
 # Crucible
 
-Crucible is a development harness for repository changes. It can plan work
-from a specification, implement the plan, or check a patch you already
-have. It records the candidate and the outcome of each configured check in
-an [Assay](https://github.com/whact2025/assay) store called a Corpus.
+Crucible is a development harness for coding agents. Give it a goal and
+a repository, or bring a patch from a developer or another agent. Crucible
+can plan the change, implement it in stages, run project checks and record
+the evidence for review.
 
-| What you have | Where to start | What to look for |
+For example, suppose you ask for CSV export. You specify that the export must
+preserve Unicode and include column headings even when there are no rows.
+A planner can divide the work into changes to the exporter and its tests.
+Review the patch and the test report to see whether both cases were covered.
+
+## Choose a starting point
+
+| Starting point | What to do | What to check |
 | --- | --- | --- |
-| An idea | [Design a solution](#describe-a-solution) | A promoted specification and a plan that passed the required checks |
-| An accepted plan | [Architect](docs/workflows/architect.md) | The completed tiers, gates run or skipped, and any unfinished work |
-| A manual or agent edit | [Handoff](docs/workflows/handoff.md) | The exact patch and its recorded verification result |
-| A benchmark task | [SWE-bench Verified or DeepSWE](docs/BENCHMARKS.md) | The suite verifier’s result for that candidate |
+| A goal | [Describe the change](#describe-a-solution) and agree on completion criteria. | Did a plan pass validation and review? |
+| An accepted plan | Run [Architect](docs/workflows/architect.md) across the plan or [Tier](docs/workflows/tier.md) for one stage. | Which stages finished? Which checks ran or were skipped? |
+| An existing edit | [Check the patch](#check-an-existing-edit) against a specific unit of work. | Does the recorded patch match the one you intended to verify? |
+| A benchmark task | [Run SWE-bench Verified or DeepSWE](#run-a-benchmark). | Did the suite verifier accept the candidate? |
 
-A successful command can mean a preview or a partial checkpoint. Check the
-workflow’s terminal result before claiming completion. Recording a change
-does not publish a Git commit or deploy anything.
+You can use the [CLI](docs/workflows/README.md), call the
+[Python API](docs/PUBLIC_API.md) or work through an
+[interactive agent](#describe-a-solution). The workflow reference covers all 15 commands.
+
+## How Crucible manages attention
+
+Long runs can stall when a planner keeps reading the same source or retries
+after you change direction. Crucible has two optional controls.
+
+**Limit repeated reading.** In [Architect](docs/workflows/architect.md#planner-source-limits),
+enable `--enable-source-tools` and set both `--planner-tool-call-limit` and
+`--planner-tool-result-bytes`. Each competing planner gets its own allowance.
+If a planner reads the same unchanged page five times in a row, the sixth
+request is blocked before the tool runs. It can still request the next page
+within budget. New evidence resets the repeat count. Earlier reads still
+count against the budget.
+
+**Change direction between calls.** In [Plan](docs/workflows/plan.md#planner-control-and-session-recovery),
+use `--planner-count 1 --enable-planner-control`. The planner checks for
+pause, cancellation and new instructions before each invocation, including
+an eligible retry in a fresh session. A request already in progress can
+finish. Critic and Judge calls are outside this checkpoint.
+
+These controls have limits. The single-planner checkpoint is off in the
+default three-planner competition. A saved session cannot reconstruct an
+entire planning discussion after a restart.
+
+## How to read a result
+
+Crucible stores specifications, plans and evidence in a directory managed
+by [Assay](https://github.com/whact2025/assay), called a Corpus. A plan groups
+units of work called *slices* into stages called *tiers*.
+
+- **Handoff preview** shows what would be captured. It leaves run records
+  and runs no project checks.
+- **Verification** reports what the configured checks established. A build
+  can pass without tests. When a slice explicitly requires tests, strict
+  handoff requires the verification runner to report at least one executed
+  test. Check the actual test report for coverage of your requirements.
+- **Completion** depends on the workflow. A successful exit can also mean
+  a preview or a requested stop between tiers. Check the terminal status,
+  remaining work and skipped checks before treating the change as complete.
+
+An attempt that stops before attachment can leave an earlier patch current.
+Use the reference from the run you want to inspect. Recording a patch creates
+no Git commit and deploys nothing. Project commands run with local access.
+Use trusted projects and read the [isolation limits](docs/ARCHITECTURE.md)
+before running checks.
 
 ## Install
 
 ### Development checkout
 
-Use Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). Keep Crucible
-and Assay as siblings because the development dependency is an editable path:
+Use Bash on Linux or WSL, Python 3.12 or newer and [uv](https://docs.astral.sh/uv/).
+Keep Crucible and Assay in sibling directories for editable development.
 
 ```bash
 git clone https://github.com/whact2025/assay.git assay
 git clone https://github.com/whact2025/crucible.git crucible
 cd crucible
-uv sync --extra codex-app-server
+uv sync --frozen --extra codex-app-server
+source .venv/bin/activate
+crucible --list
+```
+
+The default route uses `codex` with model `gpt-6-astra` and `max` reasoning.
+It requires the Codex CLI, an authenticated session and the app-server SDK
+installed by the extra above. Include the extra on subsequent syncs.
+See [licensing](LICENSING.md) for the SDK terms and [routing](#configure-a-route)
+for other backends. Listing commands and inspecting saved receipts work
+without a model login.
+
+To use the four operator skills in Codex or Claude Code, run the optional
+installer from this checkout.
+
+```bash
 bash .claude/skills/_shared/bin/install.sh
 ```
 
-The built-in route uses the `codex` backend, model `gpt-6-astra`, and `max`
-reasoning, over the legacy app-server transport. That transport's library,
-`codex-app-server-sdk`, is in the optional extra `codex-app-server`, which a
-plain `uv sync` omits. Include the extra on subsequent syncs to keep it
-installed. Binding the route without the library raises a configuration
-error that names the extra.
-The library's package metadata states the GNU Affero General Public License
-v3 (see [LICENSING.md](LICENSING.md)). The built-in route also requires the
-system Codex CLI and an authenticated session. Other routes have their own
-requirements. For example, Claude session authentication requires its CLI
-and the approved organization, while direct Messages calls use API credentials.
-
-The optional skill installer makes four operator skills available in Codex and
-Claude Code across your projects. It links to this checkout, so keep the
-checkout available. Start a new agent session if the skills do not appear.
-On Windows, run the setup in WSL; the examples below use Bash.
-Exact SDK versions and runtime dependencies live in
-[pyproject.toml](pyproject.toml) and [uv.lock](uv.lock).
+Keep the checkout available because the installer links to it. Start a new
+agent session if the skills do not appear.
 
 ### Offline installation from reviewed wheels
 
@@ -88,7 +139,7 @@ on each attempt and discard any failed environment.
 Run `source .venv/bin/activate` for development or `source runtime/bin/activate`
 for the offline installation. Use a trusted checkout and a Corpus containing
 the matching slice.
-A slice is one unit of work in a plan. Set `CORPUS`, `CHECKOUT` and
+Set `CORPUS`, `CHECKOUT` and
 `SLICE` to the store directory, repository root and slice ID.
 Keep captured output outside the checkout.
 
@@ -118,31 +169,20 @@ the change is approved for landing.
 
 ## Describe a solution
 
-Open the folder where you want to work and describe the outcome to your agent.
-You can start with existing code or an empty folder. You do not need to write
-code, YAML, or a spec template to create a specification and plan.
+Open the project folder in your agent after installing the operator skills.
+For example, start a design conversation with this request.
 
-For an existing project:
-
-> Use crucible-design to inspect this folder and create a spec and accepted
-> plan for adding CSV export. Preserve existing behavior and cover empty
-> results and Unicode. Handle the spec files for me. Use the configured route
-> with a $10 budget for the design work.
-
-For a new project:
-
-> Use crucible-design to start a new Python command-line project in this
-> empty folder. It should track local tasks, support adding and completing
-> tasks, and retain them between runs. Create the spec and accepted plan for
-> me. Use the configured route with a $10 budget for the design work.
+> Use crucible-design to plan CSV export in this repository. Preserve Unicode
+> and include the headings even for an empty result. Ask me about any choices
+> that would affect users. Show me the goal before planning. Spend at most
+> $10 on design and planning.
 
 The [design skill](.claude/skills/crucible-design/SKILL.md) turns your
 description into goals, constraints, observable completion criteria, and
 build/test configuration. It inspects existing code when present, creates and
 promotes the spec, and runs the requested goal and planning stages. In an empty
 folder it establishes the local project baseline and plans the files to create.
-It asks about consequential missing choices; you can leave routine decisions
-to the agent. It presents the goal and waits for your explicit approval before
+It asks about missing decisions that affect the result. It presents the goal and waits for your explicit approval before
 planning. Planning does not implement the application.
 
 The approval step belongs to the interactive design skill. Direct commands
@@ -152,7 +192,7 @@ review and comparison determine whether any proposal can be accepted.
 A synthesized plan needs fresh validation and review. The competition can
 end without an accepted plan.
 
-When you want the plan executed:
+Once you accept the plan, you can ask the agent to implement it.
 
 > Use crucible-build to implement the accepted plan, run its checks, and
 > complete adversarial review. Use the configured route with a $20 cumulative
@@ -165,12 +205,10 @@ with breach off when no policy is set. Direct `tier` defaults to review
 and breach unless disabled by the relevant flags or policy. Report which
 checks actually ran and whether cost is exact, estimated or incomplete.
 You can ask `crucible-status` for the current state or use
-`crucible-handoff` to record work
-you completed interactively.
+`crucible-handoff` to record work you completed interactively.
 
-The skills manage a solution's saved records under
-`.crucible/specs/<target>/<solution>/`: the authored spec, accepted plan,
-implementation attempts, verification, and review evidence. The
+The skills keep the specification, plan, implementation attempts and
+check results under `.crucible/specs/<target>/<solution>/`. The
 [shared lifecycle](.claude/skills/_shared/lifecycle.md) explains how those
 records establish completion. Model-backed design and build work uses the
 configured route and consumes its authorized budget.
@@ -227,11 +265,6 @@ Backend profiles and convergence inventories live under
 [products/swebench](products/swebench/) and
 [products/deepswe](products/deepswe/). A checked-in profile describes an exact
 route; diagnostic profiles do not confer promotion or launch authority.
-
-The [workflow reference](docs/workflows/README.md) covers all 15 commands.
-The [architecture](docs/ARCHITECTURE.md) explains authority and isolation;
-the [public API](docs/PUBLIC_API.md) covers programmatic composition and
-read-only or isolated-writer fan-out.
 
 ## Configure a route
 
