@@ -1640,6 +1640,18 @@ def _dataset_verifier_status(
 ) -> DeepSWEVerifierStatus:
     """Classify hidden verifier domain and infrastructure separately."""
 
+    command_returncode = verdict.get("command_returncode")
+    if command_returncode is None:
+        command_returncode = verdict.get("verify_returncode")
+    try:
+        ended_at_limit = float(command_returncode) == 124
+    except (TypeError, ValueError, OverflowError):
+        ended_at_limit = False
+    if ended_at_limit:
+        # A command stopped at its time limit is a time-out whatever state
+        # its reward artifact was left in; the reward fields keep that state.
+        # Only the exact code 124: a fractional code is never rounded to it.
+        return DeepSWEVerifierStatus.TIMEOUT
     reward_state = verdict.get("reward_state")
     if reward_state == "missing":
         return DeepSWEVerifierStatus.REWARD_MISSING
@@ -1647,9 +1659,6 @@ def _dataset_verifier_status(
         return DeepSWEVerifierStatus.REWARD_MISMATCH
     if reward_state in {"invalid", "unreadable"}:
         return DeepSWEVerifierStatus.REWARD_INVALID
-    command_returncode = verdict.get("command_returncode")
-    if command_returncode is None:
-        command_returncode = verdict.get("verify_returncode")
     try:
         command_rc = int(float(command_returncode))
     except (TypeError, ValueError):
