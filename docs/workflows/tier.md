@@ -135,13 +135,36 @@ diagnostic evidence and a request refused for its content get no such retry.
 After a
 write the call goes on, and its own ending decides as for any first call: an
 ending by itself goes to every gate, a limit ending keeps its class and is
-restored. The incomplete-terminal recovery, every retry, every review, the
-attack phase and other adapters keep the stop at the limit. When the turn was
+restored. The incomplete-terminal recovery, every retry (for the
+review-feedback retry see the next paragraph), every review, the attack phase
+and other adapters keep the stop at the limit. When the turn was
 given, the call record keeps `result.read_limit_write_turn` and the slice's
 summary record and phase-1 event keep `first_call_read_limit_write_turn`, with
 the call's stop reason and class and `slice_went_on` (what the tier did next).
 Without the argument every call is as before. The DeepSWE workflow turns it
 on; see the [benchmark guide](../BENCHMARKS.md).
+
+Policy change: a caller may also pass
+`run_tier(implementer_retry_read_limit_write_turn=True)` (Architect passes it
+on to every tier only when it is on; no command-line flag sets it). Each
+review-feedback retry call then runs inside the same write-only turn at the
+limit of consecutive reads, in its first-call form, with a record list of its
+own: a retry call that reaches `implementer_read_call_limit` consecutive reads
+with no accepted write in that call gets one turn that offers only its scoped
+write tools, once, inside its own turn limit, per-call wall and budget. A turn
+that writes nothing ends the call as the limit does, and every decision after
+the call (the restore, the retry loop, the fallback and its eligibility) is as
+for that ending; the turn's reply is not the call's report, and a terminal
+BLOCKED reply is kept as `reply_disposition` in the turn's record only. After a
+write the call goes on, and its bytes meet the write scope, mutation
+validation, the retry build gate and every gating review as any retry's bytes
+do; a rejected write is restored as before. When the turn was given, the tier
+summary's list `retry_read_limit_write_turns` keeps the turn's record, the
+call's stop reason, the slice, the retry kind (`review_feedback`) and the
+attempt, and one phase-4 event carries the same record. The build-feedback
+retry and every other retry and recovery call keep the stop at the limit.
+Without the argument every call is as before. The benchmark workflow turns
+it on; see the [benchmark guide](../BENCHMARKS.md).
 
 Policy change: every implementer call (the first call and each of its
 retries and recoveries, including the build-feedback and review-feedback

@@ -13,8 +13,9 @@ nothing ends the call as the denial did, and the edit-now retry follows, as
 it also does when the wall, a request bound or a request that failed for good
 ends the call inside the turn before any write; a turn that writes lets the call go on, and the call's own ending decides: an
 ending by itself faces every gate, a later limit ending is restored as any
-limit ending of a call that wrote. Every other call keeps the stop. Without
-the setting the tier is exactly as before.
+limit ending of a call that wrote. Every other call keeps the stop, except
+the review-feedback retry call, which its own setting gives the same turn.
+Without the setting the tier is exactly as before.
 
 Clients are scripted; nothing goes out.
 """
@@ -1786,8 +1787,11 @@ def test_no_other_implementer_call_site_passes_the_opt_in(kind):
         call for call in calls
         if any(k.arg == "read_limit_write_turn_records" for k in call.keywords)
     ]
-    # Exactly one site passes it, and it is the slice's first call.
-    assert [_phase_of(call) for call in opted] == ["'initial_implementer'"]
+    # Exactly two sites pass it: the slice's first call and the
+    # review-feedback retry call.
+    assert sorted(_phase_of(call) for call in opted) == [
+        "'initial_implementer'", "'review_retry_implementer'",
+    ]
     source = Path(tier_workflow.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     helper = next(
@@ -1945,6 +1949,9 @@ def test_the_benchmark_workflow_turns_it_on_and_records_the_rule(
     )
     assert cascade["cascade_policy"] == {
         "read_limit_write_turn": wf.CASCADE_FIRST_CALL_READ_LIMIT_WRITE_TURN,
+        "retry_read_limit_write_turn": (
+            wf.CASCADE_REVIEW_RETRY_READ_LIMIT_WRITE_TURN
+        ),
     }
     # The single call's own rule is unchanged.
     assert wf.SINGLE_CALL_READ_LIMIT_WRITE_TURN == {

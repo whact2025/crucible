@@ -1051,7 +1051,7 @@ def _keep_first_call_turn(
     turn_record: ReadLimitWriteTurnRecord | None,
     result: Any,
 ) -> None:
-    """Append a given first-call turn's record and the call's stop reason."""
+    """Append a given turn's record and the call's stop reason."""
 
     given = None if turn_record is None else turn_record.as_record()
     if given is not None:
@@ -1088,8 +1088,10 @@ class _MutationTerminalObservingBackend:
     the lesser of the per-call wall and what is left (``backends/call_wall.py``).
 
     ``read_limit_write_turn_records`` is a list only for a slice's first
-    implementer call, and only when the tier's caller turned the first
-    call's write-only turn at the read limit on. That call then runs inside
+    implementer call, when the tier's caller turned the first call's
+    write-only turn at the read limit on, and for a review-feedback retry
+    call, a fresh list for each such call, when the caller turned the
+    retry's turn on. That call then runs inside
     the adapter's ``read_limit_write_turn`` opt-in in its first-call form,
     entered here on the calling thread around the one backend call and left
     when it returns or raises: a call that reaches the limit of consecutive
@@ -9126,6 +9128,16 @@ def validate_first_call_read_limit_write_turn(value: object) -> bool:
     return value
 
 
+def validate_retry_read_limit_write_turn(value: object) -> bool:
+    """Return the review-feedback retry read-limit write-turn setting."""
+
+    if type(value) is not bool:
+        raise ValueError(
+            "implementer_retry_read_limit_write_turn must be a bool"
+        )
+    return value
+
+
 def run_tier(
     *,
     spec: Path,
@@ -9170,6 +9182,7 @@ def run_tier(
     flaky_evidence: _flaky_gate_replay.FlakyEvidenceRecord | None = None,
     implementer_main_call_wall_seconds: float | None = None,
     implementer_first_call_read_limit_write_turn: bool = False,
+    implementer_retry_read_limit_write_turn: bool = False,
 ) -> int:
     """Programmatic entry to crucible's tier workflow.
 
@@ -9234,8 +9247,27 @@ def run_tier(
     After a write the call goes on, and its own ending decides as for any
     first call. The slice record keeps
     ``first_call_read_limit_write_turn`` when the turn was given. Every
-    other call, and every other adapter, keeps the stop at the limit.
+    other call keeps the stop at the limit, except a review-feedback retry
+    call under the next setting; every other adapter keeps it too.
     ``False`` leaves every call as before. No command-line flag sets it.
+
+    ``implementer_retry_read_limit_write_turn`` (default ``False``) runs
+    each review-feedback retry call inside the same opt-in, in the same
+    first-call form, with a fresh record list for that one call: a retry
+    call that reaches ``implementer_read_call_limit`` consecutive reads
+    with no accepted write in that call gets one turn that offers only its
+    scoped write tools, once, inside its own turn limit, per-call wall and
+    budget. A turn that writes nothing ends the call as the limit does,
+    and every decision after the call is as for that ending; the turn's
+    reply is not the call's report (a terminal ``BLOCKED`` reply is kept
+    in the turn's record only). After a write the call goes on, and its
+    bytes meet the scope, mutation validation, the retry build gate and
+    every gating review as any retry's bytes do. When the turn was given,
+    the tier summary's list ``retry_read_limit_write_turns`` keeps its
+    record with the slice, the retry kind and the attempt, and one event
+    is written. Every other retry and recovery call, the build-feedback
+    retry among them, keeps the stop at the limit. ``False`` leaves every
+    call as before. No command-line flag sets it.
 
     Returns the same exit code ``main()`` would for the equivalent
     CLI invocation.
@@ -9246,6 +9278,11 @@ def run_tier(
     implementer_first_call_read_limit_write_turn = (
         validate_first_call_read_limit_write_turn(
             implementer_first_call_read_limit_write_turn,
+        )
+    )
+    implementer_retry_read_limit_write_turn = (
+        validate_retry_read_limit_write_turn(
+            implementer_retry_read_limit_write_turn,
         )
     )
     build_retries = validate_nonnegative_int(
@@ -9379,6 +9416,9 @@ def run_tier(
         implementer_main_call_wall_seconds=implementer_main_call_wall_seconds,
         implementer_first_call_read_limit_write_turn=(
             implementer_first_call_read_limit_write_turn
+        ),
+        implementer_retry_read_limit_write_turn=(
+            implementer_retry_read_limit_write_turn
         ),
         # The run's base evidence of the shipping gate's flaky replay, in
         # memory only. A caller that runs several tiers of one run passes one
@@ -11734,8 +11774,9 @@ def _run_tier_locked_body(
             implementer's first call, its incomplete-terminal recovery call,
             its edit-now retry after an empty first call and its
             build-feedback retries (see the observing proxy).
-            ``role_wall_seconds`` and ``read_limit_write_turn_records`` are
-            passed only by the slice's first call.
+            ``role_wall_seconds`` is passed only by the slice's first call,
+            ``read_limit_write_turn_records`` only by that call and by the
+            review-feedback retry call.
             """
 
             nonlocal implementer_invocation_ordinal
@@ -19065,6 +19106,18 @@ def _run_tier_locked_body(
                     retry_backend = _implementer_backend(
                         writer_journal=checkpoint
                     )
+                    # The records of this retry call's own write-only turn
+                    # at the read limit, kept only when the tier's caller
+                    # turned the retry's turn on: a fresh list per call.
+                    review_retry_turns: list[dict[str, object]] | None = (
+                        []
+                        if getattr(
+                            args,
+                            "implementer_retry_read_limit_write_turn",
+                            False,
+                        ) is True
+                        else None
+                    )
                     _begin_implementer_invocation()
                     retry_impl = _invoke_implementer_with_terminal_capture(
                         slice_=s,
@@ -19079,6 +19132,7 @@ def _run_tier_locked_body(
                         authoring_finalization=(
                             authoring_finalization_bindings.get(s.id)
                         ),
+                        read_limit_write_turn_records=review_retry_turns,
                         judged_repair_appendix=_judged_repair_appendix(
                             summary.get("phase_3_breach"),
                             admitted_attack_ids=admitted_breach_attack_ids,
@@ -19118,9 +19172,42 @@ def _run_tier_locked_body(
                         completion_disposition
                         != _IMPLEMENTER_COMPLETION_CLEAR
                     ):
-                        terminal_implementer_dispositions[s.id] = (
-                            completion_disposition
-                        )
+                        if (
+                            review_retry_turns
+                            and review_retry_turns[0]["went_on"]
+                            != "returned_to_loop"
+                            and completion_disposition
+                            == _IMPLEMENTER_COMPLETION_BLOCKED
+                        ):
+                            # The reply of the write-only turn at the read
+                            # limit is not the call's report: the call
+                            # ended inside the turn, where without the turn
+                            # it ended at the limit.
+                            review_retry_turns[0]["reply_disposition"] = (
+                                completion_disposition
+                            )
+                        else:
+                            terminal_implementer_dispositions[s.id] = (
+                                completion_disposition
+                            )
+                    if review_retry_turns:
+                        # Record only: the given turn of this retry call.
+                        # Nothing below reads it.
+                        retry_turn_record = {
+                            **review_retry_turns[0],
+                            "slice_id": s.id,
+                            "retry_kind": "review_feedback",
+                            "retry_attempt": review_attempt,
+                        }
+                        summary.setdefault(
+                            "retry_read_limit_write_turns",
+                            [],
+                        ).append(retry_turn_record)
+                        handle.write_event({
+                            "phase": 4,
+                            "slice_id": s.id,
+                            "retry_read_limit_write_turn": retry_turn_record,
+                        })
                     review_retry_terminal = (
                         review_retry_terminal
                         or s.id in terminal_implementer_dispositions
