@@ -107,6 +107,36 @@ captures, conditional absence, authoring finalization, skipped verification,
 child gates and landing. Project commands run in the checkout. Use trusted
 projects only. Ignored untracked files remain outside this check.
 
+## Submit a pinned handoff
+
+Use a dedicated local process, a trusted checkout and an existing writable
+Corpus outside it. Use canonical paths. Preview the exact slice first.
+
+```bash
+uv run crucible handoff --spec /path/to/corpus --cwd /path/to/repository \
+  --slice parser --strict-scope --dry-run
+```
+
+After a successful preview, save `targets[0].spec_ref` as `SPEC_REF` and
+`targets[0].candidate_ref` as `CANDIDATE_REF`. The first pins the Spec revision,
+the second the Git base and patch. If either is absent, stop. A base mismatch
+can return exit 0 with `submission_blocked`. Save a unique `REQUEST_ID` and
+the original arguments outside the checkout before submitting.
+
+```bash
+uv run crucible handoff submit --spec /path/to/corpus --cwd /path/to/repository \
+  --slice parser --request-id "${REQUEST_ID:?}" \
+  --expected-spec-ref "${SPEC_REF:?}" --candidate-ref "${CANDIDATE_REF:?}"
+```
+
+The ID is local to the Corpus and must match `[A-Za-z0-9][A-Za-z0-9_-]{0,95}`.
+Submission reserves it before running strict checks. Exit 0 prints a verified
+receipt without landing. If the reply is lost, resend the **same arguments**.
+A completed request rechecks the retained records, current Spec and live patch
+without rerunning project checks. Exit 1 means conflict or uncertainty. An
+Implementation may already be attached. Inspect the run and preserve
+`handoff_requests/`. Never retry automatically with a new ID.
+
 ## Options
 
 Use `uv run crucible handoff --help` for capture syntax and

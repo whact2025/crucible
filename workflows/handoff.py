@@ -111,6 +111,12 @@ from ._mutation_journal import (
 )
 from ._provider_settlement import ProviderSettlementCleanupError
 from ._handoff_scope import StrictScopeError, require_strict_scope
+from ._handoff_submit import (
+    Submission, candidate_reference, submit_main, submit_handoff as submit_handoff,
+)
+from ._handoff_requests import (
+    RequestConflict as RequestConflict, RequestUncertain as RequestUncertain,
+)
 from . import _outcome, _partition
 from ._run import FailureTerminal, open_run_with_capture, record_handled_terminal
 from .breach import (
@@ -968,8 +974,9 @@ def _execution_authority_guard(
     expected_structure_hash: str,
     expected_implementation_refs: tuple[ContentHash, ...] | None = None,
     publication_guard: Callable[[], None] | None = None,
+    expected_parent: str | None = None,
 ):
-    """Admit safe evidence rebases while rejecting stale execution lineage."""
+    """Admit safe evidence rebases except on a pinned submission."""
 
     structure_guard = _execution_structure_guard(
         expected_structure_hash,
@@ -978,6 +985,8 @@ def _execution_authority_guard(
 
     def guard(candidate):
         candidate = structure_guard(candidate)
+        if expected_parent is not None and candidate.parent != expected_parent:
+            raise _ConcurrentSpecChange("Submitted Spec revision changed during handoff")
         if (
             expected_implementation_refs is not None
             and tuple(candidate.implementation_refs)
@@ -998,6 +1007,7 @@ def _persist_implementation_guarded(
     expected_structure_hash: str,
     expected_implementation_refs: tuple[ContentHash, ...] | None = None,
     publication_guard: Callable[[], None] | None = None,
+    expected_parent: str | None = None,
 ):
     expected_candidate_refs = None
     if expected_implementation_refs is not None:
@@ -1011,6 +1021,7 @@ def _persist_implementation_guarded(
             expected_structure_hash,
             expected_candidate_refs,
             publication_guard,
+            expected_parent,
         ),
     )
     return result.spec, result.refs.implementation_refs[0]
@@ -1438,6 +1449,12 @@ def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if arguments[:1] == ["inspect"]:
         return inspect_main(arguments[1:])
+    if arguments[:1] == ["submit"]:
+        return submit_main(arguments[1:])
+    return _capture(arguments)
+
+
+def _capture(arguments: list[str], submission: Submission | None = None) -> int:
     args = _parse_args(arguments)
     logging.basicConfig(level=logging.INFO)
     corpus = Corpus(args.spec)
@@ -1788,12 +1805,14 @@ def main(argv: list[str] | None = None) -> int:
             workspace_release,
         ),
     ):
-        if args.dry_run:
+        if submission is not None:
+            submission.run_id = handle.run_dir.name
+        if args.dry_run or submission is not None:
             try:
                 mutation_journals = _mutation_journal_inventory(corpus, cwd)
             except Exception as exc:  # noqa: BLE001 - inventory must fail closed
                 message = (
-                    "mutation journal inventory failed before dry-run; "
+                    "mutation journal inventory failed before preview or submission; "
                     f"no recovery was attempted: {type(exc).__name__}: {exc}"
                 )
                 summary = {
@@ -1803,13 +1822,14 @@ def main(argv: list[str] | None = None) -> int:
                     "mutation_journals": [],
                 }
                 handle.write_summary(summary)
-                print(json.dumps(summary, indent=2))
+                if submission is None:
+                    print(json.dumps(summary, indent=2))
                 handle.finalize_elapsed(RunResult(status="setup_error"))
                 logger.error("handoff: %s", message)
                 return 2
             if mutation_journals:
                 message = (
-                    "dry-run refused because retained mutation journals require "
+                    "preview or submission refused because retained mutation journals require "
                     "recovery or cleanup; no recovery was attempted"
                 )
                 summary = {
@@ -1819,7 +1839,8 @@ def main(argv: list[str] | None = None) -> int:
                     "mutation_journals": mutation_journals,
                 }
                 handle.write_summary(summary)
-                print(json.dumps(summary, indent=2))
+                if submission is None:
+                    print(json.dumps(summary, indent=2))
                 handle.finalize_elapsed(RunResult(status="setup_error"))
                 logger.error("handoff: %s", message)
                 return 2
@@ -1996,7 +2017,8 @@ def main(argv: list[str] | None = None) -> int:
                 "landed": False,
             }
             handle.write_summary(summary)
-            print(json.dumps(summary, indent=2))
+            if submission is None:
+                print(json.dumps(summary, indent=2))
             handle.finalize_elapsed(RunResult(status="setup_error"))
             logger.error("handoff: %s", message)
             return 2
@@ -2171,12 +2193,16 @@ def main(argv: list[str] | None = None) -> int:
                 failed = True
                 continue
 
+            if submission is not None:
+                submission.check_input(corpus, spec, base_commit, diff_bytes)
+
             authoring_finalization = authoring_finalizations.get(sl.id)
             finalization_transaction: MutationTransaction | None = None
             finalization_output_sha256: tuple[tuple[str, str], ...] = ()
             note_blob = json.dumps({
                 "mode": "handoff",
                 **({"strict_scope": True} if args.strict_scope else {}),
+                **({"request_ref": submission.fingerprint} if submission else {}),
                 "operator": args.operator,
                 "note": args.note,
                 "tier": tier_id,
@@ -2424,6 +2450,11 @@ def main(argv: list[str] | None = None) -> int:
                     failed = True
                     continue
             if args.dry_run:
+                if args.strict_scope and base_commit == spec.project_context.base_commit:
+                    row["spec_ref"] = str(corpus.get_spec_with_digest(spec.version)[1])
+                    row["candidate_ref"] = candidate_reference(base_commit, diff_bytes)
+                elif args.strict_scope:
+                    row["submission_blocked"] = "Checkout base differs from the Spec."
                 rows.append(row)
                 continue
 
@@ -2548,6 +2579,7 @@ def main(argv: list[str] | None = None) -> int:
                     corpus,
                     impl,
                     expected_structure_hash=expected_structure_hash,
+                    expected_parent=submission.expected_spec_ref if submission else None,
                     expected_implementation_refs=(
                         tuple(spec.implementation_refs) if args.strict_scope
                         else conditional_parent_implementation_refs
@@ -3602,9 +3634,15 @@ def main(argv: list[str] | None = None) -> int:
             "verification_landing_blockers": verification_landing_blockers,
             "concurrent_structure_error": concurrent_structure_error,
         }
+        if submission is not None:
+            summary["request_ref"] = submission.fingerprint
+            summary["implementation_refs"] = [
+                row["implementation_ref"] for row in rows if "implementation_ref" in row
+            ]
         handle.write_summary(summary)
-        # CLI-result emit (same carve-out as compare/swebench --list).
-        print(json.dumps(summary, indent=2))
+        # A keyed client must wait for the terminal and durable receipt.
+        if submission is None:
+            print(json.dumps(summary, indent=2))
         handle.finalize_elapsed(RunResult(
             status=status,
             cost_usd=paid_gate_cost_usd,
